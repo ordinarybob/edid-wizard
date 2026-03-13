@@ -1,0 +1,32 @@
+# Python & packaging
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Tests, coverage & tooling caches
+.coverage
+.hypothesis/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+mutants/
+tests/e2e/_screenshots/
+tests/cross-distro/_artifacts/
+
+# Local captures & scratch space
+*.bin
+!fixtures/*.bin
+.tmp/
+Binaries/
+dev/
+supplements/
+work/
+
+# Editor & local environment files
+.vscode/
+.idea/
+.boxq/
