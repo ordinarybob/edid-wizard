@@ -1,0 +1,55 @@
+<!-- HDMI VSDB (1.4) -->
+<div class="mod-section" id="mod-hdmi-vsdb" data-section="hdmi_vsdb" hidden>
+    <div class="mod-section-header" role="button" tabindex="0" aria-expanded="true" aria-controls="mod-hdmi-vsdb-body">
+        <span class="arrow" aria-hidden="true">&#9660;</span> HDMI VSDB (1.4)
+    </div>
+    <div class="mod-section-body" id="mod-hdmi-vsdb-body">
+        <details class="section-explainer">
+            <summary>Why would I change this?</summary>
+            <p>The HDMI record includes the CEC address, deep color, link speed, content types and latency. Enter latency in multiples of two milliseconds.</p>
+        </details>
+        <div class="mod-field">
+            <label for="mod-hdmi-address">Physical Address</label>
+            <input type="text" autocomplete="off" id="mod-hdmi-address" placeholder="1.0.0.0" data-tooltip-key="physical_address">
+        </div>
+        <div class="mod-checkbox-group">
+            <label><input type="checkbox" id="mod-dc-30bit" data-tooltip-key="deep_color_30" data-limit-key="deep_color_30"> Deep Color 30-bit (10bpc)</label>
+            <label><input type="checkbox" id="mod-dc-36bit" data-tooltip-key="deep_color_36" data-limit-key="deep_color_36"> Deep Color 36-bit (12bpc)</label>
+            <label><input type="checkbox" id="mod-dc-48bit" data-tooltip-key="deep_color_48" data-limit-key="deep_color_48"> Deep Color 48-bit (16bpc)</label>
+            <label><input type="checkbox" id="mod-dc-y444" data-tooltip-key="deep_color_y444" data-limit-key="deep_color_y444"> Deep Color Y444 (YCbCr 4:4:4)</label>
+        </div>
+        <div class="mod-field">
+            <label for="mod-hdmi-tmds-clock">TMDS Clock (MHz)</label>
+            <input type="number" autocomplete="off" id="mod-hdmi-tmds-clock" min="0" max="340" step="5" data-tooltip-key="tmds_clock_mhz" data-limit-key="tmds_clock_mhz">
+        </div>
+        <div class="mod-checkbox-group">
+            <label><input type="checkbox" id="mod-ct-graphics" data-tooltip-key="content_type_graphics" data-limit-key="content_type_graphics"> Content Type: Graphics</label>
+            <label><input type="checkbox" id="mod-ct-photo" data-tooltip-key="content_type_photo" data-limit-key="content_type_photo"> Content Type: Photo</label>
+            <label><input type="checkbox" id="mod-ct-cinema" data-tooltip-key="content_type_cinema" data-limit-key="content_type_cinema"> Content Type: Cinema</label>
+            <label><input type="checkbox" id="mod-ct-game" data-tooltip-key="content_type_game" data-limit-key="content_type_game"> Content Type: Game</label>
+        </div>
+        <div class="mod-sub-section">
+            <h3 class="mod-sub-title">Latency</h3>
+            <div class="mod-field mod-field-row">
+                <div>
+                    <label for="mod-lat-video">Video (ms)</label>
+                    <input type="number" autocomplete="off" id="mod-lat-video" min="0" max="500" step="2" data-tooltip-key="latency_video" data-limit-key="latency_video">
+                </div>
+                <div>
+                    <label for="mod-lat-audio">Audio (ms)</label>
+                    <input type="number" autocomplete="off" id="mod-lat-audio" min="0" max="500" step="2" data-tooltip-key="latency_audio" data-limit-key="latency_audio">
+                </div>
+            </div>
+            <div class="mod-field mod-field-row">
+                <div>
+                    <label for="mod-lat-i-video">Interlaced Video (ms)</label>
+                    <input type="number" autocomplete="off" id="mod-lat-i-video" min="0" max="500" step="2" data-tooltip-key="interlaced_latency_video" data-limit-key="interlaced_latency_video">
+                </div>
+                <div>
+                    <label for="mod-lat-i-audio">Interlaced Audio (ms)</label>
+                    <input type="number" autocomplete="off" id="mod-lat-i-audio" min="0" max="500" step="2" data-tooltip-key="interlaced_latency_audio" data-limit-key="interlaced_latency_audio">
+                </div>
+            </div>
+        </div>
+    </div>
+</div>

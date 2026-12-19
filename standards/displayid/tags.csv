@@ -1,0 +1,40 @@
+structure,tag_hex,meaning,revision,payload_bytes,source,status
+1.x,00,Product identity,0,12 or more,did-decoder,implementation
+1.x,01,Panel dimensions and parameters,0,12,did-decoder,implementation
+1.x,02,Color characteristics,1 expected (0 warns),variable,did-decoder,implementation
+1.x,03,Type I detailed,0 or 1,20 per timing,did-decoder,implementation
+1.x,04,Type II compact,0,11 per timing,did-decoder,implementation
+1.x,05,Type III short formula,0 or 1,3 per timing,did-decoder,implementation
+1.x,06,Type IV timing codes,1 expected (0 warns),1 per code,did-decoder,implementation
+1.x,07,DMT mode bitmap,0,1 to 10,did-decoder,implementation
+1.x,08,CTA mode bitmap,0,1 to 8,did-decoder,implementation
+1.x,09,Timing range,0,15,did-decoder,implementation
+1.x,0a,Serial text,0,variable,did-decoder,implementation
+1.x,0b,General text,0,variable,did-decoder,implementation
+1.x,0c,Display device,0,13,did-decoder,implementation
+1.x,0d,Power sequencing,0,6,did-decoder,implementation
+1.x,0e,Transfer function,1 expected (0 warns),variable,did-decoder,implementation
+1.x,0f,Signal interface,0,10,did-decoder,implementation
+1.x,10,Stereo interface,1 expected (0 warns),variable,did-decoder,implementation
+1.x,11,Type V formula,0,7 per timing,did-decoder,implementation
+1.x,12,Tiling,0,22,did-decoder,implementation
+1.x,13,Type VI compact,0,14 or 17 per timing,did-decoder,implementation
+1.x,7f,Vendor data,vendor,variable,did-decoder,implementation
+1.x,81,Nested CTA collection,0,variable,did-decoder,implementation
+2.x,20,Product identity,0,12 plus name,did-21a,normative
+2.x,21,Panel parameters,0 or 1,29,did-21a,normative
+2.x,22,Type VII detailed,0 to 2,20 per timing,did-21a,normative
+2.x,23,Type VIII timing codes,0 or 1,1 or 2 per code,did-21a,normative
+2.x,24,Type IX formula,0,6 per timing,did-21a,normative
+2.x,25,Dynamic timing range,0 or 1,9,did-21a,normative
+2.x,26,Link features,0,9 plus 0 to 7 additional combinations,did-21a,normative
+2.x,27,Stereo interface,0,method and optional code lists,did-21a,normative
+2.x,28,Tiling,0,22,did-21a,normative
+2.x,29,Container UUID,0,16,did-21a,normative
+2.x,2a,Type X formula,0,6 to 8 per timing,did-21a,normative
+2.x,2b,Adaptive refresh,0,6 per range,did-21a,normative
+2.x,2c,Headset metadata,1,79,did-21a,normative
+2.x,2d,Headset layer,1,20,did-21a,normative
+2.x,2e,Brightness bounds,0,6,did-21a,normative
+2.x,7e,Vendor data,0,3 or more,did-21a,normative
+2.x,81,Nested CTA collection,0,0 or more,did-21a,normative

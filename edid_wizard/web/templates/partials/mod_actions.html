@@ -1,0 +1,12 @@
+<div class="mod-actions-expert" id="mod-actions-expert" hidden>
+    <details class="expert-only mod-expert-escape" id="mod-write-debugfs-details">
+        <summary>Try a temporary display override</summary>
+        <p class="mod-expert-escape-note">
+            This requests a live DRM update through debugfs. The display may go blank.
+            The server attempts to restore the previous state unless you explicitly keep the trial before it expires.
+            Kernel lockdown or missing driver support may prevent the test.
+        </p>
+        <button type="button" class="mod-btn mod-btn-write" id="mod-write-btn" disabled>Test on display</button>
+        <p id="mod-write-reason" class="mod-expert-escape-note"></p>
+    </details>
+</div>

@@ -1,0 +1,4 @@
+[
+  {"type": "set_vrr_goal", "params": {"min_hz": 48, "max_hz": 120}},
+  {"type": "cap_refresh", "params": {"max_hz": 120}}
+]

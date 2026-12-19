@@ -1,0 +1,80 @@
+id,source,locator,rule,code,check,status
+ED-001,edid-index,Free Standards list,Index records families and links to the registration form,none,none,partial
+ED-002,edid-request,Public Download form,Product development has a separate access route,none,none,partial
+ED-003,edid-a2m,VESA memo 2020-12-31,Use original printed pagination for field locators,none,none,partial
+ED-004,edid-a2,Tables 2.1-2.3 pp.13-15,Versions 1.0 to 1.2 are historical and 2.0 used a separate 256-byte structure,edid_wizard/parser/base.py,check.py#identity,partial
+ED-005,edid-a1,Sections 2.2.1.1-2 p.7,Version 1.3 requires a first map for multiple extensions and a second for the second page,edid_wizard/_capabilities.py,check.py#maps,normative
+ED-006,edid-a2,Table 2.4 note 2 p.16,For 1.3 count every physical map in N. N=1 carries data. The mapped ranges end at 127 and 254.,edid_wizard/modifier/blocks.py,check.py#maps,normative
+ED-007,edid-a2,Table 2.4 note 3 p.16,Version 1.4 permits optional maps. Block 255 requires a mapless layout.,edid_wizard/_invariants.py,check.py#maps,normative
+ED-008,edid-a2,Tables 2.5-2.6 p.17,Each F0 map lists next 126 extension tags in physical order,edid_wizard/_invariants.py,check.py#maps,normative
+ED-009,edid-ddc12,Sections 2.2.5-2.2.6 pp.12-14,The two 128-byte halves of a segment start at 00 and 80 hex. Check assembled offsets only.,edid_wizard/layout.py,check.py#maps,partial
+ED-010,edid-ddc13,V4L references 12.34,Review edition 1.3 for transport changes before claiming direct bus support,none,none,unavailable
+ED-011,edid-a2,Tables 3.3 and 3.40 pp.20 and 50-51,Check base signature and 128-byte checksum independently of extension count,edid_wizard/parser/base.py,check.py#identity,normative
+ED-012,edid-a2,Tables 3.4-3.7 pp.21-22,PNP has three 5-bit A-Z fields and a clear top bit. Product and numeric serial are little endian.,edid_wizard/parser/base.py,check.py#identity,normative
+ED-013,edid-a1,Section 3.4 p.12,Week in version 1.3 is zero or 1-53,edid_wizard/modifier/base.py,check.py#identity,normative
+ED-014,edid-a2,Table 3.8 p.22,Week in version 1.4 is zero or 1-54. FF marks a model year. Both year types span 2006-2245.,edid_wizard/modifier/base.py,check.py#identity,normative
+ED-015,edid-a1,Table 3.9 p.13,Version 1.3 digital bit zero is DFP compatibility. Bits 6 through 1 are reserved.,edid_wizard/parser/base.py,check.py#features,normative
+ED-016,edid-a2,Table 3.11 pp.24-25,Digital depth codes 0-6 and interface 0-5 are defined. Analog composite and green sync require serration.,edid_wizard/parser/base.py,check.py#features,normative
+ED-017,edid-a2,Table 3.12 p.25,A single nonzero dimension encodes aspect ratio by adding 99 and scaling in hundredths,edid_wizard/modifier/base.py,check.py#features,normative
+ED-018,edid-a2,Table 3.13 p.26,Gamma is 1 plus stored hundredths. FF delegates the transfer curve to an extension.,edid_wizard/parser/base.py,check.py#features,partial
+ED-019,edid-a2,Table 3.14 notes 4-5 pp.27-28,Version 1.4 reassigns the preferred timing and default GTF bits to native preference and continuous operation,edid_wizard/parser/base.py,check.py#features,normative
+ED-020,edid-a2,Tables 3.16-3.17 pp.28-29,Coordinates use packed unsigned binary fractions with a 1024 denominator,edid_wizard/parser/base.py,check.py#features,normative
+ED-021,edid-dmt,Table 2-1 pp.10-12,Match established timing III raster and blanking to decimal DMT identifiers,edid_wizard/modes.py,check.py#timings,normative
+ED-022,edid-a2,Table 3.18 p.30,Seventeen assigned timing flags leave seven manufacturer bits intact,edid_wizard/modifier/base.py,check.py#timings,normative
+ED-023,edid-a2,Section 3.9 and Table 3.19 pp.30-31,Use 0101 for unused pairs and revision-specific aspect zero. Width spans 256-2288 in steps of eight.,edid_wizard/parser/base.py,check.py#timings,normative
+ED-024,edid-a2,Table 3.20 pp.32-33,Four descriptors start at byte 54 with preferred timing first since 1.3,edid_wizard/_capabilities.py,check.py#descriptors,partial
+ED-025,edid-a2,Table 3.21 pp.33-34,Pixel clock units are 10 kHz and active geometry has 12-bit axes,edid_wizard/parser/base.py,check.py#timings,normative
+ED-026,edid-a2,Table 3.22 p.35,Sync type changes the flag interpretation. Preserve raw stereo bits including the no-stereo wildcard.,edid_wizard/parser/base.py,check.py#timings,normative
+ED-027,edid-a2,Table 3.23 pp.36-37,Non-timing descriptor bytes 0-2 and byte 4 are zero except rate offsets at FD byte 4,edid_wizard/parser/base.py,check.py#delivery,normative
+ED-028,edid-a2,Tables 3.24-3.25 and 3.29 pp.37-38 and 43,Short ASCII fields end in LF with remaining positions filled by spaces,edid_wizard/modifier/base.py,check.py#descriptors,normative
+ED-029,edid-a2,Table 3.26 pp.39-40,Rate offset pairs encode neither limit or upper only or both. Rates and clock use nonzero bytes. Flags 0 and 1 require LF and six spaces.,edid_wizard/parser/base.py,check.py#descriptors,normative
+ED-030,edid-a2,Table 3.26 notes 3-6 p.40,Timing flags 0 and 2 and 4 require continuous frequency in version 1.4,edid_wizard/modifier/base.py,check.py#delivery,normative
+ED-031,edid-a2,Table 3.27 p.41,Secondary GTF uses a zero byte at offset 11 and stores M low byte first,edid_wizard/modifier/base.py,check.py#delivery,partial
+ED-032,edid-a2,Table 3.28 p.42,"Round the coarse CVT clock up to the nearest 10 MHz and subtract quarter-MHz steps. Check version and aspect fields, blanking and scaling masks and nonzero preference.",edid_wizard/parser/base.py,check.py#descriptors,normative
+ED-033,edid-a2,Tables 3.30-3.32 pp.43-44,FB has a first index and optional second white point followed by LF and two spaces,edid_wizard/parser/base.py,check.py#delivery,partial
+ED-034,edid-a2,Table 3.33 p.45,FA carries six additional pairs followed by LF,edid_wizard/parser/base.py,check.py#delivery,normative
+ED-035,edid-a2,Table 3.34 p.45,F9 carries version 03 and six little-endian polynomial words,edid_wizard/parser/base.py,check.py#delivery,partial
+ED-036,edid-a2,Table 3.35 pp.47-48,F8 version 01 needs a first timing. Used codes reserve a zero low size byte. Slots two through four permit all-zero padding. The preferred rate must be listed.,edid_wizard/parser/base.py,check.py#delivery,normative
+ED-037,edid-a2,Table 3.36 pp.49-50,Revision 0A F7 has 44 flags then a reserved nibble and six zero bytes,edid_wizard/parser/base.py,check.py#timings,normative
+ED-038,edid-a2,Table 3.37 p.50,Base descriptor tags 11-F6 hex are reserved in this edition,edid_wizard/parser/base.py,check.py#delivery,normative
+ED-039,edid-a2,Table 3.38 p.50,Dummy descriptor 10 has a zero body,edid_wizard/parser/base.py,check.py#delivery,normative
+ED-040,edid-a2,Table 3.39 p.50,Private tags 00-0F have standard headers and opaque bodies,edid_wizard/parser/base.py,check.py#delivery,normative
+ED-041,edid-a1,Tables 3.19-3.20 pp.20-22,Version 1.3 reserves tags 11-F9 and allows range formula selectors 00 and 02,edid_wizard/parser/base.py,check.py#delivery,normative
+ED-042,edid-a1,Section 2.2.1.4 p.8,Historical extension assignments include provisional tags. Keep these edition-specific.,edid_wizard/layout.py,check.py#maps,partial
+ED-043,edid-a2,Table 2.7 p.18,The extension list is partial. Tags 40 and 50 now identify DI and LS.,edid_wizard/layout.py,check.py#maps,partial
+ED-044,edid-a2,Table 2.7 p.18 and Appendix C item C-12 p.79,DPVL tag 60 is recognized. Payload needs the separate DPVL standard.,edid_wizard/layout.py,check.py#maps,unavailable
+ED-045,edid-vtb,Purpose p.1 and Tables 2-1 to 2-4 pp.8-11,Version 1 needs base revision at least 3. Up to 122 bytes of 18-byte DTDs then 3-byte CVTs then 2-byte standard timings.,edid_wizard/layout.py,check.py#vtb,normative
+ED-046,edid-vtb,Table 2-7 pp.14-15,VTB permits low byte zero and reserves aspect code 3. Use the highest supported refresh as fallback.,edid_wizard/parser/base.py,check.py#vtb,normative
+ED-047,edid-vtb,Tables 2-8 to 2-10 pp.17-18,Fill eight base standard slots before VTB standard timings. Unused tail is zero.,edid_wizard/modifier/_descriptors.py,check.py#vtb,normative
+ED-048,edid-di,Section 1.1 p.7 and Tables 3-6 to 3-9 pp.14-17,DI depends on version 1.3 or later. Decode clock limits per link including crossover.,edid_wizard/parser/displayinfo.py,check.py#displayinfo,partial
+ED-049,edid-di,Table 3-16 p.23,Scaler frequencies use hundredths of Hz vertically and hundredths of kHz horizontally,edid_wizard/parser/displayinfo.py,check.py#displayinfo,normative
+ED-050,edid-di,Sections 3.5-3.7 and Table 3-27 pp.31-35,One white or three BGR transfer curves use implicit 255 endpoints and zero padding,edid_wizard/parser/displayinfo.py,check.py#displayinfo,normative
+ED-051,edid-ls,Tables 3.1-3.6 pp.9-11,A byte count frames each table. UTF-16 and UTF-32 default to big endian unless the string has its own byte order mark.,edid_wizard/parser/localized.py,check.py#localized,normative
+ED-052,edid-ls,Section 3.5.3 and Tables 3.7-3.10 pp.11-13,Two 15-bit fields pack country and language. Three byte counts frame the strings.,edid_wizard/parser/localized.py,check.py#localized,partial
+ED-053,edid-ls,Appendix C items 7.6-7.12 p.20,Require text and unique locale keys. Any neutral table comes first across all LS blocks.,edid_wizard/parser/localized.py,check.py#localized,normative
+ED-054,edid-dddb,Sections 2.1-2.7 pp.8-11,"CTA extended tag 02 uses 30 body bytes. Decode interface, clock range and native size codes, retaining the stored integers.",edid_wizard/parser/_cta_vesa.py,check.py#cta_vesa,partial
+ED-055,edid-dddb,Tables 2-11 and 2-13 to 2-16 pp.16-20,"Sign magnitude audio delay distinguishes 00 and 80. Test per-channel depth, extra primaries, response and overscan.",edid_wizard/modifier/_cta_vesa.py,check.py#cta_vesa,partial
+ED-056,edid-dtcdb,Standards bibliography,DTCDB version 1.0 is a separate publication. Full text unverified.,none,none,unavailable
+ED-057,edid-ldi,cta.c lines 1464-1483,CTA tag 5 uses 7 or 15 or 31 bytes of cumulative levels with implicit endpoint,edid_wizard/parser/_cta_vesa.py,check.py#cta_vesa,implementation
+ED-058,edid-v4l,parse-cta-block.cpp lines 1876-1894,The channel occupies the upper two bits and the initial level the lower six,edid_wizard/modifier/_cta_vesa.py,check.py#cta_vesa,implementation
+ED-059,edid-ddc-dp20,Reference table p.76,DisplayPort 2.0 cites E-DDC 1.3 dated September 11 2017. The later 2023 reference in DisplayID does not identify the intervening changes. The transport clauses remain unverified.,none,none,unavailable
+ED-060,edid-a2,Tables 2.4 and 2.6,For a second page require data following its map when authoring version 1.3,edid_wizard/_capabilities.py,check.py#maps,implementation
+ED-061,edid-dddb,Tables 2-1 and 2-2 pp.8-9,Check analog subtype or allowed channel count according to the interface,edid_wizard/parser/_cta_vesa.py,check.py#dddb,normative
+ED-062,edid-dddb,Table 2-3 p.10,Content protection codes above 03 are reserved,edid_wizard/parser/_cta_vesa.py,check.py#dddb,normative
+ED-063,edid-dddb,Table 2-4 p.10,Per-link minimum must not exceed maximum. Two zeros defer to the interface.,edid_wizard/parser/_cta_vesa.py,check.py#dddb,normative
+ED-064,edid-dddb,Table 2-6 p.12,Byte 0C low two bits reserve scan code 3,edid_wizard/parser/_cta_vesa.py,check.py#dddb,normative
+ED-065,edid-dddb,Table 2-7 note 1 p.13,Layout codes 09 to 0B require one through three additional primaries. Codes above 0C are reserved.,edid_wizard/parser/_cta_vesa.py,check.py#dddb,normative
+ED-066,edid-dddb,Table 2-9 p.15,Byte 10 hex uses no low three bits,edid_wizard/parser/_cta_vesa.py,check.py#dddb,normative
+ED-067,edid-dddb,Table 2-10 p.16,Byte 11 hex uses no low five bits,edid_wizard/parser/_cta_vesa.py,check.py#dddb,normative
+ED-068,edid-dddb,Section 2.16 and Table 2-14 p.19,Unused primary coordinates are zero in both packed low bits and high bytes. Byte 17 hex reserves bits 3 and 2.,edid_wizard/parser/_cta_vesa.py,check.py#dddb,normative
+ED-069,edid-a2,Tables 3.24-3.25 and 3.29 plus Appendix E pp.90-91,Typed editor and new 1.4 text use printable 7-bit ASCII. A1 code page 437 is distinct.,edid_wizard/parser/base.py,check.py#delivery,implementation
+ED-070,edid-ddc-bib,Table 1-8 p.23 (informative),The VESA bibliography identifies E-DDC 1.3 with a 2023-01-11 date. Do not infer protocol changes from the date.,none,none,partial
+ED-071,edid-ddc-fuchsia,Lines 45-55 and ReadEdidBlock lines 208-253,Fuchsia writes the segment pointer at 0x30 and uses 0x50 for the offset and data. Cross-check only the assembled layout of two 128-byte blocks per segment.,edid_wizard/layout.py,check.py#maps,implementation
+ED-072,edid-base-decode,parse-base-block.cpp lines 732-738,Report corrections above 9.75 MHz. Preserve inherited data and reject newly introduced noncanonical corrections.,edid_wizard/parser/base.py,check.py#delivery,implementation
+ED-073,edid-di,Table 3-21 p.27,"Byte 1F bit 7 signals dithering. Bytes 20 through 25 hex encode independent BGR and Cb/Y/Cr depths. Zero is unspecified, 1 through 16 are valid.",edid_wizard/parser/displayinfo.py,check.py#displayinfo,normative
+ED-074,edid-a2,Table 3.35 note 7 p.48,A preferred 60 Hz code selects reduced blanking when both it and standard blanking are supported.,edid_wizard/web/static/organizer.js,tests/test_list_browser.py,normative
+ED-075,edid-vtb,Table 2-7 p.14,VTB aspect code 3 is reserved. When both 60 Hz timings are listed with 60 Hz preferred the reduced timing takes precedence.,edid_wizard/web/static/editor_fields.js,tests/test_list_browser.py,normative
+ED-076,edid-a2,Tables 3.26 notes 6-8 and 3.28 and 5.1 pp.40-42 and 53-54,Activation of an unlisted F8 or VTB CVT signal relying solely on FD formula support requires its blanking type and agreement with any listed aspect mask.,edid_wizard/validation.py,tests/test_range_limits.py,implementation
+ED-077,edid-vtb,Section 2.6 items 2-3 p.16,VTB standard timing pairs select their assigned DMT and otherwise use GTF with default coefficients.,edid_wizard/signals.py,check.py#vtb,normative
+ED-078,edid-segment-linux,Commit message paragraphs 2 to 4,An extension with the EDID base header is invalid even if every checksum and the block count agree. Preserve the bytes for diagnosis.,edid_wizard/_invariants.py,check.py#maps,implementation
+ED-079,edid-dpvl-ibm,Section 2 printed p.2,The DPVL extension can carry native and transport timings and packet capabilities. Preserve it as a whole opaque block pending byte definitions.,edid_wizard/parser/__init__.py,check.py#maps,partial

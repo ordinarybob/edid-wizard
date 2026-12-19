@@ -1,0 +1,21 @@
+offset,size,rule,field,wire_hex,meaning
+0,8,ED-011,signature,00ffffffffffff00,base prefix
+8,2,ED-012,manufacturer,6b5a,big endian 5-bit ZZZ
+10,2,ED-012,model,1b49,little endian 0x491B
+12,4,ED-012,unit,90efcdab,little endian 0xABCDEF90
+16,1,ED-014,week,02,week 2
+17,1,ED-014,year,21,2023 relative to 1990
+18,2,ED-004,version,0104,EDID 1.4
+20,1,ED-016,input,81,digital DVI with depth unspecified
+21,2,ED-017,size,341d,52 by 29 cm
+23,1,ED-018,transfer,78,gamma 2.20
+24,1,ED-019,features,02,native preferred mode and discrete frequencies
+25,10,ED-020,chromaticity,ee91a3544c99260f5054,two packed low-bit bytes then eight high bytes in RG BW order
+35,3,ED-022,established,000000,no set bits
+38,16,ED-023,standard,01010101010101010101010101010101,eight unused pairs
+54,18,ED-025,preferred,023a801871382d40582c450008222100001e,1920 by 1080 progressive 148.50 MHz plus positive sync
+72,18,ED-028,name,000000fc004c61622073637265656e0a2020,Lab screen plus LF and two spaces
+90,18,ED-029,range,000000fd00305f1e821b010a202020202020,48-95 Hz and 30-130 kHz and 270 MHz with limits only
+108,18,ED-039,unused,000000100000000000000000000000000000,dummy descriptor
+126,1,ED-011,count,00,base only
+127,1,ED-011,checksum,fb,negative payload sum modulo 256

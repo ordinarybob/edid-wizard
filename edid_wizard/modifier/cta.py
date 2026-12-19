@@ -1,493 +1,294 @@
-"""CTA data block modifier functions (HDR, colorimetry, speaker, video modes)."""
+"""Position-aware CTA metadata and resolution editing (CTA-861-I §7.5)."""
 
 from __future__ import annotations
 
-from ._common import (
-    BLOCK_SIZE,
-    TAG_AUDIO,
-    TAG_EXTENDED,
-    TAG_SPEAKER,
-    TAG_VIDEO,
-    EdidData,
-    find_cta_block_index,
-    find_cta_data_block,
-    rebuild_cta_edid,
-    recalculate_checksum,
+import math
+from collections import Counter
+
+from ..parser._common import SPEAKER_LAYOUTS, SPEAKERS
+from ..parser._cta_aux import DOLBY_AUDIO_PREFIX, HDR10_PREFIX, parse_infoframes
+from ..parser.cta import _parse_hdr_dynamic_metadata, dynamic_hdr_issues
+from ..parser.models import EdidData
+from ._cta_audio import (
+    add_audio_format,
+    move_audio_format,
+    remove_audio_format,
+    set_audio_format,
+    set_hdmi_audio,
+    set_room_configuration,
+    set_speaker_locations,
+    validate_audio_links,
 )
+from ._cta_records import find_record, write_record
+from ._cta_timings import move_cta_timing, remove_cta_timing, set_cta_type7, set_cta_type8, set_cta_type10
+from ._cta_vesa import set_display_device, set_display_transfer
+from ._cta_video import (
+    add_video_mode,
+    check_reference,
+    move_video_mode,
+    remap_vfd_references,
+    remap_video_references,
+    remap_vtdb_references,
+    remove_video_mode,
+    set_native_video_resolution,
+    set_video_mode,
+    set_video_preferences,
+    set_y420_capability_map,
+    set_y420_video_modes,
+    vtdb_count,
+)
+from ._descriptors import boolean, integer
+from .base import _apply_bit, _number
+
+__all__ = [
+    "add_audio_format", "move_audio_format", "remove_audio_format", "set_audio_format", "set_hdmi_audio",
+    "set_room_configuration", "set_speaker_allocation", "set_speaker_locations", "validate_audio_links",
+    "add_video_mode", "move_video_mode", "remove_video_mode", "set_video_mode", "set_native_video_resolution",
+    "set_video_capability", "set_video_preferences", "set_y420_capability_map", "set_y420_video_modes",
+    "check_reference", "remap_video_references", "remap_vtdb_references", "remap_vfd_references", "vtdb_count",
+    "set_hdr_static", "set_hdr_dynamic", "set_colorimetry", "set_hdr10_plus", "set_dolby_audio", "set_infoframes",
+    "set_display_device", "set_display_transfer",
+    "set_cta_type7", "set_cta_type8", "set_cta_type10", "move_cta_timing", "remove_cta_timing",
+]
+
+
+def _record(
+    edid: EdidData, prefix: bytes, size: int, record_index: int | None, *, tag: int = 7,
+) -> tuple[int | None, bytearray]:
+    found = find_record(edid, tag, prefix, record_index)
+    if not found:
+        return None, bytearray(prefix.ljust(size, b"\0"))
+    index, row = found
+    if len(row.payload) < size:
+        raise ValueError(f"CTA data block {index} is too short for this field")
+    return index, bytearray(row.payload)
+
+
+def _flags(data: bytearray, start: int, values: tuple[bool | None, ...]) -> None:
+    for bit, enabled in enumerate(values):
+        pos = start + bit // 8
+        data[pos] = _apply_bit(data[pos], 1 << (bit % 8), enabled)
+
+
+def _encode_max_lum(cd_m2: float) -> int:
+    """Closest nonzero CTA maximum luminance code in logarithmic space."""
+    return max(1, min(255, round(32 * math.log2(cd_m2 / 50))))
+
+
+def _decode_max_lum(cv: int) -> float:
+    if not cv:
+        raise ValueError("HDR maximum luminance code 0 means unspecified")
+    return 50 * 2 ** (cv / 32)
+
+
+def _encode_min_lum(cd_m2: float, max_cd_m2: float) -> int:
+    return max(1, min(255, round(255 * math.sqrt(cd_m2 * 100 / max_cd_m2))))
 
 
 def set_hdr_static(
-    edid: EdidData,
-    *,
-    eotf_sdr: bool | None = None,
-    eotf_hdr: bool | None = None,
-    eotf_pq: bool | None = None,
-    eotf_hlg: bool | None = None,
+    edid: EdidData, *, eotf_sdr: bool | None = None, eotf_hdr: bool | None = None,
+    eotf_pq: bool | None = None, eotf_hlg: bool | None = None, metadata_type1: bool | None = None,
+    max_luminance_cd_m2: float | None = None, max_frame_avg_luminance_cd_m2: float | None = None,
+    min_luminance_cd_m2: float | None = None, luminance_codes: list[int] | None = None,
+    record_index: int | None = None,
 ) -> EdidData:
-    """
-    Return a new EdidData with the HDR Static Metadata EOTF bits updated.
+    """Set static HDR support and brightness in cd/m² or replace the zero-to-three raw codes."""
+    index, data = _record(edid, b"\x06", 3, record_index)
+    values = (eotf_sdr, eotf_hdr, eotf_pq, eotf_hlg)
+    _flags(data, 1, values)
+    data[2] = _apply_bit(data[2], 1, metadata_type1)
+    peak, average, low = max_luminance_cd_m2, max_frame_avg_luminance_cd_m2, min_luminance_cd_m2
+    if luminance_codes is not None:
+        if any(v is not None for v in (peak, average, low)):
+            raise ValueError("Use either luminance codes or physical HDR luminance values")
+        if not isinstance(luminance_codes, (list, tuple)) or len(luminance_codes) > 3:
+            raise ValueError("Use at most three HDR luminance codes")
+        if len(data) > 6:
+            raise ValueError("Cannot replace the optional fields of an extended HDR static block")
+        data[3:] = bytes(integer("luminance code", value, 0, 255) for value in luminance_codes)
+    if peak is not None:
+        _number("max_luminance_cd_m2", peak, 50, _decode_max_lum(255))
+        data[3:4] = bytes([_encode_max_lum(peak)])
+    if average is not None:
+        _number("max_frame_avg_luminance_cd_m2", average, 50, _decode_max_lum(255))
+        # CTA-861-I §7.5.13 permits each optional field to be unspecified.
+        if len(data) == 3:
+            data.append(0)
+        data[4:5] = bytes([_encode_max_lum(average)])
+    if low is not None:
+        if len(data) < 4 or not data[3]:
+            raise ValueError("min_luminance_cd_m2 requires max_luminance_cd_m2")
+        # §7.5.13 defines the reference as the decoded byte, even when all three
+        # requests arrive in one call. This keeps joint and sequential edits equal.
+        reference = _decode_max_lum(data[3])
+        if type(low) not in (int, float) or not 0 < low <= reference / 100:
+            raise ValueError(
+                f"min_luminance_cd_m2 must be positive and at most {reference / 100} cd/m² "
+                f"for the encoded peak of {reference:g} cd/m² (code {data[3]})"
+            )
+        if len(data) == 4:
+            data.append(0)
+        data[5:6] = bytes([_encode_min_lum(low, reference)])
+    if index is None and all(v is None for v in (*values, metadata_type1, peak, average, low, luminance_codes)):
+        return edid
+    return write_record(edid, index, 7, bytes(data))
 
-    Only the kwargs that are not None are modified; the rest are preserved.
-    """
-    if edid.cta is None:
-        raise ValueError("No CTA-861 block found in EDID")
-    if edid.cta.hdr_static is None:
-        raise ValueError("No HDR Static Metadata data block in CTA")
 
-    cta_block_index = find_cta_block_index(edid)
-    if cta_block_index is None:
-        raise ValueError("Cannot locate CTA block index in raw EDID data")
-
-    cta_raw = edid.cta.raw
-    loc = find_cta_data_block(cta_raw, TAG_EXTENDED, ext_tag=0x06)
-    if loc is None:
-        raise ValueError("HDR Static Metadata data block not found in CTA")
-
-    _header_offset, payload_offset = loc
-    eotf_abs = payload_offset + 1
-
-    ba = bytearray(cta_raw)
-    old = ba[eotf_abs]
-    if eotf_sdr is not None:
-        old = (old & ~0x01) | (0x01 if eotf_sdr else 0x00)
-    if eotf_hdr is not None:
-        old = (old & ~0x02) | (0x02 if eotf_hdr else 0x00)
-    if eotf_pq is not None:
-        old = (old & ~0x04) | (0x04 if eotf_pq else 0x00)
-    if eotf_hlg is not None:
-        old = (old & ~0x08) | (0x08 if eotf_hlg else 0x00)
-    ba[eotf_abs] = old
-
-    new_cta_raw = recalculate_checksum(bytes(ba))
-    return rebuild_cta_edid(edid, cta_block_index, new_cta_raw)
+def set_hdr_dynamic(
+    edid: EdidData, entries: list[tuple[int, bytes]], *, record_index: int | None = None,
+) -> EdidData:
+    """Replace one dynamic HDR block with (16-bit type, support flags and optional data) pairs."""
+    found = find_record(edid, 7, b"\x07", record_index)
+    if not isinstance(entries, (list, tuple)):
+        raise ValueError("Expected a list of dynamic HDR metadata descriptors")
+    data = bytearray([7])
+    for entry in entries:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            raise ValueError("Each dynamic HDR entry requires a type and a byte payload")
+        code, extra = entry
+        if not isinstance(extra, bytes) or len(extra) > 27:
+            raise ValueError("Dynamic HDR support data requires at most 27 bytes")
+        data.append(2 + len(extra))
+        data.extend(integer("HDR metadata type", code, 0, 65535).to_bytes(2, "little"))
+        data.extend(extra)
+    issues = Counter(dynamic_hdr_issues(_parse_hdr_dynamic_metadata(bytes(data[1:]))))
+    if issues and found:
+        # An unrelated change may retain an existing opaque firmware entry.
+        issues -= Counter(dynamic_hdr_issues(_parse_hdr_dynamic_metadata(found[1].payload[1:])))
+    if issues:
+        raise ValueError(next(iter(issues)))
+    return write_record(edid, found[0] if found else None, 7, bytes(data) if entries else None)
 
 
 def set_colorimetry(
-    edid: EdidData,
-    *,
-    bt2020_rgb: bool | None = None,
-    bt2020_ycc: bool | None = None,
-    dci_p3: bool | None = None,
+    edid: EdidData, *, bt2020_rgb: bool | None = None, bt2020_ycc: bool | None = None,
+    dci_p3: bool | None = None, xvycc601: bool | None = None, xvycc709: bool | None = None,
+    sycc601: bool | None = None, opycc601: bool | None = None, oprgb: bool | None = None,
+    bt2020_cycc: bool | None = None, ictcp: bool | None = None, srgb: bool | None = None,
+    default_rgb: bool | None = None, md0: bool | None = None, md1: bool | None = None,
+    md2: bool | None = None, md3: bool | None = None, allow_unassigned: bool = False,
+    record_index: int | None = None,
 ) -> EdidData:
-    """
-    Return a new EdidData with the Colorimetry Data Block bits updated.
-
-    Only the kwargs that are not None are modified; the rest are preserved.
-    """
-    if edid.cta is None:
-        raise ValueError("No CTA-861 block found in EDID")
-    if edid.cta.colorimetry is None:
-        raise ValueError("No Colorimetry data block in CTA")
-
-    cta_block_index = find_cta_block_index(edid)
-    if cta_block_index is None:
-        raise ValueError("Cannot locate CTA block index in raw EDID data")
-
-    cta_raw = edid.cta.raw
-    loc = find_cta_data_block(cta_raw, TAG_EXTENDED, ext_tag=0x05)
-    if loc is None:
-        raise ValueError("Colorimetry data block not found in CTA")
-
-    _header_offset, payload_offset = loc
-    byte0_abs = payload_offset + 1
-    byte1_abs = payload_offset + 2
-
-    ba = bytearray(cta_raw)
-    old0 = ba[byte0_abs]
-    old1 = ba[byte1_abs]
-    if bt2020_rgb is not None:
-        old0 = (old0 & ~0x80) | (0x80 if bt2020_rgb else 0x00)
-    if bt2020_ycc is not None:
-        old0 = (old0 & ~0x40) | (0x40 if bt2020_ycc else 0x00)
-    ba[byte0_abs] = old0
-    if dci_p3 is not None:
-        old1 = (old1 & ~0x80) | (0x80 if dci_p3 else 0x00)
-    ba[byte1_abs] = old1
-
-    new_cta_raw = recalculate_checksum(bytes(ba))
-    return rebuild_cta_edid(edid, cta_block_index, new_cta_raw)
+    """Edit colorimetry. dci_p3 covers P3D65 and P3DCI. Setting reserved MD1–3 requires an offline draft."""
+    index, data = _record(edid, b"\x05", 3, record_index)
+    reserved = (md1, md2, md3)
+    if not boolean("allow_unassigned", allow_unassigned) and any(reserved):
+        raise ValueError("MD1–3 are reserved. Set allow_unassigned for an offline draft or use false to clear.")
+    # Clearing a reserved bit should never create a new block.
+    if index is None and all(v is None or v is False for v in reserved):
+        md1 = md2 = md3 = None
+    values = (xvycc601, xvycc709, sycc601, opycc601, oprgb, bt2020_cycc, bt2020_ycc, bt2020_rgb,
+              md0, md1, md2, md3, default_rgb, srgb, ictcp, dci_p3)
+    if index is None and all(v is None for v in values):
+        return edid
+    _flags(data, 1, values)
+    return write_record(edid, index, 7, bytes(data))
 
 
 def set_speaker_allocation(
-    edid: EdidData,
-    *,
-    fl_fr: bool | None = None,
-    lfe: bool | None = None,
-    fc: bool | None = None,
-    bl_br: bool | None = None,
-    bc: bool | None = None,
-    flc_frc: bool | None = None,
-    rlc_rrc: bool | None = None,
+    edid: EdidData, *, fl_fr: bool | None = None, lfe: bool | None = None, fc: bool | None = None,
+    bl_br: bool | None = None, bc: bool | None = None, flc_frc: bool | None = None,
+    rlc_rrc: bool | None = None, flw_frw: bool | None = None, tpfl_tpfr: bool | None = None,
+    tpc: bool | None = None, tpfc: bool | None = None, ls_rs: bool | None = None,
+    lfe2: bool | None = None, tpbc: bool | None = None, sil_sir: bool | None = None,
+    tpsil_tpsir: bool | None = None, tpbl_tpbr: bool | None = None, btfc: bool | None = None,
+    btfl_btfr: bool | None = None, tpls_tprs: bool | None = None, record_index: int | None = None,
+    layout: str | None = None,
 ) -> EdidData:
-    """
-    Return a new EdidData with the Speaker Allocation Data Block bits updated.
-
-    Only the kwargs that are not None are modified; the rest are preserved.
-    """
-    if edid.cta is None:
-        raise ValueError("No CTA-861 block found in EDID")
-    if edid.cta.speaker_allocation is None:
-        raise ValueError("No Speaker Allocation data block in CTA")
-
-    cta_block_index = find_cta_block_index(edid)
-    if cta_block_index is None:
-        raise ValueError("Cannot locate CTA block index in raw EDID data")
-
-    cta_raw = edid.cta.raw
-    loc = find_cta_data_block(cta_raw, TAG_SPEAKER)
-    if loc is None:
-        raise ValueError("Speaker Allocation data block not found in CTA")
-
-    _header_offset, payload_offset = loc
-    byte0_abs = payload_offset
-
-    ba = bytearray(cta_raw)
-    old = ba[byte0_abs]
-    if fl_fr is not None:
-        old = (old & ~0x01) | (0x01 if fl_fr else 0x00)
-    if lfe is not None:
-        old = (old & ~0x02) | (0x02 if lfe else 0x00)
-    if fc is not None:
-        old = (old & ~0x04) | (0x04 if fc else 0x00)
-    if bl_br is not None:
-        old = (old & ~0x08) | (0x08 if bl_br else 0x00)
-    if bc is not None:
-        old = (old & ~0x10) | (0x10 if bc else 0x00)
-    if flc_frc is not None:
-        old = (old & ~0x20) | (0x20 if flc_frc else 0x00)
-    if rlc_rrc is not None:
-        old = (old & ~0x40) | (0x40 if rlc_rrc else 0x00)
-    ba[byte0_abs] = old
-
-    new_cta_raw = recalculate_checksum(bytes(ba))
-    return rebuild_cta_edid(edid, cta_block_index, new_cta_raw)
-
-
-def add_video_mode(edid: EdidData, vic: int, *, native: bool = False) -> EdidData:
-    """
-    Return a new EdidData with a VIC added to the Video Data Block.
-
-    Inserts the VIC byte at the end of the existing Video Data Block payload,
-    shifts all subsequent data blocks forward by 1, and updates dtd_offset.
-    """
-    if not (1 <= vic <= 255):
-        raise ValueError(f"VIC must be 1-255, got {vic}")
-
-    if edid.cta is None:
-        raise ValueError("No CTA-861 block found in EDID")
-
-    cta_block_index = find_cta_block_index(edid)
-    if cta_block_index is None:
-        raise ValueError("Cannot locate CTA block index in raw EDID data")
-
-    cta_raw = edid.cta.raw
-    loc = find_cta_data_block(cta_raw, TAG_VIDEO)
-    if loc is None:
-        raise ValueError("No Video Data Block found in CTA")
-
-    header_offset, payload_offset = loc
-    header_byte = cta_raw[header_offset]
-    length = header_byte & 0x1F
-
-    for i in range(length):
-        existing = cta_raw[payload_offset + i]
-        if (existing & 0x7F) == (vic & 0x7F):
-            raise ValueError(f"VIC {vic} already present in Video Data Block")
-
-    dtd_offset = cta_raw[2]
-    if dtd_offset + 1 >= 127:
-        raise ValueError("No room in CTA block")
-
-    ba = bytearray(cta_raw)
-    ba[header_offset] = (header_byte & 0xE0) | ((length + 1) & 0x1F)
-
-    insert_pos = payload_offset + length
-    vic_byte = vic | (0x80 if native else 0x00)
-    ba.insert(insert_pos, vic_byte)
-
-    ba[2] = dtd_offset + 1
-
-    ba = ba[:127]
-    ba.append(0)
-
-    new_cta_raw = recalculate_checksum(bytes(ba))
-
-    raw_ba = bytearray(edid.raw)
-    start = cta_block_index * BLOCK_SIZE
-    raw_ba[start:start + BLOCK_SIZE] = new_cta_raw
-
-    return rebuild_cta_edid(edid, cta_block_index, new_cta_raw)
-
-
-def remove_video_mode(edid: EdidData, vic: int) -> EdidData:
-    """
-    Return a new EdidData with a VIC removed from the Video Data Block.
-
-    Deletes the VIC byte, shifts subsequent data blocks back, updates dtd_offset.
-    """
-    if not (1 <= vic <= 255):
-        raise ValueError(f"VIC must be 1-255, got {vic}")
-
-    if edid.cta is None:
-        raise ValueError("No CTA-861 block found in EDID")
-
-    cta_block_index = find_cta_block_index(edid)
-    if cta_block_index is None:
-        raise ValueError("Cannot locate CTA block index in raw EDID data")
-
-    cta_raw = edid.cta.raw
-    loc = find_cta_data_block(cta_raw, TAG_VIDEO)
-    if loc is None:
-        raise ValueError("No Video Data Block found in CTA")
-
-    header_offset, payload_offset = loc
-    header_byte = cta_raw[header_offset]
-    length = header_byte & 0x1F
-
-    found_index: int | None = None
-    for i in range(length):
-        existing = cta_raw[payload_offset + i]
-        if (existing & 0x7F) == (vic & 0x7F):
-            found_index = i
-            break
-
-    if found_index is None:
-        raise ValueError(f"VIC {vic} not found in Video Data Block")
-
-    dtd_offset = cta_raw[2]
-
-    ba = bytearray(cta_raw)
-    ba[header_offset] = (header_byte & 0xE0) | ((length - 1) & 0x1F)
-    del ba[payload_offset + found_index]
-    ba[2] = dtd_offset - 1
-    ba.insert(126, 0x00)
-
-    new_cta_raw = recalculate_checksum(bytes(ba))
-    return rebuild_cta_edid(edid, cta_block_index, new_cta_raw)
-
-
-# Sample rate lookup: index -> kHz value (matches parser._SAMPLE_RATES_KHZ)
-_SAMPLE_RATES_KHZ = [32, 44, 48, 88, 96, 176, 192]
-
-
-def add_audio_format(
-    edid: EdidData,
-    format_code: int,
-    channels: int,
-    sample_rates_khz: list[int],
-    *,
-    max_bitrate_kbps: int | None = None,
-    bit_depths: list[int] | None = None,
-) -> EdidData:
-    """
-    Return a new EdidData with a Short Audio Descriptor added to the Audio Data Block.
-
-    If no Audio Data Block exists, one is created.
-    """
-    if not (1 <= format_code <= 15):
-        raise ValueError(f"format_code must be 1-15, got {format_code}")
-    if not (1 <= channels <= 8):
-        raise ValueError(f"channels must be 1-8, got {channels}")
-
-    # Build SAD byte 0: format_code in bits 6:3, (channels-1) in bits 2:0
-    sad0 = ((format_code & 0x0F) << 3) | ((channels - 1) & 0x07)
-
-    # Build SAD byte 1: sample rate bitmask
-    sad1 = 0
-    for rate in sample_rates_khz:
-        if rate not in _SAMPLE_RATES_KHZ:
-            raise ValueError(
-                f"Unsupported sample rate {rate} kHz; "
-                f"valid rates: {_SAMPLE_RATES_KHZ}"
-            )
-        sad1 |= 1 << _SAMPLE_RATES_KHZ.index(rate)
-
-    # Build SAD byte 2
-    if format_code == 1:
-        # LPCM: bit depth flags
-        sad2 = 0
-        if bit_depths:
-            for bd in bit_depths:
-                if bd == 16:
-                    sad2 |= 0x01
-                elif bd == 20:
-                    sad2 |= 0x02
-                elif bd == 24:
-                    sad2 |= 0x04
-                else:
-                    raise ValueError(f"Invalid LPCM bit depth {bd}; valid: 16, 20, 24")
-    else:
-        # Compressed formats: max_bitrate_kbps // 8
-        if max_bitrate_kbps is None:
-            sad2 = 0
-        else:
-            sad2 = max_bitrate_kbps // 8
-            if not (0 <= sad2 <= 255):
-                raise ValueError(
-                    f"max_bitrate_kbps must yield 0-255 when divided by 8, "
-                    f"got {max_bitrate_kbps}"
-                )
-
-    sad_bytes = bytes([sad0, sad1, sad2])
-
-    if edid.cta is None:
-        raise ValueError("No CTA-861 block found in EDID")
-
-    cta_block_index = find_cta_block_index(edid)
-    if cta_block_index is None:
-        raise ValueError("Cannot locate CTA block index in raw EDID data")
-
-    cta_raw = edid.cta.raw
-    dtd_offset = cta_raw[2]
-
-    loc = find_cta_data_block(cta_raw, TAG_AUDIO)
-    # For a new ADB we need 4 bytes (header + 3 SAD); for existing we need 3
-    needed = 3 if loc is not None else 4
-    if dtd_offset + needed > 126:
-        raise ValueError("No room in CTA block to add audio format")
-
-    ba = bytearray(cta_raw)
-
-    if loc is not None:
-        # Existing Audio Data Block — append 3 bytes to it
-        header_offset, payload_offset = loc
-        header_byte = cta_raw[header_offset]
-        length = header_byte & 0x1F
-
-        insert_pos = payload_offset + length
-        ba[header_offset] = (header_byte & 0xE0) | ((length + 3) & 0x1F)
-
-        for i, b in enumerate(sad_bytes):
-            ba.insert(insert_pos + i, b)
-
-        ba[2] = dtd_offset + 3
-    else:
-        # No Audio Data Block — create one at the start of the data block area
-        # Header byte: tag=1 in bits 7:5, length=3 in bits 4:0
-        adb_header = (TAG_AUDIO << 5) | 3
-        insert_pos = 4  # right after CTA header bytes
-        ba.insert(insert_pos, adb_header)
-        for i, b in enumerate(sad_bytes):
-            ba.insert(insert_pos + 1 + i, b)
-        ba[2] = dtd_offset + 4  # header + 3 SAD bytes
-
-    # Trim back to 128 bytes
-    ba = ba[:127]
-    ba.append(0)
-
-    new_cta_raw = recalculate_checksum(bytes(ba))
-    return rebuild_cta_edid(edid, cta_block_index, new_cta_raw)
-
-
-def remove_audio_format(edid: EdidData, index: int) -> EdidData:
-    """
-    Return a new EdidData with the SAD at *index* removed from the Audio Data Block.
-
-    If the last SAD is removed, the entire Audio Data Block is removed.
-    """
-    if edid.cta is None:
-        raise ValueError("No CTA-861 block found in EDID")
-
-    cta_block_index = find_cta_block_index(edid)
-    if cta_block_index is None:
-        raise ValueError("Cannot locate CTA block index in raw EDID data")
-
-    cta_raw = edid.cta.raw
-    loc = find_cta_data_block(cta_raw, TAG_AUDIO)
-    if loc is None:
-        raise ValueError("No Audio Data Block found in CTA")
-
-    header_offset, payload_offset = loc
-    header_byte = cta_raw[header_offset]
-    length = header_byte & 0x1F
-    num_sads = length // 3
-
-    if index < 0 or index >= num_sads:
-        raise ValueError(
-            f"SAD index {index} out of range (0-{num_sads - 1})"
-        )
-
-    dtd_offset = cta_raw[2]
-    ba = bytearray(cta_raw)
-
-    sad_start = payload_offset + index * 3
-
-    if num_sads == 1:
-        # Remove entire Audio Data Block (header + 3 payload bytes = 4 bytes)
-        del ba[header_offset:header_offset + 4]
-        ba[2] = dtd_offset - 4
-        # Pad back to 128 bytes
-        while len(ba) < 127:
-            ba.append(0x00)
-        ba.append(0)
-    else:
-        # Remove just the 3 SAD bytes
-        del ba[sad_start:sad_start + 3]
-        ba[header_offset] = (header_byte & 0xE0) | ((length - 3) & 0x1F)
-        ba[2] = dtd_offset - 3
-        # Pad back to 128 bytes
-        while len(ba) < 127:
-            ba.append(0x00)
-        ba.append(0)
-
-    new_cta_raw = recalculate_checksum(bytes(ba))
-    return rebuild_cta_edid(edid, cta_block_index, new_cta_raw)
+    """Set individual positions or replace all known positions with a layout from the catalog."""
+    index, data = _record(edid, b"", 3, record_index, tag=4)
+    if len(data) != 3:
+        raise ValueError("Speaker Allocation requires three bytes")
+    values: tuple[bool | None, ...] = (
+        fl_fr, lfe, fc, bl_br, bc, flc_frc, rlc_rrc, flw_frw, tpfl_tpfr, tpc, tpfc, ls_rs,
+        lfe2, tpbc, sil_sir, tpsil_tpsir, tpbl_tpbr, btfc, btfl_btfr, tpls_tprs,
+    )
+    if layout is not None:
+        if not isinstance(layout, str) or layout not in SPEAKER_LAYOUTS:
+            raise ValueError(f"Choose a speaker layout from {list(SPEAKER_LAYOUTS)}")
+        if any(v is not None for v in values):
+            raise ValueError("Choose a speaker layout or individual speaker positions, not both")
+        values = tuple(name in SPEAKER_LAYOUTS[layout] for name in SPEAKERS)
+    if index is None and all(v is None for v in values):
+        return edid
+    _flags(data, 0, values)
+    return write_record(edid, index, 4, bytes(data))
 
 
 def set_video_capability(
-    edid: EdidData,
-    *,
-    ce_overunderscan: int | None = None,
-    it_overunderscan: int | None = None,
-    pt_overunderscan: int | None = None,
-    qs: bool | None = None,
-    qy: bool | None = None,
+    edid: EdidData, *, ce_overunderscan: int | None = None, it_overunderscan: int | None = None,
+    pt_overunderscan: int | None = None, qs: bool | None = None, qy: bool | None = None,
+    record_index: int | None = None,
 ) -> EdidData:
-    """
-    Return a new EdidData with the Video Capability Data Block updated.
+    """Set scan behavior and selectable quantization for RGB and YCC signals."""
+    index, data = _record(edid, b"\0", 2, record_index)
+    if index is None and all(v is None for v in (ce_overunderscan, it_overunderscan, pt_overunderscan, qs, qy)):
+        return edid
+    for name, value, shift in (
+        ("ce_overunderscan", ce_overunderscan, 0), ("it_overunderscan", it_overunderscan, 2),
+        ("pt_overunderscan", pt_overunderscan, 4),
+    ):
+        if value is not None:
+            if type(value) is not int or value not in (0, 1, 2, 3):
+                raise ValueError(f"{name} must be 0-3, got {value}")
+            data[1] = (data[1] & ~(3 << shift)) | (value << shift)
+    data[1] = _apply_bit(_apply_bit(data[1], 64, qs), 128, qy)
+    return write_record(edid, index, 7, bytes(data))
 
-    ce/it/pt: 2-bit scan behavior (0-3). qs: selectable RGB quantization.
-    qy: selectable YCC quantization. None preserves existing values.
-    """
-    if edid.cta is None:
-        raise ValueError("No CTA-861 block found in EDID")
-    if edid.cta.video_capability is None:
-        raise ValueError("No Video Capability data block in CTA")
 
-    for name, val in [("ce_overunderscan", ce_overunderscan),
-                      ("it_overunderscan", it_overunderscan),
-                      ("pt_overunderscan", pt_overunderscan)]:
-        if val is not None and not (0 <= val <= 3):
-            raise ValueError(f"{name} must be 0-3, got {val}")
+def set_hdr10_plus(
+    edid: EdidData, application_version: int, *, full_frame_peak_luminance_index: int | None = None,
+    peak_luminance_index: int | None = None, record_index: int | None = None,
+) -> EdidData:
+    """Set HDR10+ application and peak codes without replacing vendor extension data."""
+    index, data = _record(edid, HDR10_PREFIX, 5, record_index)
+    data[4] = (data[4] & 252) | integer("application_version", application_version, 0, 3)
+    if full_frame_peak_luminance_index is not None:
+        full = integer("full_frame_peak_luminance_index", full_frame_peak_luminance_index, 0, 3)
+        data[4] = (data[4] & 243) | full << 2
+    if peak_luminance_index is not None:
+        data[4] = (data[4] & 15) | integer("peak_luminance_index", peak_luminance_index, 0, 15) << 4
+    return write_record(edid, index, 7, bytes(data))
 
-    cta_block_index = find_cta_block_index(edid)
-    if cta_block_index is None:
-        raise ValueError("Cannot locate CTA block index in raw EDID data")
 
-    cta_raw = edid.cta.raw
-    loc = find_cta_data_block(cta_raw, TAG_EXTENDED, ext_tag=0x00)
-    if loc is None:
-        raise ValueError("Video Capability data block not found in CTA")
+def set_dolby_audio(
+    edid: EdidData, *, headphone_only: bool | None = None, height_zone: bool | None = None,
+    surround_zone: bool | None = None, center_zone: bool | None = None, mat_pcm_48_only: bool | None = None,
+    record_index: int | None = None,
+) -> EdidData:
+    """Edit version 1 audio capabilities and preserve all unspecified vendor bytes."""
+    index, data = _record(edid, DOLBY_AUDIO_PREFIX, 6, record_index)
+    values = (center_zone, surround_zone, height_zone, headphone_only, mat_pcm_48_only)
+    if all(v is None for v in values):
+        return edid
+    if data[4] & 7:
+        raise ValueError("Only Dolby audio version 1 can be edited")
+    _flags(data, 4, (None, None, None, None, *values))
+    return write_record(edid, index, 7, bytes(data))
 
-    _header_offset, payload_offset = loc
-    # The capability byte is at payload_offset + 1 (after the extended tag byte)
-    vcdb_byte_abs = payload_offset + 1
 
-    ba = bytearray(cta_raw)
-    old = ba[vcdb_byte_abs]
-
-    if ce_overunderscan is not None:
-        old = (old & ~0x03) | (ce_overunderscan & 0x03)
-    if it_overunderscan is not None:
-        old = (old & ~0x0C) | ((it_overunderscan & 0x03) << 2)
-    if pt_overunderscan is not None:
-        old = (old & ~0x30) | ((pt_overunderscan & 0x03) << 4)
-    if qs is not None:
-        old = (old & ~0x40) | (0x40 if qs else 0x00)
-    if qy is not None:
-        old = (old & ~0x80) | (0x80 if qy else 0x00)
-
-    ba[vcdb_byte_abs] = old
-
-    new_cta_raw = recalculate_checksum(bytes(ba))
-    return rebuild_cta_edid(edid, cta_block_index, new_cta_raw)
+def set_infoframes(
+    edid: EdidData, additional_vsifs: int, descriptors: list[tuple[int, int | None, bytes]], *,
+    record_index: int | None = None,
+) -> EdidData:
+    """Write ordered (type, IEEE OUI or None, vendor data) entries per CTA-861-I Tables 89–92."""
+    index, data = _record(edid, b"\x20", 3, record_index)
+    old = parse_infoframes(bytes(data[1:]))
+    data[2] = integer("additional_vsifs", additional_vsifs, 0, 255)
+    if not isinstance(descriptors, (list, tuple)):
+        raise ValueError("Expected an ordered list of InfoFrame descriptors")
+    del data[3 + len(old.processing_data):]
+    for entry in descriptors:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+            raise ValueError("Each InfoFrame descriptor requires type, OUI or None, and data")
+        code, oui, extra = entry
+        integer("InfoFrame type", code, 1, 7)
+        if not isinstance(extra, bytes) or len(extra) > 7:
+            raise ValueError("An InfoFrame payload must be at most seven bytes")
+        data.append(len(extra) << 5 | code)
+        if code == 1:
+            data.extend(integer("Vendor InfoFrame IEEE OUI", oui, 0, 0xFFFFFF).to_bytes(3, "little"))
+            data.extend(extra)
+        elif oui is not None or extra:
+            raise ValueError("Only vendor InfoFrames can specify an OUI or payload")
+    return write_record(edid, index, 7, bytes(data))

@@ -1,0 +1,40 @@
+<a href="#main" class="skip-link">Skip to main content</a>
+<header id="header">
+    <div id="header-left">
+        <h1>EDID Wizard</h1>
+        <select id="connector-select" aria-label="Display connector" disabled>
+            <option value="">Loading connectors…</option>
+        </select>
+        <button type="button" id="read-btn" disabled title="Read the EDID from the selected connector">Read</button>
+        <button type="button" id="refresh-btn" aria-label="Refresh connectors" title="Refresh connectors">↻</button>
+        <button type="button" id="file-label" title="Open an EDID file for offline editing">Open file</button>
+        <input type="file" id="file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe" hidden>
+        <button type="button" id="wizards-btn">Wizards</button>
+        <div id="mode-toggle" class="mode-toggle" role="group" aria-label="Editor mode">
+            <button id="mode-toggle-quick" class="mode-toggle-btn" type="button"
+                    data-mode="quick" aria-pressed="true">Quick fix</button>
+            <button id="mode-toggle-expert" class="mode-toggle-btn" type="button"
+                    data-mode="expert" aria-pressed="false">Expert</button>
+        </div>
+    </div>
+    <div id="header-right">
+        <div class="mod-actions header-actions" id="mod-actions" data-section="actions" hidden>
+            <button type="button" class="mod-btn mod-btn-primary" id="mod-preview-btn"
+                    title="Compare the proposed bytes to the loaded EDID">Preview</button>
+            <button type="button" class="mod-btn mod-btn-success" id="mod-apply-btn"
+                    title="Review pending edits and apply them in this browser">Apply</button>
+            <button type="button" class="mod-btn" id="mod-export-btn"
+                    title="Review and save a file without writing to the display">Export</button>
+            <button type="button" class="mod-btn mod-btn-write" id="mod-persist-btn" disabled
+                    title="Check how this connector can load an override on Linux">Install</button>
+            <button type="button" class="mod-btn mod-btn-secondary" id="mod-reset-btn"
+                    title="Discard edits and restore the original bytes in this browser">Reset</button>
+        </div>
+        <button id="record-btn" type="button" aria-pressed="false"
+                title="Record actions locally without entered values, device identifiers or EDID bytes">Record</button>
+        <button id="record-download-btn" type="button" hidden>Save log</button>
+        <button id="settings-btn" type="button">Settings</button>
+        <button id="drafts-btn" type="button" disabled aria-haspopup="dialog">Drafts (0)</button>
+        <button id="history-btn" type="button" disabled>History</button>
+    </div>
+</header>

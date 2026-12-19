@@ -1,0 +1,33 @@
+# Manufacturer and product identity
+
+A display can give a three-letter ID in its base EDID and a 24-bit company identifier in another block. [UEFI](https://uefi.org/PNP_ACPI_Registry) reserves `CID` for that second form. A company can also use a specific PNP ID with a CTA identifier when both represent the same manufacturer.
+
+| Record | Example | Encoded bytes |
+| --- | --- | --- |
+| EDID manufacturer | CID | `0D 24` |
+| [DisplayID 2.1a](https://vesa.box.com/v/VESADisplayID) product identification | 12-34-56 | `12 34 56` |
+| [CTA-861.7](https://shop.cta.tech/products/cta-861-7) product information | 12-34-56 | `56 34 12` |
+
+The identifier in the last two examples is synthetic. The same tests exercise all five IEEE assignments used for vendor decoding, as recorded in [registries.json](registries.json). A product name in version 0 of the first CTA product information block takes precedence over the base name. The raw descriptor remains available for editing. The app escapes control characters in the displayed product name.
+
+## Reproduce
+
+From the project root run `python3 -I -B standards/identity/check.py .`. The check constructs all 65,536 bit patterns independently, including the reserved high bit, and compares the codec and write diagnostics. There are 17,576 legal three-letter encodings. A legal encoding alone conveys no registration or ownership.
+
+The [UEFI export](https://uefi.org/PNP_ID_List) retrieved on 16 December 2026 contained 2,557 records. The latest approval date in that export was 28 January 2025. Exactly 2,552 fields match three uppercase ASCII letters verbatim. Three end in a nonbreaking space, one uses lowercase and one includes an at sign. The reference preserves these spelling exceptions. The encoder refuses each verbatim value.
+
+The [IEEE listings](https://standards.ieee.org/products-programs/regauth/) supplied 40,709 MA-L rows with 40,706 distinct assignments, 233 CID rows, 6,740 MA-M rows and 7,349 MA-S rows. MA-M and MA-S have longer assignments. Their prefixes alone cannot establish ownership of a 24-bit identifier.
+
+To compare another snapshot, save the five CSV exports linked by the `download` fields in [registries.json](registries.json) as `pnp.csv`, `oui.csv`, `cid.csv`, `mam.csv` and `mas.csv` in a separate directory. Run `python3 -I -B standards/identity/registry.py DIRECTORY`. It checks the raw SHA-256 digests, distinct assignment digests and the selected wire assignments. It reports changes without replacing the reference. No network access is needed during application use or testing.
+
+Registry membership can change. These snapshots serve as evidence for the decoder. The app never silently rewrites IDs from company names. It rejects changes of CTA manufacturer identifier during activation. It cannot establish that two unrelated labels belong to the same legal entity or that a particular company authorized a particular EDID.
+
+See [the source index](sources.csv) and [the field checks](rules.csv) for edition and clause details.
+
+## Localized strings
+
+[LS-EXT Release A](https://glenwing.github.io/docs/VESA-EEDID-LS-EXT-A.pdf#page=11) gives each language and country a 15-bit field. Its references on page 5 point to ISO 3166-1 numeric codes. The later text mentions part 3, which [ISO defines for former names](https://www.iso.org/iso-3166-country-codes.html). The editor uses the stated numeric representation. It retains older, private and unrecognized codes and reports unlisted values.
+
+- [Language codes and compressed bytes](languages.csv) cover the 506 distinct three-letter spellings in the [Library of Congress export](https://www.loc.gov/standards/iso639-2/ascii_8bits.html). [Twenty pairs](aliases.csv) have bibliographic and terminology forms. The private range QAA through QTZ is allowed separately.
+- [Numeric country codes](countries.csv) include every row with ISO codes in the [UN M49 overview](https://unstats.un.org/unsd/methodology/m49/overview/) plus code 158 from the [UN methodology notes](https://unstats.un.org/unsd/methodology/m49/), confirmed alongside TW and TWN by [Statistics Canada](https://www.statcan.gc.ca/en/media/3216#page=7). The reference includes leading zeros.
+- The checks combine an odd-numbered country with every language and an English label with every listed country. The low country bit shares an octet with the high language bits. These tests catch overlap and misplaced bits.

@@ -1,0 +1,13 @@
+include CHANGELOG.md CONTRIBUTING.md PRINCIPLES.md QUICKSTART.md TROUBLESHOOTING.md HOW-TO-RUN.txt
+include INSTALL.md STANDARDS.md
+include governance_check.py cr_parallel.py cosmic-ray.toml
+include fixtures/lg-g4-oled.bin fixtures/lg-g4-oled.decode.txt
+include examples/edid-wizard.desktop
+include examples/*.json
+include scripts/test-*
+recursive-include tests *.py *.Dockerfile
+recursive-include standards *.csv *.json *.md *.py
+prune tests/cross-distro/_artifacts
+prune tests/e2e/_screenshots
+prune govcheck
+prune pentad

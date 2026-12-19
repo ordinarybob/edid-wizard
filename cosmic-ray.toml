@@ -1,0 +1,8 @@
+[cosmic-ray]
+module-path = "edid_wizard"
+timeout = 180.0
+excluded-modules = []
+test-command = "python -m pytest tests/ -x -q --tb=no -m 'not e2e and not cross_distro and not release'"
+
+[cosmic-ray.distributor]
+name = "local"

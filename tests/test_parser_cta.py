@@ -1,5 +1,6 @@
-"""Tests for CTA-861 extension block parsing (VSDBs, VRR, TMDS cross-check)."""
+"""CTA-861-I Table 2 timings and §7.5 data block decoding."""
 
+import pytest
 
 from edid_wizard.parser import (
     OUI_HDMI,
@@ -10,7 +11,13 @@ from edid_wizard.parser import (
     parse_cta_block,
     resolve_vic,
 )
-from edid_wizard.parser.cta import _VIC_TABLE
+from edid_wizard.parser.cta import (
+    _VIC_TABLE,
+    _parse_dolby_vision_vsvdb,
+    _parse_hdmi_vsdb,
+    _parse_hf_vsdb,
+    _parse_speaker_allocation,
+)
 
 
 class TestCtaParsing:
@@ -158,21 +165,12 @@ class TestVrrValidation:
         assert len(vrr_warnings) == 1
         assert "min (50 Hz) > max (30 Hz)" in vrr_warnings[0]
 
-    def test_vrr_min_below_recommended(self):
-        payload = _build_hf_vsdb_payload(vrr_min_hz=10, vrr_max_hz=144)
-        block = _build_cta_block_with_hf_vsdb(payload)
-        cta = parse_cta_block(block)
-        vrr_warnings = [w for w in cta.parse_warnings if "VRR min" in w]
-        assert len(vrr_warnings) == 1
-        assert "10 Hz" in vrr_warnings[0]
-
-    def test_vrr_max_above_recommended(self):
-        payload = _build_hf_vsdb_payload(vrr_min_hz=40, vrr_max_hz=500)
-        block = _build_cta_block_with_hf_vsdb(payload)
-        cta = parse_cta_block(block)
-        vrr_warnings = [w for w in cta.parse_warnings if "VRR max" in w]
-        assert len(vrr_warnings) == 1
-        assert "500 Hz" in vrr_warnings[0]
+    @pytest.mark.parametrize(("low", "high"), [(1, 100), (10, 144), (40, 500), (48, 1023)])
+    def test_vrr_valid_field_extremes(self, low, high):
+        payload = _build_hf_vsdb_payload(vrr_min_hz=low, vrr_max_hz=high)
+        cta = parse_cta_block(_build_cta_block_with_hf_vsdb(payload))
+        assert cta.hf_vsdb.vrr_enabled
+        assert not any("VRR" in warning for warning in cta.parse_warnings)
 
     def test_vrr_valid_no_warnings(self, lg_g4):
         vrr_warnings = [w for w in lg_g4.cta.parse_warnings if "VRR" in w]
@@ -253,6 +251,33 @@ class TestVideoDataBlock:
         assert cta.video_data_block[0].native is True
         assert cta.video_data_block[1].vic == 4
         assert cta.video_data_block[1].native is False
+
+    def test_extended_vic_high_byte_no_crash(self):
+        """Bytes 0xC1-0xFF decode without crashing (CTA-861-H ext SVD)."""
+        # 0xC1 -> VIC 193 (4K 24Hz Y420), 0xDB -> VIC 219 (4096x2160@120)
+        payload = bytes([0xC1, 0xDB])
+        block = _build_cta_block_with_data_blocks((2, payload))
+        cta = parse_cta_block(block)
+        assert len(cta.video_data_block) == 2
+        assert cta.video_data_block[0].vic == 193
+        assert cta.video_data_block[0].native is False
+        assert cta.video_data_block[1].vic == 219
+        assert cta.video_data_block[1].native is False
+
+    def test_extended_vic_needs_no_warning(self):
+        """CTA-861-I Table 67 defines the full byte for VICs 193 through 219."""
+        cta = parse_cta_block(_build_cta_block_with_data_blocks((2, bytes([0xDB]))))
+        assert not cta.parse_warnings
+        assert (cta.video_data_block[0].vic, cta.video_data_block[0].native) == (219, False)
+
+    def test_native_flag_only_for_low_vics(self):
+        """Native flag only applies when low-7-bits < 65 (VIC 1-64)."""
+        # 0xC0 has low=0x40=64 -> still native flag region
+        payload = bytes([0xC0])
+        block = _build_cta_block_with_data_blocks((2, payload))
+        cta = parse_cta_block(block)
+        assert cta.video_data_block[0].vic == 64
+        assert cta.video_data_block[0].native is True
 
 
 # ---------------------------------------------------------------------------
@@ -615,12 +640,12 @@ class TestVicResolution:
         assert r is not None
         assert r.refresh_hz == 24.0
 
-    def test_vic_107_4k120(self):
+    def test_vic_107_4k60(self):
         r = resolve_vic(107)
         assert r is not None
         assert r.width == 3840
         assert r.height == 2160
-        assert r.refresh_hz == 120.0
+        assert r.refresh_hz == 60.0
 
     def test_resolve_returns_vic_code(self):
         r = resolve_vic(4)
@@ -633,52 +658,35 @@ class TestVicResolution:
 # ---------------------------------------------------------------------------
 
 class TestHdrDynamicMetadata:
+    """CTA-861-I Table 99, length followed by a little-endian 16-bit type and optional data."""
+
     def test_synthetic_single_type(self):
-        """Parse HDR Dynamic Metadata with one type descriptor."""
-        # Extended tag 0x07, then payload:
-        # Type descriptor: type_code=1 (bits 7:4), length=2 (bits 3:0), then 2 data bytes
-        ext_payload = bytes([0x07, 0x12, 0xAA, 0xBB])
-        block = _build_cta_block_with_data_blocks((7, ext_payload))
-        cta = parse_cta_block(block)
-        assert cta.hdr_dynamic is not None
+        data = bytes.fromhex("07 03 01 00 01")
+        cta = parse_cta_block(_build_cta_block_with_data_blocks((7, data)))
         assert cta.hdr_dynamic.supported_types == [1]
+        assert cta.hdr_dynamic.entries == [(1, b"\1")]
 
     def test_synthetic_multiple_types(self):
-        """Parse HDR Dynamic Metadata with multiple type descriptors."""
-        # Type 1: type_code=1, length=0 (no extra data)
-        # Type 4: type_code=4, length=1 (1 data byte)
-        ext_payload = bytes([0x07, 0x10, 0x41, 0xFF])
-        block = _build_cta_block_with_data_blocks((7, ext_payload))
-        cta = parse_cta_block(block)
-        assert cta.hdr_dynamic is not None
-        assert cta.hdr_dynamic.supported_types == [1, 4]
+        data = bytes.fromhex("07 03 01 00 01 03 04 00 01 02 03 00")
+        cta = parse_cta_block(_build_cta_block_with_data_blocks((7, data)))
+        assert cta.hdr_dynamic.supported_types == [1, 4, 3]
 
-    def test_synthetic_empty_payload(self):
-        """HDR Dynamic with no type descriptors."""
-        ext_payload = bytes([0x07])
-        # Need length >= 2 for extended tag processing
-        # Extended tag block: tag=7, payload = [ext_tag, ...rest]
-        # length must be >= 2, so payload must be at least 2 bytes
-        ext_payload = bytes([0x07, 0x00])  # ext_tag=0x07, one byte of data (0x00)
-        block = _build_cta_block_with_data_blocks((7, ext_payload))
-        cta = parse_cta_block(block)
-        # The ext_payload to _parse_hdr_dynamic_metadata is [0x00] (1 byte)
-        # That's type_code=0, length=0 -> one type
-        assert cta.hdr_dynamic is not None
-        assert cta.hdr_dynamic.supported_types == [0]
+    @pytest.mark.parametrize("data", ["07", "07 00", "07 12 aa bb", "07 10 41 ff", "07 20 cc", "07 03 01 00"])
+    def test_malformed_payload_preserves_raw_bytes(self, data):
+        wire = bytes.fromhex(data)
+        cta = parse_cta_block(_build_cta_block_with_data_blocks((7, wire)))
+        assert cta.hdr_dynamic is None
+        assert cta.parse_warnings and cta.records[0].error
+        assert cta.records[0].payload == wire
 
     def test_fixture_no_hdr_dynamic(self, lg_g4):
-        # LG G4 fixture likely doesn't have HDR Dynamic Metadata
-        # (no extended tag 0x07 in the CTA block)
         assert lg_g4.cta.hdr_dynamic is None
 
     def test_raw_payload_preserved(self):
-        """Verify raw_payload is stored correctly."""
-        ext_payload = bytes([0x07, 0x20, 0xCC])
-        block = _build_cta_block_with_data_blocks((7, ext_payload))
-        cta = parse_cta_block(block)
-        assert cta.hdr_dynamic is not None
-        assert cta.hdr_dynamic.raw_payload == bytes([0x20, 0xCC])
+        data = bytes.fromhex("07 03 00 01 01")
+        cta = parse_cta_block(_build_cta_block_with_data_blocks((7, data)))
+        assert cta.hdr_dynamic.raw_payload == data[1:]
+        assert cta.hdr_dynamic.supported_types == [0x100]
 
 
 # ---------------------------------------------------------------------------
@@ -832,6 +840,113 @@ class TestCta3dStructures:
         assert 6 in types  # top-bottom
 
 
+class TestParse3dFromHdmiVsdbStride:
+    """R-S25-NARROW-DISC Wave C.2 regression.
+
+    HDMI 1.4b §H.4.2: each per-VIC 3D_Structure entry is variable length:
+      * 3D_Structure_X < 8  -> 1 byte entry (no detail field)
+      * 3D_Structure_X >= 8 -> 2 byte entry (detail follows)
+
+    The pre-fix loop unconditionally read 2 bytes per entry, so a payload of
+    N single-byte (structure<8) entries silently produced ceil(N/2)
+    Cta3dStructure objects with every other entry dropped and the dropped
+    byte's high nibble mis-interpreted as the detail of the surviving entry.
+    """
+
+    def test_four_single_byte_entries_all_decoded(self):
+        """LITERAL audit repro: payload [0x10, 0x20, 0x30, 0x40] -> 4 entries.
+
+        Each byte is a 1-byte per-VIC entry with structure<8:
+          0x10 -> VIC=1, struct=0 (frame packing)
+          0x20 -> VIC=2, struct=0
+          0x30 -> VIC=3, struct=0
+          0x40 -> VIC=4, struct=0
+
+        Pre-fix: only 2 entries with VICs {1, 3} would surface; bytes 0x20 and
+        0x40 would be silently consumed as detail-byte continuations of
+        entries 0x10 and 0x30 respectively.
+        """
+        _3d_list = bytes([0x10, 0x20, 0x30, 0x40])
+        hdmi_payload = _build_hdmi_vsdb_with_3d(
+            _3d_multi_present=0,  # no 3D_Structure_ALL prefix
+            _3d_list=_3d_list,
+        )
+        block = _build_cta_block_with_hf_vsdb(
+            _build_hf_vsdb_payload(),
+            hdmi_payload,
+        )
+        cta = parse_cta_block(block)
+
+        assert len(cta.cta_3d_structures) == 4, (
+            f"Expected 4 entries, got {len(cta.cta_3d_structures)}: "
+            f"{cta.cta_3d_structures}"
+        )
+        vic_indices = [s.vic_index for s in cta.cta_3d_structures]
+        assert vic_indices == [1, 2, 3, 4]
+        # All structures are type 0 (frame packing) with no detail.
+        for s in cta.cta_3d_structures:
+            assert s.structure_type == 0
+            assert s.detail == 0
+
+    def test_mixed_stride_short_then_long(self):
+        """Pin the mixed-stride case: 1-byte entry followed by 2-byte entry.
+
+        Payload [0x10, 0x88, 0x00]:
+          0x10            -> 1-byte entry: VIC=1, struct=0
+          0x88, 0x00      -> 2-byte entry: VIC=8, struct=8 (side-by-side half),
+                             detail=(0x00 >> 4) & 0x0F = 0
+
+        Pre-fix: would read [0x10, 0x88] as one entry (VIC=1, struct=0, but
+        because struct<8 detail nibble would be ignored — though stride was
+        still 2), then [0x00, ???] — actually with pos+2 <= end it would
+        terminate, leaving 0x00 unconsumed. Result: 1 entry instead of 2,
+        with the genuine 2-byte struct=8 entry never seen.
+        """
+        _3d_list = bytes([0x10, 0x88, 0x00])
+        hdmi_payload = _build_hdmi_vsdb_with_3d(
+            _3d_multi_present=0,
+            _3d_list=_3d_list,
+        )
+        block = _build_cta_block_with_hf_vsdb(
+            _build_hf_vsdb_payload(),
+            hdmi_payload,
+        )
+        cta = parse_cta_block(block)
+
+        assert len(cta.cta_3d_structures) == 2, (
+            f"Expected 2 entries, got {len(cta.cta_3d_structures)}: "
+            f"{cta.cta_3d_structures}"
+        )
+        first, second = cta.cta_3d_structures
+        assert first.vic_index == 1
+        assert first.structure_type == 0
+        assert first.detail == 0
+        assert second.vic_index == 8
+        assert second.structure_type == 8
+        assert second.detail == 0
+
+    def test_truncated_long_entry_does_not_silently_zero_detail(self):
+        """A structure>=8 entry with no room for the detail byte must NOT be
+        silently emitted with detail=0. The fix either drops the truncated
+        entry or surfaces a warning — but it must not fabricate detail=0
+        from a missing byte.
+        """
+        # Single byte 0x18: VIC=1, struct=8 (>=8 expects 2-byte entry)
+        # but only 1 byte available — truncated.
+        _3d_list = bytes([0x18])
+        hdmi_payload = _build_hdmi_vsdb_with_3d(
+            _3d_multi_present=0,
+            _3d_list=_3d_list,
+        )
+        block = _build_cta_block_with_hf_vsdb(
+            _build_hf_vsdb_payload(),
+            hdmi_payload,
+        )
+        cta = parse_cta_block(block)
+        # Truncated 2-byte entry must be rejected, not silently coerced.
+        assert len(cta.cta_3d_structures) == 0
+
+
 # ---------------------------------------------------------------------------
 # Audio SAD byte 3 detail tests
 # ---------------------------------------------------------------------------
@@ -881,14 +996,15 @@ class TestAudioSadByte3:
         assert ac3.bit_depths == []
 
     def test_format_code_9_raw_value(self):
-        """Format codes 9-13 store raw byte2 in max_bitrate_kbps."""
+        """CTA-861-I Table 70 uses a codec-specific byte for format codes 9–13."""
         # format_code=9, 2ch -> byte0 = (9<<3)|1 = 0x49
         sad = bytes([0x49, 0x04, 0xAB])
         block = _build_cta_block_with_data_blocks((1, sad))
         cta = parse_cta_block(block)
         desc = cta.audio_data_block[0]
         assert desc.format_code == 9
-        assert desc.max_bitrate_kbps == 0xAB
+        assert desc.max_bitrate_kbps is None
+        assert desc.format_flags == 0xAB
 
     def test_fixture_lpcm_bit_depths(self, lg_g4):
         """LG G4 fixture LPCM SAD should have bit_depths populated."""
@@ -963,10 +1079,11 @@ class TestHfVsdbExtendedFlags:
 
     def test_dsc_max_slices(self):
         payload = _build_hf_vsdb_payload_extended(
-            dsc_1p2=True, dsc_max_slices=8
+            dsc_1p2=True, dsc_max_slices=4
         )
         block = _build_cta_block_with_hf_vsdb(payload)
         cta = parse_cta_block(block)
+        assert cta.hf_vsdb.dsc_max_slices_code == 4
         assert cta.hf_vsdb.dsc_max_slices == 8
 
     def test_dsc_max_chunk_bytes(self):
@@ -975,7 +1092,8 @@ class TestHfVsdbExtendedFlags:
         )
         block = _build_cta_block_with_hf_vsdb(payload)
         cta = parse_cta_block(block)
-        assert cta.hf_vsdb.dsc_max_chunk_bytes == 0x3C
+        assert cta.hf_vsdb.dsc_max_chunk_code == 0x3C
+        assert cta.hf_vsdb.dsc_max_chunk_bytes == 61 * 1024
 
     def test_short_payload_defaults(self):
         """10-byte payload should default ALLM/FAPA from byte 7."""
@@ -1072,16 +1190,686 @@ class TestVicTableExpansion:
         assert r.height == 2160
         assert r.refresh_hz == 60.0
 
-    def test_vic_193_8k_24(self):
+    def test_vic_193_5120x2160_120(self):
         r = resolve_vic(193)
         assert r is not None
-        assert r.width == 7680
-        assert r.height == 4320
-        assert r.refresh_hz == 24.0
+        assert r.width == 5120
+        assert r.height == 2160
+        assert r.refresh_hz == 120.0
 
-    def test_vic_200_8k_120(self):
+    def test_vic_200_8k_100(self):
         r = resolve_vic(200)
         assert r is not None
         assert r.width == 7680
         assert r.height == 4320
-        assert r.refresh_hz == 120.0
+        assert r.refresh_hz == 100.0
+
+
+# ---------------------------------------------------------------------------
+# Dolby Vision VSVDB synthetic tests
+# ---------------------------------------------------------------------------
+
+_DOLBY_V0 = bytes.fromhex("46 d0 00 04 12 34 56 34 67 89 56 ab cd 78 10 20 9a 01 f0 42")
+_DOLBY_V1 = bytes.fromhex("46 d0 00 28 15 06 01 80 70 88")
+_DOLBY_V2 = bytes.fromhex("46 d0 00 4b 05 92 48 5a a8 6b")
+
+
+def _build_dolby_vision_cta_block(payload):
+    """Wrap a Dolby Vision VSVDB payload in a CTA block using extended tag 0x01."""
+    ext_payload = bytes([0x01]) + payload  # ext_tag=0x01 for VSVDB
+    return _build_cta_block_with_data_blocks((7, ext_payload))
+
+
+class TestDolbyVisionVsvdbSynthetic:
+    def test_via_cta_block_parsing(self):
+        for version, payload in enumerate((_DOLBY_V0, _DOLBY_V1, _DOLBY_V2)):
+            cta = parse_cta_block(_build_dolby_vision_cta_block(payload))
+            assert cta.dolby_vision_vsdb.raw_payload == payload
+            assert cta.dolby_vision_vsdb.version == version
+            assert cta.dolby_vision_vsdb.profile.dm_version == 4
+            assert cta.dolby_vision_vsdb.profile.supports_global_dimming
+
+    def test_short_payloads_remain_raw(self):
+        for payload in (_DOLBY_V0, _DOLBY_V1, _DOLBY_V2):
+            shortened = payload[:-1]
+            cta = parse_cta_block(_build_dolby_vision_cta_block(shortened))
+            assert cta.dolby_vision_vsdb.raw_payload == shortened
+            assert cta.dolby_vision_vsdb.profile is None
+            assert cta.parse_warnings
+
+    def test_v0_target_pq_boundary_values(self):
+        raw = bytearray(_DOLBY_V0)
+        raw[16:19] = bytes([0x0F, 0, 255])
+        profile = _parse_dolby_vision_vsvdb(bytes(raw)).profile
+        assert (profile.target_min_pq, profile.target_max_pq) == (0, 4095)
+        assert (profile.target_min_nits, profile.target_max_nits) == (0, 10000)
+
+    def test_v1_target_luminance_boundary_values(self):
+        raw = bytearray(_DOLBY_V1)
+        raw[4:6] = bytes([254, 255])
+        profile = _parse_dolby_vision_vsvdb(bytes(raw)).profile
+        assert (profile.target_min_nits, profile.target_max_nits) == (1, 6450)
+        assert profile.supports_global_dimming is False
+        assert profile.p3_d65 is True
+
+    def test_v2_extra_bytes_retained(self):
+        raw = _DOLBY_V2 + bytes([0xF4, 0x85])
+        parsed = _parse_dolby_vision_vsvdb(raw)
+        assert parsed.profile.target_max_pq == 3225
+        assert parsed.raw_payload == raw
+
+    def test_future_versions_preserved(self):
+        for version in range(3, 8):
+            payload = _DOLBY_V2[:3] + bytes([version << 5]) + _DOLBY_V2[4:]
+            parsed = parse_cta_block(_build_dolby_vision_cta_block(payload)).dolby_vision_vsdb
+            assert parsed.version == version
+            assert parsed.raw_payload == payload
+            assert parsed.profile is None
+
+
+# ---------------------------------------------------------------------------
+# HDMI VSDB synthetic tests
+# ---------------------------------------------------------------------------
+
+def _build_hdmi_vsdb_payload_extended(
+    *,
+    source_addr="0.0.0.0",
+    dc_30bit=False,
+    dc_36bit=False,
+    dc_48bit=False,
+    dc_y444=False,
+    max_tmds_clock_mhz=0,
+    latency_present=False,
+    i_latency_present=False,
+    hdmi_video_present=False,
+    content_type_graphics=False,
+    content_type_photo=False,
+    content_type_cinema=False,
+    content_type_game=False,
+    video_latency=0,
+    audio_latency=0,
+    interlaced_video_latency=0,
+    interlaced_audio_latency=0,
+):
+    """Build a full HDMI VSDB payload with all optional fields."""
+    parts = [int(x) for x in source_addr.split(".")]
+    payload = bytearray()
+    payload.extend(OUI_HDMI)                         # [0:3] OUI
+    payload.append((parts[0] << 4) | parts[1])       # [3] phys addr AB
+    payload.append((parts[2] << 4) | parts[3])       # [4] phys addr CD
+
+    # [5] deep color flags
+    dc_byte = 0
+    if dc_48bit:
+        dc_byte |= 0x40
+    if dc_36bit:
+        dc_byte |= 0x20
+    if dc_30bit:
+        dc_byte |= 0x10
+    if dc_y444:
+        dc_byte |= 0x08
+    payload.append(dc_byte)
+
+    # [6] max TMDS clock
+    payload.append(max_tmds_clock_mhz // 5)
+
+    # [7] flags byte
+    flags = 0
+    if latency_present:
+        flags |= 0x80
+    if i_latency_present:
+        flags |= 0x40
+    if hdmi_video_present:
+        flags |= 0x20
+    payload.append(flags)
+
+    # [7] low four bits carry the content types
+    ct = 0
+    if content_type_graphics:
+        ct |= 0x01
+    if content_type_photo:
+        ct |= 0x02
+    if content_type_cinema:
+        ct |= 0x04
+    if content_type_game:
+        ct |= 0x08
+    payload[7] |= ct
+
+    # [9-10] latency fields
+    if latency_present:
+        payload.append(video_latency)
+        payload.append(audio_latency)
+
+    # [11-12] interlaced latency fields
+    if i_latency_present:
+        payload.append(interlaced_video_latency)
+        payload.append(interlaced_audio_latency)
+
+    return bytes(payload)
+
+
+class TestHdmiVsdbSynthetic:
+    def test_source_physical_address_nibbles(self):
+        """Verify A.B.C.D nibble extraction for various address patterns."""
+        for addr in ("1.2.3.4", "15.0.0.0", "0.15.0.0", "0.0.15.0", "0.0.0.15"):
+            payload = _build_hdmi_vsdb_payload_extended(source_addr=addr)
+            result = _parse_hdmi_vsdb(payload)
+            assert result.source_physical_address == addr, f"addr={addr}"
+
+    def test_deep_color_individual_bits(self):
+        """Test each deep color bit individually to verify bit isolation."""
+        # DC_30bit only (bit 4 of byte 5)
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(dc_30bit=True)
+        )
+        assert result.dc_30bit is True
+        assert result.dc_36bit is False
+        assert result.dc_48bit is False
+        assert result.dc_y444 is False
+
+        # DC_36bit only (bit 5 of byte 5)
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(dc_36bit=True)
+        )
+        assert result.dc_30bit is False
+        assert result.dc_36bit is True
+        assert result.dc_48bit is False
+        assert result.dc_y444 is False
+
+        # DC_48bit only (bit 6 of byte 5)
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(dc_48bit=True)
+        )
+        assert result.dc_30bit is False
+        assert result.dc_36bit is False
+        assert result.dc_48bit is True
+        assert result.dc_y444 is False
+
+        # DC_Y444 only (bit 3 of byte 5)
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(dc_y444=True)
+        )
+        assert result.dc_30bit is False
+        assert result.dc_36bit is False
+        assert result.dc_48bit is False
+        assert result.dc_y444 is True
+
+    def test_max_tmds_clock(self):
+        """Verify max TMDS clock = byte[6] * 5."""
+        for mhz in (0, 165, 340, 600):
+            result = _parse_hdmi_vsdb(
+                _build_hdmi_vsdb_payload_extended(max_tmds_clock_mhz=mhz)
+            )
+            assert result.max_tmds_clock_mhz == mhz, f"mhz={mhz}"
+
+    def test_content_type_flags(self):
+        """Test each content type flag individually."""
+        # Graphics only (bit 0 of byte 7)
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(content_type_graphics=True)
+        )
+        assert result.content_type_graphics is True
+        assert result.content_type_photo is False
+        assert result.content_type_cinema is False
+        assert result.content_type_game is False
+
+        # Photo only (bit 1 of byte 7)
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(content_type_photo=True)
+        )
+        assert result.content_type_graphics is False
+        assert result.content_type_photo is True
+        assert result.content_type_cinema is False
+        assert result.content_type_game is False
+
+        # Cinema only (bit 2 of byte 7)
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(content_type_cinema=True)
+        )
+        assert result.content_type_graphics is False
+        assert result.content_type_photo is False
+        assert result.content_type_cinema is True
+        assert result.content_type_game is False
+
+        # Game only (bit 3 of byte 7)
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(content_type_game=True)
+        )
+        assert result.content_type_graphics is False
+        assert result.content_type_photo is False
+        assert result.content_type_cinema is False
+        assert result.content_type_game is True
+
+    def test_latency_fields(self):
+        """Verify video/audio latency ms = (value - 1) * 2."""
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(
+                latency_present=True,
+                video_latency=51,   # (51-1)*2 = 100 ms
+                audio_latency=26,   # (26-1)*2 = 50 ms
+            )
+        )
+        assert result.video_latency_ms == 100
+        assert result.audio_latency_ms == 50
+
+    def test_interlaced_latency(self):
+        """With both latency and i_latency present, verify interlaced fields."""
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(
+                latency_present=True,
+                i_latency_present=True,
+                video_latency=11,   # (11-1)*2 = 20 ms
+                audio_latency=6,    # (6-1)*2 = 10 ms
+                interlaced_video_latency=51,  # (51-1)*2 = 100 ms
+                interlaced_audio_latency=26,  # (26-1)*2 = 50 ms
+            )
+        )
+        assert result.video_latency_ms == 20
+        assert result.audio_latency_ms == 10
+        assert result.interlaced_video_latency_ms == 100
+        assert result.interlaced_audio_latency_ms == 50
+
+    def test_zero_latency_yields_none(self):
+        """Latency value of 0 yields None (not a valid latency)."""
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(
+                latency_present=True,
+                video_latency=0,
+                audio_latency=0,
+            )
+        )
+        assert result.video_latency_ms is None
+        assert result.audio_latency_ms is None
+
+    def test_short_payload_defaults(self):
+        """Minimum payload with OUI and address has all optional fields absent."""
+        payload = bytes(OUI_HDMI) + bytes(2)
+        result = _parse_hdmi_vsdb(payload)
+        assert result.source_physical_address == "0.0.0.0"
+        assert result.dc_30bit is False
+        assert result.dc_36bit is False
+        assert result.dc_48bit is False
+        assert result.dc_y444 is False
+        assert result.max_tmds_clock_mhz == 0
+        assert result.content_type_graphics is False
+        assert result.content_type_photo is False
+        assert result.content_type_cinema is False
+        assert result.content_type_game is False
+        assert result.video_latency_ms is None
+        assert result.audio_latency_ms is None
+        assert result.interlaced_video_latency_ms is None
+        assert result.interlaced_audio_latency_ms is None
+
+    def test_latency_value_1_yields_zero_ms(self):
+        """Latency value of 1 yields (1-1)*2 = 0 ms (not None)."""
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(
+                latency_present=True,
+                video_latency=1,
+                audio_latency=1,
+            )
+        )
+        assert result.video_latency_ms == 0
+        assert result.audio_latency_ms == 0
+
+
+# ---------------------------------------------------------------------------
+# Speaker Allocation synthetic tests
+# ---------------------------------------------------------------------------
+
+class TestSpeakerAllocationSynthetic:
+    """Test each speaker allocation bit independently."""
+
+    # Mapping: (bit_position, field_name)
+    _SPEAKER_BITS = [
+        (0, "fl_fr"),
+        (1, "lfe"),
+        (2, "fc"),
+        (3, "bl_br"),
+        (4, "bc"),
+        (5, "flc_frc"),
+        (6, "rlc_rrc"),
+    ]
+
+    def test_individual_bits(self):
+        """Test each speaker bit independently to verify bit isolation."""
+        for bit_pos, field_name in self._SPEAKER_BITS:
+            byte_val = 1 << bit_pos
+            payload = bytes([byte_val])
+            result = _parse_speaker_allocation(payload)
+            # The targeted bit should be True
+            assert getattr(result, field_name) is True, (
+                f"bit {bit_pos} ({field_name}) should be True for byte=0x{byte_val:02X}"
+            )
+            # All other bits should be False
+            for other_pos, other_name in self._SPEAKER_BITS:
+                if other_pos != bit_pos:
+                    assert getattr(result, other_name) is False, (
+                        f"{other_name} should be False when only bit {bit_pos} is set"
+                    )
+
+    def test_all_speakers_on(self):
+        """byte=0x7F: all 7 speaker flags True."""
+        result = _parse_speaker_allocation(bytes([0x7F]))
+        for _, field_name in self._SPEAKER_BITS:
+            assert getattr(result, field_name) is True, f"{field_name} should be True"
+
+    def test_all_speakers_off(self):
+        """byte=0x00: all 7 speaker flags False."""
+        result = _parse_speaker_allocation(bytes([0x00]))
+        for _, field_name in self._SPEAKER_BITS:
+            assert getattr(result, field_name) is False, f"{field_name} should be False"
+
+    def test_bit_isolation(self):
+        """Verify that setting one bit doesn't affect others (complement check)."""
+        for bit_pos, field_name in self._SPEAKER_BITS:
+            # Set all bits EXCEPT the target one
+            byte_val = 0x7F ^ (1 << bit_pos)
+            result = _parse_speaker_allocation(bytes([byte_val]))
+            assert getattr(result, field_name) is False, (
+                f"{field_name} should be False when its bit is cleared"
+            )
+            for other_pos, other_name in self._SPEAKER_BITS:
+                if other_pos != bit_pos:
+                    assert getattr(result, other_name) is True, (
+                        f"{other_name} should be True when only bit {bit_pos} is cleared"
+                    )
+
+    def test_via_cta_block_parsing(self):
+        """End-to-end: speaker allocation parsed through CTA block pipeline."""
+        # Tag 4 = speaker allocation, payload = 3 bytes (CTA spec)
+        block = _build_cta_block_with_data_blocks((4, bytes([0x2B, 0x00, 0x00])))
+        cta = parse_cta_block(block)
+        assert cta.speaker_allocation is not None
+        # 0x2B = 0b00101011 -> fl_fr=1, lfe=1, fc=0, bl_br=1, bc=0, flc_frc=1, rlc_rrc=0
+        assert cta.speaker_allocation.fl_fr is True
+        assert cta.speaker_allocation.lfe is True
+        assert cta.speaker_allocation.fc is False
+        assert cta.speaker_allocation.bl_br is True
+        assert cta.speaker_allocation.bc is False
+        assert cta.speaker_allocation.flc_frc is True
+        assert cta.speaker_allocation.rlc_rrc is False
+
+
+# ---------------------------------------------------------------------------
+# T4.A.3 regression tests: S19 audit CTA spec-compliance fixes
+# ---------------------------------------------------------------------------
+
+class TestT4A3SpecRegressions:
+    """Regression coverage for the S19 parser-spec audit (CTA subset).
+
+    One test per genuine bug closed by T4.A.3.  Items the audit cited but
+    found to be already correct are NOT re-asserted here — see commit
+    message for the per-item disposition.
+    """
+
+    # -- Issue 1: VIC table off-by-one ---------------------------------
+
+    def test_vic_59_height_is_480_not_481(self):
+        """VIC 59 (720x480 240Hz 16:9) must report height 480, not 481.
+
+        The table previously contained a typo `(1440, 481, 240.0, True)`
+        for VIC 59; CTA-861-H VIC 59 is 1440x480i 240Hz (480 active lines).
+        """
+        r = resolve_vic(59)
+        assert r is not None
+        assert r.height == 480, (
+            f"VIC 59 height regressed to {r.height} (expected 480, was 481 typo)"
+        )
+        assert r.width == 1440
+        assert r.refresh_hz == 240.0
+        assert r.interlaced is True
+
+    # -- Issue 3: Latency 0xFF "not supported" sentinel ----------------
+
+    def test_latency_0xff_sentinel_returns_none_not_508ms(self):
+        """0xFF in latency bytes is the spec sentinel for "not supported".
+
+        The pre-fix parser computed `(0xFF - 1) * 2 = 508 ms`, falsely
+        reporting half-a-second of latency for displays that explicitly
+        declared no latency data.  Per HDMI 1.4b §8.2.3.2, 0xFF must
+        yield None.  Also verifies the orthogonal 0x00 ("not present")
+        sentinel still yields None.
+        """
+        result = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(
+                latency_present=True,
+                i_latency_present=True,
+                video_latency=0xFF,
+                audio_latency=0xFF,
+                interlaced_video_latency=0xFF,
+                interlaced_audio_latency=0xFF,
+            )
+        )
+        assert result.video_latency_ms is None, (
+            f"0xFF video latency must be None, got {result.video_latency_ms} "
+            f"(regression to 508ms bug)"
+        )
+        assert result.audio_latency_ms is None
+        assert result.interlaced_video_latency_ms is None
+        assert result.interlaced_audio_latency_ms is None
+
+        # A non-sentinel value still decodes normally.
+        normal = _parse_hdmi_vsdb(
+            _build_hdmi_vsdb_payload_extended(
+                latency_present=True,
+                video_latency=51,   # (51-1)*2 = 100 ms
+                audio_latency=26,   # (26-1)*2 = 50 ms
+            )
+        )
+        assert normal.video_latency_ms == 100
+        assert normal.audio_latency_ms == 50
+
+    # -- Issue 4: FAPA / VRR bit-0 collision ---------------------------
+
+    def test_fapa_bit0_does_not_force_vrr_enabled(self):
+        """vrr_enabled must NOT be derived from byte-7 bit 0.
+
+        Byte 7 bit 0 of the HF-VSDB is `FAPA_start_location`, not a VRR
+        flag.  The pre-fix parser read `vrr_enabled = bool(payload[7] &
+        0x01)` which conflated the two.  After the fix, vrr_enabled is
+        derived from the actual VRR_Max range and is independent of FAPA.
+        """
+        # FAPA set, VRR range zero -> vrr_enabled MUST be False.
+        fapa_only = _build_hf_vsdb_payload_extended(
+            fapa=True, vrr_min_hz=0, vrr_max_hz=0,
+        )
+        result_fapa = _parse_hf_vsdb(fapa_only)
+        assert result_fapa.fapa is True
+        assert result_fapa.vrr_enabled is False, (
+            "FAPA bit must not turn on vrr_enabled (pre-fix bit-0 collision)"
+        )
+
+        # VRR range > 0, FAPA clear -> vrr_enabled True, fapa False.
+        vrr_only = _build_hf_vsdb_payload_extended(
+            fapa=False, vrr_min_hz=40, vrr_max_hz=144,
+        )
+        result_vrr = _parse_hf_vsdb(vrr_only)
+        assert result_vrr.fapa is False
+        assert result_vrr.vrr_enabled is True
+
+        # Both flags isolated independently.
+        both = _build_hf_vsdb_payload_extended(
+            fapa=True, allm=True, vrr_min_hz=40, vrr_max_hz=144,
+        )
+        result_both = _parse_hf_vsdb(both)
+        assert result_both.fapa is True
+        assert result_both.allm is True
+        assert result_both.vrr_enabled is True
+
+    # -- Issue 5: Dolby Vision version-specific layouts ---------------
+
+    def test_dolby_vision_v2_uses_separate_pq_layout(self):
+        v0 = _parse_dolby_vision_vsvdb(_DOLBY_V0).profile
+        v1 = _parse_dolby_vision_vsvdb(_DOLBY_V1).profile
+        v2 = _parse_dolby_vision_vsvdb(_DOLBY_V2).profile
+        assert (v0.target_min_pq, v0.target_max_pq) == (25, 3850)
+        assert (v1.target_min_pq, v1.target_max_pq) == (None, None)
+        assert (v2.target_min_pq, v2.target_max_pq) == (0, 3225)
+
+
+# ---------------------------------------------------------------------------
+# KILL5.A: targeted kills of cosmic-ray survivors in _VIC_TABLE entries.
+# Each test pins the EXACT (width, height, refresh_hz, interlaced) tuple
+# for a specific VIC code so NumberReplacer mutants on either the dict
+# key or any field of the tuple are caught.
+# ---------------------------------------------------------------------------
+
+
+class TestVicTableSurvivorsKILL5A:
+    """Pin per-VIC tuples for entries that had surviving NumberReplacer mutants."""
+
+    def _assert_vic(self, vic, width, height, refresh, interlaced):
+        r = resolve_vic(vic)
+        assert r is not None, f"VIC {vic} unexpectedly missing"
+        assert r.vic == vic, f"VIC {vic} returned wrong code {r.vic}"
+        assert r.width == width, f"VIC {vic} width: expected {width}, got {r.width}"
+        assert r.height == height, f"VIC {vic} height: expected {height}, got {r.height}"
+        assert r.refresh_hz == refresh, (
+            f"VIC {vic} refresh: expected {refresh}, got {r.refresh_hz}"
+        )
+        assert r.interlaced is interlaced, (
+            f"VIC {vic} interlaced: expected {interlaced}, got {r.interlaced}"
+        )
+
+    # L60 — VIC 2: (720, 480, 60.0, False)
+    def test_vic_2_exact(self):
+        self._assert_vic(2, 720, 480, 60.0, False)
+
+    # L73 — VIC 15: (1440, 480, 60.0, False) (3 mutants: 1440/480/60.0)
+    def test_vic_15_exact(self):
+        self._assert_vic(15, 1440, 480, 60.0, False)
+
+    # L81 — VIC 23: (1440, 288, 50.0, False)
+    def test_vic_23_exact(self):
+        self._assert_vic(23, 1440, 288, 50.0, False)
+
+    # L82 — VIC 24: (1440, 288, 50.0, False)
+    def test_vic_24_exact(self):
+        self._assert_vic(24, 1440, 288, 50.0, False)
+
+    # L86 — VIC 28 (key): (2880, 288, 50.0, False)
+    def test_vic_28_exact(self):
+        self._assert_vic(28, 2880, 288, 50.0, False)
+
+    # L95 — VIC 37: (2880, 576, 50.0, False) (height + refresh mutants)
+    def test_vic_37_exact(self):
+        self._assert_vic(37, 2880, 576, 50.0, False)
+
+    # L97 — VIC 39 (key): (1920, 1080, 50.0, True)
+    def test_vic_39_exact(self):
+        self._assert_vic(39, 1920, 1080, 50.0, True)
+
+    # L98 — VIC 40: (1920, 1080, 100.0, True) — ReplaceTrueWithFalse on interlaced
+    def test_vic_40_interlaced_true(self):
+        self._assert_vic(40, 1920, 1080, 100.0, True)
+
+    # L104 — VIC 46: (1920, 1080, 120.0, True) — ReplaceTrueWithFalse
+    def test_vic_46_interlaced_true(self):
+        self._assert_vic(46, 1920, 1080, 120.0, True)
+
+    # L112 — VIC 54 (key): (1440, 576, 200.0, True)
+    def test_vic_54_exact(self):
+        self._assert_vic(54, 1440, 576, 200.0, True)
+
+    # L114 — VIC 56: (720, 480, 240.0, False)
+    def test_vic_56_exact(self):
+        self._assert_vic(56, 720, 480, 240.0, False)
+
+    # L115 — VIC 57: (720, 480, 240.0, False)
+    def test_vic_57_exact(self):
+        self._assert_vic(57, 720, 480, 240.0, False)
+
+    # L119 — VIC 61: (1280, 720, 25.0, False) (3 mutants: 1280/720/False)
+    def test_vic_61_exact(self):
+        self._assert_vic(61, 1280, 720, 25.0, False)
+
+    # L120 — VIC 62: (1280, 720, 30.0, False) (2 mutants)
+    def test_vic_62_exact(self):
+        self._assert_vic(62, 1280, 720, 30.0, False)
+
+    # L124 — VIC 66: (1280, 720, 25.0, False)
+    def test_vic_66_exact(self):
+        self._assert_vic(66, 1280, 720, 25.0, False)
+
+    # L130 — VIC 72: (1920, 1080, 24.0, False)
+    def test_vic_72_exact(self):
+        self._assert_vic(72, 1920, 1080, 24.0, False)
+
+    # L131 — VIC 73: (1920, 1080, 25.0, False)
+    def test_vic_73_exact(self):
+        self._assert_vic(73, 1920, 1080, 25.0, False)
+
+    # L139 — VIC 81 (key): (1680, 720, 30.0, False)
+    def test_vic_81_exact(self):
+        self._assert_vic(81, 1680, 720, 30.0, False)
+
+    # L140 — VIC 82: (1680, 720, 50.0, False)
+    def test_vic_82_exact(self):
+        self._assert_vic(82, 1680, 720, 50.0, False)
+
+    # L144 — VIC 86 (key): (2560, 1080, 24.0, False)
+    def test_vic_86_exact(self):
+        self._assert_vic(86, 2560, 1080, 24.0, False)
+
+    # L157 — VIC 99: (4096, 2160, 25.0, False)
+    def test_vic_99_exact(self):
+        self._assert_vic(99, 4096, 2160, 25.0, False)
+
+    # L162 — VIC 104: (3840, 2160, 25.0, False)
+    def test_vic_104_exact(self):
+        self._assert_vic(104, 3840, 2160, 25.0, False)
+
+    # L168 — VIC 110 (key): (1680, 720, 48.0, False)
+    def test_vic_110_exact(self):
+        self._assert_vic(110, 1680, 720, 48.0, False)
+
+    # L169 — VIC 111: (1920, 1080, 48.0, False)
+    def test_vic_111_exact(self):
+        self._assert_vic(111, 1920, 1080, 48.0, False)
+
+    # L171 — VIC 113: (2560, 1080, 48.0, False)
+    def test_vic_113_exact(self):
+        self._assert_vic(113, 2560, 1080, 48.0, False)
+
+    # L172 — VIC 114: (3840, 2160, 48.0, False)
+    def test_vic_114_exact(self):
+        self._assert_vic(114, 3840, 2160, 48.0, False)
+
+    # L182 — VIC 124: (5120, 2160, 48.0, False)
+    def test_vic_124_exact(self):
+        self._assert_vic(124, 5120, 2160, 48.0, False)
+
+    # L184 — VIC 126 (key): (5120, 2160, 60.0, False)
+    def test_vic_126_exact(self):
+        self._assert_vic(126, 5120, 2160, 60.0, False)
+
+    # L188 — VIC 194: (7680, 4320, 24.0, False)
+    def test_vic_194_exact(self):
+        self._assert_vic(194, 7680, 4320, 24.0, False)
+
+    # L191 — VIC 197: (7680, 4320, 48.0, False)
+    def test_vic_197_exact(self):
+        self._assert_vic(197, 7680, 4320, 48.0, False)
+
+    # L197 — VIC 203 (key): (7680, 4320, 25.0, False)
+    def test_vic_203_exact(self):
+        self._assert_vic(203, 7680, 4320, 25.0, False)
+
+    # L203 — VIC 209: (7680, 4320, 120.0, False)
+    def test_vic_209_exact(self):
+        self._assert_vic(209, 7680, 4320, 120.0, False)
+
+    # L206 — VIC 212 (key): (10240, 4320, 30.0, False)
+    def test_vic_212_exact(self):
+        self._assert_vic(212, 10240, 4320, 30.0, False)
+
+    def test_vic_keys_present_in_table(self):
+        """NumberReplacer mutants targeted dict KEYS for several entries.
+
+        Mutating the key value moves the entry under a different code and
+        leaves the original VIC absent. Pin that every targeted key is
+        actually present in _VIC_TABLE.
+        """
+        for vic_key in (28, 39, 54, 81, 86, 110, 126, 203, 212):
+            assert vic_key in _VIC_TABLE, f"VIC {vic_key} key missing from table"

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="csrf-token" content="{{ csrf_token }}">
+    <title>Open EDID Wizard</title>
+    <link rel="stylesheet" href="/static/login.css">
+    <script src="/static/login.js" defer></script>
+</head>
+<body>
+<main>
+    <h1>Open EDID Wizard</h1>
+    <p>Use the launch link from this computer’s terminal, or paste the token from the end of the link.</p>
+    <form id="login" method="post" autocomplete="off">
+        <label for="token">Launch token</label>
+        <input id="token" type="password" required autocomplete="off" spellcheck="false" aria-describedby="message">
+        <button type="submit">Open editor</button>
+    </form>
+    <p id="message" role="status"></p>
+    <noscript>Enable JavaScript to use this local editor.</noscript>
+</main>
+</body>
+</html>

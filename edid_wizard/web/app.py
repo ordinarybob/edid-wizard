@@ -1,554 +1,655 @@
-"""
-EDID Wizard Web UI — Flask application with EDID display and modification APIs.
-
-Safety: No hardware writes are performed. Modifications operate on in-memory
-EDID data only. Export returns binary for the user to apply externally.
-All endpoints return JSON error objects on failure.
-"""
+"""Loopback EDID editor. Every outside effect revalidates the bytes displayed for review."""
 
 from __future__ import annotations
 
-import dataclasses
+from pathlib import Path
 from typing import Any
 
-from flask import Flask, Response, jsonify, request, send_from_directory
+from flask import Flask, Response, g, jsonify, render_template, request, session
 
-from edid_wizard.modifier import (
-    add_audio_format,
-    add_resolution_preset,
-    insert_cta_block,
-    remove_audio_format,
-    remove_video_mode,
-    serialize,
-    set_allm,
-    set_base_features,
-    set_colorimetry,
-    set_display_range_limits,
-    set_dsc_1p2,
-    set_dsc_frl_rate,
-    set_dsc_max_chunk_bytes,
-    set_dsc_max_slices,
-    set_established_timings,
-    set_fapa,
-    set_hdmi_content_types,
-    set_hdmi_deep_color,
-    set_hdmi_physical_address,
-    set_hdmi_tmds_clock,
-    set_hdr_static,
-    set_manufacturer_id,
-    set_max_frl_rate,
-    set_max_tmds_character_rate,
-    set_model_code,
-    set_monitor_name,
-    set_serial_number,
-    set_speaker_allocation,
-    set_video_capability,
-    set_vrr_range,
-)
-from edid_wizard.parser import EdidData, parse_edid
-from edid_wizard.parser.cta import resolve_vic
-from edid_wizard.system import list_drm_connectors, read_edid_from_drm
+from .. import editor, interchange, system
+from .._errors import PersistError
+from .._naming import validate_connector
+from ..diff import compare_documents
+from ..format import hex_dump
+from ..layout import EDID_HEADER
+from ..parser import EdidData, parse_edid
+from ..parser._common import BIT_DEPTHS, SAMPLE_RATES_KHZ
+from ..parser.cta import iter_vic_table, resolve_vic
+from ..persist._state import admin_cli, validate_delivery
+from ..system import list_drm_connectors, read_edid_from_drm
+from ..validation import FRL_GBPS, validate_draft, validate_export
+from ._http import DELIVERY, Reviews, body, confirmed, fields, flag, group_entries, hex_data, owner, privilege, protect
+from ._http import LocalRequestHandler as LocalRequestHandler
+from ._persistence import register_persistence
+from ._trials import Trial, Trials
 
 
 def edid_to_dict(edid: EdidData) -> dict[str, Any]:
-    """Convert an EdidData dataclass tree to a JSON-serializable dict.
-
-    Handles bytes (-> hex strings), nested dataclasses, lists, and None.
-    """
-    return _convert(edid)  # type: ignore[return-value]
-
-
-def _convert(obj: Any) -> Any:
-    """Recursively convert dataclass / bytes / primitive to JSON-safe form."""
-    if obj is None:
-        return None
-    if isinstance(obj, bytes):
-        return obj.hex()
-    if isinstance(obj, (str, int, float, bool)):
-        return obj
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        result: dict[str, Any] = {}
-        for f in dataclasses.fields(obj):
-            result[f.name] = _convert(getattr(obj, f.name))
-        return result
-    if isinstance(obj, list):
-        return [_convert(item) for item in obj]
-    if isinstance(obj, dict):
-        return {str(k): _convert(v) for k, v in obj.items()}
-    # Fallback — repr
-    return repr(obj)
-
-
-def _hex_dump(data: bytes) -> list[dict[str, str]]:
-    """Build a hex dump as a list of {offset, hex, ascii} dicts."""
-    lines: list[dict[str, str]] = []
-    for offset in range(0, len(data), 16):
-        chunk = data[offset : offset + 16]
-        hex_part = " ".join(f"{b:02X}" for b in chunk)
-        ascii_part = "".join(chr(b) if 0x20 <= b <= 0x7E else "." for b in chunk)
-        lines.append(
-            {"offset": f"{offset:04X}", "hex": hex_part, "ascii": ascii_part}
-        )
-    return lines
+    """Preserve all nested physical sections, including repeats and byte arrays."""
+    result: dict[str, Any] = editor._json_value(edid)
+    _enrich_video_modes(result)
+    return result
 
 
 def _enrich_video_modes(parsed: dict[str, Any]) -> None:
-    """Add resolved resolution info to video data block entries in-place."""
-    cta = parsed.get("cta")
-    if cta is None:
-        return
-    vdb = cta.get("video_data_block")
-    if not vdb:
-        return
-    for svd in vdb:
+    """Attach human-readable CTA mode names to the selected collection."""
+    for svd in (parsed.get("cta") or {}).get("video_data_block", []):
         vic = svd.get("vic")
-        if vic is not None:
-            res = resolve_vic(vic)
-            if res is not None:
-                svd["resolution"] = {
-                    "width": res.width,
-                    "height": res.height,
-                    "refresh_hz": res.refresh_hz,
-                    "interlaced": res.interlaced,
-                }
+        resolution = resolve_vic(vic)
+        if resolution is None:
+            svd.update(description=f"VIC {vic} (not in CTA-861 table)", resolution=None)
+            continue
+        scan = "i" if resolution.interlaced else "p"
+        svd.update(
+            resolution={"width": resolution.width, "height": resolution.height,
+                        "refresh_hz": resolution.refresh_hz, "interlaced": resolution.interlaced},
+            description=f"{resolution.width}×{resolution.height}{scan} @ {resolution.refresh_hz:g} Hz",
+        )
 
 
 def _build_response(edid: EdidData) -> dict[str, Any]:
-    """Build the full JSON response for a parsed EDID."""
-    parsed = edid_to_dict(edid)
-    _enrich_video_modes(parsed)
+    """Report byte ranges with inclusive bounds in physical EDID order."""
+    field_byte_ranges: dict[str, dict[str, int]] = {
+        "Header": {"start": 0, "end": 7},
+        "Manufacturer": {"start": 8, "end": 9},
+        "Model Code": {"start": 10, "end": 11},
+        "Serial": {"start": 12, "end": 15},
+        "Manufacture Date": {"start": 16, "end": 17},
+        "EDID Version": {"start": 18, "end": 19},
+        "Video Input": {"start": 20, "end": 20},
+        "Screen Size": {"start": 21, "end": 22},
+        "Gamma": {"start": 23, "end": 23},
+        "Features": {"start": 24, "end": 24},
+        "Chromaticity": {"start": 25, "end": 34},
+        "Established Timings": {"start": 35, "end": 37},
+        "Standard Timings": {"start": 38, "end": 53},
+        "DTD 1": {"start": 54, "end": 71},
+        "DTD 2": {"start": 72, "end": 89},
+        "Descriptor 3": {"start": 90, "end": 107},
+        "Descriptor 4": {"start": 108, "end": 125},
+        "Extension Count": {"start": 126, "end": 126},
+        "Checksum": {"start": 127, "end": 127},
+    }
+
+    raw = edid.raw
+    for block_idx in range(1, len(raw) // 128):
+        block_start = block_idx * 128
+        name = {2: "CTA", 0x10: "VTB", 0x70: "DisplayID", 0xF0: "Map"}.get(raw[block_start], "Extension")
+        field_byte_ranges[f"{name} Block {block_idx}"] = {"start": block_start, "end": block_start + 127}
+
     return {
-        "parsed": parsed,
-        "hex_dump": _hex_dump(edid.raw),
+        "parsed": edid_to_dict(edid),
+        "hex_dump": hex_dump(edid.raw),
         "warnings": list(edid.parse_warnings),
         "size_bytes": len(edid.raw),
         "block_count": len(edid.raw) // 128,
+        "field_byte_ranges": field_byte_ranges,
     }
 
 
+# Presentation hints only. The editor checks dependent fields and the actual display.
+# Bounds are inclusive unless marked exclusive. Ranges and values narrow the bounds.
+HW_LIMITS: dict[str, dict[str, Any]] = {
+    # -- Base block: identity (EDID 1.4) ----------------------------------
+    "model_code": {"min": 0, "max": 65535, "recommended": 0, "unit": "uint16"},
+    "serial_number": {"min": 0, "max": 4294967295, "recommended": 0, "unit": "uint32"},
+    "monitor_name_length": {"min": 1, "max": 13, "recommended": 13, "unit": "printable ASCII characters"},
+    "manufacturer_id_length": {"min": 3, "max": 3, "recommended": 3, "unit": "uppercase letters A-Z"},
+
+    # -- Base block: display range limits (descriptor tag 0xFD) -----------
+    "min_v_rate_hz": {"min": 1, "max": 510, "recommended": 24, "unit": "Hz (up to 255 before EDID 1.4)"},
+    "max_v_rate_hz": {"min": 1, "max": 510, "recommended": 144, "unit": "Hz (up to 255 before EDID 1.4)"},
+    "min_h_rate_khz": {"min": 1, "max": 510, "recommended": 15, "unit": "kHz (up to 255 before EDID 1.4)"},
+    "max_h_rate_khz": {"min": 1, "max": 510, "recommended": 255, "unit": "kHz (up to 255 before EDID 1.4)"},
+    "max_pixel_clock_mhz": {
+        "min": 0.25, "max": 2550, "recommended": 600, "step": 0.25,
+        "unit": "MHz (step 0.25 with CVT, otherwise 10..2550 in steps of 10)",
+    },
+
+    # -- Base block: chromaticity (10-bit fixed-point fractions) ----------
+    "chromaticity_red_x": {"min": 0.0, "max": 1.0, "recommended": 0.640, "unit": "fraction"},
+    "chromaticity_red_y": {"min": 0.0, "max": 1.0, "recommended": 0.330, "unit": "fraction"},
+    "chromaticity_green_x": {"min": 0.0, "max": 1.0, "recommended": 0.300, "unit": "fraction"},
+    "chromaticity_green_y": {"min": 0.0, "max": 1.0, "recommended": 0.600, "unit": "fraction"},
+    "chromaticity_blue_x": {"min": 0.0, "max": 1.0, "recommended": 0.150, "unit": "fraction"},
+    "chromaticity_blue_y": {"min": 0.0, "max": 1.0, "recommended": 0.060, "unit": "fraction"},
+    "chromaticity_white_x": {"min": 0.0, "max": 1.0, "recommended": 0.3127, "unit": "fraction (D65)"},
+    "chromaticity_white_y": {"min": 0.0, "max": 1.0, "recommended": 0.3290, "unit": "fraction (D65)"},
+
+    # -- Base block: features ---------------------------------------------
+    "screen_width_cm": {"min": 0, "max": 255, "recommended": 122, "unit": "cm"},
+    "screen_height_cm": {"min": 0, "max": 255, "recommended": 69, "unit": "cm"},
+    "gamma": {"min": 1.00, "max": 3.54, "recommended": 2.20, "step": 0.01, "unit": "gamma (step 0.01)"},
+    "video_input_digital": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "standby_supported": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "suspend_supported": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "active_off_supported": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "srgb_default": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "preferred_native": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "continuous_frequency": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+
+    # -- Base block: standard timings -------------------------------------
+    "standard_timing_count": {"min": 0, "max": 8, "recommended": 8, "unit": "base block entries"},
+    "standard_timing_h_active": {"min": 256, "max": 2288, "recommended": 1920, "step": 8, "unit": "pixels (step 8)"},
+    "standard_timing_refresh_rate": {"min": 60, "max": 123, "recommended": 60, "unit": "Hz"},
+
+    # -- EDID detailed timing descriptors ---------------------------------
+    "pixel_clock_khz": {"min": 10, "max": 655350, "recommended": 594000, "step": 10, "unit": "kHz (step 10)"},
+    "h_active": {"min": 1, "max": 4095, "recommended": 3840, "unit": "pixels"},
+    "h_blanking": {"min": 1, "max": 4095, "recommended": 560, "unit": "pixels"},
+    "h_front_porch": {"min": 0, "max": 1023, "recommended": 176, "unit": "pixels"},
+    "h_sync_width": {"min": 1, "max": 1023, "recommended": 88, "unit": "pixels"},
+    "v_active": {"min": 1, "max": 4095, "recommended": 2160, "unit": "lines"},
+    "v_blanking": {"min": 1, "max": 4095, "recommended": 90, "unit": "lines"},
+    "v_front_porch": {"min": 0, "max": 63, "recommended": 8, "unit": "lines"},
+    "v_sync_width": {"min": 1, "max": 63, "recommended": 10, "unit": "lines"},
+    "h_image_size_mm": {"min": 0, "max": 4095, "recommended": 1220, "unit": "mm"},
+    "v_image_size_mm": {"min": 0, "max": 4095, "recommended": 690, "unit": "mm"},
+    "h_sync_positive": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "v_sync_positive": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "interlaced": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+
+    # -- CTA-861 video data block -----------------------------------------
+    "vic": {
+        "min": 1, "max": 219, "recommended": 97, "ranges": [[1, 127], [193, 219]],
+        "unit": "CTA-861-I VIC (1..127 or 193..219)",
+    },
+    "vic_native": {"min": 0, "max": 1, "recommended": 0, "unit": "bool (native flag only for VICs 1..64)"},
+    "video_data_block_count": {"min": 0, "max": 31, "recommended": 16, "unit": "entries per video data block"},
+
+    # -- CTA-861 audio data block (LPCM/compressed) -----------------------
+    "audio_format_code": {"min": 1, "max": 15, "recommended": 1, "unit": "CTA code (15 requires an extension)"},
+    "audio_channels": {
+        "min": 1, "max": 32, "recommended": 2, "default_max": 8,
+        "unit": "channels (1..8, 1..32 for LPCM 3D extension 13, null for extensions 11, 12 and 14)",
+    },
+    "audio_sample_rate_khz": {
+        "min": min(SAMPLE_RATES_KHZ), "max": max(SAMPLE_RATES_KHZ), "recommended": 48,
+        "values": SAMPLE_RATES_KHZ, "unit": "kHz (subject to codec support)",
+    },
+    "audio_lpcm_bit_depth": {
+        "min": min(BIT_DEPTHS), "max": max(BIT_DEPTHS), "recommended": 24, "values": BIT_DEPTHS,
+        "unit": "bits (16/20/24 for LPCM or LPCM 3D)",
+    },
+    "audio_max_bitrate_kbps": {
+        "min": 0, "max": 2040, "recommended": 0, "step": 8, "unit": "kbps (step 8 for formats 2..8)",
+    },
+
+    # -- CTA-861 speaker allocation (one bit per channel pair) ------------
+    "speaker_front_left_right": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "speaker_lfe": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "speaker_front_center": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "speaker_rear_left_right": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "speaker_rear_center": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "speaker_front_left_right_center": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "speaker_rear_left_right_center": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+
+    # -- CTA-861 HDR static metadata (eotf bitmap + nits) ------------------
+    "hdr_eotf_sdr": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "hdr_eotf_hdr_gamma": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "hdr_eotf_smpte_st2084": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "hdr_eotf_hlg": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "hdr_max_luminance_cd_m2": {"min": 50, "max": 50 * 2 ** (255 / 32), "recommended": 1000, "unit": "cd/m²"},
+    "hdr_max_frame_avg_luminance_cd_m2": {
+        "min": 50, "max": 50 * 2 ** (255 / 32), "recommended": 400, "unit": "cd/m²",
+    },
+    "hdr_min_luminance_cd_m2": {
+        "min": 0, "exclusive_min": True, "max": 50 * 2 ** (255 / 32) / 100, "recommended": 0.0001,
+        "unit": "cd/m² (positive, at most 1% of peak, requires peak luminance)",
+    },
+
+    # -- CTA-861 colorimetry data block -----------------------------------
+    "colorimetry_xvycc_601": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "colorimetry_xvycc_709": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "colorimetry_sycc_601": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "colorimetry_opycc_601": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "colorimetry_oprgb": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "colorimetry_bt2020_cycc": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "colorimetry_bt2020_ycc": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "colorimetry_bt2020_rgb": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "colorimetry_dci_p3": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "colorimetry_ictcp": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+
+    # -- CTA-861 video capability data block ------------------------------
+    "video_cap_quant_range_rgb": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "video_cap_quant_range_ycc": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "video_cap_pt_overscan": {"min": 0, "max": 3, "recommended": 0, "unit": "2-bit code"},
+    "video_cap_it_overscan": {"min": 0, "max": 3, "recommended": 0, "unit": "2-bit code"},
+    "video_cap_ce_overscan": {"min": 0, "max": 3, "recommended": 0, "unit": "2-bit code"},
+
+    # -- HDMI VSDB (legacy 1.4b) ------------------------------------------
+    "hdmi_physical_address_part": {"min": 0, "max": 15, "recommended": 0, "unit": "nibble (X.Y.Z.W, each 0..15)"},
+    "hdmi_deep_color_30": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "hdmi_deep_color_36": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "hdmi_deep_color_48": {"min": 0, "max": 1, "recommended": 0, "unit": "bool"},
+    "hdmi_deep_color_y444": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "hdmi_tmds_clock_mhz": {
+        "min": 0, "max": 340, "recommended": 340, "step": 5, "unit": "MHz (0 unspecified, step 5)",
+    },
+    "hdmi_content_type_graphics": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "hdmi_content_type_photo": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "hdmi_content_type_cinema": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "hdmi_content_type_game": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "hdmi_video_latency_ms": {"min": 0, "max": 500, "recommended": 20, "step": 2, "unit": "ms (step 2)"},
+    "hdmi_audio_latency_ms": {"min": 0, "max": 500, "recommended": 20, "step": 2, "unit": "ms (step 2)"},
+    "hdmi_interlaced_video_latency_ms": {"min": 0, "max": 500, "recommended": 20, "step": 2, "unit": "ms (step 2)"},
+    "hdmi_interlaced_audio_latency_ms": {"min": 0, "max": 500, "recommended": 20, "step": 2, "unit": "ms (step 2)"},
+
+    # -- HDMI Forum records (HF-VSDB, HF-SCDB) ----------------------------
+    "frl_rate": {
+        "min": 0, "max": len(FRL_GBPS) - 1, "recommended": 6, "unit": "FRL selector (0 means unavailable)",
+    },
+    "max_tmds_character_rate_mhz": {
+        "min": 0, "max": 600, "recommended": 600, "step": 5, "ranges": [[0, 0], [345, 600]],
+        "unit": "MHz (0 or 345..600 in steps of 5)",
+    },
+    "vrr_min_hz": {"min": 0, "max": 48, "recommended": 48, "unit": "Hz (0 requires a zero maximum and disables VRR)"},
+    "vrr_max_hz": {
+        "min": 0, "max": 1023, "recommended": 144, "ranges": [[0, 0], [100, 1023]],
+        "unit": "Hz (0 for mode-dependent VRR or 100..1023 with a nonzero minimum)",
+    },
+    "allm": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "fapa": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "dsc_1p2": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "dsc_max_slices": {"min": 0, "max": 7, "recommended": 4, "unit": "DSC slice code (0–7 supported)"},
+    "dsc_max_chunk_bytes_kb": {
+        "min": 0, "max": 64, "recommended": 24, "unit": "KiB (1..64, 0 resets the code)",
+    },
+    "dsc_frl_rate": {
+        "min": 0, "max": len(FRL_GBPS) - 1, "recommended": 6, "unit": "DSC FRL selector (at most the main FRL code)",
+    },
+    "scdc_present": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "lte_340mcsc_scramble": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+
+    # -- DisplayID product identity (1.x tag 0x00, 2.x tag 0x20) ----------
+    "displayid_product_code": {"min": 0, "max": 65535, "recommended": 0, "unit": "uint16"},
+    "displayid_serial_number": {"min": 0, "max": 4294967295, "recommended": 0, "unit": "uint32"},
+    "displayid_model_year": {"min": 2000, "max": 2255, "recommended": 2024, "unit": "year (1.x)"},
+    "displayid_v2_model_year": {"min": 2015, "max": 2255, "recommended": 2024, "unit": "year (2.x)"},
+    "displayid_v2_manufacture_week": {
+        "min": 0, "max": 255, "recommended": 1, "ranges": [[0, 52], [255, 255]],
+        "unit": "week (0 unspecified, 1..52, 255 for model year)",
+    },
+    "displayid_manufacture_week": {
+        "min": 0, "max": 255, "recommended": 1, "ranges": [[0, 54], [255, 255]],
+        "unit": "week (0 unspecified, 1..54, 255 for model year)",
+    },
+
+    # -- DisplayID Type I/VII detailed timing -----------------------------
+    "displayid_pixel_clock_khz": {
+        "min": 1, "max": 16777216, "recommended": 594000, "step": 1, "unit": "kHz (Type VII, step 1)",
+    },
+    "displayid_type_i_pixel_clock_khz": {
+        "min": 10, "max": 167772160, "recommended": 594000, "step": 10, "unit": "kHz (Type I, step 10)",
+    },
+    # Both front porch and sync width require one unit and must fit inside blanking.
+    "displayid_h_active": {"min": 1, "max": 65536, "recommended": 3840, "unit": "pixels"},
+    "displayid_h_blank": {"min": 2, "max": 65536, "recommended": 560, "unit": "pixels"},
+    "displayid_h_front_porch": {"min": 1, "max": 32768, "recommended": 176, "unit": "pixels"},
+    "displayid_h_sync_width": {"min": 1, "max": 65535, "recommended": 88, "unit": "pixels"},
+    "displayid_v_active": {"min": 1, "max": 65536, "recommended": 2160, "unit": "lines"},
+    "displayid_v_blank": {"min": 2, "max": 65536, "recommended": 90, "unit": "lines"},
+    "displayid_v_front_porch": {"min": 1, "max": 32768, "recommended": 8, "unit": "lines"},
+    "displayid_v_sync_width": {"min": 1, "max": 65535, "recommended": 10, "unit": "lines"},
+
+    "digital_bit_depth": {"min": 0, "max": 6, "recommended": 2, "unit": "code (0 unspecified, 1..6 for 6..16 bpc)"},
+    "hdr_metadata_type1": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
+    "refresh_hz": {
+        "min": 1, "max": 480, "recommended": 60, "suggested_range": True,
+        "unit": "Hz (suggested range only, actual limits depend on timing method, totals and clock)",
+    },
+}
+
+# Keep existing template spellings tied to their canonical hints.
+_LIMIT_ALIASES = {
+    "serial": "serial_number",
+    "red_x": "chromaticity_red_x",
+    "red_y": "chromaticity_red_y",
+    "green_x": "chromaticity_green_x",
+    "green_y": "chromaticity_green_y",
+    "blue_x": "chromaticity_blue_x",
+    "blue_y": "chromaticity_blue_y",
+    "white_x": "chromaticity_white_x",
+    "white_y": "chromaticity_white_y",
+    "refresh_rate": "standard_timing_refresh_rate",
+    "audio_format_channels": "audio_channels",
+    "audio_format_sample_rates": "audio_sample_rate_khz",
+    "speaker_alloc_fl_fr": "speaker_front_left_right",
+    "speaker_alloc_lfe": "speaker_lfe",
+    "speaker_alloc_fc": "speaker_front_center",
+    "speaker_alloc_rl_rr": "speaker_rear_left_right",
+    "speaker_alloc_rc": "speaker_rear_center",
+    "speaker_alloc_fl_fr_high": "speaker_front_left_right_center",
+    "speaker_alloc_tpsil": "speaker_rear_left_right_center",
+    "hdr_eotf_hdr": "hdr_eotf_hdr_gamma",
+    "hdr_eotf_smpte2084": "hdr_eotf_smpte_st2084",
+    "colorimetry_bt2020rgb": "colorimetry_bt2020_rgb",
+    "colorimetry_bt2020ycc": "colorimetry_bt2020_ycc",
+    "video_capability_qs": "video_cap_quant_range_rgb",
+    "video_capability_qy": "video_cap_quant_range_ycc",
+    "physical_address": "hdmi_physical_address_part",
+    "deep_color_30": "hdmi_deep_color_30",
+    "deep_color_36": "hdmi_deep_color_36",
+    "deep_color_48": "hdmi_deep_color_48",
+    "deep_color_y444": "hdmi_deep_color_y444",
+    "tmds_clock_mhz": "hdmi_tmds_clock_mhz",
+    "content_type_graphics": "hdmi_content_type_graphics",
+    "content_type_photo": "hdmi_content_type_photo",
+    "content_type_cinema": "hdmi_content_type_cinema",
+    "content_type_game": "hdmi_content_type_game",
+    "latency_video": "hdmi_video_latency_ms",
+    "latency_audio": "hdmi_audio_latency_ms",
+    "interlaced_latency_video": "hdmi_interlaced_video_latency_ms",
+    "interlaced_latency_audio": "hdmi_interlaced_audio_latency_ms",
+    "max_tmds_char_rate_mhz": "max_tmds_character_rate_mhz",
+    "dsc_1p2_supported": "dsc_1p2",
+    "fapa_start_location": "fapa",
+    "did_product_code": "displayid_product_code",
+    "did_serial_number": "displayid_serial_number",
+    "did_model_year": "displayid_model_year",
+    "dtd_h_active": "h_active",
+    "dtd_v_active": "v_active",
+    "h_blank": "h_blanking",
+    "v_blank": "v_blanking",
+    "did_pixel_clock_khz": "displayid_pixel_clock_khz",
+    "did_h_active": "displayid_h_active",
+    "did_h_blank": "displayid_h_blank",
+    "did_v_active": "displayid_v_active",
+    "did_v_blank": "displayid_v_blank",
+}
+HW_LIMITS.update({alias: HW_LIMITS[key] for alias, key in _LIMIT_ALIASES.items()})
+
+
+def _edit_request() -> dict[str, Any]:
+    """Use the CLI's plan decoder on the original bytes, without a JS number conversion."""
+    if request.mimetype != "multipart/form-data":
+        return body("edid_hex", "modifications", optional=("original_hex", "origin"))
+    expected = {"document", "plan"}
+    if request.form or set(request.files) != expected or any(len(request.files.getlist(k)) != 1 for k in expected):
+        raise ValueError("Supply one document and one plan")
+    try:
+        files = {
+            key: request.files[key].stream.read(editor.MAX_PLAN_BYTES + 1).decode("utf-8")
+            for key in ("document", "plan")
+        }
+    except UnicodeDecodeError as exc:
+        raise ValueError("Expected UTF-8 JSON for both document and plan") from exc
+    account = fields(editor.strict_json(files["document"]), ("edid_hex",), ("original_hex", "origin"))
+    account["modifications"] = editor.parse_operations(files["plan"])
+    return account
+
+
+def _upload(*, context: str | None) -> tuple[bytes, str]:
+    expected = {"file", context} if context else {"file"}
+    if set(request.files) != expected or any(len(request.files.getlist(key)) != 1 for key in expected):
+        if context == "inf_extension":
+            raise ValueError("Supply one INF file and one target document")
+        if context == "copy_extensions":
+            raise ValueError("Supply one extension-only INF or DAT file and one original document")
+        raise ValueError("Supply one override and one original document" if context else "Upload exactly one file")
+    if set(request.form) - {"format", "csrf_token"} or len(request.form.getlist("format")) > 1:
+        raise ValueError("Only one optional file format is allowed")
+    upload = request.files["file"]
+    if not upload.filename:
+        raise ValueError("No file selected")
+    data = upload.stream.read(interchange.MAX_INPUT_BYTES + 1)
+    if not data:
+        raise ValueError("Uploaded file is empty")
+    return data, request.form.get("format", "auto")
+
+
+def _trial_response(trial: Trial, decision: str = "status", *, wait: bool = False) -> tuple[Response, int]:
+    result, code = trial.result(decision, wait_start=wait)
+    if code >= 400:
+        result["request_id"] = g.request_id
+    return jsonify(result), code
+
+
 def create_app() -> Flask:
-    """Create and configure the Flask application."""
-    app = Flask(
-        __name__,
-        static_folder="static",
-        template_folder="templates",
-    )
+    """Create a new authenticated editor with its own review and trial state."""
+    app = Flask(__name__)
+    protect(app)
+    reviews = Reviews()
+    trials = Trials()
+    app.extensions["edid_wizard_trials"] = trials
+    register_persistence(app, reviews, trials)
 
-    @app.route("/")
-    def index():  # type: ignore[no-untyped-def]
-        """Serve the single-page application."""
-        return send_from_directory(app.template_folder, "index.html")  # type: ignore[arg-type]
-
-    @app.route("/api/connectors")
-    def api_connectors():  # type: ignore[no-untyped-def]
-        """List available DRM connectors."""
-        try:
-            connectors = list_drm_connectors()
-            return jsonify({"connectors": connectors})
-        except Exception as e:
-            return jsonify({"error": str(e)}), 500
-
-    @app.route("/api/read/<connector>", methods=["POST"])
-    def api_read(connector: str):  # type: ignore[no-untyped-def]
-        """Read and parse EDID from a DRM connector."""
-        try:
-            raw = read_edid_from_drm(connector)
-        except FileNotFoundError as e:
-            return jsonify({"error": str(e)}), 404
-        except ValueError as e:
-            return jsonify({"error": str(e)}), 400
-
-        try:
-            edid = parse_edid(raw)
-        except ValueError as e:
-            return jsonify({"error": f"Parse error: {e}"}), 400
-
-        return jsonify(_build_response(edid))
-
-    @app.route("/api/parse", methods=["POST"])
-    def api_parse():  # type: ignore[no-untyped-def]
-        """Parse an uploaded EDID binary file."""
-        if "file" not in request.files:
-            return jsonify({"error": "No file uploaded"}), 400
-
-        f = request.files["file"]
-        if f.filename == "":
-            return jsonify({"error": "No file selected"}), 400
-
-        data = f.read()
-        if len(data) == 0:
-            return jsonify({"error": "Uploaded file is empty"}), 400
-
-        try:
-            edid = parse_edid(data)
-        except ValueError as e:
-            return jsonify({"error": f"Parse error: {e}"}), 400
-
-        return jsonify(_build_response(edid))
-
-    @app.route("/api/status")
-    def api_status():  # type: ignore[no-untyped-def]
-        """Return system status: connector count, connected displays."""
-        try:
-            connectors = list_drm_connectors()
-            connected: list[dict[str, str]] = []
-            for c in connectors:
-                try:
-                    raw = read_edid_from_drm(c)
-                    edid = parse_edid(raw)
-                    connected.append(
-                        {
-                            "connector": c,
-                            "manufacturer": edid.base.manufacturer_id,
-                            "model_code": str(edid.base.model_code),
-                            "monitor_name": edid.base.monitor_name or "",
-                        }
-                    )
-                except (FileNotFoundError, ValueError):
-                    pass
-            return jsonify(
-                {
-                    "connector_count": len(connectors),
-                    "connected_displays": connected,
-                }
-            )
-        except Exception as e:
-            return jsonify({"error": str(e)}), 500
-
-    # ------------------------------------------------------------------
-    # Modification dispatch table
-    # ------------------------------------------------------------------
-
-    def _apply_modification(edid: EdidData, mod: dict[str, Any]) -> EdidData:
-        """Apply a single modification dict to an EdidData, return new EdidData."""
-        mod_type = mod.get("type")
-        params = mod.get("params", {})
-
-        if mod_type == "set_manufacturer_id":
-            return set_manufacturer_id(edid, params["manufacturer_id"])
-        elif mod_type == "set_model_code":
-            return set_model_code(edid, int(params["model_code"]))
-        elif mod_type == "set_serial_number":
-            return set_serial_number(edid, int(params["serial"]))
-        elif mod_type == "set_monitor_name":
-            return set_monitor_name(edid, params["name"])
-        elif mod_type == "set_base_features":
-            kwargs: dict[str, Any] = {}
-            if "screen_width_cm" in params:
-                kwargs["screen_width_cm"] = int(params["screen_width_cm"])
-            if "screen_height_cm" in params:
-                kwargs["screen_height_cm"] = int(params["screen_height_cm"])
-            if "gamma" in params:
-                kwargs["gamma"] = float(params["gamma"])
-            return set_base_features(edid, **kwargs)
-        elif mod_type == "set_display_range_limits":
-            kwargs = {}
-            for key in ("min_v_rate_hz", "max_v_rate_hz", "min_h_rate_khz",
-                        "max_h_rate_khz", "max_pixel_clock_mhz"):
-                if key in params:
-                    kwargs[key] = int(params[key])
-            return set_display_range_limits(edid, **kwargs)
-        elif mod_type == "set_established_timings":
-            return set_established_timings(edid, params["timings"])
-        elif mod_type == "set_max_frl_rate":
-            return set_max_frl_rate(edid, int(params["new_frl_rate"]))
-        elif mod_type == "set_vrr_range":
-            return set_vrr_range(edid, int(params["min_hz"]), int(params["max_hz"]))
-        elif mod_type == "set_dsc_1p2":
-            return set_dsc_1p2(edid, bool(params["enabled"]))
-        elif mod_type == "set_allm":
-            return set_allm(edid, bool(params["enabled"]))
-        elif mod_type == "set_fapa":
-            return set_fapa(edid, bool(params["enabled"]))
-        elif mod_type == "set_max_tmds_character_rate":
-            return set_max_tmds_character_rate(edid, int(params["rate_mhz"]))
-        elif mod_type == "set_dsc_max_slices":
-            return set_dsc_max_slices(edid, int(params["slices"]))
-        elif mod_type == "set_dsc_max_chunk_bytes":
-            return set_dsc_max_chunk_bytes(edid, int(params["chunk_kb"]))
-        elif mod_type == "set_dsc_frl_rate":
-            return set_dsc_frl_rate(edid, int(params["rate"]))
-        elif mod_type == "set_hdmi_physical_address":
-            return set_hdmi_physical_address(edid, params["address"])
-        elif mod_type == "set_hdmi_deep_color":
-            kwargs = {}
-            for key in ("dc_30bit", "dc_36bit", "dc_48bit", "dc_y444"):
-                if key in params:
-                    kwargs[key] = bool(params[key])
-            return set_hdmi_deep_color(edid, **kwargs)
-        elif mod_type == "set_hdmi_tmds_clock":
-            return set_hdmi_tmds_clock(edid, int(params["clock_mhz"]))
-        elif mod_type == "set_hdmi_content_types":
-            kwargs = {}
-            for key in ("graphics", "photo", "cinema", "game"):
-                if key in params:
-                    kwargs[key] = bool(params[key])
-            return set_hdmi_content_types(edid, **kwargs)
-        elif mod_type == "set_speaker_allocation":
-            kwargs = {}
-            for key in ("fl_fr", "lfe", "fc", "bl_br", "bc", "flc_frc", "rlc_rrc"):
-                if key in params:
-                    kwargs[key] = bool(params[key])
-            return set_speaker_allocation(edid, **kwargs)
-        elif mod_type == "set_hdr_static":
-            kwargs = {}
-            for key in ("eotf_sdr", "eotf_hdr", "eotf_pq", "eotf_hlg"):
-                if key in params:
-                    kwargs[key] = bool(params[key])
-            return set_hdr_static(edid, **kwargs)
-        elif mod_type == "set_colorimetry":
-            kwargs = {}
-            for key in ("bt2020_rgb", "bt2020_ycc", "dci_p3"):
-                if key in params:
-                    kwargs[key] = bool(params[key])
-            return set_colorimetry(edid, **kwargs)
-        elif mod_type == "set_video_capability":
-            kwargs = {}
-            for key in ("ce_overunderscan", "it_overunderscan", "pt_overunderscan"):
-                if key in params:
-                    kwargs[key] = int(params[key])
-            for key in ("qs", "qy"):
-                if key in params:
-                    kwargs[key] = bool(params[key])
-            return set_video_capability(edid, **kwargs)
-        elif mod_type == "add_audio_format":
-            add_kwargs: dict[str, Any] = {
-                "format_code": int(params["format_code"]),
-                "channels": int(params["channels"]),
-                "sample_rates_khz": [int(r) for r in params["sample_rates_khz"]],
-            }
-            if "max_bitrate_kbps" in params:
-                add_kwargs["max_bitrate_kbps"] = int(params["max_bitrate_kbps"])
-            if "bit_depths" in params:
-                add_kwargs["bit_depths"] = [int(d) for d in params["bit_depths"]]
-            return add_audio_format(edid, **add_kwargs)
-        elif mod_type == "remove_audio_format":
-            return remove_audio_format(edid, int(params["index"]))
-        elif mod_type == "remove_video_mode":
-            return remove_video_mode(edid, int(params["vic"]))
-        elif mod_type == "add_resolution_preset":
-            return add_resolution_preset(
-                edid,
-                int(params["width"]),
-                int(params["height"]),
-                float(params["refresh_hz"]),
-                method=params.get("method", "cvt-rb2"),
-                target=params.get("target", "base"),
-            )
-        elif mod_type == "insert_cta_block":
-            return insert_cta_block(edid)
-        else:
-            raise ValueError(f"Unknown modification type: {mod_type!r}")
-
-    # ------------------------------------------------------------------
-    # POST /api/modify — apply modifications to EDID
-    # ------------------------------------------------------------------
-
-    @app.route("/api/modify", methods=["POST"])
-    def api_modify():  # type: ignore[no-untyped-def]
-        """Apply a sequence of modifications to an EDID hex string."""
-        body = request.get_json(silent=True)
-        if body is None:
-            return jsonify({"error": "Request body must be JSON"}), 400
-
-        edid_hex = body.get("edid_hex")
-        if not edid_hex:
-            return jsonify({"error": "Missing edid_hex field"}), 400
-
-        modifications = body.get("modifications", [])
-        if not isinstance(modifications, list):
-            return jsonify({"error": "modifications must be a list"}), 400
-
-        try:
-            raw = bytes.fromhex(edid_hex)
-        except ValueError:
-            return jsonify({"error": "Invalid hex string in edid_hex"}), 400
-
-        try:
-            edid = parse_edid(raw)
-        except ValueError as e:
-            return jsonify({"error": f"Parse error: {e}"}), 400
-
-        applied: list[str] = []
-        for i, mod in enumerate(modifications):
+    def document(
+        edid: EdidData, *, original: bytes | None = None, connector: str | None = None,
+    ) -> dict[str, Any]:
+        original = edid.raw if original is None else original
+        origin = reviews.origin(original, connector)
+        info = editor.inspect_document(edid)
+        review = editor.review_document(original, edid.raw)
+        review["default_extension_indices"] = (
+            interchange.default_extension_indices(original, edid.raw) if review["valid_export"] else []
+        )
+        if connector and review["can_activate"]:
+            # File export remains available even if this card cannot take the override.
             try:
-                edid = _apply_modification(edid, mod)
-                applied.append(mod.get("type", f"step_{i}"))
-            except (ValueError, KeyError, TypeError) as e:
-                return jsonify({
-                    "error": f"Modification {i} ({mod.get('type', '?')}): {e}",
-                    "applied_before_error": applied,
-                }), 400
+                system.validate_driver_capacity(connector, edid.raw)
+            except (OSError, ValueError) as exc:
+                review["can_activate"] = False
+                review["activation_errors"] = [
+                    str(exc) if isinstance(exc, ValueError) else "Cannot check the display driver's EDID limit."
+                ]
+        elif connector and review["changed"] and review["can_draft"]:
+            # Keep direct trials and exports tied to this exact read. An
+            # independently verified replacement is a separate action.
+            try:
+                replacement = validate_delivery(connector, original, edid.raw)
+            except (OSError, ValueError, PersistError):
+                replacement = None
+            if replacement:
+                review["replacement_id"] = replacement
+        result = _build_response(edid)
+        result.update(
+            edid_hex=edid.raw.hex(), document=info, review=review, origin=origin,
+            review_token=reviews.issue(origin, edid.raw), warnings=info["warnings"],
+        )
+        return result
 
-        response = _build_response(edid)
-        response["edid_hex"] = serialize(edid).hex()
-        response["applied"] = applied
-        return jsonify(response)
+    @app.get("/")
+    def index() -> str:
+        template = "index.html" if session.get("owner") else "login.html"
+        return render_template(template, csrf_token=session["csrf_token"], admin_cli=admin_cli(), frl_gbps=FRL_GBPS)
 
-    # ------------------------------------------------------------------
-    # POST /api/diff — field-by-field comparison of two EDID hex strings
-    # ------------------------------------------------------------------
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        icon = Path(__file__).resolve().parent.parent / "data" / "icon.svg"
+        return Response(icon.read_bytes(), mimetype="image/svg+xml") if icon.is_file() else Response(status=204)
 
-    @app.route("/api/diff", methods=["POST"])
-    def api_diff():  # type: ignore[no-untyped-def]
-        """Return a field-by-field diff between two EDID hex strings."""
-        body = request.get_json(silent=True)
-        if body is None:
-            return jsonify({"error": "Request body must be JSON"}), 400
-
-        original_hex = body.get("original_hex", "")
-        modified_hex = body.get("modified_hex", "")
-
-        if not original_hex or not modified_hex:
-            return jsonify({"error": "Both original_hex and modified_hex required"}), 400
-
-        try:
-            orig_raw = bytes.fromhex(original_hex)
-            mod_raw = bytes.fromhex(modified_hex)
-        except ValueError:
-            return jsonify({"error": "Invalid hex string"}), 400
-
-        try:
-            orig_edid = parse_edid(orig_raw)
-            mod_edid = parse_edid(mod_raw)
-        except ValueError as e:
-            return jsonify({"error": f"Parse error: {e}"}), 400
-
-        orig_dict = edid_to_dict(orig_edid)
-        mod_dict = edid_to_dict(mod_edid)
-
-        diffs = _compute_diff(orig_dict, mod_dict)
-
-        # Byte-level diff
-        byte_changes: list[dict[str, Any]] = []
-        min_len = min(len(orig_raw), len(mod_raw))
-        for offset in range(min_len):
-            if orig_raw[offset] != mod_raw[offset]:
-                byte_changes.append({
-                    "offset": f"0x{offset:04X}",
-                    "original": f"0x{orig_raw[offset]:02X}",
-                    "modified": f"0x{mod_raw[offset]:02X}",
-                })
-
-        return jsonify({
-            "field_diffs": diffs,
-            "byte_changes": byte_changes,
-            "total_field_changes": len(diffs),
-            "total_byte_changes": len(byte_changes),
-        })
-
-    # ------------------------------------------------------------------
-    # POST /api/export — download modified EDID as binary
-    # ------------------------------------------------------------------
-
-    @app.route("/api/export", methods=["POST"])
-    def api_export():  # type: ignore[no-untyped-def]
-        """Export an EDID hex string as a downloadable binary file."""
-        body = request.get_json(silent=True)
-        if body is None:
-            return jsonify({"error": "Request body must be JSON"}), 400
-
-        edid_hex = body.get("edid_hex", "")
-        if not edid_hex:
-            return jsonify({"error": "Missing edid_hex"}), 400
-
-        try:
-            raw = bytes.fromhex(edid_hex)
-        except ValueError:
-            return jsonify({"error": "Invalid hex string"}), 400
-
-        return Response(
-            raw,
-            mimetype="application/octet-stream",
-            headers={"Content-Disposition": "attachment; filename=edid-modified.bin"},
+    @app.get("/api/catalog")
+    def api_catalog() -> Response:
+        return jsonify(
+            **editor.editor_catalog(),
+            import_formats=interchange.IMPORT_FORMATS, export_formats=interchange.EXPORT_FORMATS,
         )
 
-    # ------------------------------------------------------------------
-    # POST /api/import — upload binary file, return hex string
-    # ------------------------------------------------------------------
+    @app.get("/api/hw-limits")
+    def api_hw_limits() -> Response:
+        return jsonify(HW_LIMITS)
 
-    @app.route("/api/import", methods=["POST"])
-    def api_import():  # type: ignore[no-untyped-def]
-        """Accept a binary EDID file upload and return its hex string."""
-        if "file" not in request.files:
-            return jsonify({"error": "No file uploaded"}), 400
+    @app.get("/api/vic-table")
+    def api_vic_table() -> Response:
+        entries = []
+        for vic, (width, height, rate, interlaced) in iter_vic_table():
+            scan = "i" if interlaced else "p"
+            entries.append({
+                "vic": vic, "width": width, "height": height, "refresh_hz": rate, "interlaced": interlaced,
+                "description": f"{width}×{height}{scan} @ {rate:g} Hz",
+            })
+        return jsonify(entries=entries)
 
-        f = request.files["file"]
-        if f.filename == "":
-            return jsonify({"error": "No file selected"}), 400
+    @app.get("/api/connectors")
+    def api_connectors() -> Response:
+        return jsonify(connectors=list_drm_connectors())
 
-        data = f.read()
-        if len(data) == 0:
-            return jsonify({"error": "Uploaded file is empty"}), 400
+    @app.get("/api/status")
+    def api_status() -> Response:
+        connectors = list_drm_connectors()
+        connected, errors = [], {}
+        for connector in connectors:
+            try:
+                display = parse_edid(read_edid_from_drm(connector))
+                base = display.base
+                connected.append({
+                    "connector": connector, "manufacturer": base.manufacturer_id,
+                    "model_code": str(base.model_code), "monitor_name": display.display_name or "",
+                })
+            except (OSError, ValueError):
+                errors[connector] = "No readable EDID on this connector"
+        return jsonify(connector_count=len(connectors), connected_displays=connected, read_errors=errors)
 
+    @app.post("/api/read/<connector>")
+    def api_read(connector: str) -> Response:
+        validate_connector(connector)
+        if request.content_length or request.get_data():
+            body()
+        return jsonify(document(parse_edid(read_edid_from_drm(connector)), connector=connector))
+
+    @app.post("/api/parse")
+    @app.post("/api/import")
+    def api_import() -> Response:
+        inspect = request.path == "/api/parse"
+        if inspect and request.is_json:
+            return jsonify(document(parse_edid(hex_data(body("edid_hex"), "edid_hex"))))
+        contexts = () if inspect else ("defaults", "inf_extension", "copy_extensions")
+        context = next((key for key in contexts if key in request.files), None)
+        data, fmt = _upload(context=context)
+        if context:
+            try:
+                source = request.files[context].stream.read(editor.MAX_PLAN_BYTES + 1).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("Expected UTF-8 JSON for the document") from exc
+            packet = editor.strict_json(source)
+            if context == "inf_extension":
+                if fmt not in ("auto", "inf"):
+                    raise ValueError("Expected an INF file for the selected block")
+                target = fields(packet, ("edid_hex", "index"))
+                donor = interchange.inf_extension_source(hex_data(target, "edid_hex"), data, target["index"])
+                # Only a source for copy_extension. Never issue an origin or a review for a synthetic EDID.
+                return jsonify(source=donor.hex())
+            # Resolve against the authenticated original, never a pending edit or a fresh device read.
+            account = fields(packet, ("original_hex", "origin"))
+            original = hex_data(account, "original_hex")
+            connector = reviews.verify(account, original)["connector"]
+            if context == "copy_extensions":
+                raw, indices = interchange.copy_indexed_extensions(original, data, fmt)
+                key = "copied_blocks"
+            else:
+                raw, indices = interchange.resolve_defaults(original, data, fmt)
+                key = "restored_blocks"
+            resolved = parse_edid(raw)
+            result = document(resolved, original=original, connector=connector)
+            result[key] = indices
+            result["diff"] = compare_documents(parse_edid(original), resolved)
+            return jsonify(result)
+        # Passive inspection can preserve extension errors. Ordinary imports remain strict.
+        if not (inspect and fmt in ("auto", "bin") and data.startswith(EDID_HEADER)):
+            data = interchange.import_edid(data, fmt)
+        return jsonify(document(parse_edid(data)))
+
+    @app.post("/api/modify")
+    def api_modify() -> Response:
+        g.applied_before_error = []
+        data = _edit_request()
+        raw = hex_data(data, "edid_hex")
+        original, connector = raw, None
+        if "origin" in data or "original_hex" in data:
+            if "original_hex" not in data or "origin" not in data:
+                raise ValueError("Supply both original_hex and origin")
+            original = hex_data(data, "original_hex")
+            connector = reviews.verify(data, original)["connector"]
+        # Unbound edit requests are always an offline file, never a connector.
         try:
-            edid = parse_edid(data)
-        except ValueError as e:
-            return jsonify({"error": f"Parse error: {e}"}), 400
+            modified, positions, from_original = editor.edit_with_origins(raw, data["modifications"], original=original)
+        except editor.OperationError as exc:
+            g.applied_before_error = [step["type"] for step in data["modifications"][:exc.index - 1]]
+            name = data["modifications"][exc.index - 1].get("type")
+            if isinstance(name, str):
+                raise ValueError(f"Operation {exc.index} ({name}): {exc.reason}") from exc
+            raise
+        result = document(modified, original=original, connector=connector)
+        result["applied"] = [step["type"] for step in data["modifications"]]
+        result["block_origins"] = positions
+        if from_original:
+            result["block_origins_from_original"] = True
+        result["diff"] = compare_documents(parse_edid(raw), modified)
+        return jsonify(result)
 
-        response = _build_response(edid)
-        response["edid_hex"] = data.hex()
-        return jsonify(response)
+    @app.post("/api/diff")
+    def api_diff() -> Response:
+        data = body("original_hex", "modified_hex")
+        return jsonify(compare_documents(
+            parse_edid(hex_data(data, "original_hex")), parse_edid(hex_data(data, "modified_hex")),
+        ))
+
+    @app.post("/api/export")
+    def api_export() -> Response:
+        data = body(*DELIVERY, optional=("format", "draft", "default_extensions"))
+        delivery = reviews.check(data)
+        fmt, draft = data.get("format", "bin"), flag(data, "draft")
+        if fmt not in interchange.EXPORT_FORMATS:
+            raise ValueError("Unsupported export format")
+        if "default_extensions" in data:
+            if fmt not in interchange.DEFAULT_EXPORT_FORMATS or draft:
+                raise ValueError("CRU defaults require valid DAT, TXT or CSV output with draft mode off")
+            # The encoder rechecks normal export validity and the requested original positions.
+            content = interchange.encode_default_export(
+                delivery.original, delivery.candidate, data["default_extensions"], fmt,
+            )
+            filename = f"edid-cru-defaults.{fmt}"
+        else:
+            if draft:
+                validate_draft(delivery.candidate)
+            else:
+                validate_export(delivery.original, delivery.candidate)
+            content = interchange.export_edid(delivery.candidate, fmt)
+            filename = f"edid-{'draft' if draft else 'modified'}.{fmt}"
+        return Response(content, mimetype="application/octet-stream",
+                        headers={"Content-Disposition": f"attachment; filename={filename}"})
+
+    def start_trial(entries: list[dict[str, Any]], timeout: int) -> tuple[Response, int]:
+        if type(timeout) is not int or not 1 <= timeout <= 120:
+            raise ValueError("timeout_seconds must be an integer from 1 through 120")
+        edits = reviews.device_edits(entries)
+        privilege("write_trial" if len(edits) == 1 else "write_group_trial")
+        trial = trials.start(owner(), edits, timeout, authorize=lambda: reviews.check_many(entries, consume=True))
+        return _trial_response(trial, wait=True)
+
+    @app.post("/api/write")
+    def api_write() -> tuple[Response, int]:
+        data = body(*DELIVERY, "connector", "confirm", optional=("timeout_seconds",))
+        confirmed(data)
+        return start_trial([data], data.get("timeout_seconds", 15))
+
+    @app.post("/api/write-group")
+    def api_write_group() -> tuple[Response, int]:
+        data = body("displays", "confirm", optional=("timeout_seconds",))
+        confirmed(data)
+        return start_trial(group_entries(data["displays"]), data.get("timeout_seconds", 30))
+
+    @app.get("/api/trials")
+    def api_trials() -> Response:
+        return jsonify(trials=trials.recent(owner()))
+
+    @app.post("/api/trial")
+    def api_trial() -> tuple[Response, int]:
+        data = body("trial_id", "decision")
+        if not isinstance(data["trial_id"], str) or data["decision"] not in ("keep", "undo", "status"):
+            raise ValueError("Specify the trial_id and a decision of keep, undo or status")
+        return _trial_response(trials.lookup(owner(), data["trial_id"]), data["decision"])
 
     return app
 
 
-def _compute_diff(
-    orig: Any, modified: Any, path: str = ""
-) -> list[dict[str, Any]]:
-    """Recursively compare two dicts and return a list of field diffs."""
-    diffs: list[dict[str, Any]] = []
-
-    if isinstance(orig, dict) and isinstance(modified, dict):
-        all_keys = set(list(orig.keys()) + list(modified.keys()))
-        for key in sorted(all_keys):
-            child_path = f"{path}.{key}" if path else key
-            o_val = orig.get(key)
-            m_val = modified.get(key)
-            if o_val != m_val:
-                if isinstance(o_val, dict) and isinstance(m_val, dict):
-                    diffs.extend(_compute_diff(o_val, m_val, child_path))
-                elif isinstance(o_val, list) and isinstance(m_val, list):
-                    diffs.extend(_compute_diff_lists(o_val, m_val, child_path))
-                else:
-                    diffs.append({
-                        "field": child_path,
-                        "original": o_val,
-                        "modified": m_val,
-                    })
-    elif orig != modified:
-        diffs.append({"field": path or "(root)", "original": orig, "modified": modified})
-
-    return diffs
-
-
-def _compute_diff_lists(
-    orig: list[Any], modified: list[Any], path: str
-) -> list[dict[str, Any]]:
-    """Compare two lists element-by-element."""
-    diffs: list[dict[str, Any]] = []
-    max_len = max(len(orig), len(modified))
-    for i in range(max_len):
-        child_path = f"{path}[{i}]"
-        if i >= len(orig):
-            diffs.append({"field": child_path, "original": None, "modified": modified[i]})
-        elif i >= len(modified):
-            diffs.append({"field": child_path, "original": orig[i], "modified": None})
-        elif orig[i] != modified[i]:
-            if isinstance(orig[i], dict) and isinstance(modified[i], dict):
-                diffs.extend(_compute_diff(orig[i], modified[i], child_path))
-            else:
-                diffs.append({"field": child_path, "original": orig[i], "modified": modified[i]})
-    return diffs
-
-
 def main() -> None:
-    """Launch the web UI on localhost:5000."""
-    import webbrowser
+    """Use the same bound, authenticated startup path as the command line."""
+    from ..cli import main as launch
 
-    app = create_app()
-    webbrowser.open("http://localhost:5000")
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    raise SystemExit(launch(["gui"]))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,21 @@
+<dialog id="wizard-dialog" class="wiz-dialog" aria-labelledby="wiz-title" aria-describedby="wiz-intro">
+    <header class="wiz-head">
+        <div class="wiz-stage" id="wiz-stage">
+            <span id="wiz-steps"></span>
+            <progress id="wiz-progress" aria-label="Guided edit progress" max="2" value="1"></progress>
+        </div>
+        <h2 id="wiz-title" tabindex="-1" autofocus>Guided edits</h2>
+        <p id="wiz-intro"></p>
+    </header>
+    <div id="wiz-content" class="wiz-scroll">
+        <section id="wiz-settings" aria-label="Settings"></section>
+        <section id="wiz-review" aria-label="Review changes" hidden></section>
+    </div>
+    <p id="wiz-error" class="wiz-problem" role="alert" hidden tabindex="-1"></p>
+    <p id="wiz-status" role="status" hidden></p>
+    <footer class="wiz-actions">
+        <button id="wiz-cancel" class="mod-btn" type="button">Cancel</button>
+        <button id="wiz-back" class="mod-btn" type="button" hidden>Back</button>
+        <button id="wiz-next" class="mod-btn mod-btn-primary" type="button" hidden>Review changes</button>
+    </footer>
+</dialog>

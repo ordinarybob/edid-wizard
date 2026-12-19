@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "edid-wizard"
-version = "0.1.0"
-description = "A complete Linux EDID configuration tool"
+dynamic = ["version"]
+description = "Inspect and edit EDIDs and manage display overrides on Linux"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "edid-wizard contributors"},
 ]
@@ -28,16 +29,29 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "mypy", "ruff"]
-gui = ["flask>=3.0"]
+dev = [
+    "build>=1", "setuptools>=77.0.3", "wheel", "flask>=3.1", "pytest>=8",
+    "mypy", "ruff", "hypothesis", "coverage", "tomli>=2; python_version < '3.11'",
+    "mutmut>=3.10,<4; sys_platform == 'linux'", "cosmic-ray>=8.9,<9",
+]
+gui = ["flask>=3.1"]
+e2e = ["flask>=3.1", "pytest>=8", "playwright>=1.50"]
 
-[project.urls]
-Homepage = "https://github.com/edid-wizard/edid-wizard"
-Repository = "https://github.com/edid-wizard/edid-wizard"
-Issues = "https://github.com/edid-wizard/edid-wizard/issues"
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+version = {attr = "edid_wizard.__version__"}
 
 [tool.setuptools.packages.find]
-include = ["edid_wizard*"]
+include = ["edid_wizard", "edid_wizard.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+edid_wizard = ["py.typed", "data/*.svg"]
+"edid_wizard.web" = [
+    "templates/**/*.html", "static/**/*.js", "static/**/*.css", "static/**/*.json",
+]
 
 [project.scripts]
 edid-wizard = "edid_wizard.cli:main"
@@ -49,9 +63,31 @@ warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
 
+[tool.mutmut]
+source_paths = ["edid_wizard/"]
+also_copy = ["examples", "fixtures", "PRINCIPLES.md", "scripts", "governance_check.py", "cr_parallel.py", "cosmic-ray.toml"]
+pytest_add_cli_args_test_selection = ["tests/", "-m", "not e2e and not cross_distro and not release"]
+
+[tool.pyright]
+# mutmut output (mutants/) contains huge generated files that OOM the Pylance
+# language server during indexing. Never analyze it; real code never imports it.
+exclude = ["mutants", "**/mutants"]
+
 [tool.ruff]
 target-version = "py310"
 line-length = 120
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# Standalone probes must validate the selected installation before importing it.
+"standards/{audio,color,cta,displayid,displayport,hdmi,identity,linux}/check.py" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "e2e: authenticated application checks using an isolated Chromium browser",
+    "cross_distro: opt-in Podman tests using distribution tools in disposable containers",
+    "release: build and inspect the source and wheel distributions in an isolated copy",
+]

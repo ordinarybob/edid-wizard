@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Explicitly opt in to building and running disposable Podman images.
+set -euo pipefail
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$PROJECT_ROOT"
+export EDID_WIZARD_CROSS_DISTRO=1
+exec python -m pytest tests/cross-distro -m cross_distro -v "$@"

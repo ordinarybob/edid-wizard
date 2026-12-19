@@ -5,6 +5,7 @@ import pytest
 from edid_wizard.modifier import (
     add_audio_format,
     add_video_mode,
+    program_timing,
     remove_audio_format,
     remove_video_mode,
     serialize,
@@ -20,7 +21,10 @@ from edid_wizard.modifier import (
     set_serial_number,
     set_vrr_range,
 )
-from edid_wizard.modifier.dtd import add_resolution_preset
+from edid_wizard.modifier.dtd import (
+    add_resolution_preset,
+    remove_detailed_timing,
+)
 from edid_wizard.parser import BLOCK_SIZE, parse_edid, validate_checksum
 from edid_wizard.timing import (
     calculate_cvt,
@@ -55,16 +59,43 @@ def _round_trip(edid_data):
 # ===========================================================================
 
 class TestCustomResolutionAddition:
-    """Add a 2560x1440@144 resolution via CVT-RB2, verify round-trip."""
+    """A 144 Hz CVT-RB timing fits a DTD. CVT-RB2 needs a larger vertical porch."""
+
+    def test_rb2_at_144_hz_requires_displayid(self, lg_g4):
+        prepped = self._lg_g4_with_free_slot(lg_g4)
+        with pytest.raises(ValueError, match="v_front_porch.*63.*DisplayID"):
+            add_resolution_preset(prepped, 2560, 1440, 144, method="cvt-rb2", target="base")
+        result = program_timing(lg_g4, 2560, 1440, 144, method="cvt-rb2", target="displayid")
+        restored = _round_trip(result)
+        t = restored.displayid.timings[-1]
+        assert (t.h_active, t.v_active, t.v_front_porch) == (2560, 1440, 89)
+        assert t.pixel_clock_khz == 586590
+        assert t.pixel_clock_khz * 1000 / ((t.h_active + t.h_blank) * (t.v_active + t.v_blank)) == pytest.approx(
+            144, abs=0.002
+        )
+        assert _all_checksums_valid(restored) and restored.raw == result.raw
+
+    def _lg_g4_with_free_slot(self, lg_g4):
+        """LG G4 base + CTA both occupy every available slot. Remove
+        a DTD from slot 1 of the base block to create a truly empty
+        slot the add can target — this also exercises the post-fix
+        path where _find_empty_base_slot correctly returns the
+        cleared slot (and NOT the still-occupied Range Limits /
+        Monitor Name slots at index 2 / 3)."""
+        return remove_detailed_timing(lg_g4, index=1, target="base")
 
     def test_add_resolution_preset_creates_dtd(self, lg_g4):
-        modified = add_resolution_preset(lg_g4, 2560, 1440, 144.0, method="cvt-rb2")
-        # The modified EDID must have valid checksums
+        prepped = self._lg_g4_with_free_slot(lg_g4)
+        modified = add_resolution_preset(
+            prepped, 2560, 1440, 144.0, method="cvt-rb", target="base",
+        )
         assert _all_checksums_valid(modified)
 
     def test_added_dtd_has_correct_active_resolution(self, lg_g4):
-        modified = add_resolution_preset(lg_g4, 2560, 1440, 144.0, method="cvt-rb2")
-        # Find a DTD matching 2560x1440 in either base or CTA block
+        prepped = self._lg_g4_with_free_slot(lg_g4)
+        modified = add_resolution_preset(
+            prepped, 2560, 1440, 144.0, method="cvt-rb", target="base",
+        )
         all_dtds = list(modified.base.detailed_timings)
         if modified.cta is not None:
             all_dtds.extend(modified.cta.detailed_timings)
@@ -72,33 +103,67 @@ class TestCustomResolutionAddition:
         assert len(matches) >= 1, "Expected a 2560x1440 DTD after add_resolution_preset"
 
     def test_added_dtd_refresh_rate_close_to_target(self, lg_g4):
-        orig_dtd_count = len(lg_g4.base.detailed_timings)
-        modified = add_resolution_preset(lg_g4, 2560, 1440, 144.0, method="cvt-rb2")
-        # The new DTD is appended beyond the original count
+        prepped = self._lg_g4_with_free_slot(lg_g4)
+        orig_dtd_count = len(prepped.base.detailed_timings)
+        orig_cta_count = (
+            len(prepped.cta.detailed_timings) if prepped.cta else 0
+        )
+        modified = add_resolution_preset(
+            prepped, 2560, 1440, 144.0, method="cvt-rb", target="base",
+        )
         new_dtds = modified.base.detailed_timings[orig_dtd_count:]
         if modified.cta is not None:
-            orig_cta_count = len(lg_g4.cta.detailed_timings) if lg_g4.cta else 0
             new_dtds.extend(modified.cta.detailed_timings[orig_cta_count:])
         assert len(new_dtds) >= 1, "Expected at least one new DTD"
         match = new_dtds[0]
         h_total = match.h_active + match.h_blanking
         v_total = match.v_active + match.v_blanking
         actual_refresh = (match.pixel_clock_khz * 1000.0) / (h_total * v_total)
-        # Within 1% of target 144 Hz
         assert abs(actual_refresh - 144.0) / 144.0 < 0.01
 
     def test_other_fields_unchanged_after_resolution_add(self, lg_g4):
-        modified = add_resolution_preset(lg_g4, 2560, 1440, 144.0, method="cvt-rb2")
-        # Manufacturer and monitor name must be preserved
+        # REGRESSION FIXTURE for the slot-finder bug fixed in this
+        # commit: pre-fix, _find_empty_base_slot mistook non-DTD
+        # descriptors (Range Limits at slot 2, Monitor Name at slot
+        # 3) for empty slots because it only checked bytes 0-1.
+        # Adding a resolution then silently overwrote whichever
+        # non-DTD descriptor came first in the slot order.
+        #
+        # This test pins the fixed behavior end-to-end: after
+        # freeing slot 1 (the second DTD) and adding a new DTD into
+        # the base block, the manufacturer_id, monitor_name (slot 3,
+        # 0xFC), and model_code must all be preserved.
+        prepped = self._lg_g4_with_free_slot(lg_g4)
+        modified = add_resolution_preset(
+            prepped, 2560, 1440, 144.0, method="cvt-rb", target="base",
+        )
         assert modified.base.manufacturer_id == lg_g4.base.manufacturer_id
         assert modified.base.monitor_name == lg_g4.base.monitor_name
         assert modified.base.model_code == lg_g4.base.model_code
 
     def test_round_trip_after_resolution_add(self, lg_g4):
-        modified = add_resolution_preset(lg_g4, 2560, 1440, 144.0, method="cvt-rb2")
+        prepped = self._lg_g4_with_free_slot(lg_g4)
+        modified = add_resolution_preset(
+            prepped, 2560, 1440, 144.0, method="cvt-rb", target="base",
+        )
         rt = _round_trip(modified)
         assert rt.raw == modified.raw
         assert _all_checksums_valid(rt)
+
+    def test_base_target_raises_when_no_truly_empty_slot(self, lg_g4):
+        """REGRESSION PIN: with all 4 base slots occupied by DTD or
+        monitor descriptors, target='base' must raise ValueError
+        rather than silently overwrite a Range Limits / Monitor Name
+        slot. This is the literal pre-fix bug shape that wiped the
+        user's monitor_name in S25 GUI testing."""
+        import pytest as _pytest
+        with _pytest.raises(ValueError, match="No empty descriptor slot"):
+            add_resolution_preset(
+                lg_g4, 2560, 1440, 144.0, method="cvt-rb", target="base",
+            )
+        # And monitor_name must be unchanged by the failed attempt
+        # (the ValueError fires before any mutation lands).
+        assert lg_g4.base.monitor_name == "LG TV SSCR2"
 
 
 # ===========================================================================
@@ -278,6 +343,13 @@ class TestMultiModifierChain:
 
     def _apply_full_chain(self, lg_g4):
         e = lg_g4
+        # Free a base DTD slot so the add_resolution_preset call below
+        # has somewhere truly empty to land. Pre-S25-slot-finder-fix
+        # this wasn't needed because the buggy finder picked Range
+        # Limits at slot 2 and silently overwrote it; post-fix the
+        # finder correctly recognizes all 4 LG G4 slots as occupied
+        # (2 DTD + Range Limits + Monitor Name) and would raise.
+        e = remove_detailed_timing(e, index=1, target="base")
         # Base
         e = set_manufacturer_id(e, "WIZ")
         e = set_monitor_name(e, "WizardTest")

@@ -1,0 +1,15 @@
+file,sha256,url
+amdgpu_dm_helpers.c,f1430fb3281d61d13baeb78f92992b95c38dff69ee3032514c224ec9817be184,https://github.com/torvalds/linux/blob/v7.3/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_helpers.c
+dc_ddc_types.h,4fbfe303430d9d2a08873c474efec99770c8185f9c4b6a7570029e18ce9f894d,https://github.com/torvalds/linux/blob/v7.3/drivers/gpu/drm/amd/display/dc/dc_ddc_types.h
+dc_types.h,05a8e1c7122f5094e323126752dea67813d799090b18ecba17c8bbfe46a3c3a1,https://github.com/torvalds/linux/blob/v7.3/drivers/gpu/drm/amd/display/dc/dc_types.h
+drm_connector.c,aad797ee85ad8d742157a7815bc7241270d0f87624802dc1fd505bcbfe293029,https://github.com/torvalds/linux/blob/v6.19/drivers/gpu/drm/drm_connector.c
+drm_debugfs.c,5dc15f65047b3cc6d49de6761c89afd98196d9f38341334da199c434b1bbfff3,https://github.com/torvalds/linux/blob/v6.19/drivers/gpu/drm/drm_debugfs.c
+drm_displayid.c,0d9f59ede6769080d80ebd7bef8ff9779bf4c082c487fb8751e47b67f8721f27,https://github.com/torvalds/linux/blob/v6.19/drivers/gpu/drm/drm_displayid.c
+drm_drv.c,2515eb41cfa854a26794c80fcad185421a82b7bdaf30f1259957762eac6b3232,https://github.com/torvalds/linux/blob/v6.19/drivers/gpu/drm/drm_drv.c
+drm_edid.c,0cd869d8e55ce58dd787eb8ec68c34663bb3291a352e43fee9f02955be0c4a12,https://github.com/torvalds/linux/blob/v6.19/drivers/gpu/drm/drm_edid.c
+drm_edid_load.c,abd5dbad7c2fe225d89e28da00f09d1e477b10646de5873bf5f8bd1b167a45b4,https://github.com/torvalds/linux/blob/v6.19/drivers/gpu/drm/drm_edid_load.c
+drm_mode.h,ee4068c026dfb6c85c668cb4e41ff9cbf30e99c10c5e7ef2ad1c7870d3f9a3bf,https://github.com/torvalds/linux/blob/v6.19/include/uapi/drm/drm_mode.h
+drm_sysfs.c,7088777c35fc751d8fb26f23974cfe3a11ab68a9b52e354caecaa38e0380329f,https://github.com/torvalds/linux/blob/v6.19/drivers/gpu/drm/drm_sysfs.c
+fw-main.c,ba02510fce0dce9013086b67333af08eee42bc51ef6f8d6cbdcf12c5efe9e4ec,https://github.com/torvalds/linux/blob/v6.19/drivers/base/firmware_loader/main.c
+kdev_t.h,88c47d8d1979f2c0e11aca3ad52f07d8da574db821a5a2b17bf64c5495991015,https://github.com/torvalds/linux/blob/v6.19/include/linux/kdev_t.h
+nvkms-kapi.h,e50d8fe62c5b1c7c4357e8fdafeacfed75db3d6d13cf3c5a854c13c635c0baf1,https://github.com/NVIDIA/open-gpu-kernel-modules/blob/620.85.02/src/nvidia-modeset/kapi/interface/nvkms-kapi.h

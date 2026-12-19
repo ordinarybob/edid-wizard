@@ -1,0 +1,58 @@
+{
+  "none": {
+    "headline": "Start with a display or file",
+    "body": "Changes stay in the browser until you choose a delivery option."
+  },
+  "file": {
+    "headline": "Offline file",
+    "body": "Export this copy to save it. Read a display to test or install changes."
+  },
+  "unbound": {
+    "headline": "Display binding expired",
+    "body": "Read the intended connector again before testing or installing."
+  },
+  "display_trial": {
+    "headline": "Check the display trial",
+    "body": "Open the trial controls to check the result or undo the temporary override."
+  },
+  "loaded_only": {
+    "headline": "Display read",
+    "body": "No saved installation was found for this connector."
+  },
+  "active_matches_persisted": {
+    "headline": "Installed EDID verified",
+    "body": "Linux reports the installed EDID. Check the picture separately."
+  },
+  "persisted_pending_reboot": {
+    "headline": "Installed, activation unverified",
+    "body": "Check the installation details before assuming a reboot will activate it."
+  },
+  "persisted_drifted_from_loaded": {
+    "headline": "Browser copy differs",
+    "body": "The installed EDID and this browser copy are different."
+  },
+  "access_limited": {
+    "headline": "Installation access limited",
+    "body": "Run persist-status as administrator to check saved overrides. You can still inspect the current EDID."
+  },
+  "mismatch_needs_investigation": {
+    "headline": "Check installation",
+    "body": "The recorded configuration could not be fully verified."
+  },
+  "status_fetch_failed": {
+    "headline": "Status unavailable",
+    "body": "The browser copy is unchanged. Refresh installation status to try again."
+  },
+  "trial_ready": {
+    "headline": "Check the picture",
+    "body": "Linux reports the installed EDID. Keep or remove this trial under Installations."
+  },
+  "trial_waiting": {
+    "headline": "Trial awaiting verification",
+    "body": "Keep is available once Linux reports the installed EDID and the trial checks pass."
+  },
+  "checking": {
+    "headline": "Checking status",
+    "body": "Reading installation and live display information."
+  }
+}

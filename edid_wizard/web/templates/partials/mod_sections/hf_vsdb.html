@@ -1,0 +1,65 @@
+{% macro frl_options() -%}
+    <option value="0">No FRL</option>
+    {% for rate in frl_gbps[1:] %}
+    <option value="{{ loop.index }}">{{ rate }} Gbit/s · FRL {{ loop.index }}</option>
+    {% endfor %}
+{%- endmacro %}
+<div class="mod-section" id="mod-hf-vsdb" data-section="hf_vsdb" hidden>
+    <div class="mod-section-header" role="button" tabindex="0" aria-expanded="true" aria-controls="mod-hf-vsdb-body">
+        <span class="arrow" aria-hidden="true">&#9660;</span> HDMI Forum link (HF-VSDB or HF-SCDB)
+    </div>
+    <div class="mod-section-body" id="mod-hf-vsdb-body">
+        <details class="section-explainer">
+            <summary>Why would I change this?</summary>
+            <p>The HDMI Forum record describes the available link, variable refresh and compression. A change must stay within the original display limits for device use.</p>
+        </details>
+        <div class="mod-field">
+            <label for="mod-frl-rate">FRL Rate</label>
+            <select id="mod-frl-rate" data-tooltip-key="frl_rate" data-limit-key="frl_rate">
+                {{ frl_options() }}
+            </select>
+        </div>
+        <div class="mod-field mod-field-row">
+            <div>
+                <label for="mod-vrr-min">VRR Min (Hz)</label>
+                <input type="number" autocomplete="off" id="mod-vrr-min" min="0" max="48" data-tooltip-key="vrr_min" data-limit-key="vrr_min_hz">
+            </div>
+            <div>
+                <label for="mod-vrr-max">VRR Max (Hz)</label>
+                <input type="number" autocomplete="off" id="mod-vrr-max" min="0" max="1023" data-tooltip-key="vrr_max" data-limit-key="vrr_max_hz">
+            </div>
+        </div>
+        <div class="mod-field">
+            <label for="mod-hf-tmds-rate">TMDS Char Rate (MHz)</label>
+            <input type="number" autocomplete="off" id="mod-hf-tmds-rate" min="0" max="600" step="5" data-tooltip-key="max_tmds_char_rate" data-limit-key="max_tmds_char_rate_mhz">
+        </div>
+        <div class="mod-checkbox-group">
+            <label><input type="checkbox" id="mod-dsc-1p2" data-tooltip-key="dsc_1p2" data-limit-key="dsc_1p2_supported"> DSC 1.2 (Display Stream Compression)</label>
+            <label><input type="checkbox" id="mod-allm" data-tooltip-key="allm" data-limit-key="allm"> ALLM (Auto Low Latency Mode)</label>
+            <label><input type="checkbox" id="mod-fapa" data-tooltip-key="fapa" data-limit-key="fapa_start_location"> FAPA after the first active video line</label>
+        </div>
+        <div class="mod-field">
+            <label for="mod-dsc-max-slices">DSC Max Slices</label>
+            <select id="mod-dsc-max-slices" data-tooltip-key="dsc_max_slices" data-limit-key="dsc_max_slices">
+                <option value="0">Unspecified</option>
+                <option value="1">1 slice at 340 MHz</option>
+                <option value="2">2 slices at 340 MHz</option>
+                <option value="3">4 slices at 340 MHz</option>
+                <option value="4">8 slices at 340 MHz</option>
+                <option value="5">8 slices at 400 MHz</option>
+                <option value="6">12 slices at 400 MHz</option>
+                <option value="7">16 slices at 400 MHz</option>
+            </select>
+        </div>
+        <div class="mod-field">
+            <label for="mod-dsc-chunk-bytes">DSC max chunk (KiB)</label>
+            <input type="number" autocomplete="off" id="mod-dsc-chunk-bytes" min="0" max="64" data-tooltip-key="dsc_max_chunk" data-limit-key="dsc_max_chunk_bytes_kb">
+        </div>
+        <div class="mod-field">
+            <label for="mod-dsc-frl-rate">DSC FRL Rate</label>
+            <select id="mod-dsc-frl-rate" data-tooltip-key="dsc_frl_rate" data-limit-key="dsc_frl_rate">
+                {{ frl_options() }}
+            </select>
+        </div>
+    </div>
+</div>

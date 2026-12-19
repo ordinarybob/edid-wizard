@@ -40,12 +40,19 @@ class TestModifier:
         modified = set_max_frl_rate(lg_g4, 6)
         assert modified.cta.hf_vsdb.max_frl_rate == 6
 
-    def test_frl_rate_too_high(self, lg_g4):
-        with pytest.raises(ValueError, match="0-6"):
-            set_max_frl_rate(lg_g4, 7)
+    @pytest.mark.parametrize("rate", [7, 8, 9])
+    def test_hdmi_22_frl_rate(self, lg_g4, rate):
+        modified = set_max_frl_rate(lg_g4, rate)
+        assert parse_edid(serialize(modified)).cta.hf_vsdb.max_frl_rate == rate
+        assert any("exceeds" in message for message in modified.parse_warnings)
+
+    @pytest.mark.parametrize("rate", range(10, 16))
+    def test_frl_rate_too_high(self, lg_g4, rate):
+        with pytest.raises(ValueError, match="0-9"):
+            set_max_frl_rate(lg_g4, rate)
 
     def test_frl_rate_negative(self, lg_g4):
-        with pytest.raises(ValueError, match="0-6"):
+        with pytest.raises(ValueError, match="0-9"):
             set_max_frl_rate(lg_g4, -1)
 
     def test_checksum_valid_after_modify(self, lg_g4):
@@ -124,7 +131,8 @@ class TestSetFrlRateWarnings:
         modified = set_max_frl_rate(lg_g4, 3)
         assert modified.cta.hf_vsdb.max_frl_rate == 3
         # Only parse warnings from parser (like unrecognized VSDB), no validation warnings
-        assert not any("exceeds" in w for w in modified.parse_warnings)
+        assert not any("Proposed FRL" in w for w in modified.parse_warnings)
+        assert any("DSC FRL rate exceeds" in w for w in modified.parse_warnings)
 
 
 class TestSetVrrRange:
@@ -139,7 +147,7 @@ class TestSetVrrRange:
         assert modified.cta.hf_vsdb.vrr_max_hz == 0
 
     def test_set_vrr_range_min_too_high(self, lg_g4):
-        with pytest.raises(ValueError, match="0-63"):
+        with pytest.raises(ValueError, match="0-48"):
             set_vrr_range(lg_g4, 64, 120)
 
     def test_set_vrr_range_max_too_high(self, lg_g4):
@@ -171,19 +179,19 @@ class TestSetDsc:
 
 class TestSetTmdsRate:
     def test_set_tmds_rate(self, lg_g4):
-        modified = set_max_tmds_character_rate(lg_g4, 300)
-        assert modified.cta.hf_vsdb.max_tmds_character_rate_mhz == 300
+        modified = set_max_tmds_character_rate(lg_g4, 500)
+        assert modified.cta.hf_vsdb.max_tmds_character_rate_mhz == 500
 
     def test_set_tmds_rate_not_multiple_of_5(self, lg_g4):
         with pytest.raises(ValueError, match="multiple of 5"):
             set_max_tmds_character_rate(lg_g4, 301)
 
     def test_set_tmds_rate_too_high(self, lg_g4):
-        with pytest.raises(ValueError, match="0-1275"):
-            set_max_tmds_character_rate(lg_g4, 1280)
+        with pytest.raises(ValueError, match="0-600"):
+            set_max_tmds_character_rate(lg_g4, 605)
 
     def test_set_tmds_rate_checksum_valid(self, lg_g4):
-        modified = set_max_tmds_character_rate(lg_g4, 300)
+        modified = set_max_tmds_character_rate(lg_g4, 500)
         for i in range(len(modified.raw) // BLOCK_SIZE):
             block = modified.raw[i * BLOCK_SIZE:(i + 1) * BLOCK_SIZE]
             assert validate_checksum(block), f"Block {i} checksum invalid"
@@ -392,11 +400,14 @@ class TestSetHdrStatic:
         with pytest.raises(ValueError, match="No CTA-861 block"):
             set_hdr_static(base_edid, eotf_pq=True)
 
-    def test_missing_hdr_static_raises(self):
+    def test_create_missing_hdr_static(self):
         base_edid = parse_edid(_make_base_only_edid())
         with_cta = insert_cta_block(base_edid)
-        with pytest.raises(ValueError, match="No HDR Static Metadata"):
-            set_hdr_static(with_cta, eotf_pq=True)
+        out = set_hdr_static(with_cta, eotf_pq=True)
+        assert out.cta.raw[2:8] == bytes.fromhex("08 00 e3 06 04 00")
+        assert parse_edid(out.raw).cta.hdr_static.eotf_pq is True
+        assert sum(out.cta.raw) % 256 == 0
+        assert with_cta.cta.raw[2] == 4
 
     def test_checksum_valid(self, lg_g4):
         modified = set_hdr_static(lg_g4, eotf_pq=False)
@@ -431,11 +442,14 @@ class TestSetColorimetry:
         with pytest.raises(ValueError, match="No CTA-861 block"):
             set_colorimetry(base_edid, bt2020_rgb=True)
 
-    def test_missing_colorimetry_raises(self):
+    def test_create_missing_colorimetry(self):
         base_edid = parse_edid(_make_base_only_edid())
         with_cta = insert_cta_block(base_edid)
-        with pytest.raises(ValueError, match="No Colorimetry"):
-            set_colorimetry(with_cta, bt2020_rgb=True)
+        out = set_colorimetry(with_cta, bt2020_rgb=True)
+        assert out.cta.raw[2:8] == bytes.fromhex("08 00 e3 05 80 00")
+        assert parse_edid(out.raw).cta.colorimetry.bt2020_rgb is True
+        assert sum(out.cta.raw) % 256 == 0
+        assert with_cta.cta.raw[2] == 4
 
     def test_checksum_valid(self, lg_g4):
         modified = set_colorimetry(lg_g4, dci_p3=True)
@@ -472,11 +486,14 @@ class TestSetSpeakerAllocation:
         with pytest.raises(ValueError, match="No CTA-861 block"):
             set_speaker_allocation(base_edid, fl_fr=True)
 
-    def test_missing_speaker_raises(self):
+    def test_create_missing_speaker(self):
         base_edid = parse_edid(_make_base_only_edid())
         with_cta = insert_cta_block(base_edid)
-        with pytest.raises(ValueError, match="No Speaker Allocation"):
-            set_speaker_allocation(with_cta, fl_fr=True)
+        out = set_speaker_allocation(with_cta, fl_fr=True)
+        assert out.cta.raw[2:8] == bytes.fromhex("08 40 83 01 00 00")
+        assert parse_edid(out.raw).cta.speaker_allocation.fl_fr is True
+        assert sum(out.cta.raw) % 256 == 0
+        assert with_cta.cta.raw[2] == 4
 
     def test_checksum_valid(self, lg_g4):
         modified = set_speaker_allocation(lg_g4, fl_fr=True, lfe=True)
@@ -534,15 +551,15 @@ class TestInsertCtaBlock:
             insert_cta_block(lg_g4)
 
     def test_insert_cta_then_set_frl_rate(self):
-        """Round-trip: insert CTA, then add HF-VSDB data blocks would need
-        a separate function. Instead verify the CTA block exists and is
-        well-formed after insertion so other modifiers can target it."""
+        from edid_wizard.modifier.hdmi import add_hdmi_forum, add_hdmi_support
+
         base_edid = parse_edid(_make_base_only_edid())
         with_cta = insert_cta_block(base_edid)
         assert with_cta.cta is not None
-        # CTA has no HF-VSDB yet, so set_max_frl_rate should raise
-        with pytest.raises(ValueError, match="HF-VSDB not found"):
+        with pytest.raises(ValueError, match="No HF-VSDB"):
             set_max_frl_rate(with_cta, 3)
+        with_hdmi = add_hdmi_forum(add_hdmi_support(with_cta))
+        assert set_max_frl_rate(with_hdmi, 3).cta.hf_vsdb.max_frl_rate == 3
 
     def test_extension_count_updated(self):
         base_edid = parse_edid(_make_base_only_edid())
@@ -606,20 +623,29 @@ class TestAddVideoMode:
             add_video_mode(lg_g4, existing_vics[0])
 
     def test_invalid_vic_zero(self, lg_g4):
-        with pytest.raises(ValueError, match="1-255"):
+        with pytest.raises(ValueError, match="1-127 or 193-219"):
             add_video_mode(lg_g4, 0)
 
     def test_invalid_vic_256(self, lg_g4):
-        with pytest.raises(ValueError, match="1-255"):
+        with pytest.raises(ValueError, match="1-127 or 193-219"):
             add_video_mode(lg_g4, 256)
 
     def test_no_room_raises(self, lg_g4):
-        """LG G4 has dtd_offset=126, so adding should raise no-room error."""
-        # VIC 1 is not in fixture
+        """Post-P3.1 (commit 9fd764d): the LG G4 fixture has dtd_offset=126
+        which the corrected ``_can_fit_in_cta_strict`` now treats as having
+        room for exactly one more SVD (end + needed == 127 is permitted; the
+        previous legacy ``can_fit_in_cta`` wrongly rejected it).  To reproduce
+        the no-room condition we first fill the CTA region by adding one VIC
+        — that pushes ``end`` to 127, after which the next add must raise."""
         existing = [svd.vic for svd in lg_g4.cta.video_data_block]
-        test_vic = 1 if 1 not in existing else 8
-        with pytest.raises(ValueError, match="No room"):
-            add_video_mode(lg_g4, test_vic)
+        # Pick two distinct VICs in 1..127 that aren't already present.
+        first_vic = next(v for v in range(1, 128) if v not in existing)
+        filled = add_video_mode(lg_g4, first_vic)
+        existing_after = [svd.vic for svd in filled.cta.video_data_block]
+        second_vic = next(v for v in range(1, 128) if v not in existing_after)
+        # CTA is now exactly full (end == 127); the next insertion must raise.
+        with pytest.raises(ValueError, match="Not enough space"):
+            add_video_mode(filled, second_vic)
 
     def test_checksum_valid_after_add(self, lg_g4):
         trimmed, _ = self._make_room(lg_g4)
@@ -655,11 +681,11 @@ class TestRemoveVideoMode:
             remove_video_mode(lg_g4, missing_vic)
 
     def test_invalid_vic_zero(self, lg_g4):
-        with pytest.raises(ValueError, match="1-255"):
+        with pytest.raises(ValueError, match="1-127 or 193-219"):
             remove_video_mode(lg_g4, 0)
 
     def test_invalid_vic_256(self, lg_g4):
-        with pytest.raises(ValueError, match="1-255"):
+        with pytest.raises(ValueError, match="1-127 or 193-219"):
             remove_video_mode(lg_g4, 256)
 
     def test_checksum_valid_after_remove(self, lg_g4):

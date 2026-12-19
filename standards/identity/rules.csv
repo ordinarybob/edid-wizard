@@ -1,0 +1,15 @@
+id,source,locator,rule,code,check,status
+id-wire,id-a2,Tables 3.4–3.7,Three nonzero 5-bit letters from 1 through 26 in big-endian order with the top bit clear.,edid_wizard/_pnp_id_codec.py,check.py#pnp,normative
+id-syntax,id-vid,Plug and Play ID,Encode three uppercase ASCII letters only and preserve damaged values for diagnostics.,edid_wizard/parser/base.py,check.py#pnp,normative
+id-actual,id-pnp,CSV field PNP ID,Uncorrected exceptional spellings cannot be written as three valid PNP letters.,edid_wizard/_pnp_id_codec.py,check.py#pnp,implementation
+id-ieee-cta,id-ieee,MA-L assignment column,Each built-in IEEE tag decodes to the named organization after byte reversal.,edid_wizard/parser/cta.py,check.py#vendors,implementation
+id-ieee-displayid,id-did,§4.1 Table 4-2 p.42,DisplayID 2.x identification uses the three bytes in IEEE order.,edid_wizard/modifier/displayid.py,check.py#vendors,normative
+id-ieee-identifier,id-7,§7.5.20 Table 122,PIDB uses reverse order. Version 0 product name takes precedence over base monitor name.,edid_wizard/parser/_cta_aux.py,check.py#transports,normative
+id-pidb-context,id-reg,PNP ID guidance for displays,A CID placeholder relies on a company identifier in CTA product information or DisplayID product identification.,edid_wizard/_capabilities.py,check.py#transports,normative
+id-displayid-context,id-did,§4.1 p.40 and Table 4-1 p.41,With the EDID CID placeholder and no OUI or CID in another extension use a DisplayID 2.x product identification block.,edid_wizard/_capabilities.py,check.py#transports,normative
+id-pidb-same,id-7,§7.5.20,Any non-CID PNP value must identify the same manufacturer as PIDB. The application prevents substitution on activation. Legal entity equivalence cannot be inferred reliably from registry names.,edid_wizard/_capabilities.py,check.py#transports,partial
+id-ls-field,id-ls,§3.5.3 Tables 3.7–3.10,Place a three-letter language in 15 low bits with the country number in the next 15. Zero is an omitted component.,edid_wizard/parser/localized.py,check.py#locales,normative
+id-ls-letters,id-loc,Fields 1 and 2,Exercise every enumerated three-letter spelling including both forms of the 20 paired codes.,edid_wizard/parser/localized.py,check.py#locales,normative
+id-ls-local,id-loc-faq,Local use,QAA through QTZ can describe local languages. Historical or new assignments remain inspectable.,edid_wizard/parser/localized.py,check.py#locales,normative
+id-ls-numeric,id-un,Country and area rows,The assignment snapshot distinguishes three-digit country codes from M49 aggregate regions. Preserve leading zeros when displaying them.,edid_wizard/parser/localized.py,check.py#locales,implementation
+id-ls-158,id-ca,Table 1 p.7,Exercise the separate code 158 with the other numeric entries.,edid_wizard/parser/localized.py,check.py#locales,implementation

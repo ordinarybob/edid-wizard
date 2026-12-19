@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=EDID Wizard
+GenericName=Display EDID editor
+Comment=Inspect display capabilities and review resolution changes
+TryExec=edid-wizard
+Exec=edid-wizard gui
+Icon=video-display
+Terminal=true
+Categories=Settings;HardwareSettings;
+Keywords=EDID;Display;Resolution;HDR;Refresh;

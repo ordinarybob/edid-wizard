@@ -1,0 +1,42 @@
+<!-- DisplayID Product Identity -->
+<div class="mod-section" id="mod-displayid-identity" data-section="displayid" hidden>
+    <div class="mod-section-header" role="button" tabindex="0" aria-expanded="true" aria-controls="mod-displayid-identity-body">
+        <span class="arrow" aria-hidden="true">&#9660;</span> DisplayID Product Identity
+    </div>
+    <div class="mod-section-body" id="mod-displayid-identity-body">
+        <details class="section-explainer">
+            <summary>Why would I change this?</summary>
+            <p>DisplayID uses a manufacturer code in version 1 and a three-byte OUI in version 2. The fields here edit the selected identity and detailed timings.</p>
+        </details>
+        <div class="mod-field">
+            <label for="mod-did-manufacturer">Manufacturer</label>
+            <input type="text" autocomplete="off" id="mod-did-manufacturer" maxlength="8" placeholder="ABC" data-tooltip-key="did_manufacturer_id">
+        </div>
+        <div class="mod-field">
+            <label for="mod-did-product-code">Product Code</label>
+            <input type="number" autocomplete="off" id="mod-did-product-code" min="0" max="65535" data-tooltip-key="did_product_code" data-limit-key="did_product_code">
+        </div>
+        <div class="mod-field">
+            <label for="mod-did-serial">Serial Number</label>
+            <input type="number" autocomplete="off" id="mod-did-serial" min="0" max="4294967295" data-tooltip-key="did_serial_number" data-limit-key="did_serial_number">
+        </div>
+        <div class="mod-field">
+            <label for="mod-did-model-year">Model Year</label>
+            <input type="number" autocomplete="off" id="mod-did-model-year" min="2000" max="2255" data-tooltip-key="did_model_year" data-limit-key="did_model_year">
+        </div>
+        <div class="mod-field">
+            <label for="mod-did-model-string">Model String</label>
+            <input type="text" autocomplete="off" id="mod-did-model-string" data-tooltip-key="did_model_string">
+        </div>
+    </div>
+</div>
+
+<!-- DisplayID Timings -->
+<div class="mod-section" id="mod-displayid-timings" data-section="displayid" hidden>
+    <div class="mod-section-header" role="button" tabindex="0" aria-expanded="true" aria-controls="mod-displayid-timings-body">
+        <span class="arrow" aria-hidden="true">&#9660;</span> DisplayID Timings
+    </div>
+    <div class="mod-section-body" id="mod-displayid-timings-body">
+        <div id="displayid-timing-list"></div>
+    </div>
+</div>

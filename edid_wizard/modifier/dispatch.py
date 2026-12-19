@@ -1,0 +1,566 @@
+"""One explicit edit registry for the CLI, operation plans and browser."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from ..parser import EdidData
+from . import (
+    add_audio_format,
+    add_detailed_timing,
+    add_displayid_timing,
+    add_extension,
+    add_hdmi_forum,
+    add_hdmi_support,
+    add_localized_table,
+    add_resolution_preset,
+    add_video_mode,
+    cap_refresh,
+    copy_extension,
+    copy_resolutions,
+    edit_list,
+    edit_record,
+    insert_cta_block,
+    limit_color_depth,
+    move_audio_format,
+    move_cta_timing,
+    move_detailed_timing,
+    move_displayid_descriptor,
+    move_displayid_timing,
+    move_extension,
+    move_video_mode,
+    program_timing,
+    remove_audio_format,
+    remove_cta_timing,
+    remove_detailed_timing,
+    remove_display_descriptor,
+    remove_displayid_descriptor,
+    remove_displayid_timing,
+    remove_extension,
+    remove_localized_table,
+    remove_video_mode,
+    set_allm,
+    set_audio_format,
+    set_base_features,
+    set_block_map,
+    set_chromaticity,
+    set_colorimetry,
+    set_cta_header,
+    set_cta_type7,
+    set_cta_type8,
+    set_cta_type10,
+    set_cvt_timings,
+    set_detailed_timing,
+    set_display_device,
+    set_display_range_limits,
+    set_display_text,
+    set_display_transfer,
+    set_displayid_adaptive_sync,
+    set_displayid_brightness,
+    set_displayid_codes,
+    set_displayid_compact_timing,
+    set_displayid_formula,
+    set_displayid_interface,
+    set_displayid_parameters,
+    set_displayid_product_identity,
+    set_displayid_product_type,
+    set_displayid_range,
+    set_displayid_tiled_topology,
+    set_displayid_timing,
+    set_dolby_audio,
+    set_dolby_vision,
+    set_dsc_1p2,
+    set_dsc_frl_rate,
+    set_dsc_max_chunk_bytes,
+    set_dsc_max_slices,
+    set_established_timings,
+    set_established_timings_iii,
+    set_extension_override,
+    set_fapa,
+    set_freesync_range,
+    set_hdmi_3d,
+    set_hdmi_audio,
+    set_hdmi_content_types,
+    set_hdmi_deep_color,
+    set_hdmi_forum_features,
+    set_hdmi_latency,
+    set_hdmi_physical_address,
+    set_hdmi_tmds_clock,
+    set_hdmi_vics,
+    set_hdr10_plus,
+    set_hdr_dynamic,
+    set_hdr_static,
+    set_infoframes,
+    set_localized_strings,
+    set_manufacturer_id,
+    set_max_frl_rate,
+    set_max_tmds_character_rate,
+    set_model_code,
+    set_monitor_name,
+    set_monitor_serial,
+    set_native_video_resolution,
+    set_room_configuration,
+    set_serial_number,
+    set_speaker_allocation,
+    set_speaker_locations,
+    set_standard_timings,
+    set_video_capability,
+    set_video_formats,
+    set_video_mode,
+    set_video_preferences,
+    set_vrr_goal,
+    set_vrr_range,
+    set_y420_capability_map,
+    set_y420_video_modes,
+)
+from ._parameters import Setter, parameters
+
+CliApply = Callable[[Any, EdidData], "dict[str, Any] | None"]
+
+
+@dataclass(frozen=True)
+class ModifierSpec:
+    setter_fn: Setter
+    section: str
+    cli_apply: CliApply | None = None
+
+    @property
+    def name(self) -> str:
+        return self.setter_fn.__name__
+
+    @property
+    def error_label(self) -> str:
+        return self.name.replace("_", " ")
+
+    def web_apply(self, params: dict[str, Any], _edid: EdidData) -> dict[str, Any]:
+        return parameters(self.setter_fn, params)
+
+
+def _bool_val(s: str) -> bool:
+    if s.lower() == "on":
+        return True
+    if s.lower() == "off":
+        return False
+    raise ValueError(f"Expected 'on' or 'off', got {s!r}")
+
+
+def _kv_to_kwargs(arg_list: list[str], allowed_keys: set[str]) -> dict[str, str]:
+    """Parse ``["key=val", ...]`` strictly: typo keys raise."""
+    result: dict[str, str] = {}
+    for item in arg_list:
+        if "=" not in item:
+            raise ValueError(f"Expected KEY=VALUE format, got {item!r}")
+        k, v = item.split("=", 1)
+        if k not in allowed_keys:
+            valid = ", ".join(sorted(allowed_keys))
+            raise ValueError(f"Unknown key {k!r}; valid keys are: {valid}")
+        if k in result:
+            raise ValueError(f"Repeated key {k!r}")
+        result[k] = v
+    return result
+
+
+def _kv_bools(arg: list[str], allowed: set[str]) -> dict[str, bool]:
+    return {k: _bool_val(v) for k, v in _kv_to_kwargs(arg, allowed).items()}
+
+
+def _parse_resolution_spec(spec: str) -> tuple[int, int, float]:
+    m = re.fullmatch(r"([0-9]+)x([0-9]+)@([0-9]+(?:\.[0-9]+)?)", spec)
+    if not m:
+        raise ValueError(
+            f"Resolution must be WIDTHxHEIGHT@REFRESH (e.g. 1920x1080@60), got {spec!r}"
+        )
+    return int(m.group(1)), int(m.group(2)), float(m.group(3))
+
+
+# ---------------------------------------------------------------------------
+# CLI adapter factories — encapsulate the common shapes so registry entries
+# stay declarative.
+# ---------------------------------------------------------------------------
+
+def _cli_simple(attr: str, kwarg: str, coerce: Callable[[Any], Any] = lambda v: v) -> CliApply:
+    """Single optional flag -> single kwarg (skip when None)."""
+    def adapter(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+        v = getattr(args, attr, None)
+        if v is None:
+            return None
+        return {kwarg: coerce(v)}
+    return adapter
+
+
+def _cli_onoff(attr: str, kwarg: str = "enabled") -> CliApply:
+    """``--foo on|off`` -> ``foo_kwarg=bool``."""
+    def adapter(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+        v = getattr(args, attr, None)
+        if v is None:
+            return None
+        return {kwarg: _bool_val(v)}
+    return adapter
+
+
+def _cli_kv_bools(
+    attr: str,
+    allowed: set[str],
+    *,
+    remap: dict[str, str] | None = None,
+) -> CliApply:
+    """``--foo k=on k=off ...`` -> setter kwargs (with optional key rename).
+
+    The CLI's short keys (e.g. ``dc_30``) sometimes differ from the
+    setter's keyword names (``dc_30bit``); ``remap`` lets a spec spell
+    out only the deltas while shared keys pass through unchanged.
+    """
+    def adapter(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+        arg = getattr(args, attr, None)
+        if not arg:
+            return None
+        parsed = _kv_bools(arg, allowed)
+        if remap is None:
+            return parsed
+        return {remap.get(k, k): v for k, v in parsed.items()}
+    return adapter
+
+
+# ---------------------------------------------------------------------------
+# Knob-specific CLI adapters (where the shape doesn't fit a factory)
+# ---------------------------------------------------------------------------
+
+def _cli_base_features(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+    keys = ("screen_width", "screen_height", "gamma", "digital_bit_depth")
+    if all(getattr(args, k, None) is None for k in keys):
+        return None
+    return {
+        "screen_width_cm": getattr(args, "screen_width", None),
+        "screen_height_cm": getattr(args, "screen_height", None),
+        "gamma": getattr(args, "gamma", None),
+        "digital_bit_depth": getattr(args, "digital_bit_depth", None),
+    }
+
+
+def _cli_vrr(args: Any, edid: EdidData) -> dict[str, Any] | None:
+    if getattr(args, "vrr_min", None) is None and getattr(args, "vrr_max", None) is None:
+        return None
+    if edid.cta is None or edid.cta.hf_vsdb is None:
+        raise ValueError("VRR requires HF-VSDB in EDID")
+    hf = edid.cta.hf_vsdb
+    return {
+        "min_hz": args.vrr_min if args.vrr_min is not None else hf.vrr_min_hz,
+        "max_hz": args.vrr_max if args.vrr_max is not None else hf.vrr_max_hz,
+    }
+
+
+def _cli_add_audio(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+    if getattr(args, "add_audio", None) is None:
+        return None
+    format_code = int(args.add_audio[0])
+    channels = None if args.add_audio[1] == "none" else int(args.add_audio[1])
+    rates = [float(r) for r in args.add_audio[2].split(",")]
+    bit_depths = (
+        [int(b) for b in args.bit_depths.split(",")]
+        if getattr(args, "bit_depths", None) is not None
+        else None
+    )
+    result: dict[str, Any] = {
+        "format_code": format_code,
+        "channels": channels,
+        "sample_rates_khz": rates,
+        "max_bitrate_kbps": getattr(args, "bitrate", None),
+        "bit_depths": bit_depths,
+    }
+    for key in ("format_flags", "level"):
+        if getattr(args, key, None) is not None:
+            result[key] = getattr(args, key)
+    profile = getattr(args, "profile", None)
+    if profile is not None:
+        result["profile"] = int(profile)
+    fce = getattr(args, "format_code_extension", None)
+    if fce is not None:
+        result["format_code_extension"] = int(fce)
+    return result
+
+
+def _cli_video_capability(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+    arg = getattr(args, "video_capability", None)
+    if not arg:
+        return None
+    kv = _kv_to_kwargs(arg, {"ce", "it", "pt", "qs", "qy"})
+    return {
+        "ce_overunderscan": int(kv["ce"]) if "ce" in kv else None,
+        "it_overunderscan": int(kv["it"]) if "it" in kv else None,
+        "pt_overunderscan": int(kv["pt"]) if "pt" in kv else None,
+        "qs": _bool_val(kv["qs"]) if "qs" in kv else None,
+        "qy": _bool_val(kv["qy"]) if "qy" in kv else None,
+    }
+
+
+def _cli_hdr_static(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+    eotf_raw = getattr(args, "hdr_eotf", None)
+    meta = getattr(args, "hdr_metadata_type1", None)
+    max_lum = getattr(args, "hdr_max_luminance", None)
+    avg_lum = getattr(args, "hdr_max_frame_avg_luminance", None)
+    min_lum = getattr(args, "hdr_min_luminance", None)
+    if not (eotf_raw or meta is not None
+            or max_lum is not None or avg_lum is not None or min_lum is not None):
+        return None
+    bools = _kv_bools(eotf_raw, {"sdr", "hdr", "pq", "hlg"}) if eotf_raw else {}
+    return {
+        "eotf_sdr": bools.get("sdr"),
+        "eotf_hdr": bools.get("hdr"),
+        "eotf_pq": bools.get("pq"),
+        "eotf_hlg": bools.get("hlg"),
+        "metadata_type1": meta == "on" if meta is not None else None,
+        "max_luminance_cd_m2": max_lum,
+        "max_frame_avg_luminance_cd_m2": avg_lum,
+        "min_luminance_cd_m2": min_lum,
+    }
+
+
+def _cli_add_resolution(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+    spec = getattr(args, "add_resolution", None)
+    if spec is None:
+        return None
+    width, height, refresh = _parse_resolution_spec(spec)
+    return {
+        "width": width,
+        "height": height,
+        "refresh_hz": refresh,
+        "method": getattr(args, "method", None) or "cvt-rb2",
+        "interlaced": getattr(args, "interlaced", False),
+        "video_optimized": getattr(args, "video_optimized", False),
+        "target": getattr(args, "target", "base"),
+    }
+
+
+def _cli_remove_dtd(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+    idx = getattr(args, "remove_dtd", None)
+    if idx is None:
+        return None
+    return {"index": idx, "target": getattr(args, "target", "base")}
+
+
+# Order matters only for legacy flags. Free space before allocating replacement
+# rows. Plans always execute in the order specified by their author.
+_SPEAKERS = {"fl_fr", "lfe", "fc", "bl_br", "bc", "flc_frc", "rlc_rrc"}
+_CLI: dict[Setter, CliApply] = {
+    set_manufacturer_id: _cli_simple("manufacturer_id", "manufacturer_id"),
+    set_model_code: _cli_simple("model_code", "model_code"),
+    set_serial_number: _cli_simple("serial", "serial"),
+    set_monitor_name: _cli_simple("monitor_name", "name"),
+    set_base_features: _cli_base_features,
+    set_max_frl_rate: _cli_simple("frl_rate", "new_frl_rate"),
+    set_vrr_range: _cli_vrr,
+    set_dsc_1p2: _cli_onoff("dsc"),
+    set_allm: _cli_onoff("allm"),
+    set_fapa: _cli_onoff("fapa"),
+    set_max_tmds_character_rate: _cli_simple("tmds_rate", "rate_mhz"),
+    set_dsc_max_slices: _cli_simple("dsc_max_slices", "slices"),
+    set_dsc_max_chunk_bytes: _cli_simple("dsc_max_chunk", "chunk_kb"),
+    set_dsc_frl_rate: _cli_simple("dsc_frl_rate", "rate"),
+    set_hdmi_physical_address: _cli_simple("hdmi_address", "address"),
+    set_hdmi_deep_color: _cli_kv_bools(
+        "hdmi_deep_color", {"dc_30", "dc_36", "dc_48", "dc_y444"},
+        remap={"dc_30": "dc_30bit", "dc_36": "dc_36bit", "dc_48": "dc_48bit"},
+    ),
+    set_hdmi_tmds_clock: _cli_simple("hdmi_tmds_clock", "clock_mhz"),
+    set_hdmi_content_types: _cli_kv_bools("hdmi_content_type", {"graphics", "photo", "cinema", "game"}),
+    set_speaker_allocation: _cli_kv_bools("speaker", _SPEAKERS),
+    set_hdr_static: _cli_hdr_static,
+    set_colorimetry: _cli_kv_bools("colorimetry", {
+        "xvycc601", "xvycc709", "sycc601", "opycc601", "oprgb", "bt2020_cycc", "bt2020_ycc", "bt2020_rgb",
+        "md0", "default_rgb", "srgb", "ictcp", "dci_p3",
+    }),
+    set_video_capability: _cli_video_capability,
+    add_audio_format: _cli_add_audio,
+    remove_audio_format: _cli_simple("remove_audio", "index"),
+    program_timing: _cli_add_resolution,
+    remove_detailed_timing: _cli_remove_dtd,
+}
+
+_GROUPS: dict[str, tuple[Setter, ...]] = {
+    "document": (
+        limit_color_depth,
+        set_vrr_goal,
+        cap_refresh,
+        copy_extension,
+        edit_list,
+        copy_resolutions,
+        set_block_map,
+        add_localized_table, set_localized_strings, remove_localized_table,
+        add_extension, move_extension, remove_extension, set_extension_override, insert_cta_block, edit_record,
+    ),
+    "base": (
+        set_manufacturer_id, set_model_code, set_serial_number, set_monitor_name, set_monitor_serial,
+        set_display_text, remove_display_descriptor, set_base_features, set_chromaticity,
+        set_display_range_limits, set_established_timings, set_established_timings_iii,
+    ),
+    "timing": (
+        remove_detailed_timing, set_detailed_timing, add_detailed_timing, move_detailed_timing,
+        set_standard_timings, set_cvt_timings, add_resolution_preset, program_timing,
+    ),
+    "cta": (
+        set_display_transfer,
+        set_display_device,
+        set_dolby_audio,
+        set_hdr10_plus,
+        set_infoframes,
+        remove_cta_timing,
+        move_cta_timing,
+        set_cta_type10,
+        set_cta_type8,
+        set_cta_type7,
+        set_hdr_dynamic,
+        set_y420_video_modes,
+        set_y420_capability_map,
+        set_video_preferences,
+        set_native_video_resolution,
+        set_video_mode,
+        set_video_formats,
+        move_video_mode,
+        set_speaker_locations,
+        set_room_configuration,
+        set_hdmi_audio,
+        set_audio_format,
+        move_audio_format,
+        set_dolby_vision,
+        set_freesync_range,
+        set_hdmi_3d,
+        set_hdmi_vics,
+        set_hdmi_forum_features,
+        add_hdmi_forum,
+        add_hdmi_support,
+        remove_audio_format, remove_video_mode, set_cta_header,
+        set_max_frl_rate, set_vrr_range, set_dsc_1p2, set_allm, set_fapa, set_max_tmds_character_rate,
+        set_dsc_max_slices, set_dsc_max_chunk_bytes, set_dsc_frl_rate, set_hdmi_physical_address,
+        set_hdmi_deep_color, set_hdmi_tmds_clock, set_hdmi_content_types, set_hdmi_latency,
+        set_speaker_allocation, set_hdr_static, set_colorimetry, set_video_capability,
+        add_audio_format, add_video_mode,
+    ),
+    "displayid": (
+        remove_displayid_descriptor,
+        move_displayid_descriptor,
+        set_displayid_compact_timing,
+        set_displayid_formula,
+        set_displayid_adaptive_sync,
+        set_displayid_range,
+        set_displayid_interface,
+        set_displayid_product_type,
+        set_displayid_codes,
+        set_displayid_tiled_topology,
+        set_displayid_parameters,
+        set_displayid_brightness,
+        move_displayid_timing,
+        remove_displayid_timing,
+        add_displayid_timing, set_displayid_product_identity, set_displayid_timing,
+    ),
+}
+MODIFIER_REGISTRY = {
+    fn.__name__: ModifierSpec(fn, section, _CLI.get(fn)) for section, functions in _GROUPS.items() for fn in functions
+}
+_TAGS = {"cta": 2, "displayid": 0x70, "vtb": 0x10}
+
+
+def iter_modifier_specs() -> list[ModifierSpec]:
+    return list(MODIFIER_REGISTRY.values())
+
+
+def _select(
+    edid: EdidData, section: str, params: dict[str, Any], index: int | None,
+) -> EdidData:
+    target = params.get("target", "base") if section == "timing" else section
+    if not isinstance(target, str):
+        raise ValueError("Target must identify a timing list")
+    if section == "timing" and "extension_index" in params:
+        if index is not None:
+            raise ValueError("Choose the source extension only once")
+        index = params["extension_index"]
+    if target not in _TAGS:
+        if index is not None:
+            raise ValueError(f"{target!r} cannot select an extension")
+        return edid
+    tag = _TAGS[target]
+    if index is None:
+        matches = [e.index for e in edid.extensions if e.tag == tag]
+        if len(matches) > 1:
+            raise ValueError(f"Choose a physical {target} extension from {matches}")
+        if not matches:
+            raise ValueError(f"No {target.upper()} extension in this display")
+        index = matches[0]
+    ext = edid.extension(index)
+    if ext.tag != tag or ext.error:
+        raise ValueError(f"Extension {index} is not a readable {target} section")
+    if section == "timing":
+        params["extension_index"] = index
+    return edid.with_extension(index) if tag in (2, 0x70) else edid
+
+
+def apply_modifications_from_args(
+    edid: EdidData, args: Any,
+    on_error: Callable[[Setter, str, dict[str, Any]], EdidData] | None = None,
+) -> EdidData:
+    """Apply unordered legacy flags as one edit. No side effects."""
+    index = getattr(args, "extension", None)
+    used = False
+    # Removing the only base timing first would temporarily erase the required
+    # preferred timing. Both flags share a destination, so replace it in place.
+    # Longer lists retain their established remove-then-append order.
+    replace_sole_base = (
+        getattr(args, "remove_dtd", None) == 0 and getattr(args, "add_resolution", None) is not None
+        and getattr(args, "target", "base") == "base" and len(edid.base.detailed_timings) == 1
+    )
+    if getattr(args, "add_audio", None) is None and any(
+        getattr(args, name, None) is not None for name in (
+            "profile", "format_code_extension", "bit_depths", "bitrate", "format_flags", "level",
+        )
+    ):
+        raise ValueError("Audio parameters require --add-audio")
+    for spec in iter_modifier_specs():
+        if spec.cli_apply is None or (replace_sole_base and spec.setter_fn is remove_detailed_timing):
+            continue
+        source = edid
+        if spec.section == "cta" and index is not None and edid.extension(index).tag == 2:
+            source = edid.with_extension(index)
+        kwargs = spec.cli_apply(args, source)
+        if kwargs is None:
+            continue
+        if replace_sole_base and spec.setter_fn is program_timing:
+            kwargs["replace_index"] = 0
+        kwargs = {k: v for k, v in kwargs.items() if v is not None or k == "channels"}
+        if spec.section in ("cta", "timing"):
+            source = _select(edid, spec.section, kwargs, index)
+            used = True
+        if on_error is not None:
+            edid = on_error(spec.setter_fn, spec.error_label, kwargs)
+        else:
+            edid = spec.setter_fn(source, **kwargs)
+    if index is not None and not used:
+        raise ValueError("No operation used the selected extension")
+    return edid
+
+
+def apply_modification_from_op(edid: EdidData, mod: dict[str, Any]) -> EdidData:
+    """Execute one typed operation on its explicitly selected physical section."""
+    if not isinstance(mod, dict) or set(mod) - {"type", "params", "extension", "collection"}:
+        raise ValueError("Expected an operation with type, params and optional extension or collection")
+    name = mod.get("type")
+    if not isinstance(name, str) or name not in MODIFIER_REGISTRY:
+        raise ValueError(f"Unknown modification type: {name!r}")
+    params = mod.get("params", {})
+    if not isinstance(params, dict) or any(not isinstance(k, str) for k in params):
+        raise ValueError("Operation params must be an object")
+    if "extension" in mod and type(mod["extension"]) is not int:
+        raise ValueError("An extension must be a physical block number")
+    spec = MODIFIER_REGISTRY[name]
+    kwargs = spec.web_apply(params, edid)
+    if "collection" in mod:
+        if spec.section != "cta" or spec.setter_fn is set_cta_header or "extension" not in mod:
+            raise ValueError("A nested CTA data block requires a DisplayID extension and collection")
+        source = edid.with_cta_collection(mod["extension"], mod["collection"])
+    else:
+        source = _select(edid, spec.section, kwargs, mod.get("extension"))
+    try:
+        return spec.setter_fn(source, **kwargs)
+    except (TypeError, OverflowError) as exc:
+        raise ValueError(f"Invalid parameters for {spec.error_label}: {exc}") from exc

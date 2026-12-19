@@ -1,69 +1,48 @@
-# edid-wizard
+# EDID Wizard
 
-A complete Linux EDID configuration tool that reads, parses, modifies, and applies EDID overrides for displays.
+EDID Wizard reads, edits and tests the information Linux uses to discover a display’s resolutions, refresh rates, HDR, audio and link capabilities. It can save an EDID file, try a temporary override or configure Linux to load one on future boots. The monitor’s EEPROM stays untouched.
 
-## Features
-
-- Parse EDID 1.3/1.4 base blocks (DTDs, monitor name, range limits, feature flags, video input, DPMS, gamma, manufacture date)
-- Parse CTA-861 extensions (HDMI 2.1 HF-VSDB, Video Data Block with VIC-to-resolution lookup, DTDs, HDR static/dynamic metadata, 3D data blocks, Colorimetry, Audio)
-- Parse DisplayID extensions (Type I/VII timings, product identity, display parameters, dual checksum)
-- Insert CTA extension blocks programmatically (`insert_cta_block` modifier)
-- Modify HDMI 2.1 parameters (FRL rate, VRR range, DSC 1.2, TMDS rate)
-- Read/write EDID via Linux DRM/debugfs with backup and confirmation
-- Detailed CLI inspection with full EDID breakdown
-- tkinter GUI for interactive use
-- Multi-display batch operations
-
-## Installation
-
-```
-pip install edid-wizard
-```
-
-## Quick Start
+**Start with the connected display.** From the source directory on Linux, use Python 3.10 or newer.
 
 ```bash
-# Inspect an EDID binary
-edid-wizard inspect display.bin
-
-# List connected displays
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install ".[gui]"
+edid-wizard --version
 edid-wizard list
-
-# Read EDID from a display
-edid-wizard read HDMI-A-1 -o display.bin --confirm
-
-# Modify HDMI 2.1 parameters
-edid-wizard modify display.bin -o modified.bin --frl-rate 6 --vrr-min 48 --vrr-max 144 --confirm
-
-# Show current display status
-edid-wizard status
-
-# Detailed inspection with full EDID breakdown
-edid-wizard inspect display.bin
-# Output includes: base block flags, DTDs, CTA data blocks with VIC
-# resolutions, HDR metadata, DisplayID identity, and more
+edid-wizard gui
 ```
 
-## Python API
+Select the connector from the list and choose **Read display**. Choose [**Save original**](QUICKSTART.md#save-the-original) in the status bar and **Download original** before editing. Keep the file private. Linux may already be applying an override. Review the modes and limits for that connector, make a change, then choose **Review changes**. **Apply changes** updates the browser copy. Choose **Export file → Binary (.bin) → Download** to save the reviewed edit. Stop the server with Ctrl+C in its terminal.
 
-```python
-from edid_wizard.parser import load_edid_file
-from edid_wizard.modifier import set_max_frl_rate, serialize
+If you have only a wheel, follow the [wheel installation steps](INSTALL.md#personal-installation). The example files and guides are in the source archive.
 
-edid = load_edid_file("display.bin")
-print(f"Monitor: {edid.base.monitor_name}")
-print(f"FRL: {edid.cta.hf_vsdb.max_frl_rate}")
+To try the editor offline, choose **Open file** and select `fixtures/lg-g4-oled.bin`. The example below limits that sample to 100 Hz. Use a fresh output name.
 
-modified = set_max_frl_rate(edid, 6)
-with open("modified.bin", "wb") as f:
-    f.write(serialize(modified))
+```bash
+edid-wizard inspect fixtures/lg-g4-oled.bin
+edid-wizard modify fixtures/lg-g4-oled.bin --plan examples/limit-refresh.json -o limited.bin --dry-run
+edid-wizard modify fixtures/lg-g4-oled.bin --plan examples/limit-refresh.json -o limited.bin --confirm
+edid-wizard diff fixtures/lg-g4-oled.bin limited.bin
 ```
 
-## Requirements
+## Choose a workflow
 
-- Python 3.10+
-- Linux for hardware access (parsing works cross-platform)
+| Goal | Where to start |
+| --- | --- |
+| Edit a connected display, preview changes and save a copy | [Quick start](QUICKSTART.md) |
+| Set up the CLI, web editor, desktop launcher or a boot-time installation | [Installation](INSTALL.md) |
+| Add detailed timings, edit CTA or DisplayID, or exchange files with CRU | [Editing and standards](STANDARDS.md) |
+| Test a live override, persist it, verify it after reboot or remove it | [Linux trials and recovery](QUICKSTART.md#test-on-a-display) |
+| Resolve a rejected edit, blank display or mismatch after boot | [Troubleshooting](TROUBLESHOOTING.md) |
+| Automate an edit | `edid-wizard catalog --json` and [ordered plans](STANDARDS.md#ordered-edit-plans) |
+| Check a field, timing calculation or supported edition | [Public standards evidence](standards/README.md) |
+| Build and test a release | [Contributing](CONTRIBUTING.md) |
 
-## License
+**Before changing a display**, save its current EDID and arrange another way to reach the machine. A driver can reject a mode, and a panel can go blank even when Linux reports the expected bytes. Use the full connector name from `edid-wizard list`, such as `card1-HDMI-A-1`. A downloaded example or a different monitor’s data is unsuitable as your display’s baseline.
 
-MIT
+**Several displays** can have independent drafts in the same tab. To [test them together](QUICKSTART.md#test-several-displays-together), select the changed connectors in **Drafts**. The app checks each original before starting one timed trial. Keep all changes only after checking every picture. Save the recovery path for each display.
+
+The CLI and web editor share one editor and validator. **Quick fix** guides five common changes. **Expert** exposes resolution lists, extensions, data blocks, individual fields and byte-level differences. Unknown records are retained where safe, and unresolved timings can prevent delivery. [Safety principles](PRINCIPLES.md) describe the checks and their limits.
+
+[MIT license](LICENSE) · [Release notes](CHANGELOG.md)

@@ -1,52 +1,69 @@
-"""Detailed Timing Descriptor modifier functions.
+"""Lossless detailed timing edits for E-EDID, CTA-861 and VTB-EXT.
 
-Encode, add, remove, and replace DTDs in the EDID base block and CTA block.
+The public low-level fields use the counts stored on the wire. Use the preset
+operation for full-frame geometry. E-EDID A2 Tables 3.20–3.22 and 3.38 define
+the descriptor encoding. CTA-861-G Table 52 and §7.5.12 define the global
+native prefix and short video references to base and CTA detailed timings.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict
+
+from ..layout import (
+    checksum_block,
+    cta_descriptors,
+    cta_records,
+    cta_start,
+    pack_cta,
+    vtb_sections,
+)
+from ..parser.base import _parse_detailed_timing
+from ..parser.models import CtaBlock, DetailedTiming, VtbBlock
 from ..timing import calculate_timing
-from ._common import (
-    EdidData,
-    find_cta_block_index,
-    rebuild_base_edid,
-    rebuild_cta_edid,
-    recalculate_checksum,
+from ._common import EdidData, find_cta_block_index, rebind, replace_extension
+from ._cta_records import rewrite_collections
+from ._cta_video import _reference
+from ._descriptors import (
+    DUMMY,
+    base_slots,
+    boolean,
+    integer,
+    is_padding,
+    is_timing,
+    vtb_index,
+    write_slots,
+    write_vtb,
 )
 
-# ---------------------------------------------------------------------------
-# DTD encoding
-# ---------------------------------------------------------------------------
+
+def _check_12bit(name: str, val: int) -> None:
+    integer(name, val, 0, 4095)
+
+
+def _check_10bit(name: str, val: int) -> None:
+    integer(name, val, 0, 1023)
+
+
+def _check_6bit(name: str, val: int) -> None:
+    integer(name, val, 0, 63)
+
 
 def _encode_dtd(
     *,
     pixel_clock_khz: int,
-    h_active: int,
-    h_blanking: int,
-    h_front_porch: int,
-    h_sync_width: int,
-    v_active: int,
-    v_blanking: int,
-    v_front_porch: int,
-    v_sync_width: int,
-    h_sync_positive: bool,
-    v_sync_positive: bool,
-    interlaced: bool,
-    h_image_size_mm: int = 0,
-    v_image_size_mm: int = 0,
+    h_active: int, h_blanking: int, h_front_porch: int, h_sync_width: int,
+    v_active: int, v_blanking: int, v_front_porch: int, v_sync_width: int,
+    h_sync_positive: bool | None, v_sync_positive: bool | None, interlaced: bool,
+    h_image_size_mm: int = 0, v_image_size_mm: int = 0, h_border: int = 0, v_border: int = 0,
+    sync_type: int = 3, stereo_mode: int = 0, serrated: bool | None = None, sync_on_green: bool | None = None,
 ) -> bytes:
-    """Encode timing parameters into an 18-byte DTD per EDID spec."""
-    # Validate ranges
-    if pixel_clock_khz <= 0 or pixel_clock_khz % 10 != 0:
-        raise ValueError(
-            f"pixel_clock_khz must be a positive multiple of 10, got {pixel_clock_khz}"
-        )
-    pc_val = pixel_clock_khz // 10
-    if pc_val > 0xFFFF:
-        raise ValueError(
-            f"Pixel clock {pixel_clock_khz} kHz exceeds maximum (655350 kHz)"
-        )
-
+    """Pack the wire fields. Public writes also validate geometry in _validated()."""
+    if type(pixel_clock_khz) is not int or pixel_clock_khz <= 0 or pixel_clock_khz % 10:
+        raise ValueError("pixel_clock_khz must be a positive multiple of 10")
+    if pixel_clock_khz > 655350:
+        raise ValueError(f"Pixel clock {pixel_clock_khz} kHz exceeds maximum (655350 kHz)")
     _check_12bit("h_active", h_active)
     _check_12bit("h_blanking", h_blanking)
     _check_12bit("v_active", v_active)
@@ -57,409 +74,410 @@ def _encode_dtd(
     _check_6bit("v_sync_width", v_sync_width)
     _check_12bit("h_image_size_mm", h_image_size_mm)
     _check_12bit("v_image_size_mm", v_image_size_mm)
+    integer("h_border", h_border, 0, 255)
+    integer("v_border", v_border, 0, 255)
+    integer("stereo_mode", stereo_mode, 0, 7)
+    integer("sync_type", sync_type, 0, 3)
+    flags = (int(boolean("interlaced", interlaced)) << 7) | (sync_type << 3)
+    flags |= ((stereo_mode & 6) << 4) | (stereo_mode & 1)
+    if sync_type >= 2:
+        if sync_on_green is not None:
+            raise ValueError("Sync on green applies only to analog sync")
+        flags |= int(boolean("h_sync_positive", h_sync_positive)) << 1
+    else:
+        if h_sync_positive is not None:
+            raise ValueError("Horizontal polarity applies only to digital sync")
+        flags |= int(not boolean("sync_on_green", sync_on_green)) << 1
+    if sync_type == 3:
+        if serrated is not None:
+            raise ValueError("Serrations apply only to composite sync")
+        flags |= int(boolean("v_sync_positive", v_sync_positive)) << 2
+    else:
+        if v_sync_positive is not None:
+            raise ValueError("Vertical polarity requires digital separate sync")
+        flags |= int(boolean("serrated", serrated)) << 2
 
-    buf = bytearray(18)
+    def pair(a: int, b: int) -> bytes:
+        return bytes([a & 255, b & 255, ((a >> 8) << 4) | (b >> 8)])
 
-    # Bytes 0-1: pixel clock / 10 kHz (LE)
-    buf[0] = pc_val & 0xFF
-    buf[1] = (pc_val >> 8) & 0xFF
-
-    # Bytes 2-4: h_active, h_blanking
-    buf[2] = h_active & 0xFF
-    buf[3] = h_blanking & 0xFF
-    buf[4] = ((h_active >> 8) & 0x0F) << 4 | ((h_blanking >> 8) & 0x0F)
-
-    # Bytes 5-7: v_active, v_blanking
-    buf[5] = v_active & 0xFF
-    buf[6] = v_blanking & 0xFF
-    buf[7] = ((v_active >> 8) & 0x0F) << 4 | ((v_blanking >> 8) & 0x0F)
-
-    # Bytes 8-9: h front porch, h sync width (lower 8 bits)
-    buf[8] = h_front_porch & 0xFF
-    buf[9] = h_sync_width & 0xFF
-
-    # Byte 10: v front porch lower 4 bits (7:4) | v sync width lower 4 bits (3:0)
-    buf[10] = ((v_front_porch & 0x0F) << 4) | (v_sync_width & 0x0F)
-
-    # Byte 11: upper bits of h_front_porch(2), h_sync(2), v_front_porch(2), v_sync(2)
-    buf[11] = (
-        (((h_front_porch >> 8) & 0x03) << 6)
-        | (((h_sync_width >> 8) & 0x03) << 4)
-        | (((v_front_porch >> 4) & 0x03) << 2)
-        | ((v_sync_width >> 4) & 0x03)
+    pulse = bytes([
+        h_front_porch & 255, h_sync_width & 255, ((v_front_porch & 15) << 4) | (v_sync_width & 15),
+        (h_front_porch >> 8) << 6 | (h_sync_width >> 8) << 4 | (v_front_porch >> 4) << 2 | v_sync_width >> 4,
+    ])
+    return (
+        (pixel_clock_khz // 10).to_bytes(2, "little") + pair(h_active, h_blanking) + pair(v_active, v_blanking)
+        + pulse + pair(h_image_size_mm, v_image_size_mm) + bytes([h_border, v_border, flags])
     )
 
-    # Bytes 12-14: image size
-    buf[12] = h_image_size_mm & 0xFF
-    buf[13] = v_image_size_mm & 0xFF
-    buf[14] = ((h_image_size_mm >> 8) & 0x0F) << 4 | ((v_image_size_mm >> 8) & 0x0F)
 
-    # Bytes 15-16: borders (0 for modern displays)
-    buf[15] = 0
-    buf[16] = 0
+def _validated(t: DetailedTiming) -> bytes:
+    raw = _encode_dtd(**asdict(t))
+    if min(t.h_active, t.v_active, t.h_sync_width, t.v_sync_width) <= 0:
+        raise ValueError("Active dimensions and sync widths must be positive")
+    if t.h_front_porch + t.h_sync_width > t.h_blanking:
+        raise ValueError("Horizontal front porch plus sync width exceeds horizontal blanking")
+    if t.v_front_porch + t.v_sync_width > t.v_blanking:
+        raise ValueError("Vertical front porch plus sync width exceeds vertical blanking")
+    if bool(t.h_image_size_mm) != bool(t.v_image_size_mm):
+        raise ValueError("Set both image dimensions, or use zero for both to clear them")
+    return raw
 
-    # Byte 17: flags
-    flags = 0
-    if interlaced:
-        flags |= 0x80
-    # Digital separate sync (0b11 << 3)
-    flags |= 0x18
-    if v_sync_positive:
-        flags |= 0x04
-    if h_sync_positive:
-        flags |= 0x02
-    buf[17] = flags
-
-    return bytes(buf)
-
-
-def _check_12bit(name: str, val: int) -> None:
-    if not (0 <= val <= 0xFFF):
-        raise ValueError(f"{name} must be 0-4095, got {val}")
-
-
-def _check_10bit(name: str, val: int) -> None:
-    if not (0 <= val <= 0x3FF):
-        raise ValueError(f"{name} must be 0-1023, got {val}")
-
-
-def _check_6bit(name: str, val: int) -> None:
-    if not (0 <= val <= 0x3F):
-        raise ValueError(f"{name} must be 0-63, got {val}")
-
-
-# ---------------------------------------------------------------------------
-# Base block descriptor helpers
-# ---------------------------------------------------------------------------
 
 _DESC_START = 54
 _DESC_SIZE = 18
-_DESC_SLOTS = 4
 
 
 def _base_descriptor_offset(index: int) -> int:
-    """Return the byte offset of descriptor slot *index* in the base block."""
-    return _DESC_START + index * _DESC_SIZE
+    return _DESC_START + _DESC_SIZE * index
 
 
 def _count_base_dtds(base_raw: bytes) -> int:
-    """Count how many descriptor slots in the base block are DTDs (non-zero pixel clock)."""
-    count = 0
-    for i in range(_DESC_SLOTS):
-        off = _base_descriptor_offset(i)
-        if base_raw[off] != 0 or base_raw[off + 1] != 0:
-            count += 1
-    return count
+    return sum(map(is_timing, base_slots(base_raw)))
 
 
 def _find_empty_base_slot(base_raw: bytes) -> int | None:
-    """Return index of first empty descriptor slot, or None."""
-    for i in range(_DESC_SLOTS):
-        off = _base_descriptor_offset(i)
-        if base_raw[off] == 0 and base_raw[off + 1] == 0:
-            return i
-    return None
+    return next((i for i, row in enumerate(base_slots(base_raw)) if is_padding(row)), None)
 
 
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
+def _location(edid: EdidData, target: str, extension_index: int | None) -> int:
+    if target == "base":
+        if extension_index is not None and (type(extension_index) is not int or extension_index != 0):
+            raise ValueError("A base timing cannot select an extension")
+        return 0
+    if target == "vtb":
+        return vtb_index(edid, extension_index)
+    if target != "cta":
+        raise ValueError(f"Invalid target {target!r}, expected 'base', 'cta' or 'vtb'")
+    if extension_index is None:
+        extension_index = find_cta_block_index(edid)
+    if extension_index is None:
+        raise ValueError("No CTA-861 block found in EDID")
+    ext = edid.extension(extension_index)
+    if ext.tag != 2 or ext.error:
+        raise ValueError(f"Extension {extension_index} is not a readable CTA-861 block")
+    return extension_index
+
+
+def _descriptors(edid: EdidData, block: int) -> list[bytes]:
+    if block == 0:
+        return base_slots(edid.base.raw)
+    ext = edid.extension(block)
+    if ext.tag == 2:
+        return list(cta_descriptors(ext.raw))
+    return list(vtb_sections(ext.raw)[0])
+
+
+def _timings(edid: EdidData, block: int) -> list[bytes]:
+    return [r for r in _descriptors(edid, block) if is_timing(r)]
+
+
+def _position(index: int, count: int, *, insert: bool = False) -> int:
+    if type(index) is not int or not 0 <= index < count + int(insert):
+        raise ValueError(f"DTD index {index} out of range ({count} timings)")
+    return index
+
+
+def _write_list(edid: EdidData, block: int, timings: list[bytes], *, fixed: bool = False) -> EdidData:
+    """Reorder timings without re-encoding any unrelated display descriptor."""
+    rows = _descriptors(edid, block)
+    if fixed:
+        values = iter(timings)
+        rows = [next(values) if is_timing(row) else row for row in rows]
+    elif block == 0:
+        if not timings and (edid.base.edid_revision >= 3 or edid.base.raw[24] & 2):
+            raise ValueError("The first base descriptor must contain a preferred timing")
+        # Retain display descriptors in their existing slots unless insertion
+        # needs one of those slots to keep all detailed timings at the front.
+        metadata = [(i, r) for i, r in enumerate(rows) if not is_timing(r) and not is_padding(r)]
+        if len(timings) + len(metadata) > 4:
+            raise ValueError("No empty descriptor slot available in the base block")
+        rows = timings + [DUMMY] * (4 - len(timings))
+        pos = len(timings)
+        for n, (i, row) in enumerate(metadata):
+            pos = max(pos, min(i, 4 - len(metadata) + n))
+            rows[pos] = row
+            pos += 1
+    else:
+        rows = timings + [r for r in rows if not is_timing(r)]
+    if block == 0:
+        return write_slots(edid, rows)
+    ext = edid.extension(block)
+    if ext.tag == 0x10:
+        return write_vtb(edid, block, 0, rows)
+    raw = ext.raw
+    if raw[1] == 3:
+        records = [r.wire for r in cta_records(raw)]
+        if sum(map(len, records)) + 18 * len(rows) > 123:
+            raise ValueError("No room for another DTD in CTA block")
+        updated = pack_cta(raw, records, rows)
+    elif raw[1] in (1, 2):
+        pos = cta_start(raw)
+        if pos + len(rows) * 18 > 127:
+            raise ValueError("No room for another DTD in CTA block")
+        updated = checksum_block((raw[:2] + bytes([pos]) + raw[3:pos] + b"".join(rows)).ljust(128, b"\0"))
+    else:
+        raise ValueError(f"Unsupported CTA revision {raw[1]}")
+    return replace_extension(edid, block, updated)
+
+
+def _order(edid: EdidData) -> dict[int, list[int | None]]:
+    """Index only the DTDs counted by CTA, in physical EDID order."""
+    order: dict[int, list[int | None]] = {}
+    count = 0
+    for block in [0, *(e.index for e in edid.extensions if e.tag == 2 and not e.error)]:
+        size = len(_timings(edid, block))
+        order[block] = list(range(count, count + size))
+        count += size
+    return order
+
+
+def remap_dtd_references(
+    edid: EdidData, order: Sequence[int | None], *, blocks: frozenset[int] | None = None,
+    restore_native: bool = False, preserve: bool = False,
+) -> EdidData:
+    """Repair CTA positional references after editing a timing or extension list.
+
+    The document already contains the new rows. Each position in order names
+    its old zero-based ordinal, or None for a new row or duplicate. VTB-EXT
+    does not participate in this index. An explicit move changes priority.
+    A carrier conversion instead preserves every reference and native assignment.
+    """
+    mapping = {old: new for new, old in enumerate(order) if old is not None}
+    if len(mapping) != sum(old is not None for old in order):
+        raise ValueError("Each surviving detailed timing must have one distinct old position")
+    def translate(value: int) -> int | None:
+        if 129 <= value <= 144:
+            new = mapping.get(value - 129)
+            if new is None:
+                if preserve:
+                    raise ValueError("Cannot convert a referenced detailed timing to VTB")
+                return None
+            if new >= 16:
+                raise ValueError("CTA cannot reference a detailed timing past position 16")
+            return new + 129
+        return value
+
+    result = rewrite_collections(edid, lambda row: _reference(row, translate), blocks=blocks)
+    if blocks is not None and not restore_native:
+        # Only a whole CTA reset restores the shared header while restricting
+        # the saved document's ordinal translation to a subset of records.
+        return result
+    # CTA byte 3 applies globally. replace_extension propagates a changed
+    # native prefix to every revision 2+ CTA section without touching data.
+    for e in result.extensions:
+        if e.tag != 2 or e.raw[1] < 2 or e.error:
+            continue
+        native = e.raw[3] & 15
+        retained = sum(old < native for old in mapping)
+        for i, old in enumerate(order):
+            if i >= retained:
+                break
+            if old is None:
+                retained += 1
+        if retained > 15:
+            raise ValueError("The native CTA prefix cannot exceed 15 detailed timings")
+        if retained != native:
+            if preserve:
+                raise ValueError("Conversion would change which detailed timings are native")
+            flags = (e.raw[3] & 0xF0) | retained
+            updated = checksum_block(e.raw[:3] + bytes([flags]) + e.raw[4:])
+            return replace_extension(result, e.index, updated)
+    return result
+
+
+def _remap(edid: EdidData, order: dict[int, list[int | None]]) -> EdidData:
+    return remap_dtd_references(edid, [i for positions in order.values() for i in positions])
+
+
+def _image_size(edid: EdidData, width: int, height: int) -> tuple[int, int]:
+    """Use a matching image size, or fit the picture within the known screen."""
+    preferred = edid.base.detailed_timings
+    lists = [preferred]
+    lists.extend(
+        ext.decoded.detailed_timings for ext in edid.extensions
+        if not ext.error and isinstance(ext.decoded, (CtaBlock, VtbBlock))
+    )
+    matches = {
+        (t.h_image_size_mm, t.v_image_size_mm)
+        for timings in lists for t in timings
+        if t.h_image_size_mm and t.v_image_size_mm and (width, height) == (t.h_active, t.frame_v_active)
+    }
+    if matches:
+        # A single sample grid can describe pictures with different aspect ratios.
+        return next(iter(matches)) if len(matches) == 1 else (0, 0)
+    features = edid.base.features
+    if preferred and preferred[0].h_image_size_mm > 16 and preferred[0].v_image_size_mm > 9:
+        w, h = preferred[0].h_image_size_mm, preferred[0].v_image_size_mm
+    elif features and features.screen_width_cm and features.screen_height_cm:
+        w, h = 10 * features.screen_width_cm, 10 * features.screen_height_cm
+    else:
+        return 0, 0
+    if width * h >= height * w:
+        return w, max(1, (w * height + width // 2) // width)
+    return max(1, (h * width + height // 2) // height), h
+
 
 def set_detailed_timing(
-    edid: EdidData,
-    index: int,
-    *,
-    pixel_clock_khz: int,
-    h_active: int,
-    h_blanking: int,
-    h_front_porch: int,
-    h_sync_width: int,
-    v_active: int,
-    v_blanking: int,
-    v_front_porch: int,
-    v_sync_width: int,
-    h_sync_positive: bool,
-    v_sync_positive: bool,
-    interlaced: bool,
-    h_image_size_mm: int | None = None,
-    v_image_size_mm: int | None = None,
+    edid: EdidData, index: int, *, target: str = "base", extension_index: int | None = None,
+    pixel_clock_khz: int | None = None,
+    h_active: int | None = None, h_blanking: int | None = None,
+    h_front_porch: int | None = None, h_sync_width: int | None = None,
+    v_active: int | None = None, v_blanking: int | None = None,
+    v_front_porch: int | None = None, v_sync_width: int | None = None,
+    h_sync_positive: bool | None = None, v_sync_positive: bool | None = None, interlaced: bool | None = None,
+    h_image_size_mm: int | None = None, v_image_size_mm: int | None = None,
+    h_border: int | None = None, v_border: int | None = None,
+    sync_type: int | None = None, stereo_mode: int | None = None,
+    serrated: bool | None = None, sync_on_green: bool | None = None,
 ) -> EdidData:
-    """
-    Replace the DTD at *index* in the base block descriptor area.
-
-    Only descriptor slots with non-zero pixel clock bytes are considered DTDs.
-    Index 0 is the first DTD, index 1 the second, etc.
-
-    Parameters that are None preserve the existing value from the current DTD.
-    """
-    base_raw = edid.base.raw
-    num_dtds = _count_base_dtds(base_raw)
-
-    if not (0 <= index < num_dtds):
-        raise ValueError(
-            f"DTD index {index} out of range (base block has {num_dtds} DTDs)"
-        )
-
-    # Find the actual descriptor slot for the n-th DTD
-    dtd_count = 0
-    slot_index = -1
-    for i in range(_DESC_SLOTS):
-        off = _base_descriptor_offset(i)
-        if base_raw[off] != 0 or base_raw[off + 1] != 0:
-            if dtd_count == index:
-                slot_index = i
-                break
-            dtd_count += 1
-
-    assert slot_index >= 0  # guaranteed by range check above
-
-    offset = _base_descriptor_offset(slot_index)
-    existing = base_raw[offset : offset + _DESC_SIZE]
-
-    # Resolve None image sizes from existing DTD
-    if h_image_size_mm is None:
-        h_image_size_mm = existing[12] + ((existing[14] >> 4) << 8)
-    if v_image_size_mm is None:
-        v_image_size_mm = existing[13] + ((existing[14] & 0x0F) << 8)
-
-    dtd_bytes = _encode_dtd(
-        pixel_clock_khz=pixel_clock_khz,
-        h_active=h_active,
-        h_blanking=h_blanking,
-        h_front_porch=h_front_porch,
-        h_sync_width=h_sync_width,
-        v_active=v_active,
-        v_blanking=v_blanking,
-        v_front_porch=v_front_porch,
-        v_sync_width=v_sync_width,
-        h_sync_positive=h_sync_positive,
-        v_sync_positive=v_sync_positive,
-        interlaced=interlaced,
-        h_image_size_mm=h_image_size_mm,
-        v_image_size_mm=v_image_size_mm,
-    )
-
-    ba = bytearray(base_raw)
-    ba[offset : offset + _DESC_SIZE] = dtd_bytes
-    new_base = recalculate_checksum(bytes(ba))
-    return rebuild_base_edid(edid, new_base)
+    """Replace selected fields, preserving omitted settings, borders and signaling."""
+    block = _location(edid, target, extension_index)
+    rows = _timings(edid, block)
+    _position(index, len(rows))
+    previous = _parse_detailed_timing(rows[index])
+    values = asdict(previous)
+    if sync_type is not None and sync_type != previous.sync_type:
+        # A polarity bit is not a serration or sync-on-green declaration.
+        if sync_type < 2:
+            values["h_sync_positive"] = None
+        else:
+            values["sync_on_green"] = None
+        if sync_type == 3:
+            values["serrated"] = None
+        else:
+            values["v_sync_positive"] = None
+    changes = {
+        "pixel_clock_khz": pixel_clock_khz, "h_active": h_active, "h_blanking": h_blanking,
+        "h_front_porch": h_front_porch, "h_sync_width": h_sync_width,
+        "v_active": v_active, "v_blanking": v_blanking, "v_front_porch": v_front_porch,
+        "v_sync_width": v_sync_width, "h_sync_positive": h_sync_positive, "v_sync_positive": v_sync_positive,
+        "interlaced": interlaced, "h_image_size_mm": h_image_size_mm, "v_image_size_mm": v_image_size_mm,
+        "h_border": h_border, "v_border": v_border, "stereo_mode": stereo_mode, "sync_type": sync_type,
+        "serrated": serrated, "sync_on_green": sync_on_green,
+    }
+    values.update({key: value for key, value in changes.items() if value is not None})
+    encoded = _validated(DetailedTiming(**values))
+    if rows[index] == encoded:
+        return edid
+    rows[index] = encoded
+    return _write_list(edid, block, rows, fixed=True)
 
 
 def add_detailed_timing(
-    edid: EdidData,
-    *,
-    pixel_clock_khz: int,
-    h_active: int,
-    h_blanking: int,
-    h_front_porch: int,
-    h_sync_width: int,
-    v_active: int,
-    v_blanking: int,
-    v_front_porch: int,
-    v_sync_width: int,
-    h_sync_positive: bool,
-    v_sync_positive: bool,
-    interlaced: bool,
-    h_image_size_mm: int = 0,
-    v_image_size_mm: int = 0,
-    target: str = "base",
+    edid: EdidData, *, pixel_clock_khz: int,
+    h_active: int, h_blanking: int, h_front_porch: int, h_sync_width: int,
+    v_active: int, v_blanking: int, v_front_porch: int, v_sync_width: int,
+    h_sync_positive: bool | None, v_sync_positive: bool | None, interlaced: bool,
+    h_image_size_mm: int | None = None, v_image_size_mm: int | None = None,
+    h_border: int = 0, v_border: int = 0, sync_type: int = 3, stereo_mode: int = 0,
+    serrated: bool | None = None, sync_on_green: bool | None = None,
+    target: str = "base", extension_index: int | None = None, position: int | None = None,
 ) -> EdidData:
-    """
-    Add a new DTD to the base block or CTA block.
-
-    target="base": find the first empty descriptor slot in the base block.
-    target="cta": insert an 18-byte DTD at the dtd_offset position in the CTA block.
-
-    Raises ValueError if there is no room.
-    """
-    dtd_bytes = _encode_dtd(
-        pixel_clock_khz=pixel_clock_khz,
-        h_active=h_active,
-        h_blanking=h_blanking,
-        h_front_porch=h_front_porch,
-        h_sync_width=h_sync_width,
-        v_active=v_active,
-        v_blanking=v_blanking,
-        v_front_porch=v_front_porch,
-        v_sync_width=v_sync_width,
-        h_sync_positive=h_sync_positive,
-        v_sync_positive=v_sync_positive,
-        interlaced=interlaced,
-        h_image_size_mm=h_image_size_mm,
-        v_image_size_mm=v_image_size_mm,
+    """Insert before a zero-based timing position, defaulting to the end of the list."""
+    block = _location(edid, target, extension_index)
+    rows = _timings(edid, block)
+    at = len(rows) if position is None else _position(position, len(rows), insert=True)
+    if h_image_size_mm is None and v_image_size_mm is None:
+        integer("h_active", h_active, 1, 4095)
+        integer("v_active", v_active, 1, 4095)
+        h_image_size_mm, v_image_size_mm = _image_size(edid, h_active, v_active * (2 if interlaced else 1))
+    if h_image_size_mm is None or v_image_size_mm is None:
+        raise ValueError("Supply both image dimensions or leave both unspecified")
+    t = DetailedTiming(
+        pixel_clock_khz, h_active, h_blanking, v_active, v_blanking, h_front_porch, h_sync_width,
+        v_front_porch, v_sync_width, h_image_size_mm, v_image_size_mm, h_sync_positive, v_sync_positive,
+        interlaced, h_border, v_border, sync_type, stereo_mode, serrated, sync_on_green,
     )
-
-    if target == "base":
-        return _add_dtd_base(edid, dtd_bytes)
-    elif target == "cta":
-        return _add_dtd_cta(edid, dtd_bytes)
-    else:
-        raise ValueError(f"Invalid target {target!r}, expected 'base' or 'cta'")
-
-
-def _add_dtd_base(edid: EdidData, dtd_bytes: bytes) -> EdidData:
-    """Insert DTD into the first empty base-block descriptor slot."""
-    base_raw = edid.base.raw
-    slot = _find_empty_base_slot(base_raw)
-    if slot is None:
-        raise ValueError("No empty descriptor slot in base block")
-
-    offset = _base_descriptor_offset(slot)
-    ba = bytearray(base_raw)
-    ba[offset : offset + _DESC_SIZE] = dtd_bytes
-    new_base = recalculate_checksum(bytes(ba))
-    return rebuild_base_edid(edid, new_base)
-
-
-def _add_dtd_cta(edid: EdidData, dtd_bytes: bytes) -> EdidData:
-    """Insert DTD at the dtd_offset position in the CTA block."""
-    if edid.cta is None:
-        raise ValueError("No CTA-861 block found in EDID")
-
-    cta_block_index = find_cta_block_index(edid)
-    if cta_block_index is None:
-        raise ValueError("Cannot locate CTA block index in raw EDID data")
-
-    cta_raw = edid.cta.raw
-    dtd_offset = cta_raw[2]
-
-    # Find the end of existing DTDs in the CTA block
-    dtd_end = dtd_offset
-    while dtd_end + 18 <= 127:
-        if cta_raw[dtd_end] == 0 and cta_raw[dtd_end + 1] == 0:
-            break
-        dtd_end += 18
-
-    # Check if there's room: need 18 bytes before the checksum byte (127)
-    if dtd_end + 18 > 127:
-        raise ValueError("No room for another DTD in CTA block")
-
-    ba = bytearray(cta_raw)
-    ba[dtd_end : dtd_end + _DESC_SIZE] = dtd_bytes
-    new_cta = recalculate_checksum(bytes(ba))
-    return rebuild_cta_edid(edid, cta_block_index, new_cta)
+    rows.insert(at, _validated(t))
+    result = _write_list(edid, block, rows)
+    if target == "vtb":
+        return result
+    order = _order(edid)
+    order[block].insert(at, None)
+    return _remap(result, order)
 
 
 def remove_detailed_timing(
-    edid: EdidData,
-    index: int,
-    *,
-    target: str = "base",
+    edid: EdidData, index: int, *, target: str = "base", extension_index: int | None = None,
 ) -> EdidData:
-    """
-    Remove the DTD at *index* from the base or CTA block.
+    """Delete one timing and update the preferred/native and CTA references."""
+    if target == "displayid":
+        from .displayid import remove_displayid_timing
 
-    For base: zero out the 18-byte descriptor slot.
-    For CTA: delete 18 bytes at the DTD position and shift remaining data,
-             padding the end with zeros.
-    """
-    if target == "base":
-        return _remove_dtd_base(edid, index)
-    elif target == "cta":
-        return _remove_dtd_cta(edid, index)
+        if extension_index is not None:
+            if edid.extension(extension_index).tag != 0x70:
+                raise ValueError("Select a DisplayID extension to remove its timing")
+            return rebind(edid, remove_displayid_timing(edid.with_extension(extension_index), index))
+        return remove_displayid_timing(edid, index)
+    block = _location(edid, target, extension_index)
+    rows = _timings(edid, block)
+    del rows[_position(index, len(rows))]
+    result = _write_list(edid, block, rows)
+    if target == "vtb":
+        return result
+    order = _order(edid)
+    del order[block][index]
+    return _remap(result, order)
+
+
+def move_detailed_timing(
+    edid: EdidData, index: int, destination: int, *, target: str = "base",
+    extension_index: int | None = None, copy: bool = False,
+    destination_target: str | None = None, destination_extension_index: int | None = None,
+) -> EdidData:
+    """Move or duplicate a DTD. Destination is its final zero-based position."""
+    boolean("copy", copy)
+    source = _location(edid, target, extension_index)
+    if destination_extension_index is None and destination_target in (None, target):
+        dest = source
     else:
-        raise ValueError(f"Invalid target {target!r}, expected 'base' or 'cta'")
-
-
-def _remove_dtd_base(edid: EdidData, index: int) -> EdidData:
-    """Zero out the DTD at *index* in the base block."""
-    base_raw = edid.base.raw
-    num_dtds = _count_base_dtds(base_raw)
-
-    if not (0 <= index < num_dtds):
-        raise ValueError(
-            f"DTD index {index} out of range (base block has {num_dtds} DTDs)"
-        )
-
-    # Find the slot for the n-th DTD
-    dtd_count = 0
-    for i in range(_DESC_SLOTS):
-        off = _base_descriptor_offset(i)
-        if base_raw[off] != 0 or base_raw[off + 1] != 0:
-            if dtd_count == index:
-                ba = bytearray(base_raw)
-                ba[off : off + _DESC_SIZE] = b'\x00' * _DESC_SIZE
-                new_base = recalculate_checksum(bytes(ba))
-                return rebuild_base_edid(edid, new_base)
-            dtd_count += 1
-
-    # Should never reach here due to range check
-    raise ValueError(f"DTD index {index} not found")  # pragma: no cover
-
-
-def _remove_dtd_cta(edid: EdidData, index: int) -> EdidData:
-    """Remove DTD at *index* from the CTA block, shifting remaining data."""
-    if edid.cta is None:
-        raise ValueError("No CTA-861 block found in EDID")
-
-    cta_block_index = find_cta_block_index(edid)
-    if cta_block_index is None:
-        raise ValueError("Cannot locate CTA block index in raw EDID data")
-
-    cta_raw = edid.cta.raw
-    dtd_offset = cta_raw[2]
-
-    # Collect DTD positions
-    dtd_positions: list[int] = []
-    pos = dtd_offset
-    while pos + 18 <= 127:
-        if cta_raw[pos] == 0 and cta_raw[pos + 1] == 0:
-            break
-        dtd_positions.append(pos)
-        pos += 18
-
-    if not (0 <= index < len(dtd_positions)):
-        raise ValueError(
-            f"CTA DTD index {index} out of range ({len(dtd_positions)} DTDs in CTA)"
-        )
-
-    target_pos = dtd_positions[index]
-    ba = bytearray(cta_raw)
-
-    # Shift everything after the removed DTD left by 18 bytes
-    end = target_pos + _DESC_SIZE
-    ba[target_pos:127 - _DESC_SIZE] = ba[end:127]
-    # Zero-pad the freed space at the end
-    ba[127 - _DESC_SIZE:127] = b'\x00' * _DESC_SIZE
-
-    new_cta = recalculate_checksum(bytes(ba))
-    return rebuild_cta_edid(edid, cta_block_index, new_cta)
+        dest_target = target if destination_target is None else destination_target
+        if dest_target == "cta" and destination_extension_index is None:
+            # A previous operation may have selected a different CTA than
+            # the parser would choose after saving and reopening this file.
+            matches = [e.index for e in edid.extensions if e.tag == 2]
+            if len(matches) > 1:
+                raise ValueError(f"Choose destination_extension_index from the physical CTA blocks {matches}")
+            if matches:
+                destination_extension_index = matches[0]
+        dest = _location(edid, dest_target, destination_extension_index)
+    rows = _timings(edid, source)
+    row = rows[_position(index, len(rows))]
+    if source == dest and not copy and type(destination) is int and index == destination:
+        return edid
+    _validated(_parse_detailed_timing(row))
+    positions = _order(edid)
+    previous = None
+    if not copy:
+        del rows[index]
+        if source in positions:
+            previous = positions[source].pop(index)
+    receiving = rows if source == dest else _timings(edid, dest)
+    _position(destination, len(receiving), insert=True)
+    receiving.insert(destination, row)
+    if dest in positions:
+        positions[dest].insert(destination, previous)
+    result = _write_list(edid, source, rows) if source != dest and not copy else edid
+    result = _write_list(result, dest, receiving)
+    if source not in positions and dest not in positions:
+        return result
+    return _remap(result, positions)
 
 
 def add_resolution_preset(
-    edid: EdidData,
-    width: int,
-    height: int,
-    refresh_hz: float,
-    *,
-    method: str = "cvt-rb2",
-    target: str = "base",
-    interlaced: bool = False,
+    edid: EdidData, width: int, height: int, refresh_hz: float | None = None,
+    *, method: str = "cvt-rb2", target: str = "base", interlaced: bool = False,
+    extension_index: int | None = None, position: int | None = None,
+    video_optimized: bool = False, manual: Mapping[str, object] | None = None,
+    polarity: tuple[bool, bool] | None = None,
+    h_image_size_mm: int | None = None, v_image_size_mm: int | None = None,
 ) -> EdidData:
-    """
-    Convenience wrapper: calculate timing parameters then add a DTD.
-
-    Uses calculate_timing() from the timing module, then calls add_detailed_timing().
-    """
+    """Generate a timing from full-frame dimensions and field refresh in Hz."""
     params = calculate_timing(
-        width, height, refresh_hz,
-        method=method, interlaced=interlaced,
+        width, height, refresh_hz, method=method, interlaced=interlaced, manual=manual,
+        dtd=True, video_optimized=video_optimized, polarity=polarity,
     )
-    # EDID stores pixel clock in 10 kHz units; round to nearest 10
-    pixel_clock_khz = round(params.pixel_clock_khz / 10) * 10
     return add_detailed_timing(
-        edid,
-        pixel_clock_khz=pixel_clock_khz,
-        h_active=params.h_active,
-        h_blanking=params.h_blanking,
-        h_front_porch=params.h_front_porch,
-        h_sync_width=params.h_sync_width,
-        v_active=params.v_active,
-        v_blanking=params.v_blanking,
-        v_front_porch=params.v_front_porch,
-        v_sync_width=params.v_sync_width,
-        h_sync_positive=params.h_sync_positive,
-        v_sync_positive=params.v_sync_positive,
-        interlaced=params.interlaced,
-        target=target,
+        edid, **params.as_dtd(), target=target, extension_index=extension_index, position=position,
+        h_image_size_mm=h_image_size_mm, v_image_size_mm=v_image_size_mm,
     )

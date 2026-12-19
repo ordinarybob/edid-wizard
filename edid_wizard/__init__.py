@@ -4,5 +4,17 @@ EDID Wizard — A safe, modular EDID inspection and modification tool.
 Safety invariants are documented in PRINCIPLES.md.
 """
 
-__version__ = "0.1.0"
-__all__ = ["parser", "modifier", "cli", "system", "gui"]
+__version__ = "0.2.0"
+__all__ = [
+    "__version__",
+    "backup",
+    "cli",
+    "diff",
+    "format",
+    "modifier",
+    "parser",
+    "persist",
+    "system",
+    "timing",
+    "web",
+]

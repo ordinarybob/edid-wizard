@@ -1,0 +1,62 @@
+{
+  "cid": {
+    "distinct": 233,
+    "distinct_valid": 233,
+    "download": "https://standards-oui.ieee.org/cid/cid.csv",
+    "exceptional": [],
+    "rows": 233,
+    "sha256": "0728ee2b808ce557b3826b9750875a2040a6be6e8bef1c3cc5a54dbb8d4fe8fb",
+    "valid_ids_sha256": "93395c882cd4acbb74dc8e5169a443a078ffc0285865612ca3c4003d6e5f2658"
+  },
+  "mam": {
+    "distinct": 6740,
+    "distinct_valid": 6740,
+    "download": "https://standards-oui.ieee.org/oui28/mam.csv",
+    "exceptional": [],
+    "rows": 6740,
+    "sha256": "3854fb237683ab6bdc846877d7e4530f7c2bd04e1b41d87b8a13fcec62c1ed44",
+    "valid_ids_sha256": "ad49a7144a962d0b9f1c4b9f15ade489f0a514f53ed32a433883ef3ae486af11"
+  },
+  "mas": {
+    "distinct": 7349,
+    "distinct_valid": 7349,
+    "download": "https://standards-oui.ieee.org/oui36/oui36.csv",
+    "exceptional": [],
+    "rows": 7349,
+    "sha256": "1f20aeb887410936369a33be512cbc1696a32b81f29b05d735b8dd95707b7c79",
+    "valid_ids_sha256": "6b571c3c32c8474a62ed3bee1ab6585330c51a65d71fdd808ec3036b0eee0f7f"
+  },
+  "oui": {
+    "distinct": 40706,
+    "distinct_valid": 40706,
+    "download": "https://standards-oui.ieee.org/oui/oui.csv",
+    "exceptional": [],
+    "rows": 40709,
+    "sha256": "4480afd81c5cb747ff7472d739994c527bff248d8d60301e8c9d1188dd67e4fc",
+    "valid_ids_sha256": "5f8c0deaced32c3a7b93188bd86dd814cadeffb96de20437e3275c6bb352c302",
+    "wire_examples": {
+      "00001A": "ADVANCED MICRO DEVICES",
+      "000C03": "HDMI Licensing, LLC",
+      "00D046": "DOLBY LABORATORIES, INC.",
+      "90848B": "HDR10+ Technologies, LLC",
+      "C45DD8": "HDMI Forum"
+    }
+  },
+  "pnp": {
+    "distinct": 2557,
+    "distinct_valid": 2552,
+    "download": "https://uefi.org/uefi-pnp-export",
+    "exceptional": [
+      "AMS\u00a0",
+      "EPH\u00a0",
+      "VQ@",
+      "WEL\u00a0",
+      "inu"
+    ],
+    "latest_approval": "2025-01-28",
+    "rows": 2557,
+    "sentinel": true,
+    "sha256": "3a9e5900bb4cb405743dcdf63a7bcc2efce2e4c2c993bd7156a3b93d0c7afd2a",
+    "valid_ids_sha256": "fb56fefbaa248923a8c94640e29602df4c8f7079df7c9c63fae26ff6f5100e75"
+  }
+}

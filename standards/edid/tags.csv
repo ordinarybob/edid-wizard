@@ -1,0 +1,11 @@
+tag_hex,a1_historical,a2_partial,handling
+01,LCD timing,unlisted,preserve
+02,Additional timing type 2,CEA-861,CTA
+10,unlisted,Video timing block,VTB
+20,EDID 2.0 extension,unlisted,preserve
+30,Color information type 0,unlisted,preserve
+40,DVI features,Display information,DI
+50,Touch screen,Localized strings,LS
+60,unlisted,Digital packet video link,preserve
+F0,Block map,Block map,map
+FF,Manufacturer,Manufacturer,preserve

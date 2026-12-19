@@ -1,5 +1,5 @@
 """
-EDID parser — Base Block, CTA-861 / HF-VSDB, and DisplayID extensions.
+EDID parser — base, CTA-861, VTB-EXT, DI-EXT, LS-EXT and DisplayID blocks.
 
 Safety: This module is read-only. It never writes to hardware or files.
 All parsing is defensive (validates checksums and structure).
@@ -7,10 +7,28 @@ All parsing is defensive (validates checksums and structure).
 
 from __future__ import annotations
 
-from ._common import BLOCK_SIZE, EDID_HEADER, OUI_HDMI, OUI_HF_VSDB, TAG_VSDB, compute_checksum, validate_checksum
-from .base import parse_base_block
-from .cta import parse_cta_block, resolve_vic
+from ._common import (
+    AUDIO_EXTENSION_NAMES,
+    AUDIO_FORMAT_NAMES,
+    BLOCK_SIZE,
+    EDID_HEADER,
+    ESTABLISHED_TIMINGS,
+    OUI_HDMI,
+    OUI_HF_VSDB,
+    SAMPLE_RATES_KHZ,
+    TAG_AUDIO,
+    TAG_EXTENDED,
+    TAG_SPEAKER,
+    TAG_VIDEO,
+    TAG_VSDB,
+    compute_checksum,
+    validate_checksum,
+)
+from .base import parse_base_block, parse_cvt_timing, parse_standard_timing, parse_vtb_block
+from .cta import link_cta_records, parse_cta_block, resolve_vic
 from .displayid import parse_displayid_block
+from .displayinfo import parse_displayinfo_block
+from .localized import localized_issues, parse_localized_block
 from .models import (
     AmdVsdb,
     BaseBlock,
@@ -19,66 +37,119 @@ from .models import (
     ColorimetryData,
     Cta3dStructure,
     CtaBlock,
+    CtaRecord,
+    CvtTiming,
     DetailedTiming,
     DisplayDescriptor,
+    DisplayIdAdaptiveSync,
     DisplayIdBlock,
+    DisplayIdBrightnessRange,
+    DisplayIdCodeList,
+    DisplayIdCtaRecord,
     DisplayIdDataBlock,
     DisplayIdDisplayParams,
+    DisplayIdDisplayPort,
     DisplayIdEnumeratedTiming,
     DisplayIdEotf,
     DisplayIdInterfaceFeatures,
     DisplayIdProductIdentity,
+    DisplayIdRange,
+    DisplayIdTiledTopology,
     DisplayIdTiming,
+    DisplayInfoBlock,
+    DisplayInfoCurve,
     DisplayRangeLimits,
     DolbyVisionProfile,
     DolbyVisionVsdb,
     EdidData,
+    Extension,
+    HdmiAudio,
+    HdmiAudioDescriptor,
     HdmiVsdb,
     HdrDynamicMetadata,
     HdrStaticMetadata,
     HfVsdb,
+    LocalizedBlock,
+    LocalizedTable,
+    NativeVideoResolution,
+    RoomConfiguration,
     ShortAudioDescriptor,
     ShortVideoDescriptor,
     SpeakerAllocation,
+    SpeakerLocation,
     StandardTiming,
     VicResolution,
     VideoCapability,
     VideoInputDefinition,
+    VtbBlock,
     Y420CapabilityMap,
 )
 
 __all__ = [
+    "AUDIO_EXTENSION_NAMES",
+    "AUDIO_FORMAT_NAMES",
     "BLOCK_SIZE",
     "EDID_HEADER",
+    "ESTABLISHED_TIMINGS",
     "OUI_HDMI",
     "OUI_HF_VSDB",
+    "SAMPLE_RATES_KHZ",
+    "TAG_AUDIO",
+    "TAG_EXTENDED",
+    "TAG_SPEAKER",
+    "TAG_VIDEO",
     "TAG_VSDB",
     "compute_checksum",
     "validate_checksum",
     "parse_base_block",
+    "parse_cvt_timing",
+    "parse_standard_timing",
+    "parse_vtb_block",
+    "CvtTiming",
+    "VtbBlock",
+    "LocalizedBlock",
+    "LocalizedTable",
+    "parse_localized_block",
     "parse_cta_block",
     "parse_displayid_block",
+    "parse_displayinfo_block",
     "AmdVsdb",
     "BaseBlock",
     "BaseBlockFeatures",
     "Chromaticity",
     "ColorimetryData",
     "Cta3dStructure",
+    "CtaRecord",
+    "HdmiAudio",
+    "HdmiAudioDescriptor",
+    "NativeVideoResolution",
+    "RoomConfiguration",
+    "SpeakerLocation",
     "CtaBlock",
     "DetailedTiming",
     "DisplayDescriptor",
     "DisplayIdBlock",
+    "DisplayIdBrightnessRange",
     "DisplayIdDataBlock",
     "DisplayIdDisplayParams",
+    "DisplayIdDisplayPort",
     "DisplayIdEnumeratedTiming",
     "DisplayIdEotf",
     "DisplayIdInterfaceFeatures",
     "DisplayIdProductIdentity",
+    "DisplayIdTiledTopology",
+    "DisplayIdRange",
+    "DisplayIdAdaptiveSync",
+    "DisplayIdCodeList",
+    "DisplayIdCtaRecord",
     "DisplayIdTiming",
+    "DisplayInfoBlock",
+    "DisplayInfoCurve",
     "DisplayRangeLimits",
     "DolbyVisionProfile",
     "DolbyVisionVsdb",
     "EdidData",
+    "Extension",
     "HdmiVsdb",
     "HdrDynamicMetadata",
     "HdrStaticMetadata",
@@ -102,73 +173,70 @@ __all__ = [
 
 
 def parse_edid(data: bytes) -> EdidData:
-    """
-    Parse a complete EDID binary (one or more 128-byte blocks).
+    """Inspect a complete binary without losing damaged, repeated or unknown blocks."""
+    from .._invariants import framing_errors
+    from ..layout import physical_blocks
 
-    Raises ValueError if data length is not a multiple of 128,
-    or if the base block is invalid.
-    """
-    if len(data) % BLOCK_SIZE != 0:
-        raise ValueError(
-            f"EDID data length {len(data)} is not a multiple of {BLOCK_SIZE}"
-        )
-
-    num_blocks = len(data) // BLOCK_SIZE
-    if num_blocks < 1:
-        raise ValueError(
-            f"EDID data length {len(data)} is not a multiple of {BLOCK_SIZE}"
-        )
-
-    base_raw = data[:BLOCK_SIZE]
-    base = parse_base_block(base_raw)
-
-    cta: CtaBlock | None = None
-    displayid: DisplayIdBlock | None = None
+    data = bytes(data)
+    blocks = physical_blocks(data)
+    base = parse_base_block(blocks[0])
+    warnings = framing_errors(data)
+    warnings.extend(base.parse_warnings)
+    cta = None
+    cta_index = None
+    displayid = None
+    displayid_index = None
+    extensions = []
     extra_blocks: list[bytes] = []
-    warnings: list[str] = []
-
-    actual_extensions = num_blocks - 1
-    if base.extension_count != actual_extensions:
-        warnings.append(
-            f"Extension count mismatch: base block declares "
-            f"{base.extension_count}, but {actual_extensions} extension "
-            f"block(s) present in binary"
-        )
-
-    for i in range(1, num_blocks):
-        block = data[i * BLOCK_SIZE:(i + 1) * BLOCK_SIZE]
-        tag = block[0]
-
-        if tag == 0x02 and cta is None:
-            try:
-                cta = parse_cta_block(block)
-            except ValueError:
-                extra_blocks.append(block)
-        elif tag == 0x70 and displayid is None:
-            try:
-                displayid = parse_displayid_block(block)
-            except ValueError:
-                extra_blocks.append(block)
+    for index, raw in enumerate(blocks[1:], 1):
+        decoded: CtaBlock | DisplayIdBlock | DisplayInfoBlock | VtbBlock | LocalizedBlock | None = None
+        error: str | None = None
+        try:
+            if raw[0] == 0x02:
+                decoded = parse_cta_block(raw)
+            elif raw[0] == 0x10:
+                decoded = parse_vtb_block(raw, base.edid_revision)
+            elif raw[0] == 0x40:
+                decoded = parse_displayinfo_block(raw, base=base)
+            elif raw[0] == 0x50:
+                decoded = parse_localized_block(raw)
+            elif raw[0] == 0x70:
+                decoded = parse_displayid_block(raw)
+            elif not validate_checksum(raw):
+                raise ValueError("Invalid extension checksum")
+        except ValueError as exc:
+            error = str(exc)
+            label = f"Extension {index} (0x{raw[0]:02X})"
+            if not any(w.startswith(label) for w in warnings):
+                warnings.append(f"{label}: {error}")
+        extensions.append(Extension(index, raw, decoded, error))
+        if isinstance(decoded, (CtaBlock, DisplayIdBlock, DisplayInfoBlock, LocalizedBlock)):
+            warnings.extend(f"Extension {index}: {w}" for w in decoded.parse_warnings)
+        if isinstance(decoded, CtaBlock) and cta is None:
+            cta, cta_index = decoded, index
+        elif isinstance(decoded, DisplayIdBlock) and displayid is None:
+            displayid, displayid_index = decoded, index
         else:
-            extra_blocks.append(block)
-
-    if cta is not None:
-        warnings.extend(cta.parse_warnings)
-    if displayid is not None:
-        warnings.extend(displayid.parse_warnings)
-
-    return EdidData(
+            extra_blocks.append(raw)
+    link_cta_records(extensions)
+    result = EdidData(
         raw=data,
         base=base,
         cta=cta,
         displayid=displayid,
         extra_blocks=extra_blocks,
         parse_warnings=warnings,
+        extensions=tuple(extensions),
+        cta_index=cta_index,
+        displayid_index=displayid_index,
     )
+    result.parse_warnings.extend(localized_issues(result))
+    return result
 
 
 def load_edid_file(path: str) -> EdidData:
-    """Load and parse an EDID binary file from disk."""
-    with open(path, "rb") as f:
-        data = f.read()
-    return parse_edid(data)
+    """Load and parse a binary EDID without reading an unbounded file."""
+    from ..layout import MAX_EDID
+
+    with open(path, "rb") as stream:
+        return parse_edid(stream.read(MAX_EDID + 1))

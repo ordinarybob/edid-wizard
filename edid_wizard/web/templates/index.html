@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+{% include 'partials/head.html' %}
+<body class="quick-fix-mode">
+
+{% include 'partials/header.html' %}
+
+<!-- Main Content -->
+<main id="main">
+    {% include 'partials/guided_home.html' %}
+
+    {% include 'partials/status_bar.html' %}
+
+    {% include 'partials/viewer_left.html' %}
+
+    <!-- Center Panel: Modification Controls -->
+    <section id="center-panel" aria-labelledby="mod-title">
+        <h2 id="mod-title">Display editor</h2>
+        <section id="organizer" aria-label="Resolution and extension editor" hidden></section>
+        <div id="mod-panels">
+            <div class="placeholder" id="mod-placeholder">Load an EDID to enable editing controls.</div>
+
+            {% include 'partials/mod_sections/base.html' %}
+            {% include 'partials/mod_sections/dtd.html' %}
+            {% include 'partials/mod_sections/hf_vsdb.html' %}
+            {% include 'partials/mod_sections/hdmi_vsdb.html' %}
+            {% include 'partials/mod_sections/cta.html' %}
+            {% include 'partials/mod_sections/displayid.html' %}
+            {% include 'partials/mod_actions.html' %}
+        </div>
+    </section>
+
+    {% include 'partials/viewer_right.html' %}
+</main>
+
+{% include 'partials/wizards/_chrome.html' %}
+
+{% include 'partials/footer.html' %}
+
+<script src="/static/status_bar.js"></script>
+<script src="/static/guided_flow.js"></script>
+</body>
+</html>

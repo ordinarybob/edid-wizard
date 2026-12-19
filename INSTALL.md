@@ -1,0 +1,125 @@
+# Installation
+
+Use Linux with Python 3.10 or newer and its `venv` support. Work from the extracted source directory unless you already have a wheel. The CLI needs only the Python standard library at runtime. The local web editor adds Flask.
+
+To check the published timing and format examples before installation, run `python3 -I -B standards/check.py .` from the extracted source directory. The source archive includes the [reference data](standards/README.md). You can use the application wheel on its own.
+
+## Personal installation
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install ".[gui]"
+edid-wizard --version
+edid-wizard --help
+```
+
+For a **local wheel**, create and activate the environment as above. Replace the install line with the following, adjusting the path to your copy.
+
+```bash
+python -m pip install "./dist/edid_wizard-0.2.0-py3-none-any.whl[gui]"
+```
+
+Omit `[gui]` for the CLI alone. Extract the source archive for the documentation, example plans, desktop launcher and offline sample. In later sessions, activate the same environment or run `.venv/bin/edid-wizard` directly. Run `python -I -m edid_wizard --version` to check the installed package even from a directory containing another source copy.
+
+### Local web editor
+
+Run `edid-wizard gui` in a terminal. It listens on `127.0.0.1` and opens the browser with a private, per-launch sign-in link. Use `edid-wizard gui --no-browser` to print the full link in an interactive terminal and open it yourself. This also works if the usual browser launcher fails. Keep it private. Opening the plain address alone shows a sign-in page in a fresh session. Use `edid-wizard gui --port 0` to choose an available port.
+
+Keep the terminal open during a display trial. Closing the tab leaves the server running. Press Ctrl+C in the terminal to stop it after the trial ends. A standard user can edit, inspect and export. If an action requires elevated privileges, export the reviewed file and use the administrator CLI below.
+
+### Optional desktop entry
+
+The [launcher](examples/edid-wizard.desktop) starts the editor in a terminal so the sign-in fallback and stop control remain available. For a new personal desktop entry, copy it into your applications directory.
+
+```bash
+mkdir -p "$HOME/.local/share/applications"
+install -m 0644 examples/edid-wizard.desktop "$HOME/.local/share/applications/edid-wizard.desktop"
+```
+
+If your desktop session cannot find `edid-wizard` on its executable search path, edit the installed copy. Set [`TryExec`](https://specifications.freedesktop.org/desktop-entry/latest/recognized-keys.html) to the full path of your virtual environment’s `bin/edid-wizard`. Set [`Exec`](https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html) to the same path followed by ` gui`. On that line, double-quote a path containing spaces and put `gui` outside the quotes. Use absolute paths without `~` or shell variables.
+
+## Administrator installation
+
+Prepare a trusted, non-editable wheel for privileged operations. Systemd, udev and next-boot trials require an interpreter and package available at boot. The installer checks ownership, permissions, path and an isolated import. A working personal virtual environment can fail these checks.
+
+Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.2.0 wheel.
+
+```bash
+python -m pip install build
+python -m build
+```
+
+For a new installation under `/opt`, run the following from the directory containing `dist/`. Inspect the wheel and destination before granting admin privileges. Use your system’s root-owned Python 3 executable if it differs from `/usr/bin/python3`.
+
+```bash
+sudo /usr/bin/python3 -I -m venv /opt/edid-wizard
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.2.0-py3-none-any.whl
+sudo /opt/edid-wizard/bin/python -I -m edid_wizard --version
+sudo /opt/edid-wizard/bin/edid-wizard grace-revert --help
+```
+
+For recovery, the app shows the absolute path to a root-owned launcher when available. Otherwise it uses `/opt/edid-wizard/bin/edid-wizard`. If you installed elsewhere, substitute your trusted administrator path in the printed commands.
+
+Keep the interpreter and installed package root-owned and free from group or other write access. Choose a local path available early in boot, outside home directories, temporary storage and removable media. Never add a user-writable checkout to root’s `PYTHONPATH`. Keep the installation in place while its boot services, overrides or recovery entries are in use. Before moving or removing it, remove those configurations with the same version that installed them and verify the result.
+
+### Updating an existing udev rule
+
+For connector-specific card events, the rule checks `/sys/class/drm/CONNECTOR/connector_id`. On older kernels without the attribute it needs `/bin/grep` and a readable [DRM atomic state listing](standards/linux/README.md#filtering-hotplug-events) for that card. If neither identifies the connector, the event is ignored. Use systemd for startup and check the display manually after reconnecting on these systems.
+
+Updating the package leaves installed rules in place. Older rules can treat a change in content protection or privacy screen state as a reconnect. Do not edit an installed rule by hand. Its contents are checked against the installation record.
+
+For an ordinary udev installation, [review a replacement](QUICKSTART.md#configure-a-boot-trial) with the same display and saved candidate. Use `--method udev --dry-run`, then `--method udev --previous-installation-id ID --confirm` with the ID shown in the preview. Finish any pending grace trial first.
+
+If the replacement fails, the installer tries to restore the previous rule. For automatic recovery after an unconfirmed boot trial, add `--grace` to both commands on a systemd host. Explicit removal never reinstates the previous rule.
+
+For a one-shot installation, even a confirmed one, [remove it](QUICKSTART.md#remove-an-installation) and verify the original display before installing again.
+
+### Optional administrator web session
+
+The installation above provides the CLI. To use **Test on display** or **Review installation** directly from the browser, also install the web dependencies. As a normal user with the same Python version, [download the wheels](https://pip.pypa.io/en/stable/cli/pip_download/) into a new directory.
+
+```bash
+python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.2.0-py3-none-any.whl[gui]"
+```
+
+Review the files, then [install from the local directory](https://pip.pypa.io/en/stable/cli/pip_install/) and start the server in a private, interactive terminal.
+
+```bash
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.2.0"
+sudo /opt/edid-wizard/bin/edid-wizard gui --port 0 --no-browser
+```
+
+The root server always leaves browser launch to you. Open its private link in your ordinary browser on the same computer. Anyone with that link can request privileged actions. Stop the server with Ctrl+C when finished.
+
+## Linux integration requirements
+
+| Action | What Linux must provide |
+| --- | --- |
+| List connectors | DRM connector directories under `/sys/class/drm` |
+| Read a display | A connected port and readable EDID. For diagnostics, `read --raw` can also save complete cached blocks on a disconnected port. |
+| Temporary test | Root access, writable debugfs `edid_override` and sysfs `status` endpoints, a connected display with readable EDID, a connector whose force setting reads `unspecified` and a driver that can refresh modes |
+| systemd or udev | The live override prerequisites, the relevant service manager and the boot-available installation above |
+| Firmware | A uniquely identifiable loader, selected kernels with `CONFIG_DRM_LOAD_EDID_FIRMWARE=y`, and a supported initramfs generator with inspectable output |
+| `persist --grace` | A working systemd boot, boot IDs, persistent state and the checked recovery interpreter |
+
+Firmware support covers editable Type #1 entries for active systemd-boot and grubby, plus supported GRUB configurations using `update-grub` or `grub-mkconfig`. The image adapters use `update-initramfs`, `dracut`, `mkinitcpio` or `booster`. Depending on image compression, verification may also need `zstd`, `lz4` or `lzop`. A tool on the executable search path alone cannot identify the correct boot target. Ambiguous installations, unsupported layouts such as a unified kernel image without a separate initrd, and unverified kernel support stop the firmware operation.
+
+Check the boot options for `drm.edid_firmware=` or `drm.edid-firmware=` after `--`. Linux passes these arguments to init, but a loadable DRM module can still pick them up. Even an empty assignment or one for another display can replace the entire list. The wizard leaves init arguments untouched and stops firmware installation until you resolve the conflict. Check the normal and recovery entries before retrying.
+
+The [NVIDIA modesetting interface](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/620.85.02/src/nvidia-modeset/kapi/interface/nvkms-kapi.h#L41) and [AMD Display Core](https://github.com/torvalds/linux/blob/v7.3/drivers/gpu/drm/amd/display/dc/dc_ddc_types.h#L181-L182) each have a 2,048-byte EDID buffer. EDID Wizard limits overrides on the NVIDIA and amdgpu drivers to 16 blocks including the base EDID. It checks the selected card’s driver before applying or restoring a larger file. You can still save a valid larger file offline. The [connector property can update before the driver accepts all the bytes](https://github.com/torvalds/linux/blob/v7.3/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_helpers.c#L1248-L1280). Check the active mode on the intended output before keeping a trial.
+
+Use the [quick start](QUICKSTART.md) to preview and test before installation. See [troubleshooting](TROUBLESHOOTING.md) if a capability check fails.
+
+## Uninstall
+
+1. Undo any temporary [single](TROUBLESHOOTING.md#undo-a-temporary-override) or [group](TROUBLESHOOTING.md#undo-a-group-trial) trials and stop the web server with Ctrl+C after recovery finishes.
+2. If you used startup overrides, keep the administrator CLI installed. Run `sudo /opt/edid-wizard/bin/edid-wizard persist-status --json` and check every installation, including unplugged displays. Use the [single](QUICKSTART.md#remove-an-installation) or [group](QUICKSTART.md#remove-several-systemd-installations) removal procedure. Reboot, check the picture and repeat the status check. Resolve any discovery error, remaining installation, [interrupted operation](TROUBLESHOOTING.md#undo-a-group-trial) or [pending service reload](TROUBLESHOOTING.md#a-service-reload-failed-during-rollback) before removing the CLI.
+3. If you installed the optional launcher, remove your copy of `~/.local/share/applications/edid-wizard.desktop`. Run the applicable commands below. Check the package path at each prompt. Substitute your own virtual environment paths if needed.
+
+```bash
+.venv/bin/python -I -m pip uninstall edid-wizard
+sudo /opt/edid-wizard/bin/python -I -m pip uninstall edid-wizard
+```
+
+You can remove a dedicated virtual environment once it contains nothing else you need. Keep backups private. Uninstalling the package leaves saved files and recovery archives in place, including the default `/var/lib/edid-wizard/backups` directory.

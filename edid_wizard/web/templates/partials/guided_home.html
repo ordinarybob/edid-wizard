@@ -1,0 +1,126 @@
+<section id="guided-home" class="guided-home" aria-labelledby="guided-home-heading">
+    <div class="guided-top">
+        <h2 class="guided-home-heading" id="guided-home-heading">Quick fix</h2>
+        <span id="guided-source" class="guided-hint">No display or file open</span>
+    </div>
+    <ol class="guided-steps">
+        <li class="guided-step is-active" data-step="1" id="guided-step-1">
+            <h3 class="guided-step-title">
+                <button type="button" class="guided-step-header" id="guided-heading-1"
+                        aria-controls="guided-body-1" aria-expanded="true">
+                    <span class="guided-step-num" aria-hidden="true">1</span>
+                    <span class="guided-step-title-text">Open a display or file</span>
+                    <span class="guided-annotation" id="guided-note-1"></span>
+                </button>
+            </h3>
+            <div class="guided-step-body" id="guided-body-1">
+                <p>Read the connected display to test or install changes. Open a file to edit a copy offline.</p>
+                <div class="guided-pick-row">
+                    <label for="guided-connector-select">Display</label>
+                    <select id="guided-connector-select" disabled><option value="">Checking connectors…</option></select>
+                    <button type="button" id="guided-read-btn" class="mod-btn mod-btn-primary" disabled>Read display</button>
+                    <button type="button" id="guided-refresh-btn" class="mod-btn">Refresh</button>
+                    <button type="button" id="guided-open-btn" class="mod-btn">Open file</button>
+                    <input type="file" id="guided-file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe" hidden>
+                </div>
+                <p id="guided-source-hint" class="guided-hint">Select a connector or open a file.</p>
+                <p id="guided-step1-error" class="guided-step1-error" role="alert" hidden></p>
+            </div>
+        </li>
+        <li class="guided-step" data-step="2" id="guided-step-2">
+            <h3 class="guided-step-title">
+                <button type="button" class="guided-step-header" id="guided-heading-2"
+                        aria-controls="guided-body-2" aria-expanded="false" disabled>
+                    <span class="guided-step-num" aria-hidden="true">2</span>
+                    <span class="guided-step-title-text">Choose a change</span>
+                    <span class="guided-annotation" id="guided-note-2">Open a source first</span>
+                </button>
+            </h3>
+            <div class="guided-step-body" id="guided-body-2" hidden>
+                <div class="task-grid" role="group" aria-label="Display changes">
+                    <button type="button" data-wizard-id="cap_refresh"><strong>Limit refresh rate</strong><span>Remove higher refresh rates.</span></button>
+                    <button type="button" data-wizard-id="fix-vrr-range"><strong>Adjust variable refresh</strong><span>Set the VRR range in Hz.</span></button>
+                    <button type="button" data-wizard-id="custom-resolution"><strong>Add a resolution</strong><span>Choose size, rate and timing.</span></button>
+                    <button type="button" data-wizard-id="limit-color-depth"><strong>Limit color depth</strong><span>Review advertised bit depths.</span></button>
+                    <button type="button" data-wizard-id="fix-hdr"><strong>Adjust HDR</strong><span>Change HDR formats and brightness.</span></button>
+                    <button type="button" id="guided-expert-btn"><strong>Open expert editor</strong><span>Edit individual fields and extensions.</span></button>
+                </div>
+            </div>
+        </li>
+        <li class="guided-step" data-step="3" id="guided-step-3">
+            <h3 class="guided-step-title">
+                <button type="button" class="guided-step-header" id="guided-heading-3"
+                        aria-controls="guided-body-3" aria-expanded="false" disabled>
+                    <span class="guided-step-num" aria-hidden="true">3</span>
+                    <span class="guided-step-title-text">Review the changes</span>
+                    <span class="guided-annotation" id="guided-note-3">Open a source first</span>
+                </button>
+            </h3>
+            <div class="guided-step-body" id="guided-body-3" hidden>
+                <p id="guided-review-text">Compare this copy with the original EDID.</p>
+                <div class="guided-actions">
+                    <button type="button" id="guided-preview-btn" class="mod-btn mod-btn-primary" disabled>Review changes</button>
+                    <button type="button" id="guided-reset-btn" class="mod-btn" disabled>Reset browser copy</button>
+                </div>
+            </div>
+        </li>
+        <li class="guided-step" data-step="4" id="guided-step-4">
+            <h3 class="guided-step-title">
+                <button type="button" class="guided-step-header" id="guided-heading-4"
+                        aria-controls="guided-body-4" aria-expanded="false" disabled>
+                    <span class="guided-step-num" aria-hidden="true">4</span>
+                    <span class="guided-step-title-text">Export, test or install</span>
+                    <span class="guided-annotation" id="guided-note-4">Open a source first</span>
+                </button>
+            </h3>
+            <div class="guided-step-body" id="guided-body-4" hidden>
+                <p id="guided-delivery-reason" class="guided-hint"></p>
+                <div class="guided-actions">
+                    <button type="button" id="guided-export-btn" class="mod-btn mod-btn-primary" disabled>Export file</button>
+                    <button type="button" id="guided-trial-btn" class="mod-btn" aria-describedby="guided-delivery-reason" disabled>Test on display</button>
+                    <button type="button" id="guided-persist-btn" class="mod-btn mod-btn-write" aria-describedby="guided-delivery-reason" disabled>Review installation</button>
+                </div>
+                <p class="guided-hint">Leave the server running during a test. If time runs out, it tries to undo the changes. Check the result. Installing changes how Linux loads the EDID.</p>
+            </div>
+        </li>
+        <li class="guided-step" data-step="5" id="guided-step-5">
+            <h3 class="guided-step-title">
+                <button type="button" class="guided-step-header" id="guided-heading-5"
+                        aria-controls="guided-body-5" aria-expanded="false">
+                    <span class="guided-step-num" aria-hidden="true">5</span>
+                    <span class="guided-step-title-text">Check or undo an installation</span>
+                    <span class="guided-annotation" id="guided-note-5"></span>
+                </button>
+            </h3>
+            <div class="guided-step-body" id="guided-body-5" hidden>
+                <p>Choose a saved installation independently of the open editor. Check the picture before keeping a trial.</p>
+                <div class="guided-pick-row">
+                    <label for="guided-recovery-select">Installation</label>
+                    <select id="guided-recovery-select" disabled><option value="">Checking installations…</option></select>
+                    <button type="button" class="mod-btn" id="guided-recovery-refresh">Refresh status</button>
+                </div>
+                <p id="guided-recovery-notice" role="status"></p>
+                <div id="guided-recovery-details"></div>
+                <div class="guided-actions">
+                    <button type="button" class="mod-btn" id="guided-open-saved-btn" aria-describedby="guided-recovery-notice" disabled>Open saved copy offline</button>
+                    <button type="button" class="mod-btn mod-btn-primary" id="guided-confirm-btn" aria-describedby="guided-recovery-notice" disabled>Keep installation</button>
+                    <button type="button" class="mod-btn" id="guided-reload-btn" aria-describedby="guided-recovery-notice" disabled hidden>Retry service reload</button>
+                    <button type="button" class="mod-btn" id="guided-revert-btn" aria-describedby="guided-recovery-notice" disabled>Remove installation</button>
+                </div>
+                <fieldset id="guided-remove-group" hidden disabled>
+                    <legend>Remove several systemd installations</legend>
+                    <p id="guided-remove-group-help">Choose 2 to 16 saved installations, including disconnected displays.
+                        Removal stops future loading. Active displays and existing backups stay unchanged.</p>
+                    <div id="guided-remove-group-list"></div>
+                    <div class="guided-actions">
+                        <button type="button" class="mod-btn" id="guided-remove-group-review"
+                                aria-describedby="guided-remove-group-help guided-remove-group-notice" disabled>Review removal</button>
+                        <button type="button" class="mod-btn" id="guided-remove-group-clear" disabled>Clear selection</button>
+                        <span id="guided-remove-group-notice" class="guided-hint" role="status"></span>
+                    </div>
+                </fieldset>
+            </div>
+        </li>
+    </ol>
+    <p id="guided-feedback" role="status" aria-live="polite" hidden></p>
+</section>

@@ -1,0 +1,516 @@
+/* The server owns activation, timeout and rollback. Decisions always name a specific trial. */
+(() => {
+    "use strict";
+    const api = window.EDIDWIZ ||= {};
+
+    api.createWorkspaceTrials = function ({
+        run, notify, snapshot, fresh, delivery, post, request, ui, readyForDevice, hasPending, invalidate, updateControls,
+    }) {
+        const byId = id => document.getElementById(id);
+        const statusButton = byId("trial-status-btn");
+        const running = new Set(["starting", "pending", "keeping", "reverting"]);
+        const messages = {
+            starting: "Waiting for Linux to report the new EDID.",
+            keeping: "Rechecking the reported EDID without another mode scan.",
+            reverting: "Restoring the previous state.",
+            kept: "Linux reported the requested EDID. The server kept the temporary override.",
+            reverted: "The server restored the previous EDID settings. Check the picture.",
+            failed: "The display trial failed.",
+            rollback_failed: "Recovery failed. Check the display and override status before trying to restore a backup.",
+        };
+        const panel = ui.node("dialog", null, "modal-dialog workspace-dialog");
+        panel.id = "trial-dialog";
+        panel.setAttribute("aria-labelledby", "trial-title");
+        const title = ui.node("h2", "Display trial", "modal-title");
+        title.id = "trial-title";
+        const close = ui.button("Close", () => panel.close(), "mod-btn mod-btn-secondary");
+        close.autofocus = true;
+        const header = ui.node("div", null, "modal-header");
+        header.append(title, close);
+        const body = ui.node("div", null, "modal-body");
+        panel.append(header, body);
+        let action = false;
+        let displayedBusy;
+        let syncing = false;
+        let unknown = true;
+        let timer = null;
+        let generation = 0;
+        let recent = [];
+        const cards = new Map();
+
+        function busy() {
+            return action || unknown || recent.some(trial => running.has(trial.state));
+        }
+
+        function open() {
+            if (!panel.open) {
+                panel.showModal();
+                close.focus();
+            }
+        }
+
+        function targets(trial) {
+            return trial.targets ?? [trial];
+        }
+
+        function valid(item) {
+            if (!item || typeof item.trial_id !== "string" || !item.trial_id ||
+                !(item.state === "pending" || Object.hasOwn(messages, item.state))) return false;
+            if (item.targets === undefined) return typeof item.connector === "string" && !!item.connector;
+            return Array.isArray(item.targets) && item.targets.length >= 2 && !("connector" in item) &&
+                item.targets.every(t => typeof t?.connector === "string" && t.connector && /^[a-f0-9]{64}$/.test(t.sha256)) &&
+                new Set(item.targets.map(t => t.connector)).size === item.targets.length;
+        }
+
+        function describe(trial) {
+            const content = document.createDocumentFragment();
+            if (["kept", "rollback_failed"].includes(trial.state) && targets(trial).some(t => t.recovery_command)) {
+                content.append(ui.node("p", "For recovery, use the absolute path to your root-owned administrator installation."));
+            }
+            for (const item of targets(trial)) {
+                if (trial.targets) content.append(ui.node("h4", item.connector));
+                if (item.sha256) content.append(ui.node("p", "EDID SHA-256 " + item.sha256, "workspace-digest"));
+                if (item.backup_path) content.append(ui.node("p", "Backup: " + item.backup_path, "workspace-message"));
+                if (item.recovery_command && ["kept", "rollback_failed"].includes(trial.state)) {
+                    content.append(ui.node("code", "Recovery command: " + item.recovery_command, "workspace-command"));
+                }
+            }
+            return content;
+        }
+
+        function cardFor(id) {
+            if (cards.has(id)) return cards.get(id);
+            const container = ui.node("section", null, "trial-card");
+            const name = ui.node("h3");
+            const state = ui.node("p");
+            state.setAttribute("role", "status");
+            const details = ui.node("div");
+            const controls = ui.node("div", null, "modal-footer");
+            const undo = ui.button("Undo now", () => run(() => decide(id, "undo")));
+            const keep = ui.button("Keep", () => run(() => decide(id, "keep")), "mod-btn mod-btn-primary");
+            undo.dataset.decision = "undo";
+            keep.dataset.decision = "keep";
+            controls.append(undo, keep);
+            container.append(name, state, controls, details);
+            const card = {container, name, state, details, controls, keep, undo};
+            cards.set(id, card);
+            return card;
+        }
+
+        function render() {
+            const ids = new Set(recent.map(t => t.trial_id));
+            for (const [id, card] of cards) {
+                if (!ids.has(id)) {
+                    card.container.remove();
+                    cards.delete(id);
+                }
+            }
+            for (const trial of [...recent].reverse()) {
+                const card = cardFor(trial.trial_id);
+                if (!card.container.isConnected) body.prepend(card.container);
+                const pending = trial.state === "pending" && trial.pending_confirmation && trial.seconds_remaining > 0;
+                const name = trial.targets ? `all ${trial.targets.length} displays` : trial.connector;
+                const check = trial.targets ? "Check every picture." : "Check the picture.";
+                const prompt = `${check} ${trial.seconds_remaining} seconds remain. Closing this window does not keep the change.`;
+                card.name.textContent = trial.targets ? "Group trial for " + name : name;
+                card.state.textContent = unknown ? "Status unavailable. Waiting for server confirmation." :
+                    pending ? prompt : [messages[trial.state] || "Checking the outcome…", trial.error].filter(Boolean).join(" ");
+                card.state.classList.toggle("workspace-warning", ["failed", "rollback_failed"].includes(trial.state));
+                const key = JSON.stringify([trial.state, trial.targets ?? [trial.sha256, trial.backup_path, trial.recovery_command]]);
+                if (card.key !== key) {
+                    card.key = key;
+                    card.details.replaceChildren(describe(trial));
+                }
+                card.keep.textContent = trial.targets ? "Keep all" : "Keep";
+                card.undo.textContent = trial.targets ? "Undo all" : "Undo now";
+                card.controls.hidden = !pending;
+                card.undo.disabled = action || unknown || !pending;
+                card.keep.disabled = card.undo.disabled || !trial.apply_verified;
+                card.keep.setAttribute("aria-label", "Keep " + name);
+                card.undo.setAttribute("aria-label", "Undo " + name);
+            }
+            statusButton.hidden = !recent.length && !unknown;
+            statusButton.textContent = unknown ? "Recheck trials" : recent.some(t => running.has(t.state))
+                ? "Display trial active" : "Trial history";
+            updateControls();
+            const state = busy();
+            if (state !== displayedBusy) {
+                displayedBusy = state;
+                document.dispatchEvent(new CustomEvent("edid-trial-change", {detail: {busy: state}}));
+            }
+        }
+
+        function schedule() {
+            clearTimeout(timer);
+            if (!action && recent.some(t => running.has(t.state))) {
+                timer = window.setTimeout(() => run(() => synchronize(false)), 900);
+            }
+        }
+
+        async function synchronize(show = false) {
+            if (syncing || action) return;
+            syncing = true;
+            const order = generation;
+            try {
+                const result = await request("/api/trials");
+                if (order !== generation) return;
+                if (!Array.isArray(result.trials) || !result.trials.every(valid)) {
+                    throw new Error("Could not verify the state of the last display trial.");
+                }
+                recent = result.trials;
+                unknown = false;
+                render();
+                if (show && recent.length) open();
+            } catch (error) {
+                if (order === generation) {
+                    unknown = true;
+                    render();
+                    notify(error.message, "error");
+                }
+            } finally {
+                syncing = false;
+                schedule();
+            }
+        }
+
+        function accept(trial) {
+            if (!valid(trial)) throw new Error("Missing trial identity. Check the last trial on the server.");
+            recent = [trial, ...recent.filter(t => t.trial_id !== trial.trial_id)];
+            unknown = false;
+            render();
+        }
+
+        function matches(result, payload, source) {
+            if (!valid(result)) return false;
+            if (payload.trial_id) {
+                const previous = recent.find(t => t.trial_id === payload.trial_id);
+                if (!previous || payload.trial_id !== result.trial_id) return false;
+                const before = targets(previous);
+                return before.length === targets(result).length && targets(result).every((t, i) =>
+                    t.connector === before[i].connector && t.sha256 === before[i].sha256);
+            }
+            if (!payload.displays) return result.connector === payload.connector && result.sha256 === source.data.review.sha256;
+            return result.targets?.length === payload.displays.length && result.targets.every((t, i) =>
+                t.connector === payload.displays[i].connector && t.sha256 === source[i].data.review.sha256);
+        }
+
+        async function mutation(route, payload, source = null) {
+            if (action) return;
+            generation++;
+            action = true;
+            clearTimeout(timer);
+            render();
+            let lost = false;
+            try {
+                const result = await post(route, payload);
+                if (!matches(result, payload, source)) {
+                    throw new Error("The trial response does not match the requested display.");
+                }
+                accept(result);
+                if (!payload.trial_id) open();
+            } catch (error) {
+                if (matches(error.data, payload, source)) {
+                    accept(error.data);
+                    open();
+                } else {
+                    lost = true;
+                    unknown = true;
+                }
+                throw error;
+            } finally {
+                action = false;
+                if (payload.displays || (source && snapshot()?.origin === source.origin)) invalidate();
+                render();
+                if (lost) await synchronize(true);
+                else schedule();
+            }
+        }
+
+        async function decide(id, decision) {
+            const trial = recent.find(item => item.trial_id === id);
+            if (action || unknown || trial?.state !== "pending" || !trial.pending_confirmation || !(trial.seconds_remaining > 0) ||
+                (decision === "keep" && !trial.apply_verified)) return;
+            await mutation("/api/trial", {trial_id: id, decision});
+        }
+
+        function duration(content, initial) {
+            const label = ui.node("label", "Trial duration in seconds (1–120) ");
+            const seconds = ui.node("input");
+            seconds.id = "trial-timeout";
+            seconds.type = "number";
+            seconds.min = "1";
+            seconds.max = "120";
+            seconds.required = true;
+            seconds.value = String(initial);
+            label.append(seconds);
+            content.append(label);
+            return () => {
+                const timeout = seconds.valueAsNumber;
+                if (!seconds.checkValidity() || !Number.isInteger(timeout)) throw new Error("Enter a whole number from 1 to 120.");
+                return timeout;
+            };
+        }
+
+        const changedOwners = "The selected installations changed. Review the displays again.";
+
+        function checkGroup(sources, removals = []) {
+            const current = api.workspace.displayDrafts();
+            const available = new Set(api.workspace.getConnectors());
+            const names = [...sources.map(s => s.origin.connector), ...removals.map(r => r.connector)];
+            if (busy() || hasPending() || !sources.length || names.length < 2 ||
+                (removals.length && names.length > 16) || new Set(names).size !== names.length ||
+                !sources.every(s => available.has(s.origin.connector) && s.data.review.changed &&
+                    (s.data.review.can_activate || s.data.review.replacement_id) &&
+                    current.some(d => s.key === d.key && s.revision === d.revision &&
+                        s.data.review.replacement_id === d.data.review.replacement_id &&
+                        s.origin.connector === d.origin.connector && s.original_hex === d.original_hex &&
+                        s.data.edid_hex === d.data.edid_hex))) {
+                throw new Error("The display selection or drafts changed. Review the displays again.");
+            }
+        }
+
+        async function bootOwners(sources, removals) {
+            const bar = api.statusBar;
+            if (!await bar.refresh() || bar.problem())
+                throw new Error("Could not check saved installations. Refresh Installations and try again.");
+            checkGroup(sources, removals);
+            const {owners: managed, journal} = bar.removalInventory();
+            if (journal) throw new Error("Group changes paused. Check the recovery record. " + journal);
+            for (const prior of removals) {
+                const record = managed.find(r => r.connector === prior.connector);
+                // A trial may be confirmed without changing its installation ID.
+                if (!record || record.transaction_pending || record.installation_id !== prior.installation_id ||
+                    record.pending_confirmation !== prior.pending_confirmation || record.trial_boot_id !== prior.trial_boot_id ||
+                    record.backup_path !== prior.backup_path) throw new Error(changedOwners);
+            }
+            const owners = {};
+            for (const {origin: {connector}, data, original_hex} of sources) {
+                const record = bar.status(connector);
+                const required = data.review.replacement_id;
+                if (required && (record?.installation_id !== required || !bar.verified(record) ||
+                    record.persisted_hex !== original_hex))
+                    throw new Error("The active installation on " + connector + " changed. Read the display again.");
+                if (!record) continue;
+                if (record.error || record.transaction_pending || record.service_reload_id || record.issues?.length)
+                    throw new Error("Check " + connector + " in Installations before starting a new trial.");
+                if (!record.installation_id) continue;
+                if (typeof record.installation_id !== "string" || record.installed_method !== "systemd" ||
+                    record.pending_confirmation || !record.backup_path)
+                    throw new Error("Group replacement requires a systemd installation with a verified backup " +
+                        "and no pending trial. Check " + connector + ".");
+                owners[connector] = record.installation_id;
+            }
+            const ids = [...Object.values(owners), ...removals.map(r => r.installation_id)];
+            if (new Set(ids).size !== ids.length) throw new Error(changedOwners);
+            return owners;
+        }
+
+        async function reviewBootGroup(sources, displays, content, removals = []) {
+            const route = "/api/persist-group";
+            checkGroup(sources, removals);
+            const previous_ids = await bootOwners(sources, removals);
+            const replacing = Object.keys(previous_ids).length > 0;
+            const mixed = removals.length > 0;
+            const payload = replacing ? {displays, previous_ids} : {displays};
+            if (mixed) payload.removals = removals.map(({connector, installation_id}) => ({connector, installation_id}));
+
+            function targetsFor(response, installed) {
+                const rows = response?.displays;
+                const echoed = response?.removals;
+                if ((mixed || echoed !== undefined) && (!Array.isArray(echoed) || echoed.length !== removals.length ||
+                    removals.some((r, i) => echoed[i]?.connector !== r.connector ||
+                        echoed[i].installation_id !== r.installation_id))) throw new Error(changedOwners);
+                if (!Array.isArray(rows) || rows.length !== displays.length)
+                    throw new Error("The installation response omitted a selected display.");
+                return displays.map(({connector}) => {
+                    const row = rows.find(r => r?.connector === connector);
+                    if (!installed && row?.previous_installation_id !== previous_ids[connector]) throw new Error(changedOwners);
+                    if (!Array.isArray(row?.paths) || !row.paths.length ||
+                        !row.paths.every(p => typeof p === "string" && p.trim()) ||
+                        (installed && (row.success !== true || typeof row.installation_id !== "string" ||
+                            !/^[a-f0-9]{32}$/.test(row.installation_id) || row.installation_id === previous_ids[connector] ||
+                            typeof row.backup_path !== "string" || !row.backup_path.trim()))) {
+                        throw new Error("Could not verify the installation details for " + connector + ".");
+                    }
+                    return row;
+                });
+            }
+
+            const plan = await post(route, {...payload, dry_run: true});
+            checkGroup(sources, removals);
+            const review_sha256 = plan?.review_sha256;
+            if (typeof review_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(review_sha256))
+                throw new Error("The server did not return a valid installation review.");
+            const approvals = [];
+            const approved = () => approvals.every(box => box.checked);
+            function approval(verb, connector, id) {
+                const label = ui.node("label", null, "workspace-draft-label");
+                const box = ui.node("input");
+                box.type = "checkbox";
+                box.value = connector;
+                approvals.push(box);
+                box.addEventListener("change", () => { byId("confirm-group-boot").disabled = !approved(); });
+                label.append(box, verb + " the systemd installation on " + connector + " ",
+                    ui.node("code", id, "workspace-digest"));
+                return label;
+            }
+            targetsFor(plan, false).forEach((row, i) => {
+                const heading = content.children[i].firstElementChild;
+                if (row.previous_installation_id) {
+                    heading.after(approval("Replace", row.connector, row.previous_installation_id));
+                } else if (replacing || mixed) {
+                    heading.after(ui.node("p", "New systemd installation"));
+                }
+                const files = ui.node("ul", null, "guided-paths");
+                for (const path of row.paths) files.append(ui.node("li", path));
+                content.children[i].append(ui.node("h4", "Planned files"), files);
+            });
+            for (const record of removals) {
+                const card = ui.node("section", null, "trial-card");
+                card.append(ui.node("h3", record.connector), approval("Remove", record.connector, record.installation_id),
+                    ui.node("p", record.pending_confirmation ? "Pending trial. Removal ends this trial." : "Installed"),
+                    ui.node("p", "Backup " + record.backup_path, "workspace-command"));
+                if (!record.effective_hex) card.append(ui.node("p", "No current EDID"));
+                if (record.issues.length) card.append(ui.node("p", record.issues.join(" "), "workspace-warning"));
+                content.append(card);
+            }
+            const choice = await ui.dialog({
+                title: mixed ? "Review systemd changes" :
+                    replacing ? "Review systemd replacements for the next boot" : "Install systemd trials for the next boot?",
+                wide: true, content,
+                message: "No display changes now. " + (mixed ? "Removing an override stops it loading at startup. " +
+                    "Earlier installations will not be restored for removed overrides. Existing backups stay unchanged. " : "") +
+                    "On the first boot that runs recovery, check each picture and keep each trial separately. " +
+                    "On a later boot, recovery attempts to remove unconfirmed " +
+                    "new installations." + (replacing ? " For unconfirmed replacements, recovery attempts to restore " +
+                    "the previous configuration. Removing a trial yourself does not restore it." : "") +
+                    " There is no countdown.",
+                actions: [{label: "Cancel", value: null},
+                    {label: mixed ? "Apply startup changes" : replacing ? "Replace and install trials" : "Install next-boot trials",
+                        id: "confirm-group-boot", value: "install", danger: true, disabled: !approved()}],
+            });
+            if (choice !== "install" || !approved()) return;
+            checkGroup(sources, removals);
+            const latest = await bootOwners(sources, removals);
+            if (displays.some(({connector}) => latest[connector] !== previous_ids[connector])) throw new Error(changedOwners);
+            let installed, refreshed;
+            action = true;
+            updateControls();
+            try {
+                installed = targetsFor(await post(route, {...payload, confirm: true, review_sha256}), true);
+            } catch (error) {
+                error.message += " Check every connector in Installations before trying again.";
+                throw error;
+            } finally {
+                action = false;
+                updateControls();
+                refreshed = await api.statusBar.refresh();
+            }
+
+            const checked = refreshed && !api.statusBar.problem() && !api.statusBar.loading();
+            const summary = ui.node("div");
+            for (const {connector, installation_id, backup_path} of installed) {
+                const record = api.statusBar.status(connector);
+                const matched = checked && record?.installation_id === installation_id &&
+                    record.installed_method === "systemd" && record.activation === "enabled" &&
+                    record.pending_confirmation === true && record.trial_boot_id === null &&
+                    record.systemd_service_enabled === true && !record.error && !record.issues.length &&
+                    record.transaction_pending === false && record.service_reload_id === null &&
+                    record.backup_verified === true && record.backup_path === backup_path &&
+                    record.persisted_hex === displays.find(d => d.connector === connector).edid_hex;
+                summary.append(ui.node("h3", connector),
+                    ui.node("p", "Installation ID " + installation_id, "workspace-digest"),
+                    ui.node("p", "Backup " + backup_path, "workspace-command"),
+                    matched ? ui.node("p", "Next-boot trial pending.") :
+                        ui.node("p", "Refresh Installations to verify this record before restarting.", "workspace-warning"));
+            }
+            for (const {connector, installation_id, backup_path} of removals) {
+                const absent = checked && !api.statusBar.owners().includes(connector);
+                summary.append(ui.node("h3", connector),
+                    ui.node("p", "Installation ID " + installation_id, "workspace-digest"),
+                    ui.node("p", "Backup " + backup_path, "workspace-command"),
+                    absent ? ui.node("p", "Startup override removed. The active display is unchanged.") :
+                        ui.node("p", "Refresh Installations to verify removal before restarting.", "workspace-warning"));
+            }
+            await ui.dialog({title: "Systemd installation results", content: summary,
+                message: "Save each ID and backup path. Use Installations to check or remove a trial. " +
+                    "Keep a trial only after checking the picture."});
+        }
+
+        async function reviewGroup(sources, removals = []) {
+            checkGroup(sources, removals);
+            const content = ui.node("div");
+            const direct = !removals.length && sources.every(s => s.data.review.can_activate);
+            const durationSeconds = direct ? duration(content, 30) : null;
+            const comparisons = ui.node("div");
+            content.append(comparisons);
+            const displays = [];
+            for (const {origin, data, original_hex} of sources) {
+                const {connector} = origin;
+                const {edid_hex, review_token} = data;
+                const diff = await post("/api/diff", {original_hex, modified_hex: edid_hex});
+                checkGroup(sources, removals);
+                if (!diff.total_byte_changes) throw new Error("No changes to test on " + connector);
+                const block = ui.node("section", null, "trial-card");
+                block.append(ui.node("h3", connector), ui.comparison(data, diff));
+                comparisons.append(block);
+                displays.push({connector, origin, original_hex, edid_hex, review_token});
+            }
+            if (removals.length) return reviewBootGroup(sources, displays, comparisons, removals);
+            const choice = await ui.dialog({
+                title: `Review ${sources.length} displays`, wide: true,
+                message: direct ? "The trial requests one mode scan per display. Any screen may go blank. " +
+                    "Keep the server running for timed recovery and check every picture before choosing Keep all. " +
+                    "A next-boot trial has a separate installation review." :
+                    "An edit relies on a saved original. Only a next-boot replacement is available for this group.",
+                content, actions: [{label: "Cancel", value: null},
+                    {label: "Check next-boot trial", id: "check-group-boot", value: "boot"},
+                    {label: "Start group trial", id: "start-group-trial", value: "write", danger: true, disabled: !direct}],
+            });
+            if (choice === "boot") return reviewBootGroup(sources, displays, comparisons);
+            if (choice !== "write" || !direct) return;
+            checkGroup(sources);
+            await mutation("/api/write-group", {displays, confirm: true, timeout_seconds: durationSeconds()}, sources);
+        }
+
+        async function start() {
+            if (busy()) throw new Error("Resolve the current trial before testing another override.");
+            const source = snapshot();
+            const payload = await delivery();
+            fresh(source);
+            const connector = source.origin.connector;
+            const content = ui.node("div");
+            content.append(ui.node("p", "EDID SHA-256 " + source.data.review.sha256, "workspace-digest"));
+            const durationSeconds = duration(content, 15);
+            const choice = await ui.dialog({
+                title: `Test a live override on ${connector}?`,
+                message: "The trial requests one mode scan. The screen may go blank. Keep rechecks the EDID without " +
+                    "another scan. Leave this server running so it can try to restore the previous settings if time runs out.",
+                content, actions: [{label: "Cancel", value: null},
+                    {label: "Start trial", id: "start-display-trial", value: "write", danger: true}],
+            });
+            if (choice !== "write") return;
+            fresh(source);
+            if (!readyForDevice() || hasPending()) throw new Error("The display changed. Read it again.");
+            await mutation("/api/write", {...payload, connector, confirm: true, timeout_seconds: durationSeconds()}, source);
+        }
+
+        function init() {
+            api.batch = Object.freeze({review: reviewGroup});
+            document.body.append(panel);
+            byId("mod-write-btn").addEventListener("click", () => run(start));
+            statusButton.addEventListener("click", () => {
+                if (recent.length) open();
+                run(() => synchronize(true));
+            });
+            document.addEventListener("visibilitychange", () => {
+                if (!document.hidden) run(() => synchronize(false));
+            });
+            run(async () => {
+                await synchronize(false);
+                if (recent.some(t => running.has(t.state) || t.state === "rollback_failed")) open();
+            });
+        }
+        return {init, busy, start};
+    };
+})();

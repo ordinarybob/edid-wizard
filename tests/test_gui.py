@@ -1,13 +1,13 @@
-"""Tests for edid_wizard.gui — pure helper functions and basic smoke tests.
+"""Tests for edid_wizard.format — pure formatter helpers.
 
-All tests work without a display server by testing the pure data-formatting
-functions extracted from the GUI module.
+These were originally in edid_wizard.gui (a tkinter UI that was deleted);
+the helpers now live in edid_wizard.format and are shared by the CLI and
+web UI. All tests work without a display server.
 """
 
-
 from edid_wizard import modifier
-from edid_wizard.gui import (
-    compute_diff,
+from edid_wizard.format import (
+    _format_dtd,
     format_all_fields,
     format_audio_block,
     format_base_block,
@@ -15,35 +15,30 @@ from edid_wizard.gui import (
     format_base_features,
     format_colorimetry,
     format_cta_block,
+    format_cta_dtds,
     format_displayid,
     format_hdmi_vsdb,
     format_hdr,
-    format_hex_dump,
     format_hf_vsdb,
     format_speaker_allocation,
     format_video_modes,
     format_warnings,
-    launch_gui,
-    validate_modification_params,
 )
-
-# ---------------------------------------------------------------------------
-# Smoke test: launch_gui is callable (no longer raises NotImplementedError)
-# ---------------------------------------------------------------------------
-
-class TestLaunchGui:
-    def test_launch_gui_is_callable(self):
-        """launch_gui should be a callable function, not a stub."""
-        assert callable(launch_gui)
-
-    def test_launch_gui_does_not_raise_not_implemented(self):
-        """launch_gui must not raise NotImplementedError (the old stub)."""
-        # We can't actually call it (no display server), but we can verify
-        # it doesn't *immediately* raise NotImplementedError by inspecting it.
-        import inspect
-        source = inspect.getsource(launch_gui)
-        assert "NotImplementedError" not in source
-
+from edid_wizard.parser import BaseBlock, CtaBlock, EdidData
+from edid_wizard.parser.models import (
+    BaseBlockFeatures,
+    ColorimetryData,
+    DetailedTiming,
+    DisplayIdBlock,
+    DisplayIdDisplayParams,
+    DisplayIdProductIdentity,
+    DisplayIdTiming,
+    HdrDynamicMetadata,
+    HdrStaticMetadata,
+    ShortVideoDescriptor,
+    SpeakerAllocation,
+    VideoInputDefinition,
+)
 
 # ---------------------------------------------------------------------------
 # format_base_block
@@ -218,110 +213,6 @@ class TestFormatAllFields:
     def test_includes_hf_vsdb_fields(self, lg_g4):
         labels = [label for label, _ in format_all_fields(lg_g4)]
         assert "Max FRL Rate" in labels
-
-
-# ---------------------------------------------------------------------------
-# compute_diff
-# ---------------------------------------------------------------------------
-
-class TestComputeDiff:
-    def test_no_diff_same_edid(self, lg_g4):
-        changes = compute_diff(lg_g4, lg_g4)
-        assert changes == []
-
-    def test_detects_frl_change(self, lg_g4):
-        original_frl = lg_g4.cta.hf_vsdb.max_frl_rate
-        new_rate = (original_frl + 1) if original_frl < 6 else (original_frl - 1)
-        modified = modifier.set_max_frl_rate(lg_g4, new_rate)
-        changes = compute_diff(lg_g4, modified)
-        fields_changed = [field for field, _, _ in changes]
-        assert "Max FRL Rate" in fields_changed
-
-    def test_diff_returns_old_and_new(self, lg_g4):
-        modified = modifier.set_vrr_range(lg_g4, 24, 120)
-        changes = compute_diff(lg_g4, modified)
-        for _field, old_val, new_val in changes:
-            assert isinstance(old_val, str)
-            assert isinstance(new_val, str)
-
-
-# ---------------------------------------------------------------------------
-# validate_modification_params
-# ---------------------------------------------------------------------------
-
-class TestValidateModificationParams:
-    def test_valid_params_no_errors(self):
-        errors = validate_modification_params(
-            frl_rate=3, vrr_min=24, vrr_max=120, tmds_rate=600
-        )
-        assert errors == []
-
-    def test_frl_too_high(self):
-        errors = validate_modification_params(
-            frl_rate=7, vrr_min=0, vrr_max=0, tmds_rate=0
-        )
-        assert any("FRL" in e for e in errors)
-
-    def test_frl_negative(self):
-        errors = validate_modification_params(
-            frl_rate=-1, vrr_min=0, vrr_max=0, tmds_rate=0
-        )
-        assert any("FRL" in e for e in errors)
-
-    def test_vrr_min_too_high(self):
-        errors = validate_modification_params(
-            frl_rate=0, vrr_min=64, vrr_max=120, tmds_rate=0
-        )
-        assert any("VRR min" in e for e in errors)
-
-    def test_vrr_max_too_high(self):
-        errors = validate_modification_params(
-            frl_rate=0, vrr_min=0, vrr_max=1024, tmds_rate=0
-        )
-        assert any("VRR max" in e for e in errors)
-
-    def test_vrr_min_exceeds_max(self):
-        errors = validate_modification_params(
-            frl_rate=0, vrr_min=60, vrr_max=30, tmds_rate=0
-        )
-        assert any("must not exceed" in e for e in errors)
-
-    def test_vrr_min_exceeds_max_zero_ok(self):
-        """When either min or max is 0, no range error should occur."""
-        errors = validate_modification_params(
-            frl_rate=0, vrr_min=30, vrr_max=0, tmds_rate=0
-        )
-        assert not any("must not exceed" in e for e in errors)
-
-    def test_tmds_not_multiple_of_5(self):
-        errors = validate_modification_params(
-            frl_rate=0, vrr_min=0, vrr_max=0, tmds_rate=601
-        )
-        assert any("multiple of 5" in e for e in errors)
-
-    def test_tmds_out_of_range(self):
-        errors = validate_modification_params(
-            frl_rate=0, vrr_min=0, vrr_max=0, tmds_rate=1280
-        )
-        assert any("1275" in e for e in errors)
-
-    def test_multiple_errors(self):
-        errors = validate_modification_params(
-            frl_rate=10, vrr_min=100, vrr_max=2000, tmds_rate=7
-        )
-        assert len(errors) >= 3
-
-    def test_all_zeros_valid(self):
-        errors = validate_modification_params(
-            frl_rate=0, vrr_min=0, vrr_max=0, tmds_rate=0
-        )
-        assert errors == []
-
-    def test_max_valid_values(self):
-        errors = validate_modification_params(
-            frl_rate=6, vrr_min=63, vrr_max=1023, tmds_rate=1275
-        )
-        assert errors == []
 
 
 # ---------------------------------------------------------------------------
@@ -518,48 +409,6 @@ class TestNewModifierImports:
 
 
 # ---------------------------------------------------------------------------
-# format_hex_dump
-# ---------------------------------------------------------------------------
-
-class TestFormatHexDump:
-    def test_empty_data(self):
-        result = format_hex_dump(b"")
-        assert result == ""
-
-    def test_single_line(self):
-        data = bytes(range(16))
-        result = format_hex_dump(data)
-        assert result.startswith("0000")
-        assert "00 01 02" in result
-
-    def test_partial_line(self):
-        data = b"\x41\x42\x43"
-        result = format_hex_dump(data)
-        assert "0000" in result
-        assert "41 42 43" in result
-        assert "|ABC|" in result
-
-    def test_ascii_sidebar_non_printable(self):
-        data = b"\x00\x7F\x41"
-        result = format_hex_dump(data)
-        assert "|..A|" in result
-
-    def test_multi_line(self):
-        data = bytes(range(32))
-        result = format_hex_dump(data)
-        lines = result.split("\n")
-        assert len(lines) == 2
-        assert lines[0].startswith("0000")
-        assert lines[1].startswith("0010")
-
-    def test_edid_raw(self, lg_g4):
-        result = format_hex_dump(lg_g4.raw)
-        lines = result.split("\n")
-        expected_lines = (len(lg_g4.raw) + 15) // 16
-        assert len(lines) == expected_lines
-
-
-# ---------------------------------------------------------------------------
 # format_all_fields with new data still works
 # ---------------------------------------------------------------------------
 
@@ -580,3 +429,406 @@ class TestFormatAllFieldsWithModifiedData:
         fields = format_all_fields(modified)
         hdr = dict(fields).get("HDR Static EOTF", "")
         assert "PQ" in hdr
+
+
+# ---------------------------------------------------------------------------
+# Branch coverage for gui.py — synthetic EdidData construction targeting
+# code paths the LG G4 fixture doesn't exercise (analog input, missing
+# gamma, DPMS flags, unknown VIC, native flag, HDR luminance fields,
+# HDR dynamic metadata, empty colorimetry, DisplayID display_params,
+# CTA detailed timings, _format_dtd zero-denominator guard, etc.).
+# ---------------------------------------------------------------------------
+
+
+def _make_features(
+    *,
+    is_digital: bool = True,
+    bit_depth: int | None = 10,
+    interface: str | None = "HDMI",
+    gamma: float | None = 2.2,
+    dpms_standby: bool = False,
+    dpms_suspend: bool = False,
+    dpms_active_off: bool = False,
+) -> BaseBlockFeatures:
+    return BaseBlockFeatures(
+        video_input=VideoInputDefinition(
+            is_digital=is_digital, bit_depth=bit_depth, interface=interface,
+        ),
+        screen_width_cm=96,
+        screen_height_cm=54,
+        gamma=gamma,
+        dpms_standby=dpms_standby,
+        dpms_suspend=dpms_suspend,
+        dpms_active_off=dpms_active_off,
+        color_type="RGB 4:4:4",
+        srgb_default=False,
+        preferred_timing_native=True,
+        continuous_frequency=False,
+        manufacture_week=10,
+        manufacture_year=2024,
+    )
+
+
+def _make_base(features: BaseBlockFeatures | None = None) -> BaseBlock:
+    return BaseBlock(
+        raw=b"\x00" * 128,
+        manufacturer_id="TST",
+        model_code=0,
+        serial_number=0,
+        edid_version=1,
+        edid_revision=4,
+        extension_count=0,
+        checksum=0,
+        features=features,
+    )
+
+
+def _make_edid(
+    *,
+    base: BaseBlock | None = None,
+    cta: CtaBlock | None = None,
+    displayid: DisplayIdBlock | None = None,
+) -> EdidData:
+    return EdidData(
+        raw=b"\x00" * 128,
+        base=base if base is not None else _make_base(),
+        cta=cta,
+        extra_blocks=[],
+        parse_warnings=[],
+        displayid=displayid,
+    )
+
+
+# --- format_base_features branch coverage ---------------------------------
+
+class TestFormatBaseFeaturesBranches:
+    def test_no_features_returns_empty(self):
+        edid = _make_edid(base=_make_base(features=None))
+        from edid_wizard.format import format_base_features
+        assert format_base_features(edid) == {}
+
+    def test_analog_input(self):
+        from edid_wizard.format import format_base_features
+        feats = _make_features(is_digital=False, bit_depth=None, interface=None)
+        edid = _make_edid(base=_make_base(features=feats))
+        result = format_base_features(edid)
+        assert result["Video Input"] == "analog"
+
+    def test_digital_unspecified_depth_and_interface(self):
+        from edid_wizard.format import format_base_features
+        feats = _make_features(is_digital=True, bit_depth=None, interface=None)
+        edid = _make_edid(base=_make_base(features=feats))
+        result = format_base_features(edid)
+        assert "unspecified depth" in result["Video Input"]
+        assert "unspecified" in result["Video Input"]
+
+    def test_gamma_none_shown_as_extension(self):
+        from edid_wizard.format import format_base_features
+        feats = _make_features(gamma=None)
+        edid = _make_edid(base=_make_base(features=feats))
+        result = format_base_features(edid)
+        assert result["Gamma"] == "(in extension)"
+
+    def test_dpms_flags_joined(self):
+        from edid_wizard.format import format_base_features
+        feats = _make_features(
+            dpms_standby=True, dpms_suspend=True, dpms_active_off=True,
+        )
+        edid = _make_edid(base=_make_base(features=feats))
+        result = format_base_features(edid)
+        assert "standby" in result["DPMS"]
+        assert "suspend" in result["DPMS"]
+        assert "active-off" in result["DPMS"]
+
+    def test_no_dpms_key_when_all_false(self):
+        from edid_wizard.format import format_base_features
+        feats = _make_features()  # all dpms False
+        edid = _make_edid(base=_make_base(features=feats))
+        result = format_base_features(edid)
+        assert "DPMS" not in result
+
+
+# --- format_video_modes branch coverage -----------------------------------
+
+class TestFormatVideoModesBranches:
+    def test_unknown_vic(self):
+        from edid_wizard.format import format_video_modes
+        # VIC 255 is reserved and won't resolve via resolve_vic
+        cta = CtaBlock(
+            raw=b"\x00" * 128,
+            revision=3,
+            video_data_block=[ShortVideoDescriptor(vic=255, native=False)],
+        )
+        edid = _make_edid(cta=cta)
+        result = format_video_modes(edid)
+        assert result["VIC 255"] == "unknown"
+
+    def test_native_suffix(self):
+        from edid_wizard.format import format_video_modes
+        # VIC 16 = 1920x1080@60
+        cta = CtaBlock(
+            raw=b"\x00" * 128,
+            revision=3,
+            video_data_block=[ShortVideoDescriptor(vic=16, native=True)],
+        )
+        edid = _make_edid(cta=cta)
+        result = format_video_modes(edid)
+        assert "(native)" in result["VIC 16"]
+
+
+# --- format_speaker_allocation empty branch -------------------------------
+
+class TestFormatSpeakerAllocationBranches:
+    def test_no_channels_returns_empty(self):
+        from edid_wizard.format import format_speaker_allocation
+        sa = SpeakerAllocation(
+            raw_payload=b"\x00\x00\x00",
+            fl_fr=False, lfe=False, fc=False,
+            bl_br=False, bc=False, flc_frc=False, rlc_rrc=False,
+        )
+        cta = CtaBlock(raw=b"\x00" * 128, revision=3, speaker_allocation=sa)
+        edid = _make_edid(cta=cta)
+        assert format_speaker_allocation(edid) == {}
+
+
+# --- format_hdr branch coverage -------------------------------------------
+
+class TestFormatHdrBranches:
+    def test_no_cta_returns_empty(self):
+        from edid_wizard.format import format_hdr
+        edid = _make_edid(cta=None)
+        assert format_hdr(edid) == {}
+
+    def test_all_eotf_flags_false_shows_none(self):
+        from edid_wizard.format import format_hdr
+        hs = HdrStaticMetadata(
+            eotf_sdr=False, eotf_hdr=False, eotf_pq=False, eotf_hlg=False,
+            static_metadata_type1=True,
+        )
+        cta = CtaBlock(raw=b"\x00" * 128, revision=3, hdr_static=hs)
+        edid = _make_edid(cta=cta)
+        result = format_hdr(edid)
+        assert result["HDR Static EOTF"] == "none"
+
+    def test_luminance_fields_emitted(self):
+        from edid_wizard.format import format_hdr
+        hs = HdrStaticMetadata(
+            eotf_sdr=False, eotf_hdr=False, eotf_pq=True, eotf_hlg=False,
+            static_metadata_type1=True,
+            max_luminance=200, max_frame_avg_luminance=180, min_luminance=5,
+        )
+        cta = CtaBlock(raw=b"\x00" * 128, revision=3, hdr_static=hs)
+        edid = _make_edid(cta=cta)
+        result = format_hdr(edid)
+        assert result["Max Luminance Code"] == "200"
+        assert result["Max Frame Avg Luminance Code"] == "180"
+        assert result["Min Luminance Code"] == "5"
+
+    def test_hdr_dynamic_types(self):
+        from edid_wizard.format import format_hdr
+        hd = HdrDynamicMetadata(supported_types=[1, 4], raw_payload=b"\x00")
+        cta = CtaBlock(raw=b"\x00" * 128, revision=3, hdr_dynamic=hd)
+        edid = _make_edid(cta=cta)
+        result = format_hdr(edid)
+        assert "1" in result["HDR Dynamic Types"]
+        assert "4" in result["HDR Dynamic Types"]
+
+
+# --- format_colorimetry branch coverage -----------------------------------
+
+class TestFormatColorimetryBranches:
+    def test_no_cta_returns_empty(self):
+        from edid_wizard.format import format_colorimetry
+        assert format_colorimetry(_make_edid(cta=None)) == {}
+
+    def test_no_colorimetry_returns_empty(self):
+        from edid_wizard.format import format_colorimetry
+        cta = CtaBlock(raw=b"\x00" * 128, revision=3, colorimetry=None)
+        assert format_colorimetry(_make_edid(cta=cta)) == {}
+
+    def test_all_caps_false_returns_empty(self):
+        from edid_wizard.format import format_colorimetry
+        c = ColorimetryData(
+            bt2020_rgb=False, bt2020_ycc=False, dci_p3=False, raw_payload=b"\x00",
+        )
+        cta = CtaBlock(raw=b"\x00" * 128, revision=3, colorimetry=c)
+        assert format_colorimetry(_make_edid(cta=cta)) == {}
+
+
+# --- format_cta_dtds branch coverage --------------------------------------
+
+class TestFormatCtaDtdsBranches:
+    def test_no_cta_returns_empty(self):
+        assert format_cta_dtds(_make_edid(cta=None)) == {}
+
+    def test_with_dtds(self):
+        dt = DetailedTiming(
+            pixel_clock_khz=148500,
+            h_active=1920, h_blanking=280, h_front_porch=88, h_sync_width=44,
+            v_active=1080, v_blanking=45, v_front_porch=4, v_sync_width=5,
+            h_image_size_mm=600, v_image_size_mm=340,
+            h_sync_positive=True, v_sync_positive=True, interlaced=False,
+        )
+        cta = CtaBlock(raw=b"\x00" * 128, revision=3, detailed_timings=[dt])
+        edid = _make_edid(cta=cta)
+        result = format_cta_dtds(edid)
+        assert "CTA DTD 1" in result
+        assert "1920x1080" in result["CTA DTD 1"]
+
+
+# --- _format_dtd branch coverage ------------------------------------------
+
+class TestFormatDtdHelper:
+    def test_interlaced_suffix(self):
+        dt = DetailedTiming(
+            pixel_clock_khz=74250,
+            h_active=1920, h_blanking=280, h_front_porch=88, h_sync_width=44,
+            v_active=540, v_blanking=22, v_front_porch=2, v_sync_width=5,
+            h_image_size_mm=600, v_image_size_mm=340,
+            h_sync_positive=True, v_sync_positive=True, interlaced=True,
+        )
+        out = _format_dtd(dt)
+        assert "1920x1080i" in out
+        assert "60.00 Hz field rate" in out
+        assert "30.00 frames/s" in out
+
+    def test_zero_totals_guards_division(self):
+        # Both totals zero — _format_dtd must not raise ZeroDivisionError.
+        dt = DetailedTiming(
+            pixel_clock_khz=0,
+            h_active=0, h_blanking=0, h_front_porch=0, h_sync_width=0,
+            v_active=0, v_blanking=0, v_front_porch=0, v_sync_width=0,
+            h_image_size_mm=0, v_image_size_mm=0,
+            h_sync_positive=False, v_sync_positive=False, interlaced=False,
+        )
+        out = _format_dtd(dt)
+        assert "0.00 Hz" in out
+
+
+# --- format_displayid branch coverage -------------------------------------
+
+class TestFormatDisplayidBranches:
+    def test_no_displayid_returns_empty(self):
+        from edid_wizard.format import format_displayid
+        assert format_displayid(_make_edid(displayid=None)) == {}
+
+    def test_with_product_identity(self):
+        from edid_wizard.format import format_displayid
+        pi = DisplayIdProductIdentity(
+            manufacturer="TST",
+            product_code=0x1234,
+            serial_number=12345,
+            model_year=2024,
+            model_string="TestMon",
+        )
+        did = DisplayIdBlock(
+            version_major=1, version_minor=2, length=0,
+            product_type=0, extension_count=0,
+            data_blocks=[], timings=[],
+            raw=b"\x00" * 128,
+            product_identity=pi,
+        )
+        edid = _make_edid(displayid=did)
+        result = format_displayid(edid)
+        assert result["DID Manufacturer"] == "TST"
+        assert result["DID Product Code"] == "4660"
+        assert result["DID Model"] == "TestMon"
+
+    def test_with_display_params(self):
+        from edid_wizard.format import format_displayid
+        dp = DisplayIdDisplayParams(
+            h_image_size_um=600_000, v_image_size_um=337_500,
+            h_pixel_count=3840, v_pixel_count=2160,
+            feature_bits=0, gamma=2.4, aspect_ratio=1.78, color_depth=10,
+        )
+        did = DisplayIdBlock(
+            version_major=2, version_minor=0, length=0,
+            product_type=0, extension_count=0,
+            data_blocks=[], timings=[],
+            raw=b"\x00" * 128,
+            display_params=dp,
+        )
+        edid = _make_edid(displayid=did)
+        result = format_displayid(edid)
+        assert "600.0" in result["DID Image Size"]
+        assert result["DID Pixels"] == "3840x2160"
+        assert result["DID Gamma"] == "2.4"
+        assert "10 bit" in result["DID Color Depth"]
+
+    def test_display_params_gamma_none(self):
+        from edid_wizard.format import format_displayid
+        dp = DisplayIdDisplayParams(
+            h_image_size_um=400_000, v_image_size_um=250_000,
+            h_pixel_count=1920, v_pixel_count=1200,
+            feature_bits=0, gamma=None, aspect_ratio=1.6, color_depth=8,
+        )
+        did = DisplayIdBlock(
+            version_major=2, version_minor=0, length=0,
+            product_type=0, extension_count=0,
+            data_blocks=[], timings=[],
+            raw=b"\x00" * 128,
+            display_params=dp,
+        )
+        edid = _make_edid(displayid=did)
+        result = format_displayid(edid)
+        assert "DID Gamma" not in result
+
+    def test_timing_zero_totals(self):
+        from edid_wizard.format import format_displayid
+        # Zero h_active/h_blank and v_active/v_blank — must not divide by zero.
+        t = DisplayIdTiming(
+            pixel_clock_khz=0,
+            h_active=0, h_blank=0, h_front_porch=0, h_sync_width=0,
+            h_sync_positive=False,
+            v_active=0, v_blank=0, v_front_porch=0, v_sync_width=0,
+            v_sync_positive=False,
+            interlaced=False, preferred=False,
+        )
+        did = DisplayIdBlock(
+            version_major=1, version_minor=2, length=0,
+            product_type=0, extension_count=0,
+            data_blocks=[], timings=[t],
+            raw=b"\x00" * 128,
+        )
+        edid = _make_edid(displayid=did)
+        result = format_displayid(edid)
+        assert "DID Timing 1" in result
+        assert "0.00 Hz" in result["DID Timing 1"]
+
+
+# --- format_all_fields with synthetic structures --------------------------
+
+class TestFormatAllFieldsBranches:
+    def test_capabilities_section_only_when_present(self):
+        # CTA with no speaker/hdr/colorimetry — section header omitted.
+        cta = CtaBlock(raw=b"\x00" * 128, revision=3)
+        edid = _make_edid(cta=cta)
+        labels = [label for label, _ in format_all_fields(edid)]
+        assert not any("Capabilities" in label for label in labels)
+
+    def test_capabilities_section_present_when_speakers(self):
+        sa = SpeakerAllocation(
+            raw_payload=b"\x00\x00\x00",
+            fl_fr=True, lfe=False, fc=False,
+            bl_br=False, bc=False, flc_frc=False, rlc_rrc=False,
+        )
+        cta = CtaBlock(raw=b"\x00" * 128, revision=3, speaker_allocation=sa)
+        edid = _make_edid(cta=cta)
+        labels = [label for label, _ in format_all_fields(edid)]
+        assert any("Capabilities" in label for label in labels)
+
+    def test_no_cta_no_cta_section(self):
+        edid = _make_edid(cta=None)
+        labels = [label for label, _ in format_all_fields(edid)]
+        assert not any("CTA-861" in label for label in labels)
+
+    def test_no_displayid_no_section(self):
+        edid = _make_edid(displayid=None)
+        labels = [label for label, _ in format_all_fields(edid)]
+        assert not any("DisplayID" in label for label in labels)
+
+    def test_base_block_only_no_dtds(self):
+        # No DTDs in base — base timings header should not appear.
+        edid = _make_edid()
+        labels = [label for label, _ in format_all_fields(edid)]
+        assert not any("Base Timings" in label for label in labels)

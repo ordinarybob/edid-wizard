@@ -1,0 +1,217 @@
+/* Native modal keeps keyboard focus, scrolling and review state inside the guided edit. */
+.wiz-dialog {
+    position: fixed;
+    margin: auto;
+    width: min(48rem, calc(100vw - 2rem));
+    max-width: none;
+    max-height: min(54rem, calc(100vh - 2rem));
+    max-height: min(54rem, calc(100dvh - 2rem));
+    padding: 0;
+    color: var(--text-primary);
+    background: var(--bg-primary);
+    border: 1px solid var(--border);
+    border-radius: 1rem;
+    box-shadow: 0 1.25rem 4rem var(--shadow-elev);
+    font-size: .93rem;
+    line-height: 1.45;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    color-scheme: dark;
+}
+
+.wiz-dialog[open] {
+    display: flex;
+    flex-direction: column;
+}
+
+.wiz-dialog::backdrop { background: var(--scrim); }
+.wiz-dialog [hidden] { display: none !important; }
+.wiz-dialog :where(input, select, button, summary):focus-visible {
+    outline: 2px solid var(--accent-hover);
+    outline-offset: 3px;
+}
+
+.wiz-head, .wiz-actions {
+    display: flex;
+    flex: none;
+    gap: .65rem;
+    padding: 1rem 1.35rem;
+    background: var(--bg-secondary);
+}
+
+.wiz-head {
+    flex-direction: column;
+    gap: .25rem;
+    border-bottom: 1px solid var(--border);
+}
+.wiz-head h2 {
+    margin: 0;
+    font-size: 1.35rem;
+    line-height: 1.25;
+    outline: none;
+    color: var(--text-primary);
+}
+.wiz-head p, .wiz-help, .wiz-choice span {
+    margin: 0;
+    color: var(--text-secondary);
+    font-size: .86rem;
+}
+.wiz-stage {
+    display: flex;
+    align-items: center;
+    gap: .8rem;
+    color: var(--accent);
+    font-weight: 600;
+    font-size: .82rem;
+    margin-bottom: .35rem;
+}
+.wiz-stage progress {
+    width: 6.75rem;
+    height: .45rem;
+    border-radius: 1rem;
+    accent-color: var(--accent);
+}
+.wiz-actions {
+    border-top: 1px solid var(--border);
+    align-items: center;
+    flex-wrap: wrap;
+}
+.wiz-actions button { min-height: 2.5rem; white-space: normal; }
+.wiz-actions button:disabled { opacity: .6; cursor: default; }
+#wiz-cancel { margin-right: auto; }
+.wiz-scroll {
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 1.15rem 1.35rem;
+    min-height: 0;
+    scrollbar-gutter: stable;
+}
+.wiz-menu, .wiz-stack, #wiz-settings, #wiz-review {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: .9rem;
+}
+.wiz-choice, .wiz-chip {
+    appearance: none;
+    font: inherit;
+    border: 1px solid var(--border);
+    border-radius: .55rem;
+    background: var(--bg-secondary);
+    padding: .55rem .8rem;
+    color: var(--text-primary);
+    cursor: pointer;
+}
+.wiz-choice {
+    display: grid;
+    gap: .2rem;
+    padding: .85rem 1rem;
+    text-align: left;
+}
+.wiz-choice strong { color: var(--accent); font-size: 1rem; }
+.wiz-chip {
+    color: var(--accent);
+    font-size: .85rem;
+    font-variant-numeric: tabular-nums;
+    min-height: 2.25rem;
+}
+.wiz-choice:hover, .wiz-chip:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent);
+}
+.wiz-chips { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+
+.wiz-box, .wiz-summary {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: .65rem;
+    min-inline-size: 0;
+    padding: .8rem 1rem 1rem;
+    margin: 0;
+    border: 1px solid var(--border);
+    border-radius: .75rem;
+}
+.wiz-box > legend { padding: 0 .4rem; color: var(--accent); font-weight: 600; }
+.wiz-value, .wiz-summary > strong { font-weight: 600; font-size: 1.05rem; }
+.wiz-summary { background: var(--bg-secondary); }
+.wiz-summary p, .wiz-box p, .wiz-dialog ul { margin: 0; }
+.wiz-dialog ul { padding-left: 1.2rem; }
+.wiz-dialog li + li { margin-top: .2rem; }
+.wiz-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr));
+    gap: .75rem;
+    align-items: start;
+}
+.wiz-field {
+    display: grid;
+    min-width: 0;
+    gap: .35rem;
+    flex: 1;
+    font-size: .88rem;
+}
+.wiz-field label { color: var(--text-primary); font-size: inherit; font-weight: 500; }
+.wiz-field input:not([type=checkbox]), .wiz-field select {
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+    min-width: 0;
+    width: 100%;
+    min-height: 2.55rem;
+    padding: .55rem .7rem;
+    border: 1px solid var(--border);
+    border-radius: .45rem;
+}
+.wiz-field input::placeholder { color: var(--text-secondary); opacity: 1; }
+.wiz-checkbox { grid-template-columns: auto minmax(0, 1fr); column-gap: .55rem; align-items: center; }
+.wiz-checkbox input { width: 1rem; height: 1rem; accent-color: var(--accent); }
+.wiz-checkbox label { cursor: pointer; }
+.wiz-checkbox .wiz-help { grid-column: 2; }
+
+.wiz-problem, .wiz-warning, #wiz-status {
+    padding: .8rem 1.3rem;
+    margin: 0;
+    border-inline-start: .25rem solid currentColor;
+}
+#wiz-status { color: var(--info); }
+.wiz-problem {
+    color: var(--error);
+    background: var(--error-wash);
+    overflow: auto;
+    flex: none;
+    max-height: 20vh;
+}
+.wiz-warning { color: var(--warning); background: var(--warning-wash); }
+.wiz-warning-text { color: var(--warning); }
+.wiz-dialog summary { color: var(--accent); cursor: pointer; }
+.wiz-dialog details[open] > summary { margin-bottom: .55rem; }
+.wiz-dialog .diff-modal-content { max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.wiz-dialog .diff-table { width: 100%; table-layout: fixed; }
+.wiz-dialog .diff-table :is(td, th) { white-space: normal; overflow-wrap: anywhere; }
+.wiz-dialog .diff-table th:first-child { width: 46%; }
+.wiz-dialog .diff-byte-pane { white-space: pre-wrap; }
+
+@media (max-width: 36rem), (max-height: 30rem) {
+    .wiz-dialog {
+        width: 100vw;
+        height: 100vh;
+        height: 100dvh;
+        max-height: 100dvh;
+        border: 0;
+        border-radius: 0;
+    }
+    .wiz-head, .wiz-actions, .wiz-scroll { padding: .85rem; }
+    .wiz-actions { gap: .45rem; padding-bottom: max(.85rem, env(safe-area-inset-bottom)); }
+    .wiz-actions button { padding: .5rem .6rem; min-height: 2.75rem; }
+    .wiz-box, .wiz-summary { padding: .7rem; }
+    .wiz-head h2 { font-size: 1.2rem; }
+    .wiz-chip { min-height: 2.65rem; }
+    .wiz-dialog .diff-table :is(th, td) { padding: .35rem; font-size: .77rem; }
+}
+@media (max-height: 30rem) {
+    .wiz-head { display: grid; grid-template-columns: 1fr auto; padding-block: .55rem; }
+    .wiz-head h2 { grid-area: 1 / 1; }
+    .wiz-stage { grid-area: 1 / 2; margin: 0; }
+    .wiz-head p { grid-column: 1 / -1; }
+    .wiz-actions { padding-block: .45rem; }
+}

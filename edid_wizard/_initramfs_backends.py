@@ -1,0 +1,946 @@
+"""Initramfs registration, selection and checks against the selected images."""
+
+from __future__ import annotations
+
+import bz2
+import gzip
+import json
+import lzma
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import tempfile
+import zlib
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from pathlib import Path
+from typing import IO, NamedTuple, Protocol, cast, runtime_checkable
+
+from . import _marker_block
+from . import _subprocess as _subproc
+from ._boot_files import Reversible
+from ._bootloader_backends import BootloaderBackend, BootTarget
+from ._errors import InitramfsRegenerateError, NoSupportedInitramfsError
+from ._logging import get_logger
+
+logger = get_logger(__name__)
+_SUBPROCESS_TIMEOUT = 300.0
+_RELEASE_RE = re.compile(r"[0-9][A-Za-z0-9._+~-]*")
+_SAFE_FIRMWARE_PATH_RE = re.compile(r"^/lib/firmware/edid/[A-Za-z0-9._-]+\.bin$")
+_INSPECTION_ERRORS = (
+    OSError, EOFError, ValueError, zlib.error, lzma.LZMAError, subprocess.SubprocessError, NoSupportedInitramfsError,
+)
+
+
+def _run(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
+    return _subproc.run(cmd, timeout=_SUBPROCESS_TIMEOUT)
+
+
+def _check_call(cmd: list[str], context: str) -> None:
+    try:
+        result = _run(cmd)
+    except subprocess.TimeoutExpired as exc:
+        raise InitramfsRegenerateError(f"{context}: timed out after {_SUBPROCESS_TIMEOUT}s") from exc
+    except OSError as exc:
+        raise InitramfsRegenerateError(f"{context}: cannot run {cmd[0]}: {exc}") from exc
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        raise InitramfsRegenerateError(f"{context}: exit {result.returncode}: {stderr}")
+
+
+def _assert_safe_firmware_path(path: str) -> None:
+    if not isinstance(path, str):
+        raise ValueError(f"firmware path must be str, got {type(path).__name__}")
+    if not _SAFE_FIRMWARE_PATH_RE.fullmatch(path):
+        raise ValueError(f"Unsafe firmware path for initramfs config: {path!r}")
+
+
+@runtime_checkable
+class InitramfsBackend(Protocol):
+    """A generator bound to the image files referenced by the boot loader."""
+
+    @classmethod
+    def probe(cls) -> bool: ...
+
+    def target_kernel_releases(self) -> tuple[str, ...]: ...
+
+    def regenerate(self) -> None: ...
+
+    def transaction(self, path: str) -> AbstractContextManager[None]: ...
+
+    def verify_firmware_file(self, path: str) -> bool | None: ...
+
+    def register_firmware_file(self, path: str) -> None: ...
+
+    def unregister_firmware_file(self, path: str) -> None: ...
+
+    def is_firmware_file_registered(self, path: str) -> bool: ...
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+@contextmanager
+def _decompress(src: IO[bytes], magic: bytes) -> Iterator[IO[bytes]]:
+    """Use standard readers or the Linux compressor, without extracting paths."""
+    if magic.startswith(b"\x1f\x8b"):
+        with gzip.GzipFile(fileobj=src) as gz:
+            yield cast(IO[bytes], gz)
+        return
+    if magic.startswith(b"\xfd7zXZ\x00") or magic.startswith(b"\x5d\x00"):
+        with lzma.LZMAFile(src) as xz:
+            yield xz
+        return
+    if magic.startswith(b"BZh"):
+        with bz2.BZ2File(src) as bz:
+            yield bz
+        return
+    codecs = {
+        b"\x28\xb5\x2f\xfd": "zstd",
+        b"\x04\x22\x4d\x18": "lz4",
+        b"\x02\x21\x4c\x18": "lz4",
+        b"\x89LZO": "lzop",
+    }
+    tool = codecs.get(magic[:4])
+    if not tool:
+        raise ValueError("Unsupported initramfs compression or invalid archive")
+    # Seek the underlying descriptor to the buffered stream's logical position.
+    offset = src.tell()
+    os.lseek(src.fileno(), offset, os.SEEK_SET)
+    with tempfile.TemporaryFile() as decoded:
+        result = _subproc.run(
+            [tool, "-dc"],
+            stdin=src,
+            stdout=decoded,
+            stderr=subprocess.PIPE,
+            capture_output=False,
+            timeout=_SUBPROCESS_TIMEOUT,
+        )
+        if result.returncode:
+            raise ValueError(f"Failed to decompress initramfs with {tool}")
+        decoded.seek(0)
+        yield decoded
+
+
+def _read_exact(src: IO[bytes], n: int) -> bytes:
+    data = src.read(n)
+    if len(data) != n:
+        raise ValueError("Truncated initramfs")
+    return data
+
+
+def firmware_search_prefixes(release: str) -> tuple[str, ...]:
+    """Kernel firmware_loader/main.c checks these before /lib/firmware."""
+    return (f"updates/{release}", "updates", release)
+
+
+def _image_members(image: Path, include: Callable[[str], bool], release: str) -> dict[str, bytes]:
+    """Inspect Linux newc/crc records, including a prepended early CPIO.
+
+    https://www.kernel.org/doc/html/latest/driver-api/early-userspace/buffer-format.html
+    Only requested firmware files are retained. Avoid extracting an entire
+    privileged archive to disk and never treat a parse failure as absence.
+    """
+    result: dict[str, bytes] = {}
+    higher: dict[str, bytes] = {}
+    directories = tuple(f"lib/firmware/{prefix}/edid/".encode() for prefix in firmware_search_prefixes(release))
+    default = b"lib/firmware/edid/"
+    has_init = False
+
+    def scan(stream: IO[bytes], *, compressed: bool) -> None:
+        nonlocal has_init
+        while True:
+            c = stream.read(1)
+            while c == b"\0":
+                c = stream.read(1)
+            if not c:
+                return
+            magic = c + _read_exact(stream, 5)
+            if magic not in (b"070701", b"070702"):
+                if compressed:
+                    raise ValueError("Invalid CPIO record")
+                stream.seek(-6, os.SEEK_CUR)
+                with _decompress(stream, magic) as data:
+                    scan(data, compressed=True)
+                return
+            fields = _read_exact(stream, 104)
+            mode = int(fields[8:16], 16)
+            size = int(fields[48:56], 16)
+            length = int(fields[88:96], 16)
+            if not 1 <= length <= 4096:
+                raise ValueError("Invalid CPIO filename")
+            raw = _read_exact(stream, length)
+            if not raw.endswith(b"\0"):
+                raise ValueError("Unterminated CPIO filename")
+            name = raw.rstrip(b"\0").removeprefix(b"./").lstrip(b"/")
+            _read_exact(stream, -(110 + length) % 4)
+            if name == b"init" and (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                has_init = True
+            name = name.removeprefix(b"usr/")
+            path = ""
+            source = result
+            if name.startswith(default):
+                path = "/" + name.decode("ascii", errors="replace")
+            elif name.startswith(directories):
+                source = higher
+                directory = next(d for d in directories if name.startswith(d))
+                path = "/lib/firmware/edid/" + name[len(directory):].decode("ascii", errors="replace")
+            if _SAFE_FIRMWARE_PATH_RE.fullmatch(path) and include(path):
+                if not stat.S_ISREG(mode) or not 0 < size <= 32768:
+                    raise ValueError("Invalid embedded EDID")
+                member = _read_exact(stream, size)
+                if path in source and source[path] != member:
+                    raise ValueError("Conflicting copies of embedded EDID")
+                if magic == b"070702" and sum(member) & 0xFFFFFFFF != int(fields[96:], 16):
+                    raise ValueError("Embedded EDID CPIO checksum failed")
+                source[path] = member
+            else:
+                remaining = size
+                while remaining:
+                    remaining -= len(_read_exact(stream, min(remaining, 1024 * 1024)))
+            _read_exact(stream, -size % 4)
+
+    with image.open("rb") as src:
+        scan(src, compressed=False)
+    if not has_init:
+        raise ValueError(f"No init in image {image}")
+    for path in sorted(result.keys() & higher.keys()):
+        if result[path] != higher[path]:
+            raise ValueError(f"A higher-priority firmware file overrides {path} in {image}")
+    return result
+
+
+def _inspect(image: Path, include: Callable[[str], bool], release: str) -> dict[str, bytes]:
+    """Read fresh contents. Equal inode, size and timestamp do not prove equal bytes."""
+    identity = _image_identity(image)
+    result = _image_members(image, include, release)
+    if _image_identity(image) != identity:
+        raise ValueError(f"Image changed while checking {image}")
+    return result
+
+
+def _image_identity(image: Path) -> tuple[int, ...]:
+    st = image.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Not a regular boot image: {image}")
+    if st.st_size == 0:
+        raise ValueError(f"Empty boot image: {image}")
+    return st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns
+
+
+def _kernel_header(path: Path) -> str | None:
+    """Read the bounded version string from a Linux/x86 boot image, if present."""
+    # https://docs.kernel.org/arch/x86/boot.html#the-real-mode-kernel-header
+    with path.open("rb") as source:
+        header = source.read(0x210)
+        if header[0x202:0x206] != b"HdrS":
+            return None
+        if len(header) == 0x210:
+            offset = int.from_bytes(header[0x20E:0x210], "little")
+            limit = 0x200 * (header[0x1F1] or 4)
+            if 0 < offset < limit:
+                source.seek(0x200 + offset)
+                version, end, _ = source.read(limit - offset).partition(b"\0")
+                release = version.partition(b" ")[0].decode("ascii", errors="replace")
+                if end and _RELEASE_RE.fullmatch(release):
+                    return release
+    raise NoSupportedInitramfsError(f"Invalid kernel version header in {path}")
+
+
+def _kernel_release(spec: str) -> str:
+    """Resolve a literal kernel release or mkinitcpio's x86 kernel-image argument."""
+    if _RELEASE_RE.fullmatch(spec):
+        return spec
+    path = Path(spec)
+    if path.is_absolute() and ".." not in path.parts and path.is_file():
+        release = _kernel_header(path)
+        if release:
+            return release
+    raise NoSupportedInitramfsError(f"Cannot determine the selected kernel release from {spec!r}")
+
+
+def _named_release(path: Path) -> str | None:
+    """Recognize conventional flat filenames and kernel-install's <release>/linux."""
+    if path.name in {"linux", "vmlinuz", "vmlinux", "Image"}:
+        version = path.parent.name
+    elif re.fullmatch(r"(?:vmlinu[xz]|linux|kernel|Image|bzImage)-.+", path.name):
+        version = path.name.partition("-")[2]
+    else:
+        return None
+    return version if _RELEASE_RE.fullmatch(version) else None
+
+
+class _BootInput(NamedTuple):
+    resolved: Path
+    identity: tuple[int, ...]
+    release: str | None = None
+
+
+def _boot_input(path: Path, *, kernel: bool) -> _BootInput:
+    """Bind a read-only input, including the destination of any boot-local alias."""
+    try:
+        resolved = path.resolve(strict=True)
+        identity = _image_identity(resolved)
+        if not kernel:
+            return _BootInput(resolved, identity)
+        header = _kernel_header(resolved)
+        if _image_identity(resolved) != identity:
+            raise NoSupportedInitramfsError(f"Kernel changed while reading {path}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        kind = "kernel" if kernel else "early initrd"
+        raise NoSupportedInitramfsError(f"Cannot inspect {kind} {path}: {exc}") from exc
+    releases = {release for release in (_named_release(path), _named_release(resolved), header) if release}
+    if len(releases) > 1:
+        raise NoSupportedInitramfsError(f"Conflicting kernel releases for {path}: {', '.join(sorted(releases))}")
+    return _BootInput(resolved, identity, next(iter(releases), None))
+
+
+class _Binding(NamedTuple):
+    targets: tuple[BootTarget, ...]
+    releases: dict[Path, str]
+    inputs: dict[Path, _BootInput]
+
+
+class _ImageBackend(Reversible):
+    _images: tuple[Path, ...] = ()
+    _kernel_specs: tuple[tuple[Path, str], ...] = ()
+    _loader: BootloaderBackend | None = None
+    _binding: _Binding | None = None
+
+    def _reset_binding(self) -> None:
+        if self._files is not None:
+            raise InitramfsRegenerateError("Cannot change boot images during a transaction")
+        self._images = ()
+        self._kernel_specs = ()
+        self._loader = None
+        self._binding = None
+
+    def _snapshot(self, targets: tuple[BootTarget, ...]) -> _Binding:
+        releases = {path: _kernel_release(spec) for path, spec in self._kernel_specs}
+        inputs: dict[Path, _BootInput] = {}
+        for target in targets:
+            for path in (target.kernel, *target.microcode):
+                if path not in inputs:
+                    inputs[path] = _boot_input(path, kernel=path == target.kernel)
+            actual = inputs[target.kernel].release
+            expected = releases.get(target.initrd)
+            if actual is not None and actual != expected:
+                raise NoSupportedInitramfsError(
+                    f"Kernel {target.kernel} ({actual}) does not match initrd {target.initrd} ({expected})"
+                )
+        # A selected mkinitcpio preset can also read a fallback kernel
+        # without a boot entry. Pin that input even if its release is unchanged.
+        for _, spec in self._kernel_specs:
+            kernel = Path(spec)
+            if kernel.is_absolute() and kernel not in inputs:
+                inputs[kernel] = _boot_input(kernel, kernel=True)
+        protected = {item.resolved for item in inputs.values()}
+        if any(output.resolve() in protected for output in releases):
+            raise NoSupportedInitramfsError("An initramfs output would overwrite a selected kernel or early initrd")
+        return _Binding(targets, releases, inputs)
+
+    def _check_selection(self) -> None:
+        """Recheck associations, including kernels sharing a path across upgrades."""
+        if self._loader is None:
+            return
+        targets = self._loader.boot_targets()
+        if (
+            self._binding is None
+            or targets != self._binding.targets
+            or any(not p.is_file() or p.is_symlink() for p in self._images)
+            or self._snapshot(targets) != self._binding
+        ):
+            raise InitramfsRegenerateError("Selected kernel or initrd changed. Check the boot entries and retry.")
+
+    def target_kernel_releases(self) -> tuple[str, ...]:
+        """All kernels targeted by the bound builder, including whole preset outputs."""
+        if not self._images or not self._kernel_specs:
+            raise NoSupportedInitramfsError("Bind the intended initrd and kernel before checking firmware support")
+        self._check_selection()
+        if self._binding:
+            for target in self._binding.targets:
+                if not self._binding.inputs[target.kernel].release:
+                    raise NoSupportedInitramfsError(f"Cannot determine kernel release from {target.kernel}")
+            return tuple(dict.fromkeys(self._binding.releases.values()))
+        return tuple(dict.fromkeys(_kernel_release(spec) for _, spec in self._kernel_specs))
+
+    @contextmanager
+    def transaction(self, path: str) -> Iterator[None]:
+        _assert_safe_firmware_path(path)
+        if not self._images:
+            raise InitramfsRegenerateError("Select and verify the boot image before installation")
+        self._check_selection()
+        with self._changes():
+            yield
+            self._check_selection()
+
+    def bind_images(self, images: tuple[Path, ...]) -> bool:
+        raise NotImplementedError
+
+    def _build(self, commands: list[list[str]], *, outputs: tuple[Path, ...] = ()) -> None:
+        if not self._images or not commands:
+            raise InitramfsRegenerateError("Select the intended initrd before running a builder")
+        self._check_selection()
+        with self._changes() as files:
+            for image in outputs or self._images:
+                files.remember(image)
+            for cmd in commands:
+                _check_call(cmd, f"{cmd[0]} regenerate")
+                self._check_selection()
+
+    def verify_firmware_file(
+        self, path: str, *, preserve: Callable[[str], bool] | None = None,
+    ) -> bool | None:
+        """True for exact bytes in all images, False for absence, None otherwise."""
+        _assert_safe_firmware_path(path)
+        if not self._kernel_specs:
+            return None
+        try:
+            found = []
+            # A preset can rebuild more outputs than the loader lists. Read
+            # each output once for the requested EDID and all working peers.
+            for output, spec in self._kernel_specs:
+                release = self._binding.releases[output] if self._binding else _kernel_release(spec)
+                previous = self._files.saved.get(output) if self._files else None
+                peers = _inspect(previous, preserve, release) if previous and preserve else {}
+                actual = _inspect(output, {path, *peers}.__contains__, release)
+                for other, member in peers.items():
+                    if actual.get(other) != member:
+                        raise InitramfsRegenerateError(f"Regeneration lost or changed {other} in {output}")
+                found.append(actual.get(path))
+            if all(member is None for member in found):
+                return False
+            expected = Path(path).read_bytes()
+            if expected and all(member == expected for member in found):
+                return True
+        except _INSPECTION_ERRORS as exc:
+            logger.warning("Cannot verify %s in selected images: %s", path, exc)
+        return None
+
+
+def verify_regenerated_firmware(
+    image: InitramfsBackend, path: str, preserve: Callable[[str], bool],
+) -> bool | None:
+    """Built-in builders can also check other displays against their rollback copies."""
+    if isinstance(image, _ImageBackend) and image._files is not None:
+        return image.verify_firmware_file(path, preserve=preserve)
+    return image.verify_firmware_file(path)
+
+
+def select_image_backend(
+    bootloader: BootloaderBackend,
+    candidates: list[InitramfsBackend],
+) -> InitramfsBackend:
+    """Select by preset or target image, never executable order alone."""
+    targets = bootloader.boot_targets()
+    images = tuple(dict.fromkeys(target.initrd for target in targets))
+    if not images or any(not p.is_file() or p.is_symlink() for p in images):
+        raise NoSupportedInitramfsError("Cannot identify all existing regular initrd images for this installation.")
+    matched = []
+    for backend in candidates:
+        if isinstance(backend, _ImageBackend) and backend.bind_images(images):
+            matched.append(backend)
+    if len(matched) != 1:
+        raise NoSupportedInitramfsError("Cannot identify one generator for " + ", ".join(str(p) for p in images))
+    matched[0]._loader = bootloader
+    matched[0]._binding = matched[0]._snapshot(targets)
+    return matched[0]
+
+
+def require_matching_loader(loader: BootloaderBackend, image: InitramfsBackend) -> None:
+    """An injected built-in builder needs the plan selected for this exact loader."""
+    if isinstance(image, _ImageBackend) and (image._loader is not loader or image._binding is None):
+        raise NoSupportedInitramfsError("Select the image builder with this bootloader before changing firmware")
+
+
+class _FileHookBackend(_ImageBackend):
+    _executable = False
+
+    def _hook(self, path: str) -> tuple[Path, str]:
+        raise NotImplementedError
+
+    def register_firmware_file(self, path: str) -> None:
+        _assert_safe_firmware_path(path)
+        hook, body = self._hook(path)
+        if hook.exists() and _read_text(hook) != body:
+            raise InitramfsRegenerateError(f"Refusing to overwrite an unrecognized hook {hook}")
+        with self._changes() as files:
+            files.write(hook, body, executable=self._executable)
+
+    def unregister_firmware_file(self, path: str) -> None:
+        _assert_safe_firmware_path(path)
+        hook, body = self._hook(path)
+        if hook.exists() and _read_text(hook) != body:
+            raise InitramfsRegenerateError(f"Refusing to delete an unrecognized hook {hook}")
+        with self._changes() as files:
+            files.remove(hook)
+
+    def is_firmware_file_registered(self, path: str) -> bool:
+        _assert_safe_firmware_path(path)
+        hook, body = self._hook(path)
+        try:
+            return (
+                not hook.is_symlink()
+                and _read_text(hook) == body
+                and (not self._executable or os.access(hook, os.X_OK))
+            )
+        except (OSError, UnicodeError):
+            return False
+
+
+class DracutBackend(_FileHookBackend):
+    def __init__(self, *, conf_d: str = "/etc/dracut.conf.d") -> None:
+        self._conf_d = Path(conf_d).resolve()
+
+    @classmethod
+    def probe(cls) -> bool:
+        return shutil.which("dracut") is not None
+
+    @staticmethod
+    def _version(image: Path) -> str:
+        if image.name in ("initrd", "initramfs"):
+            return image.parent.name
+        m = re.fullmatch(r"initramfs-(.+)\.img", image.name)
+        return m[1] if m else ""
+
+    def bind_images(self, images: tuple[Path, ...]) -> bool:
+        self._reset_binding()
+        versions = tuple(self._version(image) for image in images)
+        if not versions or not all(_RELEASE_RE.fullmatch(release) for release in versions):
+            return False
+        self._kernel_specs = tuple(zip(images, versions, strict=True))
+        self._images = images
+        return True
+
+    def regenerate(self) -> None:
+        self._build([["dracut", "--force", str(i), release] for i, release in self._kernel_specs])
+
+    def _hook(self, path: str) -> tuple[Path, str]:
+        return (self._conf_d / f"edid-wizard-{Path(path).stem}.conf", f'install_items+=" {path} "\n')
+
+
+class UpdateInitramfsBackend(_FileHookBackend):
+    _executable = True
+
+    def __init__(self, *, hooks_dir: str = "/etc/initramfs-tools/hooks") -> None:
+        self._hooks_dir = Path(hooks_dir).resolve()
+
+    @classmethod
+    def probe(cls) -> bool:
+        return shutil.which("update-initramfs") is not None
+
+    def bind_images(self, images: tuple[Path, ...]) -> bool:
+        self._reset_binding()
+        versions = tuple(image.name.removeprefix("initrd.img-") for image in images)
+        if not versions or not all(i.name.startswith("initrd.img-") for i in images):
+            return False
+        if not all(_RELEASE_RE.fullmatch(release) for release in versions):
+            return False
+        self._kernel_specs = tuple(zip(images, versions, strict=True))
+        self._images = images
+        return True
+
+    def regenerate(self) -> None:
+        self._build(
+            [
+                ["update-initramfs", "-u", "-k", release, "-b", str(i.parent)]
+                for i, release in self._kernel_specs
+            ]
+        )
+
+    def _hook(self, path: str) -> tuple[Path, str]:
+        hook = self._hooks_dir / f"edid-wizard-{Path(path).stem}"
+        return hook, (
+            "#!/bin/sh\n"
+            'PREREQ=""\n'
+            'prereqs() { echo "$PREREQ"; }\n'
+            "case $1 in prereqs) prereqs; exit 0 ;; esac\n"
+            ". /usr/share/initramfs-tools/hook-functions\n"
+            f"copy_file firmware {path}\n"
+        )
+
+
+_BEGIN = "# BEGIN edid-wizard managed firmware"
+_END = "# END edid-wizard managed firmware"
+
+
+def _check_markers(text: str, path: Path) -> None:
+    _marker_block.assert_paired_markers(
+        text,
+        begin=_BEGIN,
+        end=_END,
+        context=str(path),
+        exc_factory=InitramfsRegenerateError,
+    )
+
+
+def _preset_assignments(text: str) -> tuple[dict[str, list[str]], bool]:
+    """Identify literal targets without executing the shell file used by mkinitcpio -p."""
+    result: dict[str, list[str]] = {}
+    complete = True
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(r"([A-Za-z_]\w*)=(.*)", line)
+        if not match:
+            # An append, indexed assignment or sourced file can add another
+            # output. Only reject the preset if it would actually be run.
+            complete = False
+            continue
+        name, value = match.groups()
+        value = re.split(r"[ \t]+#", value, maxsplit=1)[0].rstrip()
+        array = value.startswith("(") and value.endswith(")")
+        if array:
+            value = value[1:-1]
+        if re.search(r"[\x60;&|<>(){}\\*?\[\]]", value) or ("$" in value and not name.endswith("_kver")):
+            complete = False
+        try:
+            parts = shlex.split(value)
+        except ValueError as exc:
+            raise InitramfsRegenerateError("Invalid mkinitcpio preset") from exc
+        # Bash accepts multiple assignments on one line. A scalar assignment
+        # to an array also leaves any elements after index zero in place.
+        if not array and (value.startswith((" ", "\t")) or len(parts) > 1 or len(result.get(name, [])) > 1):
+            complete = False
+        result[name] = parts
+    return result, complete
+
+
+def _redirects_preset(options: list[str]) -> bool:
+    # mkinitcpio's parseopts accepts grouped short flags and abbreviated
+    # long options. --uefi is the older spelling of --uki.
+    redirects = (
+        "config", "generate", "generatedir", "kernel", "kernelimage", "uki", "ukiconfig", "uefi",
+        "preset", "allpresets", "remove",
+    )
+    for word in " ".join(options).split():
+        if word.startswith("--"):
+            name = word[2:].partition("=")[0]
+            if name and any(option.startswith(name) for option in redirects):
+                return True
+        elif re.match(r"-[hLnMsVv]*[cdgkPpRU]", word):
+            return True
+    return False
+
+
+class MkinitcpioBackend(_ImageBackend):
+    def __init__(
+        self,
+        *,
+        conf_d: str = "/etc/mkinitcpio.conf.d",
+        conf_path: str = "/etc/mkinitcpio.conf",
+        presets_dir: str = "/etc/mkinitcpio.d",
+    ) -> None:
+        self._conf_d = Path(conf_d).resolve()
+        self._conf_path = Path(conf_path).absolute()
+        self._presets_dir = Path(presets_dir)
+        self._presets: dict[Path, str] = {}
+        self._outputs: tuple[Path, ...] = ()
+        self._force_main = False
+
+    @classmethod
+    def probe(cls) -> bool:
+        return shutil.which("mkinitcpio") is not None
+
+    def bind_images(self, images: tuple[Path, ...]) -> bool:
+        # See mkinitcpio(8) ABOUT PRESETS. Passing -c disables drop-ins.
+        self._reset_binding()
+        presets: dict[Path, str] = {}
+        kernels: dict[Path, str] = {}
+        explicit_config = False
+        for preset in sorted(self._presets_dir.glob("*.preset")):
+            contents = _read_text(preset)
+            data, complete = _preset_assignments(contents)
+            keys = data.get("PRESETS", [])
+            target = {Path(v) for key in keys for v in data.get(key + "_image", [])}
+            if not target.intersection(images):
+                continue
+            for key in keys:
+                values = data.get(key + "_image", [])
+                if (
+                    not complete
+                    or key + "_uki" in data
+                    or key + "_efi_image" in data
+                    or len(values) != 1
+                    or _redirects_preset(data.get(key + "_options", []))
+                ):
+                    raise InitramfsRegenerateError(f"Cannot safely target all outputs of {preset}")
+                output = Path(values[0])
+                if output in kernels:
+                    raise InitramfsRegenerateError(f"Duplicate mkinitcpio output in {preset}")
+                spec = data.get(key + "_kver", data.get("ALL_kver", []))
+                kernels[output] = spec[0] if len(spec) == 1 else ""
+                config = data.get(key + "_config", data.get("ALL_config"))
+                if config:
+                    if len(config) != 1 or Path(config[0]) != self._conf_path:
+                        raise InitramfsRegenerateError(f"Unsupported preset configuration in {preset}")
+                    explicit_config = True
+            if any(not p.is_absolute() or ".." in p.parts or "$" in str(p) for p in target):
+                raise InitramfsRegenerateError(f"Cannot resolve mkinitcpio output in {preset}")
+            presets[preset] = contents
+        if not images or not set(images).issubset(kernels):
+            return False
+        self._presets = presets
+        self._kernel_specs = tuple(kernels.items())
+        self._images = images
+        self._outputs = tuple(sorted(kernels))
+        self._force_main = explicit_config
+        return True
+
+    def _check_selection(self) -> None:
+        if any(_read_text(p) != contents for p, contents in self._presets.items()):
+            raise InitramfsRegenerateError("The selected mkinitcpio presets changed after preflight")
+        super()._check_selection()
+
+    def regenerate(self) -> None:
+        commands = [["mkinitcpio", "-p", str(p)] for p in self._presets]
+        self._build(commands, outputs=self._outputs)
+
+    def _drop_in_path(self, path: str) -> Path:
+        return self._conf_d / f"edid-wizard-{Path(path).stem}.conf"
+
+    def _main(self) -> tuple[str, list[str]]:
+        text = _read_text(self._conf_path)
+        _check_markers(text, self._conf_path)
+
+        def parse(line: str) -> list[str]:
+            match = re.fullmatch(r"FILES\+=\(([^)]*)\)", line.strip())
+            if not match:
+                raise InitramfsRegenerateError(f"Unexpected managed configuration in {self._conf_path}")
+            items = match[1].split()
+            for item in items:
+                _assert_safe_firmware_path(item)
+            return items
+
+        return text, _marker_block.extract_managed(text, begin=_BEGIN, end=_END, parser=parse)
+
+    def _main_update(self, text: str, managed: list[str]) -> str:
+        return _marker_block.rewrite_block(
+            text, begin=_BEGIN, end=_END, body="\n".join(f"FILES+=({p})" for p in managed)
+        )
+
+    def register_firmware_file(self, path: str) -> None:
+        _assert_safe_firmware_path(path)
+        text, managed = self._main()
+        if path in managed:
+            return
+        with self._changes() as files:
+            if self._conf_d.is_dir() and not self._force_main:
+                drop = self._drop_in_path(path)
+                body = f"FILES+=({path})\n"
+                if drop.exists() and _read_text(drop) != body:
+                    raise InitramfsRegenerateError(f"Unrecognized mkinitcpio drop-in {drop}")
+                files.write(drop, body)
+            else:
+                files.write(self._conf_path, self._main_update(text, managed + [path]))
+
+    def is_firmware_file_registered(self, path: str) -> bool:
+        _assert_safe_firmware_path(path)
+        try:
+            _, managed = self._main()
+            drop = self._drop_in_path(path)
+            return path in managed or (
+                not self._force_main and not drop.is_symlink() and _read_text(drop) == f"FILES+=({path})\n"
+            )
+        except (OSError, ValueError, InitramfsRegenerateError):
+            return False
+
+    def unregister_firmware_file(self, path: str) -> None:
+        _assert_safe_firmware_path(path)
+        text, managed = self._main()
+        drop = self._drop_in_path(path)
+        if drop.exists() and _read_text(drop) != f"FILES+=({path})\n":
+            raise InitramfsRegenerateError(f"Unrecognized mkinitcpio drop-in {drop}")
+        with self._changes() as files:
+            if path in managed:
+                managed.remove(path)
+                files.write(self._conf_path, self._main_update(text, managed))
+            if drop.exists():
+                files.remove(drop)
+
+
+class BoosterBackend(_ImageBackend):
+    """Keep one YAML extra_files scalar and remember any pre-existing value."""
+
+    _ORIGINAL = "# Original scalar "
+    _KEY = re.compile(r"""(?m)^(['"]?)extra_files\1[ \t]*:([^\r\n]*)(\r?\n|$)""")
+
+    def __init__(
+        self,
+        *,
+        config_path: str = "/etc/booster.yaml",
+        modules_dir: str = "/usr/lib/modules",
+    ) -> None:
+        self._config_path = Path(config_path).absolute()
+        self._modules_dir = Path(modules_dir)
+
+    @classmethod
+    def probe(cls) -> bool:
+        return shutil.which("booster") is not None
+
+    def bind_images(self, images: tuple[Path, ...]) -> bool:
+        self._reset_binding()
+        if not images:
+            return False
+        versions = {}
+        for image in images:
+            match = re.fullmatch(r"booster-(\w[\w.+-]*)\.img", image.name)
+            if not match:
+                return False
+            name = match[1]
+            if (self._modules_dir / name).is_dir():
+                versions[image] = name
+                continue
+            matches = [p.parent.name for p in self._modules_dir.glob("*/pkgbase") if _read_text(p).strip() == name]
+            if len(matches) != 1:
+                return False
+            versions[image] = matches[0]
+        self._kernel_specs = tuple(versions.items())
+        self._images = images
+        return True
+
+    def regenerate(self) -> None:
+        if not self._kernel_specs:
+            raise InitramfsRegenerateError("Booster requires a selected output and kernel version")
+        self._build(
+            [
+                [
+                    "booster",
+                    "build",
+                    "--force",
+                    "--kernel-version",
+                    version,
+                    "--config",
+                    str(self._config_path),
+                    str(image),
+                ]
+                for image, version in self._kernel_specs
+            ]
+        )
+
+    def _extract_managed(self, text: str) -> list[str]:
+        _check_markers(text, self._config_path)
+
+        def parse(line: str) -> list[str]:
+            if not line.startswith("extra_files:"):
+                return []
+            return [entry.strip() for entry in line.split(":", 1)[1].split(",") if entry.strip()]
+
+        return _marker_block.extract_managed(text, begin=_BEGIN, end=_END, parser=parse)
+
+    def _parse(self, text: str) -> tuple[str, str, list[str], list[str]]:
+        """Return the body template, original scalar, its values and owned additions."""
+        managed = self._extract_managed(text)
+        keys = list(self._KEY.finditer(text))
+        if len(keys) > 1:
+            raise InitramfsRegenerateError("Duplicate extra_files keys in Booster configuration")
+        if re.search(
+            r"""(?m)^(?:[ \t]*(?:\{|<<:|(?:\.\.\.|---|\?)(?:\s|$))|[ \t]+['"]?extra_files['"]?[ \t]*:)""", text
+        ):
+            raise InitramfsRegenerateError("Expected a single ordinary Booster mapping")
+        if keys:
+            # A plain YAML scalar can continue on the next indented line.
+            tail = text[keys[0].end() :].splitlines()
+            following = next((s for s in tail if s.strip() and not s.lstrip().startswith("#")), "")
+            if following.startswith((" ", "\t")):
+                raise InitramfsRegenerateError("Unsupported nested or multiline Booster extra_files value")
+        original = ""
+        if any(line.strip() == _BEGIN for line in text.splitlines()):
+            lines = _marker_block.extract_managed(text, begin=_BEGIN, end=_END, parser=lambda line: [line])
+            if lines and lines[0].startswith(self._ORIGINAL):
+                try:
+                    stored = json.loads(lines.pop(0)[len(self._ORIGINAL) :])
+                except ValueError as exc:
+                    raise InitramfsRegenerateError("Invalid saved Booster scalar") from exc
+                if not (isinstance(stored, list) and len(stored) == 2 and all(isinstance(x, str) for x in stored)):
+                    raise InitramfsRegenerateError("Invalid saved Booster scalar")
+                original = ":".join(stored)
+            if not managed or not keys or lines != ["extra_files: " + ",".join(managed)]:
+                raise InitramfsRegenerateError("Unrecognized Booster managed data")
+        elif keys:
+            original = keys[0][0]
+            text = text[: keys[0].start()] + _BEGIN + "\n" + _END + "\n" + text[keys[0].end() :]
+        inherited = []
+        if original:
+            scalar = self._KEY.fullmatch(original)
+            if not scalar:
+                raise InitramfsRegenerateError("Invalid original Booster scalar")
+            # In YAML a comment requires separation. Splitting /keys/key#1
+            # at '#' silently changed the path and dropped subsequent files.
+            value = re.split(r"(?<!\S)#", scalar[2], maxsplit=1)[0].strip()
+            if not value:
+                raise InitramfsRegenerateError("Unsupported nested Booster extra_files value")
+            if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+                value = value[1:-1]
+            if value:
+                inherited = [p.strip() for p in value.split(",")]
+                if any(not re.fullmatch(r"[\w.+/-]+", p) for p in inherited):
+                    raise InitramfsRegenerateError("Expected a comma-separated Booster extra_files scalar")
+            if managed:
+                if len(managed) <= len(inherited) or managed[: len(inherited)] != inherited:
+                    raise InitramfsRegenerateError("Booster extra_files no longer matches saved scalar")
+                managed = managed[len(inherited) :]
+        if len(set(managed)) != len(managed) or set(managed).intersection(inherited):
+            raise InitramfsRegenerateError("Duplicate Booster managed registration")
+        for item in managed:
+            _assert_safe_firmware_path(item)
+        return text, original, inherited, managed
+
+    def _update(self, path: str, *, remove: bool) -> None:
+        _assert_safe_firmware_path(path)
+        text, original, inherited, managed = self._parse(_read_text(self._config_path))
+        if remove:
+            if path not in managed:
+                return
+            managed.remove(path)
+        elif path in managed:
+            return
+        elif path in inherited:
+            raise InitramfsRegenerateError(f"Booster already has an unowned registration for {path}")
+        else:
+            managed.append(path)
+        if managed:
+            body = self._ORIGINAL + json.dumps(original.split(":", 1)) + "\n" if original else ""
+            body += "extra_files: " + ",".join(inherited + managed)
+            updated = _marker_block.rewrite_block(text, begin=_BEGIN, end=_END, body=body)
+        elif original:
+            lines = text.splitlines(keepends=True)
+            start = next(i for i, line in enumerate(lines) if line.strip() == _BEGIN)
+            end = next(i for i, line in enumerate(lines) if line.strip() == _END)
+            updated = "".join(lines[:start] + [original] + lines[end + 1 :])
+        else:
+            updated = _marker_block.rewrite_block(text, begin=_BEGIN, end=_END, body="")
+        with self._changes() as files:
+            files.write(self._config_path, updated)
+
+    def register_firmware_file(self, path: str) -> None:
+        self._update(path, remove=False)
+
+    def unregister_firmware_file(self, path: str) -> None:
+        self._update(path, remove=True)
+
+    def is_firmware_file_registered(self, path: str) -> bool:
+        _assert_safe_firmware_path(path)
+        try:
+            _, _, _, managed = self._parse(_read_text(self._config_path))
+            return path in managed
+        except (OSError, ValueError, InitramfsRegenerateError):
+            return False
+
+
+__all__ = [
+    "InitramfsBackend",
+    "DracutBackend",
+    "UpdateInitramfsBackend",
+    "MkinitcpioBackend",
+    "BoosterBackend",
+    "select_image_backend",
+]

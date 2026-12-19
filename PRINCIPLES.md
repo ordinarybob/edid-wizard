@@ -1,0 +1,25 @@
+# Safety principles
+
+## 1. Display Protection
+
+Use the connected display as the baseline. An EDID describes advertised capabilities. It cannot prove a panel, cable or driver will accept a signal. Check identity, signal type and proposed capabilities against the actual target. Recheck the expected EDID before committing. A proposed edit cannot authorize itself by raising its own limits.
+
+## 2. Structural Integrity
+
+Preserve the complete document. Inspect damaged inputs without hiding their physical positions. Preserve unrelated records, ordering and unknown bytes. Recompute lengths, counts and checksums where needed. Validate nested structures and references, including those affected by a reorder. Reject ambiguous, unrepresentable or oversized edits. Leave the original file intact.
+
+## 3. Write Safety
+
+Separate editing, exporting and device writes. A preview or browser edit has no hardware side effects. Normal export checks the candidate against its source. An explicitly selected offline draft still needs a structurally valid document. Revalidate all hardware requests independently against the connected display. Require deliberate confirmation for device and installation changes. Do not retry them silently after a connection or permission failure.
+
+## 4. Recovery
+
+Protect the prior state. Save recoverable originals before changing overrides or installing configuration. Preserve the exact prior override, including its absence. Check installation ownership before replacing or removing anything and retain other connectors’ shared mappings. Use locks, staged writes and readback. Attempt compensation on failure and report any unverified restore with the available recovery evidence. Keep the backup and service interpreter available through recovery.
+
+## 5. Bandwidth Validation
+
+Check timing and link limits. Verify complete timing inventories, clocks, scan ranges and relevant link declarations. For new HDMI timings, check the uncompressed 8-bit signal budget, including 4:2:0-only modes when explicitly declared. Avoid assuming a compression ratio, higher bit depth or unsupported hardware feature. A known original compressed mode does not prove other modes will fit. [Editing and standards](STANDARDS.md) describes the scope.
+
+## 6. Defense in Depth
+
+Report what was verified. Distinguish a saved file, a staged override, active DRM bytes, a configured boot method and a verified boot image. Verify exact bytes and the specific installation before reporting successful application. Bind trial confirmation to its intended boot and installation. The user must still check the picture. Missing evidence, an unreadable endpoint and a failed recovery each require a clear result.

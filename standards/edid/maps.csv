@@ -1,0 +1,23 @@
+id,revision,count,maps,new_layout
+none13,3,0,,accept
+one13,3,1,,accept
+only-map13,3,1,1,reject
+two13,3,2,,reject
+first13,3,3,1,accept
+full-first13,3,127,1,accept
+missing-first13,3,127,,reject
+missing-second13,3,128,1,reject
+only-second-slot13,3,128,1 128,reject
+two-pages13,3,129,1 128,accept
+no-pages13,3,129,,reject
+omitted-second13,3,129,1,reject
+full-second13,3,254,1 128,accept
+beyond13,3,255,,reject
+two14,4,2,,accept
+first14,4,3,1,accept
+optional-second14,4,129,1,accept
+two-pages14,4,129,1 128,accept
+full-second14,4,254,1 128,accept
+full-only14,4,255,,accept
+map-overflow14,4,255,1 128,reject
+third-slot14,4,3,3,reject

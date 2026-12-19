@@ -1,0 +1,18 @@
+options,requested,present
+quiet drm.edid_firmware=DP-1:a,DP-1:a,yes
+"drm.edid_firmware=DP-1:a,DP-10:b",DP-10:b,no
+"drm.edid_firmware=DP-10:b,DP-1:a",DP-1:a,yes
+"drm.edid_firmware=DP-10:b,DP-1:a",DP-10:b,yes
+"drm.edid_firmware=DP-1:a,DP-1:b",DP-1:b,no
+"drm.edid_firmware=DP-1:a,DP-1:b",DP-1:a,yes
+"drm.edid_firmware=a,,b,,",a,no
+"drm.edid_firmware=a,,b,,",b,yes
+drm.edid_firmware=a drm.edid_firmware=b,a,no
+drm.edid_firmware=a drm.edid_firmware=b,b,yes
+drm.edid_firmware=a -- drm.edid_firmware=b,a,yes
+"drm.edid_firmware=a ""--"" drm.edid_firmware=b",b,no
+drm.edid_firmware=a drm.edid-firmware=b,b,yes
+drm.edid_firmware=a drm.edid_firmware=,a,no
+"drm.edid_firmware=""DP-1:a,HDMI-A-1:b""",HDMI-A-1:b,yes
+"""drm.edid_firmware=DP-1:a""",DP-1:a,yes
+-- drm.edid_firmware=DP-1:a,DP-1:a,no

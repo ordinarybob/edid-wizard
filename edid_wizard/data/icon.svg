@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!--
+  edid-wizard application icon.
+  Geometric mark: a display bezel containing a stylized "EW" monogram
+  rendered as two adjacent vertical strokes (E and W) on a transparent
+  background. Single accent colour #6cb6ff matches the project CSS.
+  64x64 viewBox, pure SVG, no embedded raster, no external references.
+-->
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 64 64"
+     width="64"
+     height="64"
+     role="img"
+     aria-label="edid-wizard">
+  <title>edid-wizard</title>
+  <desc>Display bezel with stylized EW monogram</desc>
+
+  <!-- Display bezel -->
+  <rect x="6" y="10"
+        width="52" height="36"
+        rx="4" ry="4"
+        fill="none"
+        stroke="#6cb6ff"
+        stroke-width="3"/>
+
+  <!-- Display stand neck -->
+  <line x1="32" y1="46" x2="32" y2="54"
+        stroke="#6cb6ff" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Display stand base -->
+  <line x1="20" y1="56" x2="44" y2="56"
+        stroke="#6cb6ff" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Letter E: vertical bar + three horizontals -->
+  <path d="M 16 20 L 16 36 M 16 20 L 26 20 M 16 28 L 24 28 M 16 36 L 26 36"
+        fill="none"
+        stroke="#6cb6ff"
+        stroke-width="2.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"/>
+
+  <!-- Letter W: zig-zag strokes -->
+  <path d="M 32 20 L 36 36 L 40 26 L 44 36 L 48 20"
+        fill="none"
+        stroke="#6cb6ff"
+        stroke-width="2.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"/>
+</svg>

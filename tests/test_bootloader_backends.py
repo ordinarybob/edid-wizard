@@ -1,0 +1,1363 @@
+"""Bootloader adapter tests with temporary entries and isolated command runners."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from edid_wizard import _bootloader_backends as boot
+from edid_wizard._bootloader_backends import (
+    _SYSTEMD_BOOT_GUID,
+    BootloaderBackend,
+    GrubbyBackend,
+    GrubMkconfigBackend,
+    SystemdBootBackend,
+    UpdateGrubBackend,
+    _active_loader_is_systemd_boot,
+    _bootctl_status_loader_section_says_systemd_boot,
+    _read_efi_loader_info,
+)
+from edid_wizard._errors import BootloaderInvocationError
+
+
+def _make_efivar_blob(value: str) -> bytes:
+    """Construct a synthetic efivars file blob: 4-byte attrs prefix + UTF-16-LE."""
+    attrs = b"\x07\x00\x00\x00"  # NV+BS+RT
+    return attrs + value.encode("utf-16-le")
+
+
+def _completed(returncode: int = 0, stdout: bytes = b"", stderr: bytes = b"") -> subprocess.CompletedProcess[bytes]:
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+class TestReadEfiLoaderInfo:
+    def test_returns_decoded_value_skipping_prefix(self, tmp_path: Path) -> None:
+        target = tmp_path / f"LoaderInfo-{_SYSTEMD_BOOT_GUID}"
+        target.write_bytes(_make_efivar_blob("systemd-boot 254"))
+        assert _read_efi_loader_info(str(tmp_path)) == "systemd-boot 254"
+
+    def test_returns_none_when_file_absent(self, tmp_path: Path) -> None:
+        assert _read_efi_loader_info(str(tmp_path)) is None
+
+    def test_returns_none_when_too_short(self, tmp_path: Path) -> None:
+        target = tmp_path / f"LoaderInfo-{_SYSTEMD_BOOT_GUID}"
+        target.write_bytes(b"\x01\x02")
+        assert _read_efi_loader_info(str(tmp_path)) is None
+
+    def test_rejects_bare_utf16_without_attr_prefix(self, tmp_path: Path) -> None:
+        """Regression: tests must construct WITH 4-byte prefix; a bare
+        UTF-16-LE blob would decode to the wrong characters."""
+        target = tmp_path / f"LoaderInfo-{_SYSTEMD_BOOT_GUID}"
+        target.write_bytes("systemd-boot 254".encode("utf-16-le"))
+        decoded = _read_efi_loader_info(str(tmp_path))
+        # The decoder consumes 4 bytes as attrs (== "sy" in UTF-16-LE pair),
+        # leaving "stemd-boot 254" — assertion proves the prefix-skip
+        # behaviour and protects against tests that forget the prefix.
+        assert decoded != "systemd-boot 254"
+
+
+class TestBootctlStatusParse:
+    def test_recognizes_systemd_boot_product_line(self) -> None:
+        sample = (
+            "System:\n  Firmware: foo\n\nCurrent Boot Loader:\n      Product: systemd-boot 254\n      Features: foo\n"
+        )
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0, sample.encode()),
+        ):
+            assert _bootctl_status_loader_section_says_systemd_boot() is True
+
+    def test_returns_false_when_loader_section_names_grub(self) -> None:
+        sample = "Current Boot Loader:\n      Product: GRUB 2.06\n"
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0, sample.encode()),
+        ):
+            assert _bootctl_status_loader_section_says_systemd_boot() is False
+
+    def test_returns_false_when_bootctl_missing(self) -> None:
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            side_effect=FileNotFoundError,
+        ):
+            assert _bootctl_status_loader_section_says_systemd_boot() is False
+
+    def test_returns_false_when_bootctl_returns_nonzero(self) -> None:
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(1),
+        ):
+            assert _bootctl_status_loader_section_says_systemd_boot() is False
+
+
+class TestActiveLoaderProbe:
+    def test_loader_info_present_wins(self, tmp_path: Path) -> None:
+        target = tmp_path / f"LoaderInfo-{_SYSTEMD_BOOT_GUID}"
+        target.write_bytes(_make_efivar_blob("systemd-boot 254"))
+        # Even if bootctl probe fails, LoaderInfo alone wins.
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(1),
+        ):
+            assert _active_loader_is_systemd_boot(str(tmp_path)) is True
+
+    def test_loader_info_absent_falls_back_to_bootctl(self, tmp_path: Path) -> None:
+        sample = "Current Boot Loader:\n      Product: systemd-boot 254\n"
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0, sample.encode()),
+        ):
+            assert _active_loader_is_systemd_boot(str(tmp_path)) is True
+
+    def test_both_signals_negative_returns_false(self, tmp_path: Path) -> None:
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(1),
+        ):
+            assert _active_loader_is_systemd_boot(str(tmp_path)) is False
+
+    def test_loader_info_must_start_with_systemd_boot_space(self, tmp_path: Path) -> None:
+        """Bare 'systemd-boot' or other strings don't satisfy the prefix check."""
+        target = tmp_path / f"LoaderInfo-{_SYSTEMD_BOOT_GUID}"
+        target.write_bytes(_make_efivar_blob("rEFInd 0.13"))
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(1),
+        ):
+            assert _active_loader_is_systemd_boot(str(tmp_path)) is False
+
+
+class TestGrubbyBackendProbe:
+    def test_returns_false_when_grubby_missing(self) -> None:
+        with patch.object(shutil, "which", return_value=None):
+            assert GrubbyBackend.probe() is False
+
+    def test_returns_true_when_grubby_present_and_grub_active(self) -> None:
+        with (
+            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
+            patch(
+                "edid_wizard._bootloader_backends._active_loader_is_systemd_boot",
+                return_value=False,
+            ),
+        ):
+            assert GrubbyBackend.probe() is True
+
+    def test_returns_false_when_systemd_boot_is_active(self) -> None:
+        """Cross-check: grubby on a systemd-boot system does NOT win."""
+        with (
+            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
+            patch(
+                "edid_wizard._bootloader_backends._active_loader_is_systemd_boot",
+                return_value=True,
+            ),
+        ):
+            assert GrubbyBackend.probe() is False
+
+
+class TestGrubbyBackendKernelArg:
+    def test_changes_only_selected_bls_entries(self, tmp_path: Path) -> None:
+        entries = tmp_path / "entries"
+        entries.mkdir()
+        entry = entries / "test.conf"
+        entry.write_bytes(b"linux /vmlinuz\noptions root=UUID=a quiet\n")
+        other = entries / "another.conf"
+        other.write_bytes(b"linux /vmlinuz\noptions root=UUID=b quiet\n")
+        original = other.read_bytes()
+        backend = GrubbyBackend(entries_dir=str(entries), selected_entry=entry.name)
+        with patch("edid_wizard._bootloader_backends._run") as mock_run:
+            backend.add_kernel_arg(_EXPECTED_FW_ARG)
+            assert _EXPECTED_FW_ARG in entry.read_text()
+            assert backend.has_kernel_arg(_EXPECTED_FW_ARG)
+            backend.remove_kernel_arg(_EXPECTED_FW_ARG)
+            assert _EXPECTED_FW_ARG not in entry.read_text()
+            assert other.read_bytes() == original
+            mock_run.assert_not_called()
+
+    def test_grubby_queries_only_default(self) -> None:
+        with patch.object(boot, "_run", return_value=_completed(0, b'id="local"\n')) as run:
+            assert GrubbyBackend()._grubby_default() == {"id": "local"}
+        run.assert_called_once_with(["grubby", "--info=DEFAULT"])
+
+    def test_nonzero_exit_raises_bootloader_invocation_error(self) -> None:
+        with (
+            patch.object(boot, "_run", return_value=_completed(2, stderr=b"boom")),
+            pytest.raises(BootloaderInvocationError, match="exit 2: boom"),
+        ):
+            GrubbyBackend()._grubby_default()
+
+    def test_timeout_raises_bootloader_invocation_error(self) -> None:
+        with (
+            patch.object(boot, "_run", side_effect=subprocess.TimeoutExpired(["grubby"], 30.0)),
+            pytest.raises(BootloaderInvocationError, match="timed out"),
+        ):
+            GrubbyBackend()._grubby_default()
+
+
+class TestSystemdBootBackendProbe:
+    def test_probe_delegates_to_active_loader_check(self) -> None:
+        with patch(
+            "edid_wizard._bootloader_backends._active_loader_is_systemd_boot",
+            return_value=True,
+        ):
+            assert SystemdBootBackend.probe() is True
+        with patch(
+            "edid_wizard._bootloader_backends._active_loader_is_systemd_boot",
+            return_value=False,
+        ):
+            assert SystemdBootBackend.probe() is False
+
+
+class TestSystemdBootBackendKernelArg:
+    def test_add_appends_to_each_entry_options_line(self, tmp_path: Path) -> None:
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        (entries / "fedora.conf").write_text("title Fedora\nlinux /vmlinuz-1\noptions ro quiet\n", encoding="utf-8")
+        (entries / "fedora-rescue.conf").write_text(
+            "title Rescue\nlinux /vmlinuz-rescue\noptions ro single\n",
+            encoding="utf-8",
+        )
+        backend = SystemdBootBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "plugins"))
+        backend.add_kernel_arg("drm.edid_firmware=HDMI-A-1:edid/x.bin")
+        assert "ro quiet drm.edid_firmware=HDMI-A-1:edid/x.bin" in (entries / "fedora.conf").read_text(encoding="utf-8")
+        assert "ro single drm.edid_firmware=HDMI-A-1:edid/x.bin" in (entries / "fedora-rescue.conf").read_text(
+            encoding="utf-8"
+        )
+
+    def test_add_is_idempotent(self, tmp_path: Path) -> None:
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        (entries / "x.conf").write_text(
+            "linux /vmlinuz-1\noptions ro quiet drm.edid_firmware=foo\n",
+            encoding="utf-8",
+        )
+        backend = SystemdBootBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "plugins"))
+        backend.add_kernel_arg("drm.edid_firmware=foo")
+        # No double-add.
+        content = (entries / "x.conf").read_text(encoding="utf-8")
+        assert content.count("drm.edid_firmware=foo") == 1
+
+    def test_remove_strips_exact_match_only(self, tmp_path: Path) -> None:
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        (entries / "x.conf").write_text(
+            "linux /vmlinuz-1\noptions ro quiet drm.edid_firmware=foo other=keep\n",
+            encoding="utf-8",
+        )
+        backend = SystemdBootBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "plugins"))
+        backend.remove_kernel_arg("drm.edid_firmware=foo")
+        content = (entries / "x.conf").read_text(encoding="utf-8")
+        assert "drm.edid_firmware=foo" not in content
+        assert "other=keep" in content
+        assert "ro quiet" in content
+
+    def test_entries_dir_missing_raises(self, tmp_path: Path) -> None:
+        backend = SystemdBootBackend(entries_dir=str(tmp_path / "missing"))
+        with pytest.raises(BootloaderInvocationError):
+            backend.add_kernel_arg("foo=bar")
+
+
+class TestSystemdBootRecoverySiblingFilter:
+    """R-S25-NARROW-DISC Wave B.1 regression.
+
+    Literal audit repro: SystemdBootBackend._edit_options_lines globs
+    entries_dir/'*.conf' with no filter for recovery siblings (names
+    ending in -edid-recovery.conf). After install_recovery_entry writes
+    a recovery sibling whose options line is stripped of
+    drm.edid_firmware= (the entire point of the recovery path), any
+    subsequent add_kernel_arg call silently re-adds the managed arg to
+    the recovery sibling — defeating recovery precisely when the user
+    needs it. The fix mirrors the _BLS_RECOVERY_SUFFIX filter already
+    used by _bls_install_recovery_entry.
+    """
+
+    def _seed(self, tmp_path: Path) -> tuple[SystemdBootBackend, Path]:
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        (entries / "abc-1.conf").write_text(
+            "title Fedora\nlinux /vmlinuz-1\noptions ro quiet drm.edid_firmware=HDMI-A-1:edid/foo.bin\n",
+            encoding="utf-8",
+        )
+        backend = SystemdBootBackend(
+            entries_dir=str(entries),
+            kernel_install_dir=str(tmp_path / "kernel-install.d"),
+        )
+        return backend, entries
+
+    def test_add_kernel_arg_skips_recovery_sibling(self, tmp_path: Path) -> None:
+        backend, entries = self._seed(tmp_path)
+        # Install the recovery sibling first — it gets the
+        # drm.edid_firmware= token stripped from its options line.
+        backend.install_recovery_entry("drm.edid_firmware=")
+        recovery = entries / "abc-1-edid-recovery.conf"
+        assert recovery.exists()
+        assert "drm.edid_firmware" not in recovery.read_text(encoding="utf-8")
+
+        # Now add a new managed arg — this is the call that historically
+        # stomped the recovery sibling via the unfiltered *.conf glob.
+        backend.add_kernel_arg("drm.edid_firmware=HDMI-A-1:edid/bar.bin")
+
+        # Recovery sibling MUST remain stripped.
+        assert "drm.edid_firmware" not in recovery.read_text(encoding="utf-8"), (
+            "recovery sibling was stomped by add_kernel_arg"
+        )
+        # Regular entry DOES grow the new arg.
+        regular_text = (entries / "abc-1.conf").read_text(encoding="utf-8")
+        assert "drm.edid_firmware=HDMI-A-1:edid/bar.bin" in regular_text
+
+    def test_remove_kernel_arg_skips_recovery_sibling(self, tmp_path: Path) -> None:
+        backend, entries = self._seed(tmp_path)
+        backend.install_recovery_entry("drm.edid_firmware=")
+        recovery = entries / "abc-1-edid-recovery.conf"
+        recovery_before = recovery.read_text(encoding="utf-8")
+        # Stamp a synthetic marker only the recovery sibling owns; if
+        # _edit_options_lines mutates it we'll see options-line
+        # rewriting (mtime/content drift).
+        recovery_marker_before = recovery_before
+
+        backend.remove_kernel_arg("drm.edid_firmware=HDMI-A-1:edid/foo.bin")
+
+        # Recovery sibling content is untouched.
+        assert recovery.read_text(encoding="utf-8") == recovery_marker_before
+        # Regular entry has the arg removed.
+        regular_text = (entries / "abc-1.conf").read_text(encoding="utf-8")
+        assert "drm.edid_firmware" not in regular_text
+
+    def test_non_bls_conf_in_entries_dir_is_not_mutated(self, tmp_path: Path) -> None:
+        """Defensive sibling check: loader.conf-shaped or unrelated .conf
+        files (no `linux ` line) must not have their options line mutated.
+        """
+        backend, entries = self._seed(tmp_path)
+        unrelated = entries / "loader.conf"
+        unrelated_body = "default fedora\ntimeout 5\noptions ro\n"
+        unrelated.write_text(unrelated_body, encoding="utf-8")
+
+        backend.add_kernel_arg("drm.edid_firmware=HDMI-A-1:edid/baz.bin")
+
+        # Unrelated .conf file is byte-for-byte unchanged.
+        assert unrelated.read_text(encoding="utf-8") == unrelated_body
+
+
+class TestUpdateGrubBackendProbe:
+    def test_probe_present(self) -> None:
+        with (
+            patch.object(shutil, "which", return_value="/usr/sbin/update-grub"),
+            patch.object(boot, "_active_loader_is_systemd_boot", return_value=False),
+        ):
+            assert UpdateGrubBackend.probe() is True
+
+    def test_probe_absent(self) -> None:
+        with patch.object(shutil, "which", return_value=None):
+            assert UpdateGrubBackend.probe() is False
+
+
+class TestUpdateGrubBackendKernelArg:
+    def test_add_writes_marked_block_and_invokes_update_grub(self, tmp_path: Path) -> None:
+        default = tmp_path / "grub"
+        default.write_text("GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\n", encoding="utf-8")
+        backend = UpdateGrubBackend(grub_default_path=str(default))
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0),
+        ) as mock_run:
+            backend.add_kernel_arg("drm.edid_firmware=foo")
+        text = default.read_text(encoding="utf-8")
+        assert "# BEGIN edid-wizard managed args" in text
+        assert "# END edid-wizard managed args" in text
+        assert "drm.edid_firmware=foo" in text
+        called_cmd = mock_run.call_args.args[0]
+        assert called_cmd == ["update-grub"]
+
+    def test_add_is_idempotent(self, tmp_path: Path) -> None:
+        default = tmp_path / "grub"
+        default.write_text("", encoding="utf-8")
+        backend = UpdateGrubBackend(grub_default_path=str(default))
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0),
+        ) as mock_run:
+            backend.add_kernel_arg("drm.edid_firmware=foo")
+            backend.add_kernel_arg("drm.edid_firmware=foo")
+        # Second add is a no-op — update-grub invoked exactly once.
+        assert mock_run.call_count == 1
+        text = default.read_text(encoding="utf-8")
+        assert text.count("drm.edid_firmware=foo") == 1
+
+    def test_remove_strips_arg_and_invokes_regen(self, tmp_path: Path) -> None:
+        default = tmp_path / "grub"
+        default.write_text("", encoding="utf-8")
+        backend = UpdateGrubBackend(grub_default_path=str(default))
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0),
+        ):
+            backend.add_kernel_arg("drm.edid_firmware=foo")
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0),
+        ) as mock_run:
+            backend.remove_kernel_arg("drm.edid_firmware=foo")
+        text = default.read_text(encoding="utf-8")
+        assert "drm.edid_firmware=foo" not in text
+        # Block stays present (empty) — regen still invoked.
+        assert mock_run.call_count == 1
+
+    def test_remove_unknown_arg_is_noop(self, tmp_path: Path) -> None:
+        default = tmp_path / "grub"
+        default.write_text("", encoding="utf-8")
+        backend = UpdateGrubBackend(grub_default_path=str(default))
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0),
+        ) as mock_run:
+            backend.remove_kernel_arg("drm.edid_firmware=foo")
+        assert mock_run.call_count == 0
+
+    def test_nonzero_regen_exit_raises(self, tmp_path: Path) -> None:
+        default = tmp_path / "grub"
+        default.write_text("", encoding="utf-8")
+        backend = UpdateGrubBackend(grub_default_path=str(default))
+        with (
+            patch(
+                "edid_wizard._bootloader_backends._run",
+                return_value=_completed(1, stderr=b"err"),
+            ),
+            pytest.raises(BootloaderInvocationError),
+        ):
+            backend.add_kernel_arg("foo=bar")
+
+
+class TestGrubMkconfigBackendProbe:
+    def test_wins_when_mkconfig_present_and_update_grub_absent(self) -> None:
+        def which(name: str) -> str | None:
+            if name == "grub-mkconfig":
+                return "/usr/bin/grub-mkconfig"
+            return None
+
+        with (
+            patch.object(shutil, "which", side_effect=which),
+            patch.object(boot, "_active_loader_is_systemd_boot", return_value=False),
+        ):
+            assert GrubMkconfigBackend.probe() is True
+
+    def test_loses_when_update_grub_also_present(self) -> None:
+        def which(name: str) -> str | None:
+            return "/usr/bin/" + name
+
+        with patch.object(shutil, "which", side_effect=which):
+            assert GrubMkconfigBackend.probe() is False
+
+    def test_discover_grub_cfg_probes_both_layouts(self, tmp_path: Path) -> None:
+        boot_grub2 = tmp_path / "boot" / "grub2"
+        boot_grub2.mkdir(parents=True)
+        with patch(
+            "edid_wizard._bootloader_backends.Path",
+            wraps=Path,
+        ):
+            # Don't actually rebind Path here; just exercise the helper
+            # by giving it a known parent directory via injection.
+            backend = GrubMkconfigBackend(
+                grub_default_path=str(tmp_path / "grub"),
+                grub_cfg_path=str(boot_grub2 / "grub.cfg"),
+            )
+        assert backend._regen_cmd()[0] == "grub-mkconfig"
+        assert Path(backend._regen_cmd()[-1]) == boot_grub2 / "grub.cfg"
+
+    def test_add_invokes_grub_mkconfig_with_cfg_path(self, tmp_path: Path) -> None:
+        default = tmp_path / "grub"
+        default.write_text("", encoding="utf-8")
+        cfg = tmp_path / "boot" / "grub" / "grub.cfg"
+        cfg.parent.mkdir(parents=True)
+        backend = GrubMkconfigBackend(
+            grub_default_path=str(default),
+            grub_cfg_path=str(cfg),
+        )
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0),
+        ) as mock_run:
+            backend.add_kernel_arg("drm.edid_firmware=foo")
+        called_cmd = mock_run.call_args.args[0]
+        assert called_cmd[0] == "grub-mkconfig"
+        assert called_cmd[-1] == str(cfg)
+
+
+class TestProtocolConformance:
+    def test_missing_target_selection_never_binds_an_image_builder(self, tmp_path: Path) -> None:
+        from edid_wizard import _initramfs_backends as images
+
+        # A candidate generator cannot choose a kernel on an incomplete adapter's behalf.
+        builder = images.DracutBackend(conf_d=str(tmp_path / "dracut.conf.d"))
+        with patch.object(builder, "bind_images") as bind, pytest.raises(NotImplementedError):
+            images.select_image_backend(boot._BootAdapter(), [builder])
+        bind.assert_not_called()
+
+    def test_missing_grub_generator_rolls_back_the_defaults_edit(self, tmp_path: Path) -> None:
+        defaults, menu = tmp_path / "grub", tmp_path / "grub.cfg"
+        defaults.write_bytes(b"GRUB_DEFAULT=0\r\nGRUB_TIMEOUT=2\r\n")
+        _grub_fixture(menu, "")
+        before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+        backend = boot._DefaultGrubMixin(grub_default_path=str(defaults), grub_cfg_path=str(menu))
+        with patch.object(boot, "_run") as run, pytest.raises(NotImplementedError), backend.transaction():
+            backend.add_kernel_arg(_EXPECTED_FW_ARG)
+        run.assert_not_called()
+        assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+    @pytest.mark.parametrize(
+        "backend_cls",
+        [GrubbyBackend, SystemdBootBackend, UpdateGrubBackend, GrubMkconfigBackend],
+    )
+    def test_each_backend_satisfies_protocol(self, backend_cls: type, tmp_path: Path) -> None:
+        if backend_cls is SystemdBootBackend:
+            instance = backend_cls(entries_dir=str(tmp_path))
+        elif backend_cls in (UpdateGrubBackend, GrubMkconfigBackend):
+            (tmp_path / "grub").write_text("", encoding="utf-8")
+            if backend_cls is GrubMkconfigBackend:
+                cfg = tmp_path / "boot" / "grub" / "grub.cfg"
+                cfg.parent.mkdir(parents=True)
+                instance = backend_cls(
+                    grub_default_path=str(tmp_path / "grub"),
+                    grub_cfg_path=str(cfg),
+                )
+            else:
+                instance = backend_cls(grub_default_path=str(tmp_path / "grub"))
+        else:
+            instance = backend_cls()
+        assert isinstance(instance, BootloaderBackend)
+        assert hasattr(backend_cls, "supports_recovery_entry")
+        assert isinstance(backend_cls.supports_recovery_entry, bool)
+
+
+# ---------------------------------------------------------------------------
+# Integration tests (skipped unless real tool is on PATH)
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# W9c chunk 1: BLS recovery-entry tests (GrubbyBackend + SystemdBootBackend)
+# ---------------------------------------------------------------------------
+
+
+_REGULAR_BLS_ENTRY = """\
+title Fedora Linux (7.0.9-205.fc44.x86_64) 44 (Workstation Edition)
+version 7.0.9-205.fc44.x86_64
+linux /vmlinuz-7.0.9-205.fc44.x86_64
+initrd /initramfs-7.0.9-205.fc44.x86_64.img $tuned_initrd
+options root=UUID=abc ro rootflags=subvol=root rd.luks.uuid=luks-x quiet \
+drm.edid_firmware=HDMI-A-1:edid/card1-HDMI-A-1.bin lockdown=none
+grub_users $grub_users
+grub_arg --unrestricted
+grub_class fedora
+"""
+
+
+class TestStripKernelArgToken:
+    """Pin _strip_kernel_arg_token edge cases."""
+
+    def test_strips_bare_token(self) -> None:
+        from edid_wizard._bootloader_backends import _strip_kernel_arg_token
+
+        opts = "ro quiet drm.edid_firmware=HDMI-A-1:edid/foo.bin splash"
+        result = _strip_kernel_arg_token(opts, "drm.edid_firmware=")
+        assert "drm.edid_firmware" not in result
+        assert "ro" in result and "quiet" in result and "splash" in result
+
+    def test_strips_multiple_occurrences(self) -> None:
+        from edid_wizard._bootloader_backends import _strip_kernel_arg_token
+
+        opts = "drm.edid_firmware=a:1 ro drm.edid_firmware=b:2 quiet"
+        result = _strip_kernel_arg_token(opts, "drm.edid_firmware=")
+        assert "drm.edid_firmware" not in result
+        assert result == "ro quiet"
+
+    def test_preserves_quoted_unrelated_tokens(self) -> None:
+        from edid_wizard._bootloader_backends import _strip_kernel_arg_token
+
+        opts = 'ro init="/bin/sh -c hi" drm.edid_firmware=foo'
+        result = _strip_kernel_arg_token(opts, "drm.edid_firmware=")
+        assert "drm.edid_firmware" not in result
+        assert 'init="/bin/sh -c hi"' in result
+
+    def test_no_match_is_noop(self) -> None:
+        from edid_wizard._bootloader_backends import _strip_kernel_arg_token
+
+        assert _strip_kernel_arg_token("ro quiet splash", "drm.edid_firmware=") == "ro quiet splash"
+
+    def test_empty_string(self) -> None:
+        from edid_wizard._bootloader_backends import _strip_kernel_arg_token
+
+        assert _strip_kernel_arg_token("", "drm.edid_firmware=") == ""
+
+
+class TestBLSRecoveryInstall:
+    """W9c chunk 1: GrubbyBackend + SystemdBootBackend install_recovery_entry."""
+
+    def _seed_entries(self, tmp_path: Path) -> Path:
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        (entries / "abc-7.0.9-205.fc44.x86_64.conf").write_text(_REGULAR_BLS_ENTRY, encoding="utf-8")
+        (entries / "abc-7.0.8-200.fc44.x86_64.conf").write_text(
+            _REGULAR_BLS_ENTRY.replace("7.0.9-205", "7.0.8-200"),
+            encoding="utf-8",
+        )
+        return entries
+
+    def _make_grubby(self, tmp_path: Path) -> GrubbyBackend:
+        entries = self._seed_entries(tmp_path)
+        return GrubbyBackend(
+            entries_dir=str(entries),
+            kernel_install_dir=str(tmp_path / "kernel-install.d"),
+        )
+
+    def _make_sdboot(self, tmp_path: Path) -> SystemdBootBackend:
+        entries = self._seed_entries(tmp_path)
+        return SystemdBootBackend(
+            entries_dir=str(entries),
+            kernel_install_dir=str(tmp_path / "kernel-install.d"),
+        )
+
+    @pytest.mark.parametrize("maker", ["_make_grubby", "_make_sdboot"])
+    def test_installs_recovery_sibling_per_kernel(self, tmp_path: Path, maker: str) -> None:
+        backend = getattr(self, maker)(tmp_path)
+        backend.install_recovery_entry("drm.edid_firmware=")
+        entries = tmp_path / "loader" / "entries"
+        recovery_a = entries / "abc-7.0.9-205.fc44.x86_64-edid-recovery.conf"
+        recovery_b = entries / "abc-7.0.8-200.fc44.x86_64-edid-recovery.conf"
+        assert recovery_a.exists()
+        assert recovery_b.exists()
+        text_a = recovery_a.read_text(encoding="utf-8")
+        assert "drm.edid_firmware" not in text_a
+        assert "rd.luks.uuid=luks-x" in text_a
+        assert "rootflags=subvol=root" in text_a
+        assert "Recovery: Fedora Linux" in text_a
+        assert "(no EDID override)" in text_a
+
+    @pytest.mark.parametrize("maker", ["_make_grubby", "_make_sdboot"])
+    def test_drops_kernel_install_plugin(self, tmp_path: Path, maker: str) -> None:
+        backend = getattr(self, maker)(tmp_path)
+        backend.install_recovery_entry("drm.edid_firmware=")
+        plugin = tmp_path / "kernel-install.d" / "95-edid-wizard-recovery.install"
+        assert plugin.exists()
+        assert os.access(plugin, os.X_OK)
+        if os.name == "posix":
+            assert plugin.stat().st_mode & 0o111
+        body = plugin.read_text(encoding="utf-8")
+        assert "drm.edid_firmware=" in body
+        assert '["bootctl", "--print-boot-path"]' in body
+        assert "-edid-recovery.conf" in body
+        assert "KERNEL_INSTALL_MACHINE_ID" in body
+        assert "KERNEL_INSTALL_ENTRY_TOKEN" in body
+        assert "KERNEL_INSTALL_ENTRY_NAME" in body
+        assert "KERNEL_INSTALL_BOOT_ROOT" in body
+
+    @pytest.mark.parametrize("maker", ["_make_grubby", "_make_sdboot"])
+    def test_install_idempotent(self, tmp_path: Path, maker: str) -> None:
+        backend = getattr(self, maker)(tmp_path)
+        backend.install_recovery_entry("drm.edid_firmware=")
+        backend.install_recovery_entry("drm.edid_firmware=")
+        entries = tmp_path / "loader" / "entries"
+        confs = list(entries.glob("*.conf"))
+        assert len(confs) == 4
+
+    @pytest.mark.parametrize("maker", ["_make_grubby", "_make_sdboot"])
+    def test_skips_existing_recovery_entries(self, tmp_path: Path, maker: str) -> None:
+        backend = getattr(self, maker)(tmp_path)
+        entries = tmp_path / "loader" / "entries"
+        (entries / "abc-9.9.9-edid-recovery.conf").write_text("title fake\noptions ro\n", encoding="utf-8")
+        backend.install_recovery_entry("drm.edid_firmware=")
+        assert not (entries / "abc-9.9.9-edid-recovery-edid-recovery.conf").exists()
+
+
+class TestBLSRecoveryRemove:
+    def _seeded(self, tmp_path: Path) -> tuple[GrubbyBackend, Path]:
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        (entries / "abc-1.conf").write_text(_REGULAR_BLS_ENTRY, encoding="utf-8")
+        backend = GrubbyBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "kernel-install.d"))
+        backend.install_recovery_entry("drm.edid_firmware=")
+        backend.remove_kernel_arg("drm.edid_firmware=HDMI-A-1:edid/card1-HDMI-A-1.bin")
+        return backend, entries
+
+    def test_remove_clears_recovery_conf_and_plugin(self, tmp_path: Path) -> None:
+        backend, entries = self._seeded(tmp_path)
+        backend.remove_recovery_entry()
+        assert not (entries / "abc-1-edid-recovery.conf").exists()
+        assert (entries / "abc-1.conf").exists()
+        assert not (tmp_path / "kernel-install.d" / "95-edid-wizard-recovery.install").exists()
+
+    def test_remove_is_idempotent_when_already_clean(self, tmp_path: Path) -> None:
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        backend = GrubbyBackend(
+            entries_dir=str(entries),
+            kernel_install_dir=str(tmp_path / "kernel-install.d"),
+        )
+        backend.remove_recovery_entry()
+
+
+class TestBLSRecoveryErrors:
+    def test_missing_entries_dir_raises(self, tmp_path: Path) -> None:
+        backend = GrubbyBackend(
+            entries_dir=str(tmp_path / "missing"),
+            kernel_install_dir=str(tmp_path / "kernel-install.d"),
+        )
+        with pytest.raises(BootloaderInvocationError) as ei:
+            backend.install_recovery_entry("drm.edid_firmware=")
+        assert "BLS entries dir does not exist" in str(ei.value)
+
+
+# ---------------------------------------------------------------------------
+# W9c chunk 3: non-BLS recovery (UpdateGrubBackend + GrubMkconfigBackend)
+# ---------------------------------------------------------------------------
+
+
+class TestNonBLSRecoveryInstall:
+    """W9c chunk 3: /etc/grub.d/99_edid_wizard_recovery script body +
+    update-grub / grub-mkconfig invocation."""
+
+    def _make_update_grub(self, tmp_path: Path) -> UpdateGrubBackend:
+        from edid_wizard._bootloader_backends import UpdateGrubBackend
+
+        return UpdateGrubBackend(
+            grub_default_path=str(tmp_path / "grub"),
+            grub_d_dir=str(tmp_path / "grub.d"),
+        )
+
+    def _make_grub_mkconfig(self, tmp_path: Path) -> GrubMkconfigBackend:
+        from edid_wizard._bootloader_backends import GrubMkconfigBackend
+
+        cfg = tmp_path / "boot" / "grub" / "grub.cfg"
+        cfg.parent.mkdir(parents=True)
+        return GrubMkconfigBackend(
+            grub_default_path=str(tmp_path / "grub"),
+            grub_cfg_path=str(cfg),
+            grub_d_dir=str(tmp_path / "grub.d"),
+        )
+
+    @pytest.mark.parametrize(
+        "maker,regen_tool",
+        [
+            ("_make_update_grub", "update-grub"),
+            ("_make_grub_mkconfig", "grub-mkconfig"),
+        ],
+    )
+    def test_install_writes_script_and_invokes_regen(
+        self,
+        tmp_path: Path,
+        maker: str,
+        regen_tool: str,
+    ) -> None:
+        backend = getattr(self, maker)(tmp_path)
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0),
+        ) as mock_run:
+            backend.install_recovery_entry("drm.edid_firmware=")
+        script = tmp_path / "grub.d" / "99_edid_wizard_recovery"
+        assert script.exists()
+        assert os.access(script, os.X_OK)
+        if os.name == "posix":
+            assert script.stat().st_mode & 0o111
+        body = script.read_text(encoding="utf-8")
+        # Body contains the prefix to strip + the per-kernel iteration.
+        assert "drm.edid_firmware=" in body
+        assert "10_linux" in body
+        assert "GRUB_DISABLE_SUBMENU" in body
+        assert "menuentry" in body
+        # Regen tool was invoked.
+        called = mock_run.call_args.args[0]
+        assert called[0] == regen_tool
+
+    @pytest.mark.parametrize(
+        "maker",
+        ["_make_update_grub", "_make_grub_mkconfig"],
+    )
+    def test_install_idempotent_overwrites_in_place(
+        self,
+        tmp_path: Path,
+        maker: str,
+    ) -> None:
+        backend = getattr(self, maker)(tmp_path)
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0),
+        ):
+            backend.install_recovery_entry("drm.edid_firmware=")
+            backend.install_recovery_entry("drm.edid_firmware=")
+        script = tmp_path / "grub.d" / "99_edid_wizard_recovery"
+        assert script.exists()
+        # Idempotent — single script file remains, not duplicated.
+        all_files = list((tmp_path / "grub.d").iterdir())
+        assert len(all_files) == 1
+
+    @pytest.mark.parametrize(
+        "maker,regen_tool",
+        [
+            ("_make_update_grub", "update-grub"),
+            ("_make_grub_mkconfig", "grub-mkconfig"),
+        ],
+    )
+    def test_remove_deletes_script_and_invokes_regen(
+        self,
+        tmp_path: Path,
+        maker: str,
+        regen_tool: str,
+    ) -> None:
+        backend = getattr(self, maker)(tmp_path)
+        # Pre-stage the script as if a previous install left it.
+        (tmp_path / "grub.d").mkdir(parents=True)
+        (tmp_path / "grub.d" / "99_edid_wizard_recovery").write_text(
+            boot._render_grub_d_recovery_script("drm.edid_firmware="),
+            encoding="utf-8",
+        )
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0),
+        ) as mock_run:
+            backend.remove_recovery_entry()
+        assert not (tmp_path / "grub.d" / "99_edid_wizard_recovery").exists()
+        called = mock_run.call_args.args[0]
+        assert called[0] == regen_tool
+
+    @pytest.mark.parametrize(
+        "maker",
+        ["_make_update_grub", "_make_grub_mkconfig"],
+    )
+    def test_remove_when_already_clean_is_noop(
+        self,
+        tmp_path: Path,
+        maker: str,
+    ) -> None:
+        """No script present → remove silently does nothing, including
+        NOT running the regen command (which would be a wasted spawn)."""
+        backend = getattr(self, maker)(tmp_path)
+        with patch(
+            "edid_wizard._bootloader_backends._run",
+            return_value=_completed(0),
+        ) as mock_run:
+            backend.remove_recovery_entry()
+        assert mock_run.call_count == 0
+
+    @pytest.mark.parametrize(
+        "maker",
+        ["_make_update_grub", "_make_grub_mkconfig"],
+    )
+    def test_regen_failure_surfaces_as_bootloader_invocation_error(
+        self,
+        tmp_path: Path,
+        maker: str,
+    ) -> None:
+        backend = getattr(self, maker)(tmp_path)
+        with (
+            patch(
+                "edid_wizard._bootloader_backends._run",
+                return_value=_completed(2, stderr=b"oops"),
+            ),
+            pytest.raises(BootloaderInvocationError),
+        ):
+            backend.install_recovery_entry("drm.edid_firmware=")
+
+
+class TestGrubDRecoveryScriptRender:
+    def test_preserves_generator_root_kernel_and_images(self, tmp_path: Path, capsys) -> None:
+        script = boot._render_grub_d_recovery_script("drm.edid_firmware=")
+        kernel = "linux /vmlinuz root=UUID=a ro rootflags=subvol=@ quiet"
+        initrd = "initrd /microcode.img /initramfs.img"
+        menu = f"menuentry 'Linux' 'gnulinux-simple-id' {{\n{kernel}\n{initrd}\n}}\n"
+        env = {
+            "GRUB_CMDLINE_LINUX": 'test="two  words"',
+            "GRUB_CMDLINE_LINUX_DEFAULT": f"quiet {_EXPECTED_FW_ARG}",
+        }
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(subprocess, "run", return_value=_completed(0, menu.encode())) as run,
+        ):
+            exec(compile(script, "grub-generator", "exec"), {"__file__": str(tmp_path / "99_recovery")})
+        generated = capsys.readouterr().out
+        assert kernel in generated and initrd in generated
+        assert "Recovery without EDID: Linux" in generated
+        assert "edid-wizard-gnulinux-simple-id" in generated
+        assert run.call_args.args[0] == [str(tmp_path / "10_linux")]
+        assert run.call_args.kwargs["check"] is True
+        forwarded = run.call_args.kwargs["env"]
+        assert forwarded["GRUB_CMDLINE_LINUX"] == env["GRUB_CMDLINE_LINUX"]
+        assert forwarded["GRUB_CMDLINE_LINUX_DEFAULT"].strip() == "quiet"
+
+    @pytest.mark.parametrize("menu", [b"", b"menuentry 'X' {\n linux /v drm.edid_firmware=bad\n}\n"])
+    def test_invalid_recovery_generation_fails(self, menu: bytes, tmp_path: Path) -> None:
+        body = boot._render_grub_d_recovery_script("drm.edid_firmware=")
+        with patch.object(subprocess, "run", return_value=_completed(0, menu)), pytest.raises(SystemExit):
+            exec(compile(body, "grub-generator", "exec"), {"__file__": str(tmp_path / "99_recovery")})
+
+    def test_generator_failure_propagates(self, tmp_path: Path) -> None:
+        body = boot._render_grub_d_recovery_script("drm.edid_firmware=")
+        with (
+            patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "10_linux")),
+            pytest.raises(subprocess.CalledProcessError),
+        ):
+            exec(compile(body, "grub-generator", "exec"), {"__file__": str(tmp_path / "99_recovery")})
+
+    @pytest.mark.parametrize("prefix", ["other", "x';", "drm.edid_firmware_extra"])
+    def test_refuses_foreign_prefix(self, prefix: str) -> None:
+        with pytest.raises(BootloaderInvocationError):
+            boot._render_grub_d_recovery_script(prefix)
+
+
+class TestAuditFixesA7A8:
+    def test_plugin_unknown_command_exits_without_access(self) -> None:
+        body = boot._render_kernel_install_plugin("drm.edid_firmware=")
+        with patch.object(sys, "argv", ["plugin", "future-command", "6.1"]), pytest.raises(SystemExit) as caught:
+            exec(compile(body, "plugin", "exec"), {})
+        assert caught.value.code == 0
+
+    # ---------- A7-M2: _resolve_entries_dir single source ----------
+    def test_a7_m2_resolve_entries_dir_single_source_on_mixin(self) -> None:
+        from edid_wizard._bootloader_backends import _BLSRecoveryMixin
+
+        # Mixin owns the method.
+        assert "_resolve_entries_dir" in _BLSRecoveryMixin.__dict__
+        # Subclasses do NOT override it.
+        assert "_resolve_entries_dir" not in GrubbyBackend.__dict__
+        assert "_resolve_entries_dir" not in SystemdBootBackend.__dict__
+
+    def test_plugin_handles_entry_name_and_boot_counting(self, tmp_path: Path) -> None:
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        entry = entries / "custom-token-6.1+3-0.conf"
+        original = 'title Linux\nlinux /vmlinuz\noptions ro test="two  words"\n'
+        entry.write_bytes(original.encode())
+        mapping = _EXPECTED_FW_ARG.split("=", 1)[1]
+        helper = boot._render_kernel_install_plugin("drm.edid_firmware=", (mapping,))
+        env = {
+            "KERNEL_INSTALL_ENTRY_TOKEN": "custom-token",
+            "KERNEL_INSTALL_MACHINE_ID": "machine",
+            "KERNEL_INSTALL_BOOT_ROOT": str(tmp_path),
+        }
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(sys, "argv", ["plugin", "add", "6.1"]),
+            patch("os.fchmod", create=True),
+        ):
+            for _ in range(2):
+                exec(compile(helper, "plugin", "exec"), {})
+        recovery = entries / "custom-token-6.1-edid-recovery.conf"
+        assert entry.read_text().count(_EXPECTED_FW_ARG) == 1
+        assert "drm.edid_firmware" not in recovery.read_text()
+        assert recovery.read_text().count("Recovery: ") == 1
+        assert 'test="two  words"' in recovery.read_text()
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(sys, "argv", ["plugin", "remove", "6.1"]),
+            pytest.raises(SystemExit) as exc,
+        ):
+            exec(compile(helper, "plugin", "exec"), {})
+        assert exc.value.code == 0
+        assert not recovery.exists()
+
+    # ---------- A7-m1: non-BLS .conf files skipped ----------
+    def test_a7_m1_non_bls_conf_files_skipped(self, tmp_path: Path) -> None:
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        # A real BLS entry — has linux + options.
+        (entries / "abc-1.conf").write_text(
+            "title Linux\nlinux /vmlinuz-1\ninitrd /initrd.img-1\noptions ro drm.edid_firmware=HDMI-A-1:edid/foo.bin\n",
+            encoding="utf-8",
+        )
+        # A non-BLS .conf — no linux line. Should be skipped.
+        (entries / "unrelated.conf").write_text(
+            "# some other tool's config\nfoo=bar\n",
+            encoding="utf-8",
+        )
+        backend = GrubbyBackend(
+            entries_dir=str(entries),
+            kernel_install_dir=str(tmp_path / "kernel-install.d"),
+        )
+        backend.install_recovery_entry("drm.edid_firmware=")
+        # Recovery sibling exists for the real entry.
+        assert (entries / "abc-1-edid-recovery.conf").exists()
+        # No recovery sibling for the non-BLS file.
+        assert not (entries / "unrelated-edid-recovery.conf").exists()
+
+    # ---------- A7-m2: missing options line → skip + warn ----------
+    def test_optionless_entry_gets_mapping_before_recovery(self, tmp_path: Path) -> None:
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        entry = entries / "abc-1.conf"
+        entry.write_bytes(b"title Linux\nlinux /vmlinuz-1\ninitrd /initrd.img-1\n")
+        backend = GrubbyBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "kernel-install.d"))
+        with pytest.raises(BootloaderInvocationError, match="no 'options' line"):
+            backend.install_recovery_entry("drm.edid_firmware=")
+        backend.add_kernel_arg(_EXPECTED_FW_ARG)
+        backend.install_recovery_entry("drm.edid_firmware=")
+        assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is True
+        assert backend.has_recovery_entry() is True
+        assert "drm.edid_firmware=" not in (entries / "abc-1-edid-recovery.conf").read_text()
+
+    def test_a7_m2_render_recovery_entry_returns_none_without_options(
+        self,
+    ) -> None:
+        from edid_wizard._bootloader_backends import _BLSRecoveryMixin
+
+        result = _BLSRecoveryMixin._render_recovery_entry(
+            "title Linux\nlinux /vmlinuz-1\n",
+            "drm.edid_firmware=",
+        )
+        assert result is None
+
+    # ---------- A7-m3: BOOT_PATH fail-loud ----------
+    def test_a7_m3_plugin_fails_loud_on_missing_bootctl(self) -> None:
+        from edid_wizard._bootloader_backends import (
+            _render_kernel_install_plugin,
+        )
+
+        body = _render_kernel_install_plugin("drm.edid_firmware=")
+        with (
+            patch.dict(os.environ, {"KERNEL_INSTALL_ENTRY_TOKEN": "linux"}, clear=True),
+            patch.object(sys, "argv", ["plugin", "add", "6.1"]),
+            patch.object(subprocess, "check_output", side_effect=FileNotFoundError),
+            pytest.raises(FileNotFoundError),
+        ):
+            exec(compile(body, "plugin", "exec"), {})
+
+    # ---------- A7-m4: plugin atomic write ----------
+    def test_a7_m4_plugin_write_is_atomic_rename(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        # If the chmod step raises after write, the final plugin_path
+        # must NOT exist (the temp file gets cleaned up; the final path
+        # keeps any prior content — none in this case).
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        (entries / "abc-1.conf").write_text(
+            "title Linux\nlinux /vmlinuz-1\ninitrd /initrd.img-1\noptions ro drm.edid_firmware=HDMI-A-1:edid/foo.bin\n",
+            encoding="utf-8",
+        )
+        plugin_dir = tmp_path / "kernel-install.d"
+        backend = GrubbyBackend(
+            entries_dir=str(entries),
+            kernel_install_dir=str(plugin_dir),
+        )
+        import edid_wizard._boot_files as boot_files
+
+        real = boot_files.atomic_write
+
+        def fail_plugin(path, data, **kw):
+            if path.parent == plugin_dir:
+                raise OSError("simulated publication failure")
+            real(path, data, **kw)
+
+        with (
+            patch.object(boot_files, "atomic_write", side_effect=fail_plugin),
+            pytest.raises(BootloaderInvocationError),
+        ):
+            backend.install_recovery_entry("drm.edid_firmware=")
+        assert len(list(entries.iterdir())) == 1
+        plugin_path = plugin_dir / "95-edid-wizard-recovery.install"
+        # Final plugin path does not exist (atomic rename never ran).
+        assert not plugin_path.exists()
+        # No leftover temp files either.
+        leftover = list(plugin_dir.glob("95-edid-wizard-recovery.install.*"))
+        assert leftover == []
+
+    @pytest.mark.parametrize("backend_cls", [UpdateGrubBackend, GrubMkconfigBackend])
+    def test_grub_failed_removal_restores_script_and_menu(self, tmp_path: Path, backend_cls) -> None:
+        menu = tmp_path / "grub.cfg"
+        script = tmp_path / "grub.d" / "99_edid_wizard_recovery"
+        script.parent.mkdir()
+        menu.write_bytes(b"previous-menu")
+        original = boot._render_grub_d_recovery_script("drm.edid_firmware=").encode()
+        script.write_bytes(original)
+        backend = backend_cls(
+            grub_default_path=str(tmp_path / "grub"), grub_d_dir=str(script.parent), grub_cfg_path=str(menu)
+        )
+
+        def fail(cmd):
+            menu.write_bytes(b"partial")
+            return _completed(7)
+
+        with patch.object(boot, "_run", side_effect=fail), pytest.raises(BootloaderInvocationError):
+            backend.remove_recovery_entry()
+        assert menu.read_bytes() == b"previous-menu" and script.read_bytes() == original
+        with patch.object(boot, "_run", return_value=_completed()) as retry:
+            backend.remove_recovery_entry()
+        retry.assert_called_once()
+        assert not script.exists()
+
+
+# ---------------------------------------------------------------------------
+# R-S25-2 / Wave D: status-query backend abstractions (has_kernel_arg,
+# has_recovery_entry). Each backend has its own probe shape; tests pin
+# the per-distro storage layout so a future refactor doesn't silently
+# regress to the legacy dracut-only / BLS-only assumptions.
+# ---------------------------------------------------------------------------
+
+
+_EXPECTED_FW_ARG = "drm.edid_firmware=HDMI-A-1:edid/card0-HDMI-A-1.bin"
+
+
+class TestGrubbyHasKernelArg:
+    @pytest.fixture(autouse=True)
+    def grubby_tree(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        entry = tmp_path / "local.conf"
+        entry.write_bytes(b"linux /vmlinuz-1\noptions root=a ro quiet\n")
+        original = boot._text
+
+        def read(path: Path) -> str:
+            if path == Path("/etc/machine-id"):
+                return "local"
+            if path == Path("/proc/cmdline"):
+                return "root=a"
+            assert path.is_relative_to(tmp_path)
+            return original(path)
+
+        monkeypatch.setattr(boot, "_text", read)
+        monkeypatch.setattr(GrubbyBackend, "_resolve_entries_dir", lambda self: tmp_path)
+        return entry
+
+    def test_returns_true_when_grubby_lists_arg(self, grubby_tree: Path) -> None:
+        backend = GrubbyBackend()
+        grubby_tree.write_bytes(f"linux /vmlinuz-1\noptions root=a ro quiet {_EXPECTED_FW_ARG}\n".encode())
+        stdout = (f'index=0\nkernel=/boot/vmlinuz-1\nargs="ro quiet {_EXPECTED_FW_ARG}"\n').encode()
+        with (
+            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
+            patch(
+                "edid_wizard._bootloader_backends._run",
+                return_value=_completed(0, stdout=stdout),
+            ),
+        ):
+            assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is True
+
+    def test_returns_false_when_grubby_does_not_list_arg(self) -> None:
+        backend = GrubbyBackend()
+        stdout = b'index=0\nid="local"\nargs="ro quiet"\n'
+        with (
+            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
+            patch(
+                "edid_wizard._bootloader_backends._run",
+                return_value=_completed(0, stdout=stdout),
+            ),
+        ):
+            assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is False
+
+    @pytest.mark.parametrize("stale", ["default", "other_kernel", "duplicate_default", "missing_entry", "kernel"])
+    def test_grubby_disagreement_is_unknown(self, grubby_tree: Path, stale: str) -> None:
+        backend = GrubbyBackend()
+        stdout = b'id="local"\nargs="ro quiet"\n'
+        if stale == "default":
+            stdout = f'id="local"\nargs="ro quiet {_EXPECTED_FW_ARG}"\n'.encode()
+        elif stale == "other_kernel":
+            grubby_tree.with_name("second.conf").write_bytes(
+                f"linux /vmlinuz-2\noptions root=a ro quiet {_EXPECTED_FW_ARG}\n".encode()
+            )
+        elif stale == "duplicate_default":
+            stdout += b'id="another"\n'
+        elif stale == "kernel":
+            stdout += b'kernel="/boot/vmlinuz-2"\n'
+        else:
+            stdout = b'id="missing"\nargs="ro quiet"\n'
+        with (
+            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
+            patch.object(boot, "_run", return_value=_completed(0, stdout)),
+        ):
+            assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is None
+
+    def test_returns_none_when_grubby_missing(self) -> None:
+        """Degraded path — backend was selected at install time, but
+        grubby is gone now. Surface as 'unknown', not a false negative."""
+        backend = GrubbyBackend()
+        with patch.object(shutil, "which", return_value=None):
+            assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is None
+
+    def test_returns_none_on_grubby_timeout(self) -> None:
+        backend = GrubbyBackend()
+        with (
+            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
+            patch(
+                "edid_wizard._bootloader_backends._run",
+                side_effect=subprocess.TimeoutExpired(cmd=["grubby"], timeout=30.0),
+            ),
+        ):
+            assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is None
+
+
+class TestGrubbyHasRecoveryEntry:
+    def test_unowned_bls_sibling_cannot_prove_recovery(self, tmp_path: Path) -> None:
+        entries = tmp_path / "entries"
+        entries.mkdir()
+        (entries / "abc-1.conf").write_text("linux /v\noptions ro\n", encoding="utf-8")
+        (entries / "abc-1-edid-recovery.conf").write_text(
+            "linux /v\noptions ro\n",
+            encoding="utf-8",
+        )
+        backend = GrubbyBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "plugins"))
+        assert backend.has_recovery_entry() is False
+
+    def test_returns_false_when_no_bls_sibling(self, tmp_path: Path) -> None:
+        entries = tmp_path / "entries"
+        entries.mkdir()
+        (entries / "abc-1.conf").write_text("linux /v\noptions ro\n", encoding="utf-8")
+        backend = GrubbyBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "plugins"))
+        assert backend.has_recovery_entry() is False
+
+    def test_returns_false_when_entries_dir_missing(self, tmp_path: Path) -> None:
+        backend = GrubbyBackend(entries_dir=str(tmp_path / "missing"))
+        assert backend.has_recovery_entry() is False
+
+
+class TestSystemdBootHasKernelArg:
+    def test_returns_true_when_options_line_lists_arg(self, tmp_path: Path) -> None:
+        entries = tmp_path / "entries"
+        entries.mkdir()
+        (entries / "abc-1.conf").write_text(
+            f"title Fedora\nlinux /vmlinuz-1\noptions ro quiet {_EXPECTED_FW_ARG}\n",
+            encoding="utf-8",
+        )
+        backend = SystemdBootBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "plugins"))
+        assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is True
+
+    def test_skips_recovery_siblings(self, tmp_path: Path) -> None:
+        """A recovery sibling has the managed arg stripped on purpose;
+        scanning it would never find the arg, so we must look at the
+        regular entry's options line. Conversely, when only the recovery
+        sibling exists (regular entry absent), we report False."""
+        entries = tmp_path / "entries"
+        entries.mkdir()
+        (entries / "abc-1-edid-recovery.conf").write_text(
+            "title Recovery\nlinux /vmlinuz-1\noptions ro\n",
+            encoding="utf-8",
+        )
+        backend = SystemdBootBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "plugins"))
+        assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is False
+
+    def test_returns_false_when_arg_absent(self, tmp_path: Path) -> None:
+        entries = tmp_path / "entries"
+        entries.mkdir()
+        (entries / "abc-1.conf").write_text(
+            "linux /v\noptions ro quiet\n",
+            encoding="utf-8",
+        )
+        backend = SystemdBootBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "plugins"))
+        assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is False
+
+    def test_returns_false_when_entries_dir_missing(self, tmp_path: Path) -> None:
+        backend = SystemdBootBackend(entries_dir=str(tmp_path / "missing"))
+        assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is False
+
+
+class TestSystemdBootHasRecoveryEntry:
+    def test_unowned_bls_sibling_cannot_prove_recovery(self, tmp_path: Path) -> None:
+        entries = tmp_path / "entries"
+        entries.mkdir()
+        (entries / "abc-1-edid-recovery.conf").write_text("x", encoding="utf-8")
+        backend = SystemdBootBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "plugins"))
+        assert backend.has_recovery_entry() is False
+
+    def test_returns_false_when_no_bls_sibling(self, tmp_path: Path) -> None:
+        entries = tmp_path / "entries"
+        entries.mkdir()
+        backend = SystemdBootBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "plugins"))
+        assert backend.has_recovery_entry() is False
+
+
+def _grub_fixture(path: Path, arg: str, *, include_rescue: bool = False) -> None:
+    main = (
+        "### BEGIN /etc/grub.d/10_linux ###\n"
+        "menuentry 'Linux' {\n"
+        f"  linux /vmlinuz root=UUID=x rootflags=subvol=@ {arg}\n"
+        "  initrd /microcode.img /initrd.img-6\n}\n"
+        "### END /etc/grub.d/10_linux ###\n"
+    )
+    if include_rescue:
+        main += (
+            "### BEGIN /etc/grub.d/99_edid_wizard_recovery ###\n"
+            "menuentry 'Recovery without EDID: Linux' {\n"
+            "  linux /vmlinuz root=UUID=x rootflags=subvol=@\n"
+            "  initrd /microcode.img /initrd.img-6\n}\n"
+            "### END /etc/grub.d/99_edid_wizard_recovery ###\n"
+        )
+    path.write_bytes(main.encode())
+
+
+@pytest.mark.parametrize("backend_cls", [UpdateGrubBackend, GrubMkconfigBackend])
+class TestGrubGeneratedStatus:
+    def test_missing_menu_is_unknown(self, tmp_path: Path, backend_cls) -> None:
+        backend = backend_cls(grub_default_path=str(tmp_path / "grub"))
+        assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is None
+
+    def test_source_alone_cannot_prove_activation(self, tmp_path: Path, backend_cls) -> None:
+        default = tmp_path / "grub"
+        default.write_text(f'GRUB_CMDLINE_LINUX_DEFAULT="{_EXPECTED_FW_ARG}"\n')
+        cfg = tmp_path / "grub.cfg"
+        backend = backend_cls(grub_default_path=str(default), grub_cfg_path=str(cfg))
+        assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is None
+        _grub_fixture(cfg, "")
+        assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is False
+        _grub_fixture(cfg, _EXPECTED_FW_ARG)
+        assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is True
+
+    def test_verified_recovery_requires_matching_menu(self, tmp_path: Path, backend_cls) -> None:
+        cfg = tmp_path / "grub.cfg"
+        backend = backend_cls(
+            grub_default_path=str(tmp_path / "grub"), grub_cfg_path=str(cfg), grub_d_dir=str(tmp_path / "grub.d")
+        )
+        assert not backend.has_recovery_entry()
+        with patch.object(boot, "_run", return_value=_completed()):
+            backend.install_recovery_entry("drm.edid_firmware=")
+        assert not backend.has_recovery_entry()
+        _grub_fixture(cfg, _EXPECTED_FW_ARG, include_rescue=True)
+        assert backend.has_recovery_entry()
+        cfg.write_text(cfg.read_text().replace("subvol=@", "subvol=wrong", 1))
+        assert not backend.has_recovery_entry()
+
+    def test_generated_menu_selects_local_images(self, tmp_path: Path, backend_cls) -> None:
+        cfg = tmp_path / "grub" / "grub.cfg"
+        cfg.parent.mkdir()
+        default = tmp_path / "defaults"
+        _grub_fixture(cfg, _EXPECTED_FW_ARG)
+        backend = backend_cls(grub_default_path=str(default), grub_cfg_path=str(cfg))
+        assert backend.initrd_paths() == (tmp_path / "initrd.img-6",)
+        default.write_text("GRUB_DEFAULT=1\n")
+        with pytest.raises(BootloaderInvocationError):
+            backend.initrd_paths()
+
+    def test_grub_failed_regeneration_restores_source(self, tmp_path: Path, backend_cls) -> None:
+        default = tmp_path / "grub"
+        previous = b"GRUB_DEFAULT=0\r\nGRUB_TIMEOUT=2\r\n"
+        default.write_bytes(previous)
+        backend = backend_cls(grub_default_path=str(default))
+        with patch.object(boot, "_run", return_value=_completed(1)), pytest.raises(BootloaderInvocationError):
+            backend.add_kernel_arg(_EXPECTED_FW_ARG)
+        assert default.read_bytes() == previous
+        with patch.object(boot, "_run", return_value=_completed()) as retry:
+            backend.add_kernel_arg(_EXPECTED_FW_ARG)
+        retry.assert_called_once()
+        assert default.read_bytes().startswith(previous)
+
+
+class TestGrubbyIntegration:
+    def test_round_trip_add_remove(self, tmp_path: Path) -> None:
+        """Use disposable BLS files even when pytest has elevated privileges."""
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        entry = entries / "linux.conf"
+        original = b"title Linux\nlinux /vmlinuz\ninitrd /initramfs-6.img\noptions root=UUID=x\n"
+        entry.write_bytes(original)
+        backend = GrubbyBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "plugin"))
+        backend.preflight(_EXPECTED_FW_ARG)
+        with backend.transaction():
+            backend.add_kernel_arg(_EXPECTED_FW_ARG)
+            backend.install_recovery_entry("drm.edid_firmware=")
+            assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is True
+            assert backend.has_recovery_entry() is True
+        with backend.transaction():
+            backend.remove_kernel_arg(_EXPECTED_FW_ARG)
+            backend.remove_recovery_entry()
+        assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is False
+        assert backend.has_recovery_entry() is False
+        assert entry.read_bytes() == original

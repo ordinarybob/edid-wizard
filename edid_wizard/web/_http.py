@@ -1,0 +1,402 @@
+"""Authentication and strict request boundaries for the loopback-only editor."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import ipaddress
+import re
+import secrets
+import subprocess
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from threading import Lock
+from typing import Any
+
+from flask import Flask, Response, abort, g, jsonify, request, session
+from werkzeug.exceptions import HTTPException
+from werkzeug.serving import WSGIRequestHandler
+
+from .. import system
+from .._errors import (
+    BootloaderInvocationError,
+    ConfirmGateError,
+    InitramfsRegenerateError,
+    LockdownActiveError,
+    NoSupportedBootloaderError,
+    NoSupportedInitramfsError,
+    PersistenceRollbackError,
+    PersistError,
+)
+from .._lockdown import is_lockdown_permission_error
+from .._logging import get_logger
+from .._naming import validate_connector
+from ..editor import MAX_PLAN_BYTES, strict_json
+from ..interchange import MAX_INPUT_BYTES
+from ..layout import MAX_EDID
+from ..system import OverrideRollbackError
+from . import listener_config
+
+logger = get_logger(__name__)
+_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+    "Cache-Control": "no-store, max-age=0",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+DELIVERY = ("original_hex", "edid_hex", "origin", "review_token")
+
+
+class LocalRequestHandler(WSGIRequestHandler):
+    """The app logs route names. Never log request targets or query strings."""
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        pass
+
+
+def fields(value: Any, required: tuple[str, ...], optional: tuple[str, ...] = ()) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError("Expected a JSON object")
+    unknown = set(value).difference(required, optional)
+    if unknown:
+        raise ValueError(f"Unexpected field {min(unknown)!r}")
+    missing = [key for key in required if key not in value]
+    if missing:
+        raise ValueError(f"Missing {', '.join(missing)}")
+    return value
+
+
+def body(*required: str, optional: tuple[str, ...] = ()) -> dict[str, Any]:
+    if not request.is_json:
+        raise ValueError("Request body must be JSON")
+    if request.content_length and request.content_length > MAX_PLAN_BYTES:
+        abort(413)
+    try:
+        text = request.get_data(cache=False).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Expected UTF-8 JSON") from exc
+    return fields(strict_json(text), required, optional)
+
+
+def group_entries(value: Any, *, removal_count: int = 0) -> list[dict[str, Any]]:
+    if removal_count:
+        if not isinstance(value, list) or not value or not 2 <= len(value) + removal_count <= 16:
+            raise ValueError("Choose 2 to 16 connectors including at least one edited display")
+    elif not isinstance(value, list) or len(value) < 2:
+        raise ValueError("A display group requires at least two reviewed connectors")
+    return [fields(item, (*DELIVERY, "connector")) for item in value]
+
+
+def hex_data(data: dict[str, Any], field: str) -> bytes:
+    value = data.get(field)
+    if (not isinstance(value, str) or not 0 < len(value) <= 2 * MAX_EDID
+            or len(value) % 2 or not re.fullmatch("[0-9a-fA-F]+", value)):
+        raise ValueError(f"Invalid hex string in {field}. Expected a complete EDID.")
+    return bytes.fromhex(value)
+
+
+def flag(data: dict[str, Any], key: str) -> bool:
+    value = data.get(key, False)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean")
+    return value
+
+
+def confirmed(data: dict[str, Any]) -> None:
+    if not flag(data, "confirm"):
+        raise ValueError("Explicit confirm=true is required")
+
+
+def privilege(action: str) -> None:
+    """Only a pre-operation refusal can promise the display is untouched."""
+    g.privilege_check = True
+    system.require_root(action)
+    g.privilege_check = False
+
+
+def matches(value: Any, expected: Any) -> bool:
+    return bool(isinstance(value, str) and isinstance(expected, str) and expected
+                and hmac.compare_digest(value.encode("utf-8", "replace"), expected.encode()))
+
+
+def owner() -> str:
+    return str(session["owner"])
+
+
+def digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True)
+class Delivery:
+    original: bytes
+    candidate: bytes
+    connector: str | None
+
+
+class Reviews:
+    """Bind reads to their original bytes. Device review tickets are single use."""
+
+    def __init__(self) -> None:
+        self._key = secrets.token_bytes(32)
+        self._tickets: dict[str, tuple[str, str]] = {}
+        self._lock = Lock()
+
+    def origin(self, original: bytes, connector: str | None) -> dict[str, Any]:
+        if connector is not None:
+            validate_connector(connector)
+        sha = digest(original)
+        message = f"{owner()}/{connector or ''}/{sha}".encode()
+        token = hmac.digest(self._key, message, "sha256").hex()
+        return {"connector": connector, "original_sha256": sha, "token": token}
+
+    def verify(self, data: dict[str, Any], original: bytes) -> dict[str, Any]:
+        value = fields(data["origin"], ("connector", "original_sha256", "token"))
+        expected = self.origin(original, value["connector"])
+        if not matches(value["token"], expected["token"]) or value["original_sha256"] != expected["original_sha256"]:
+            abort(409, "The source document or session changed. Read or import it again.")
+        return expected
+
+    def issue(self, origin: dict[str, Any], candidate: bytes) -> str:
+        return self._remember(secrets.token_urlsafe(32), (origin["token"], digest(candidate)))
+
+    def _remember(self, token: str, binding: tuple[str, str]) -> str:
+        with self._lock:
+            # A single request can contain two hex-encoded 128-byte EDIDs
+            # per display. Keep enough tickets for any group fitting the body limit.
+            if len(self._tickets) >= MAX_PLAN_BYTES // (4 * 128):
+                del self._tickets[next(iter(self._tickets))]
+            self._tickets[token] = binding
+        return token
+
+    def removal_review(
+        self, installations: list[tuple[str, str]], plan: str, supplied: str | None,
+    ) -> str:
+        """Issue or consume a single review without requiring a connected display."""
+        targets = [f"{connector}:{identifier}" for connector, identifier in installations]
+        message = "\n".join(["unpersist-group", owner(), plan, *targets]).encode("ascii")
+        binding = ("unpersist-group", digest(message))
+        if supplied is None:
+            token = hmac.digest(self._key, secrets.token_bytes(32) + message, "sha256").hex()
+            return self._remember(token, binding)
+        with self._lock:
+            if self._tickets.get(supplied) != binding:
+                abort(409, "The removal review is stale, different or already used. Check all installations again.")
+            del self._tickets[supplied]
+        return supplied
+
+    def check(self, data: dict[str, Any], *, device: bool = False, consume: bool = False) -> Delivery:
+        return self.check_many([data], device=device, consume=consume)[0]
+
+    def group_review(
+        self, entries: list[dict[str, Any]], plan: str, *, removals: Sequence[tuple[str, str]] = (),
+    ) -> str:
+        """Bind the preview to ordered single-use tickets, explicit removals and the backend plan."""
+        tokens = [data["review_token"] for data in entries]
+        targets = [f"remove:{connector}:{identifier}" for connector, identifier in removals]
+        message = "\n".join(["persist-group", plan, *tokens, *targets]).encode("ascii")
+        return hmac.digest(self._key, message, "sha256").hex()
+
+    def device_edits(self, entries: list[dict[str, Any]]) -> list[system.DisplayEdit]:
+        edits = []
+        for delivery in self.check_many(entries):
+            if delivery.connector is None:
+                raise ValueError("Read the intended display before starting a trial")
+            system.validate_connector_candidate(delivery.connector, delivery.original, delivery.candidate)
+            edits.append(system.DisplayEdit(delivery.connector, delivery.original, delivery.candidate))
+        return edits
+
+    def check_many(
+        self, entries: list[dict[str, Any]], *, device: bool = True, consume: bool = False,
+    ) -> list[Delivery]:
+        """Check every binding before consuming any ticket, under one lock."""
+        deliveries = []
+        connectors: set[str] = set()
+        tickets: dict[str, tuple[str, str]] = {}
+        for data in entries:
+            original, candidate = hex_data(data, "original_hex"), hex_data(data, "edid_hex")
+            origin = self.verify(data, original)
+            connector = origin["connector"]
+            if device:
+                validate_connector(data["connector"])
+                if not connector or connector != data["connector"]:
+                    abort(409, "Read this connector before applying its display settings.")
+                if connector in connectors:
+                    raise ValueError("A display trial requires distinct connectors")
+                connectors.add(connector)
+            token = data["review_token"]
+            if not isinstance(token, str) or token in tickets:
+                abort(409, "Each display needs a separate, current review.")
+            tickets[token] = origin["token"], digest(candidate)
+            deliveries.append(Delivery(original, candidate, connector))
+        with self._lock:
+            if any(self._tickets.get(token) != expected for token, expected in tickets.items()):
+                abort(409, "Review the current bytes again. This review is stale, different or already used.")
+            if consume:
+                for token in tickets:
+                    del self._tickets[token]
+        return deliveries
+
+
+def _local(app: Flask) -> bool:
+    try:
+        address = ipaddress.ip_address(request.remote_addr or "")
+    except ValueError:
+        return False
+    if not address.is_loopback:
+        return False
+    port = app.config["EDID_WIZARD_PORT"]
+    suffix = "" if port == 80 else f":{port}"
+    host = request.environ.get("HTTP_HOST", "").lower()
+    allowed = {"127.0.0.1", "localhost", "[::1]"}
+    if host not in {name + suffix for name in allowed}:
+        return False
+    origin = request.headers.get("Origin")
+    return origin is None or origin.lower() == f"{request.scheme}://{host}"
+
+
+def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
+    """Keep exception traces and sensitive data out of responses and logs."""
+    status, code, message = 500, "internal_error", "The request failed. Check the current display state."
+    extra: dict[str, Any] = {}
+    if isinstance(exc, HTTPException):
+        status, code, message = exc.code or 500, exc.name.lower().replace(" ", "_"), exc.description or exc.name
+    elif isinstance(exc, (OverrideRollbackError, PersistenceRollbackError)):
+        code, message = "rollback_failed", str(exc)
+        extra["rollback_failed"] = True
+    elif isinstance(exc, LockdownActiveError):
+        status, code, message = 403, "kernel_lockdown", str(exc)
+    elif isinstance(exc, PermissionError) and is_lockdown_permission_error(exc, exc.filename):
+        status, code = 403, "kernel_lockdown"
+        message = "Kernel lockdown blocks direct overrides. Preview a firmware installation to check support."
+    elif isinstance(exc, ConfirmGateError):
+        status, code, message = 409, "confirmation_refused", str(exc)
+    elif isinstance(exc, (NoSupportedBootloaderError, NoSupportedInitramfsError)):
+        status, code, message = 409, "unsupported_backend", str(exc)
+    elif isinstance(exc, PermissionError):
+        status, code = 403, "permission_denied"
+        message = "Access denied. Check permissions and inspect the current state before retrying."
+    elif isinstance(exc, FileNotFoundError):
+        status, code, message = 404, "not_found", "The selected display or required system file is unavailable."
+    elif isinstance(exc, (BlockingIOError, TimeoutError)):
+        status, code, message = 409, "busy", "This operation is busy or timed out. Check its status."
+    elif isinstance(exc, BootloaderInvocationError):
+        code, message = "bootloader_error", "The bootloader operation failed. Check installation and recovery status."
+    elif isinstance(exc, InitramfsRegenerateError):
+        code, message = "initramfs_error", "The boot image operation failed. Check installation and recovery status."
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        status, code = 504, "backend_timeout"
+        message = "A system command timed out. Check the current state before retrying."
+    elif isinstance(exc, subprocess.SubprocessError):
+        code, message = "backend_failed", "A system command failed. Check installation and recovery status."
+        if isinstance(exc, subprocess.CalledProcessError):
+            extra["exit_code"] = exc.returncode
+    elif isinstance(exc, OSError):
+        code, message = "system_error", "A system operation failed. Check the current display state."
+    elif isinstance(exc, ValueError):
+        status, code, message = 400, "invalid_request", str(exc)
+    elif isinstance(exc, PersistError):
+        code, message = "persistence_error", str(exc)
+    return status, {"error": message, "code": code, **extra}
+
+
+def protect(app: Flask) -> None:
+    """One application instance, one launch identity. No shared or persisted secrets."""
+    app.config.update(
+        listener_config(5000),
+        SECRET_KEY=secrets.token_bytes(32),
+        EDID_WIZARD_AUTH_TOKEN=secrets.token_urlsafe(32),
+        SESSION_COOKIE_SAMESITE="Strict",
+        SESSION_COOKIE_HTTPONLY=True,
+        MAX_CONTENT_LENGTH=MAX_INPUT_BYTES + 65536,
+        MAX_FORM_MEMORY_SIZE=131072,
+        MAX_FORM_PARTS=4,
+        SEND_FILE_MAX_AGE_DEFAULT=0,
+    )
+
+    @app.before_request
+    def guard() -> None:
+        g.started_ns = time.monotonic_ns()
+        g.request_id = secrets.token_hex(8)
+        if not _local(app):
+            g.refusal = "host_not_allowed"
+            abort(403, "Open the URL printed at startup. Only requests from the local editor address are allowed.")
+        if request.args and not (request.endpoint == "api_persist_status" and request.method == "GET"):
+            abort(400, "This endpoint does not accept query parameters.")
+        if request.content_length and request.content_length > app.config["MAX_CONTENT_LENGTH"]:
+            abort(413)
+        if request.endpoint in ("static", "favicon"):
+            return
+        # Even a forwarded cookie must not authenticate a different loopback origin.
+        if session and session.get("origin") != request.host_url:
+            session.clear()
+        if request.endpoint not in ("index", "api_login", "api_csrf_token") and not session.get("owner"):
+            abort(401, "Open the editor using the launch link printed by the command line.")
+        if "csrf_token" not in session:
+            session.update(origin=request.host_url, csrf_token=secrets.token_urlsafe(32))
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            supplied = request.headers.get("X-CSRF-Token")
+            if request.endpoint == "api_import" and request.mimetype == "multipart/form-data":
+                tokens = request.form.getlist("csrf_token")
+                if tokens:
+                    if len(tokens) != 1 or supplied is not None:
+                        abort(403, "Supply exactly one CSRF token.")
+                    supplied = tokens[0]
+            if not matches(supplied, session["csrf_token"]):
+                g.refusal = "csrf_token_invalid"
+                abort(403, "Reload the page to refresh the editor security token.")
+
+    @app.get("/api/csrf-token")
+    def api_csrf_token() -> Response:
+        return jsonify(csrf_token=session["csrf_token"])
+
+    @app.post("/api/login")
+    def api_login() -> Response:
+        data = body("token")
+        if not matches(data["token"], app.config.get("EDID_WIZARD_AUTH_TOKEN")):
+            abort(401, "Invalid launch token. Use the current link from the command line.")
+        session.clear()
+        session.update(origin=request.host_url, owner=secrets.token_hex(24), csrf_token=secrets.token_urlsafe(32))
+        return jsonify(success=True, csrf_token=session["csrf_token"])
+
+    @app.errorhandler(Exception)
+    def error(exc: Exception) -> tuple[Response, int]:
+        # Preserve the cause for diagnostics without recording command arguments or private paths.
+        g.error_type = type(exc).__name__
+        status, details = failure(exc)
+        if status == 404 and not request.path.startswith("/api/"):
+            return Response("Page not found", mimetype="text/html"), 404
+        if hasattr(g, "refusal"):
+            details.update(code=g.refusal, instructions=details["error"])
+        if hasattr(g, "applied_before_error"):
+            details.update(applied_before_error=g.applied_before_error, committed=False)
+            details["error"] = details["error"].rstrip(".") + ". No changes were committed."
+        if status == 413:
+            details.update(code="payload_too_large", error="Use an EDID file up to 4 MiB or JSON up to 1 MiB.")
+        if isinstance(exc, PermissionError) and getattr(g, "privilege_check", False):
+            details["needs_sudo"] = True
+            details["error"] = "This operation requires administrator access. Nothing was applied."
+        return jsonify(**details, status=status, success=False, request_id=getattr(g, "request_id", None)), status
+
+    @app.after_request
+    def headers(response: Response) -> Response:
+        response.headers.update(_HEADERS)
+        response.headers["X-Request-ID"] = g.request_id
+        endpoint = request.endpoint or "unmatched"
+        duration_ms = (time.monotonic_ns() - g.started_ns) / 1_000_000
+        error_type = getattr(g, "error_type", None)
+        level = logger.error if response.status_code >= 500 else logger.info
+        level(
+            "HTTP %s %s (%s, %.3f ms)%s", endpoint, response.status_code, g.request_id, duration_ms,
+            f" {error_type}" if error_type else "",
+            extra={"request_id": g.request_id, "status": response.status_code, "endpoint": endpoint,
+                   "duration_ms": duration_ms, "error_type": error_type},
+        )
+        return response

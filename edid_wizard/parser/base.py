@@ -1,38 +1,52 @@
-"""Base block parser for EDID base (block 0)."""
+"""E-EDID base block and VTB-EXT decoding.
+
+VESA E-EDID Release A revisions 1 and 2, Sections 3.4–3.10.
+https://glenwing.github.io/docs/VESA-EEDID-A1.pdf
+https://glenwing.github.io/docs/VESA-EEDID-A2.pdf
+VESA VTB-EXT Release A, Tables 2-6 through 2-8.
+https://glenwing.github.io/docs/VESA-EEDID-VTB-EXT-A.pdf
+"""
 
 from __future__ import annotations
 
 import struct
+from collections.abc import Iterator
 
-from ._common import BLOCK_SIZE, EDID_HEADER, compute_checksum, validate_checksum
+from .._pnp_id_codec import decode_pnp_id
+from ..layout import extension_override, vtb_sections
+from ..modes import ESTABLISHED_III
+from ._common import ASPECT_RATIO_BY_CODE as _ASPECT_RATIO
+from ._common import (
+    BLOCK_SIZE,
+    EDID_HEADER,
+    SRGB_CHROMATICITY,
+    compute_checksum,
+    validate_checksum,
+)
+from ._common import ESTABLISHED_TIMINGS as _ESTABLISHED_TIMINGS
 from .models import (
     BaseBlock,
     BaseBlockFeatures,
     Chromaticity,
+    CtaBlock,
+    CvtTiming,
     DetailedTiming,
     DisplayDescriptor,
+    DisplayIdBlock,
+    DisplayInfoBlock,
     DisplayRangeLimits,
+    DisplayTransfer,
+    EdidData,
     StandardTiming,
     VideoInputDefinition,
+    VtbBlock,
 )
-
-
-def _decode_manufacturer_id(b0: int, b1: int) -> str:
-    """
-    Decode the 2-byte compressed manufacturer ID into a 3-letter string.
-
-    Encoding: 5 bits per letter, A=1..Z=26, packed into 15 bits.
-    Bit layout: [0 C1[4:0] C2[4:0] C3[4:0]] across two bytes.
-    """
-    combined = (b0 << 8) | b1
-    c1 = (combined >> 10) & 0x1F
-    c2 = (combined >> 5) & 0x1F
-    c3 = combined & 0x1F
-    return chr(0x40 + c1) + chr(0x40 + c2) + chr(0x40 + c3)
 
 
 def _parse_detailed_timing(desc: bytes) -> DetailedTiming:
     """Parse an 18-byte Detailed Timing Descriptor."""
+    if len(desc) != 18:
+        raise ValueError("Expected an 18-byte detailed timing descriptor")
     pixel_clock_khz = ((desc[1] << 8) | desc[0]) * 10
     h_active = desc[2] + ((desc[4] >> 4) << 8)
     h_blanking = desc[3] + ((desc[4] & 0x0F) << 8)
@@ -44,9 +58,10 @@ def _parse_detailed_timing(desc: bytes) -> DetailedTiming:
     v_sync_width = (desc[10] & 0x0F) + ((desc[11] & 0x03) << 4)
     h_image_size_mm = desc[12] + ((desc[14] >> 4) << 8)
     v_image_size_mm = desc[13] + ((desc[14] & 0x0F) << 8)
-    h_sync_positive = bool(desc[17] & 0x02)
-    v_sync_positive = bool(desc[17] & 0x04)
-    interlaced = bool(desc[17] & 0x80)
+    # E-EDID Table 3.22. The sync mode changes the meaning of bits 2 and 1.
+    flags = desc[17]
+    sync_type = (flags >> 3) & 3
+    stereo = ((flags >> 4) & 6) | (flags & 1)
 
     return DetailedTiming(
         pixel_clock_khz=pixel_clock_khz,
@@ -60,9 +75,12 @@ def _parse_detailed_timing(desc: bytes) -> DetailedTiming:
         v_sync_width=v_sync_width,
         h_image_size_mm=h_image_size_mm,
         v_image_size_mm=v_image_size_mm,
-        h_sync_positive=h_sync_positive,
-        v_sync_positive=v_sync_positive,
-        interlaced=interlaced,
+        h_sync_positive=bool(flags & 2) if sync_type >= 2 else None,
+        v_sync_positive=bool(flags & 4) if sync_type == 3 else None,
+        interlaced=bool(flags & 0x80),
+        h_border=desc[15], v_border=desc[16], sync_type=sync_type, stereo_mode=stereo,
+        serrated=bool(flags & 4) if sync_type != 3 else None,
+        sync_on_green=not bool(flags & 2) if sync_type < 2 else None,
     )
 
 
@@ -100,141 +118,404 @@ _ANALOG_COLOR_TYPE = {
 
 
 def _parse_features(block: bytes) -> BaseBlockFeatures:
-    """Parse manufacture date (bytes 16-17) and feature flags (bytes 20-24)."""
-    manufacture_week = block[16]
-    manufacture_year = block[17] + 1990
-
-    byte20 = block[20]
-    is_digital = bool(byte20 & 0x80)
-
-    if is_digital:
-        bit_depth_code = (byte20 >> 4) & 0x07
-        bit_depth = _DIGITAL_BIT_DEPTH.get(bit_depth_code, 0)
-        interface_code = byte20 & 0x0F
-        interface = _DIGITAL_INTERFACE.get(interface_code)
+    """The interpretation of bytes 16..24 depends on the EDID revision."""
+    modern = block[18:20] == b"\x01\x04"
+    model_year = modern and block[16] == 0xFF
+    year = block[17] + 1990
+    code = block[20]
+    digital = bool(code & 128)
+    if digital:
+        video_input = VideoInputDefinition(
+            True,
+            _DIGITAL_BIT_DEPTH.get((code >> 4) & 7) if modern else None,
+            _DIGITAL_INTERFACE.get(code & 15) if modern else None,
+            dfp_compatible=bool(code & 1) if block[19] == 3 else None,
+        )
     else:
-        bit_depth = None
-        interface = None
-
-    screen_width_cm = block[21]
-    screen_height_cm = block[22]
-
-    gamma_raw = block[23]
-    gamma: float | None = gamma_raw / 100 + 1.0 if gamma_raw != 0xFF else None
-
-    byte24 = block[24]
-    dpms_standby = bool(byte24 & 0x80)
-    dpms_suspend = bool(byte24 & 0x40)
-    dpms_active_off = bool(byte24 & 0x20)
-
-    color_bits = (byte24 >> 3) & 0x03
-    if is_digital:
-        color_type = _DIGITAL_COLOR_TYPE.get(color_bits, "RGB 4:4:4")
-    else:
-        color_type = _ANALOG_COLOR_TYPE.get(color_bits, "Undefined")
-
-    srgb_default = bool(byte24 & 0x04)
-    preferred_timing_native = bool(byte24 & 0x02)
-    continuous_frequency = bool(byte24 & 0x01)
-
-    video_input = VideoInputDefinition(
-        is_digital=is_digital,
-        bit_depth=bit_depth,
-        interface=interface,
-    )
-
+        video_input = VideoInputDefinition(
+            False, None, None,
+            analog_level=(code >> 5) & 3, blank_to_black_setup=bool(code & 16),
+            separate_sync=bool(code & 8), composite_sync=bool(code & 4),
+            sync_on_green=bool(code & 2), serration=bool(code & 1),
+        )
+    width, height = block[21:23]
+    aspect = None
+    if not width or not height:
+        if modern and (width or height):
+            aspect = (width + 99) / 100 if width else 100 / (height + 99)
+        width = height = 0
+    flags = block[24]
+    colors = _DIGITAL_COLOR_TYPE if modern and digital else _ANALOG_COLOR_TYPE
     return BaseBlockFeatures(
         video_input=video_input,
-        screen_width_cm=screen_width_cm,
-        screen_height_cm=screen_height_cm,
-        gamma=gamma,
-        dpms_standby=dpms_standby,
-        dpms_suspend=dpms_suspend,
-        dpms_active_off=dpms_active_off,
-        color_type=color_type,
-        srgb_default=srgb_default,
-        preferred_timing_native=preferred_timing_native,
-        continuous_frequency=continuous_frequency,
-        manufacture_week=manufacture_week,
-        manufacture_year=manufacture_year,
+        screen_width_cm=width,
+        screen_height_cm=height,
+        gamma=(block[23] + 100) / 100 if block[23] != 255 else None,
+        dpms_standby=bool(flags & 128),
+        dpms_suspend=bool(flags & 64),
+        dpms_active_off=bool(flags & 32),
+        color_type=colors[(flags >> 3) & 3],
+        srgb_default=bool(flags & 4),
+        preferred_timing_native=modern and bool(flags & 2),
+        continuous_frequency=modern and bool(flags & 1),
+        manufacture_week=None if model_year else block[16],
+        manufacture_year=None if model_year else year,
+        model_year=year if model_year else None,
+        aspect_ratio=aspect,
+        default_gtf=not modern and bool(flags & 1),
+        preferred_timing_present=modern or bool(flags & 2),
     )
 
 
-def _parse_descriptors(block: bytes) -> tuple[
+def parse_range_limits(desc: bytes, revision: int) -> DisplayRangeLimits:
+    """Apply Table 3.26 offsets and Table 3.28 CVT quarter-MHz precision."""
+    if len(desc) != 18 or desc[:4] != b"\0\0\0\xfd":
+        raise ValueError("Expected a display range limits descriptor")
+    offsets = desc[4]
+    if (revision < 4 and offsets) or offsets > 15 or (offsets & 3) == 1 or (offsets >> 2) == 1:
+        raise ValueError("Invalid EDID 1.4 rate offsets for this descriptor or revision")
+    clock = desc[9] * 10
+    correction = (desc[12] >> 2) / 4 if revision >= 4 and desc[10] == 4 else 0
+    return DisplayRangeLimits(
+        min_v_rate_hz=desc[5] + (255 if offsets & 1 else 0),
+        max_v_rate_hz=desc[6] + (255 if offsets & 2 else 0),
+        min_h_rate_khz=desc[7] + (255 if offsets & 4 else 0),
+        max_h_rate_khz=desc[8] + (255 if offsets & 8 else 0),
+        max_pixel_clock_mhz=clock - correction,
+        timing_support=desc[10],
+        formula_data=desc[11:18],
+    )
+
+
+CVT_ASPECTS = ("4:3", "16:9", "16:10", "15:9")
+CVT_RATES = (50, 60, 75, 85)
+
+
+def parse_cvt_timing(code: bytes, *, vtb: bool = False) -> CvtTiming | None:
+    """Decode a three-byte CVT code, distinguishing a supported 60 Hz RB mode."""
+    if len(code) != 3:
+        raise ValueError("Expected a three-byte CVT timing code")
+    if not any(code):
+        return None
+    if code[1] & 3 or code[2] & 128 or not code[2] & 31:
+        raise ValueError("Invalid three-byte CVT timing code")
+    height = 2 * (1 + code[0] + ((code[1] & 240) << 4))
+    aspect = CVT_ASPECTS[(code[1] >> 2) & 3]
+    if vtb and aspect == "15:9":
+        raise ValueError("VTB-EXT reserves aspect code 3")
+    preferred = CVT_RATES[(code[2] >> 5) & 3]
+    rates = [rate for i, rate in enumerate(CVT_RATES) if code[2] & (16 >> i)]
+    reduced = bool(code[2] & 1)
+    if preferred not in rates and not (preferred == 60 and reduced):
+        if not vtb:
+            raise ValueError("The preferred CVT refresh rate is not supported")
+        # VTB-EXT Table 2-7 specifies a fallback for this older format.
+        preferred = max([*rates, 60] if reduced else rates)
+    return CvtTiming(height, aspect, preferred, rates, reduced)
+
+
+def standard_aspects(revision: int) -> tuple[str, ...]:
+    return tuple("1:1" if code == 0 and revision < 3 else ratio for code, ratio in _ASPECT_RATIO.items())
+
+
+def parse_standard_timing(pair: bytes, revision: int) -> StandardTiming | None:
+    if len(pair) != 2:
+        raise ValueError("Expected a two-byte standard timing identifier")
+    if pair in (b"\1\1", b"\0\0"):
+        return None
+    if not pair[0]:
+        raise ValueError("Standard timing uses a reserved horizontal size")
+    return StandardTiming((pair[0] + 31) * 8, standard_aspects(revision)[pair[1] >> 6], 60 + (pair[1] & 63))
+
+
+def _standard_list(data: bytes, revision: int, warnings: list[str]) -> list[StandardTiming]:
+    result = []
+    for i in range(0, len(data), 2):
+        try:
+            timing = parse_standard_timing(data[i:i + 2], revision)
+        except ValueError as exc:
+            warnings.append(str(exc))
+        else:
+            if timing is not None:
+                result.append(timing)
+    return result
+
+
+def parse_vtb_block(raw: bytes, revision: int = 4) -> VtbBlock:
+    """Parse all three VTB sections using their declared counts."""
+    if not validate_checksum(raw):
+        raise ValueError("VTB-EXT checksum invalid")
+    dtd, cvt, standard = vtb_sections(raw)
+    if any(row[:2] == b"\0\0" for row in dtd):
+        raise ValueError("A VTB detailed timing has no pixel clock")
+    cvt_rows = [parse_cvt_timing(code, vtb=True) for code in cvt]
+    rows = [parse_standard_timing(pair, revision) for pair in standard]
+    if None in rows or None in cvt_rows:
+        raise ValueError("An unused timing was counted in VTB-EXT")
+    return VtbBlock(raw, [_parse_detailed_timing(d) for d in dtd],
+                    [c for c in cvt_rows if c is not None], [s for s in rows if s is not None])
+
+
+def descriptor_order_issues(base: BaseBlock) -> Iterator[str]:
+    """E-EDID §3.10 requires detailed timings before any display or dummy descriptor."""
+    seen_display = False
+    for index, descriptor in enumerate(base.descriptors):
+        if isinstance(descriptor, DisplayDescriptor):
+            seen_display = True
+        elif seen_display:
+            yield f"Detailed timing at byte {54 + 18 * index} follows a display descriptor"
+
+
+def range_formula_issues(support: int, data: bytes) -> Iterator[str]:
+    """E-EDID A1 table 3.20 and A2 tables 3.26–3.28. Offsets here start at byte 11."""
+    if support in (0, 1) and data != b"\n      ":
+        yield f"Display range limits need LF and six spaces after the formula flag, found {data.hex(' ')}."
+    elif support == 2 and data[0]:
+        yield f"Secondary GTF requires a zero reserved byte, found 0x{data[0]:02X}."
+    elif support == 4:
+        if not data[0] >> 4:
+            yield f"Invalid CVT version 0x{data[0]:02X} in the display range."
+        # Table 3.28 rounds the pixel clock up to a 10 MHz multiple in byte 9.
+        correction = (data[1] >> 2) / 4
+        if correction >= 10:
+            yield f"CVT clock correction of {correction:g} MHz exceeds 9.75 MHz in the display range."
+        if data[3] & 7:
+            yield f"Reserved CVT aspect support bits 0x{data[3] & 7:X} in the display range."
+        if data[4] >> 5 > 4 or data[4] & 7:
+            yield f"Reserved CVT preference or blanking bits in display range byte 15 (0x{data[4]:02X})."
+        if data[5] & 15:
+            yield f"Reserved CVT scaling bits 0x{data[5] & 15:X} in the display range."
+        if not data[6]:
+            yield "The display range must specify a nonzero preferred CVT refresh rate."
+
+
+def _range_issues(row: bytes, revision: int, features: int) -> Iterator[str]:
+    try:
+        limits = parse_range_limits(row, revision)
+    except ValueError:
+        yield f"Invalid display range offsets 0x{row[4]:02X} for EDID 1.{revision}."
+    else:
+        if limits.min_v_rate_hz > limits.max_v_rate_hz:
+            yield f"Inverted vertical display range {limits.min_v_rate_hz}–{limits.max_v_rate_hz} Hz."
+        if limits.min_h_rate_khz > limits.max_h_rate_khz:
+            yield f"Inverted horizontal display range {limits.min_h_rate_khz}–{limits.max_h_rate_khz} kHz."
+        if revision == 4 and limits.max_pixel_clock_mhz <= 0:
+            yield "The EDID 1.4 display range has no positive maximum pixel clock."
+    if revision == 4:
+        for pos in range(5, 9):
+            if not row[pos]:
+                yield f"The EDID 1.4 display range reserves zero at byte {pos}."
+        if not features & 1 and row[10] in (0, 2, 4):
+            yield f"Display range formula 0x{row[10]:02X} requires continuous frequency."
+    if row[10] not in ((0, 1, 2, 4) if revision == 4 else (0, 2)):
+        yield f"Reserved display range formula 0x{row[10]:02X} in EDID 1.{revision}."
+    else:
+        yield from range_formula_issues(row[10], row[11:])
+
+
+def _standard_issues(data: bytes, label: str) -> Iterator[str]:
+    # Inspection tolerates firmware's 0000 padding. New unused slots must be 0101.
+    for i in range(0, len(data), 2):
+        if not data[i]:
+            yield f"Reserved {label} standard timing 0x00{data[i + 1]:02X}. Use 0x0101 for an empty slot."
+
+
+def _header_issue(row: bytes) -> str | None:
+    if row[2] or (row[3] != 0xFD and row[4]):
+        return f"Reserved header bytes in base descriptor 0x{row[3]:02X} ({row[:5].hex(' ')})."
+    return None
+
+
+def _descriptor_issues(row: bytes, revision: int, flags: int) -> Iterator[str]:
+    """Check the wire fields even if the editor leaves a descriptor opaque."""
+    tag = row[3]
+    if issue := _header_issue(row):
+        yield issue
+    if tag in (0xFC, 0xFE, 0xFF):
+        text, _, padding = row[5:].partition(b"\n")
+        # A1 table 3.19 refers to code page 437. A2 tables 3.24, 3.25 and 3.29 use ASCII.
+        if any(c < 32 or (revision == 4 and c > 126) for c in text) or padding.strip(b" "):
+            yield f"Invalid text or LF and space padding in descriptor 0x{tag:02X} ({row[5:].hex(' ')})."
+    elif tag == 0xFD:
+        yield from _range_issues(row, revision, flags)
+    elif tag == 0xFB:
+        if revision == 4:
+            if not row[5] or row[10] in (1, row[5]) or not row[10] and any(row[11:15]):
+                yield f"Invalid white point indices or unused point in descriptor 0xFB ({row[5:15].hex(' ')})."
+            if row[6] & 240 or row[11] & 240:
+                yield f"Reserved white point bits in descriptor 0xFB ({row[6]:02X} {row[11]:02X})."
+        if row[15:] != b"\n  ":
+            yield f"White point descriptor 0xFB must end in LF and two spaces, found {row[15:].hex(' ')}."
+    elif tag == 0xFA:
+        yield from _standard_issues(row[5:17], "additional")
+        if row[17] != 10:
+            yield f"Additional standard timing descriptor 0xFA must end in LF, found 0x{row[17]:02X}."
+    elif 0x11 <= tag <= (0xF6 if revision == 4 else 0xF9):
+        yield f"Reserved descriptor 0x{tag:02X} in EDID 1.{revision} ({row[5:].hex(' ')})."
+    elif tag == 0xF9 and row[5] != 3:
+        yield f"Reserved color management descriptor 0xF9 version 0x{row[5]:02X}."
+    elif tag == 0xF8:
+        if row[5] != 1:
+            yield f"Reserved CVT descriptor 0xF8 version 0x{row[5]:02X}."
+        if not any(row[6:9]):
+            yield "Missing first CVT timing in descriptor 0xF8."
+        for pos in range(6, 18, 3):
+            code = row[pos:pos + 3]
+            if not code[0] and any(code):
+                yield f"Reserved CVT size code in descriptor 0xF8 ({code.hex(' ')})."
+    elif tag == 0xF7:
+        if row[5] != 10:
+            yield f"Reserved Established Timings III revision 0x{row[5]:02X}."
+        if row[11] & 15 or any(row[12:]):
+            yield f"Reserved bits in Established Timings III ({row[11] & 15:X} {row[12:].hex(' ')})."
+    elif tag == 0x10 and revision == 4 and any(row[5:]):
+        yield f"Nonzero dummy descriptor payload ({row[5:].hex(' ')})."
+
+
+def _analog_issue(block: bytes) -> str | None:
+    if block[18:20] == b"\x01\x04" and not block[20] & 129 and block[20] & 6:
+        return f"EDID 1.4 analog composite sync or sync on green lacks vertical serration (0x{block[20] & 6:02X})."
+    return None
+
+
+def _has_extension_transfer(document: EdidData) -> bool:
+    """A2 Tables 3.13 and 3.30. HDR format flags alone do not supply a gamma curve."""
+    for ext in document.extensions:
+        block = ext.decoded
+        if isinstance(block, DisplayInfoBlock) and block.curves:
+            return True
+        if isinstance(block, DisplayIdBlock):
+            if block.display_params and block.display_params.gamma is not None:
+                return True
+            if block.eotf and block.eotf.curves:
+                return True
+            if any(isinstance(r.decoded, DisplayTransfer) for r in block.nested_cta_records):
+                return True
+        if isinstance(block, CtaBlock) and any(isinstance(r.decoded, DisplayTransfer) for r in block.records):
+            return True
+    return False
+
+
+def base_declaration_issues(document: EdidData) -> Iterator[str]:
+    """A1 and A2. Report individual field defects to compare edits against the source."""
+    base = document.base
+    b = base.raw
+    revision = base.edid_revision
+    yield from descriptor_order_issues(base)
+    if b[8] & 128 or any(not "A" <= c <= "Z" for c in base.manufacturer_id):
+        yield f"Invalid manufacturer ID 0x{b[8:10].hex()}. Use three letters A–Z and clear the reserved bit."
+    if revision not in (3, 4):
+        return
+    if revision == 3:
+        if b[16] > 53:
+            yield f"Invalid EDID 1.3 manufacture week {b[16]}."
+        if b[20] & 128 and b[20] & 126:
+            yield f"Reserved EDID 1.3 digital input bits 0x{b[20] & 126:02X}."
+        # A1 §2.2.1.1 and A2 table 2.4. HF-EEODB has its own count and placement rules.
+        if extension_override(document.raw) is None:
+            n = len(document.extensions)
+            if n > 1 and document.extension(1).tag != 0xF0:
+                yield f"EDID 1.3 requires an extension block map in block 1 for {n} extensions."
+            if n in (1, 128) and document.extension(n).tag == 0xF0:
+                yield f"EDID 1.3 block map {n} has no following data."
+            if n >= 128 and document.extension(128).tag != 0xF0:
+                yield "EDID 1.3 requires a second block map at block 128."
+            if n > 254:
+                yield "EDID 1.3 can address at most 254 extension blocks."
+    else:
+        if 54 < b[16] < 255:
+            yield f"Invalid EDID 1.4 manufacture week {b[16]}."
+        if b[17] < 16:
+            yield f"Invalid EDID 1.4 manufacture or model year {1990 + b[17]}."
+        if b[20] & 128:
+            if b[20] & 112 == 112 or b[20] & 15 > 5:
+                yield f"Reserved digital input depth or interface in EDID 1.4 (0x{b[20]:02X})."
+        elif issue := _analog_issue(b):
+            yield issue
+        # A2 Table 3.16 note 5. For digital input the same two feature
+        # bits describe color encoding support, with 00 meaning RGB.
+        if not b[20] & 128 and not b[24] & 24 and (b[25] or b[26] & 240 or any(b[27:33])):
+            yield "EDID 1.4 monochrome displays must set the RGB primary coordinates to zero."
+        if not _has_extension_transfer(document):
+            if b[23] == 255:
+                yield "EDID 1.4 gamma 0xFF requires transfer data in an extension block."
+            for descriptor in base.descriptors:
+                if isinstance(descriptor, DisplayDescriptor) and descriptor.tag == 0xFB:
+                    row = descriptor.raw
+                    for pos in (5, 10):
+                        if row[pos] and row[pos + 4] == 255:
+                            yield f"EDID 1.4 white point {row[pos]} gamma 0xFF requires transfer data in an extension."
+    if b[24] & 4:
+        if b[25:35] != SRGB_CHROMATICITY:
+            yield "The sRGB flag is set, but the chromaticity coordinates differ from sRGB."
+        if b[23] != 120:
+            yield "The sRGB color space specifies a gamma of 2.2."
+    yield from _standard_issues(b[38:54], "base")
+    for descriptor in base.descriptors:
+        if isinstance(descriptor, DisplayDescriptor):
+            yield from _descriptor_issues(descriptor.raw, revision, b[24])
+
+
+def _parse_descriptors(block: bytes, *, parsed: BaseBlock | None = None) -> tuple[
     list[DetailedTiming], str | None, str | None, DisplayRangeLimits | None, list[DisplayDescriptor]
 ]:
-    """Parse the four 18-byte descriptor slots (bytes 54-125) of a base block.
-
-    Returns (detailed_timings, monitor_name, monitor_serial,
-             display_range_limits, other_descriptors).
-    """
-    detailed_timings = []
-    monitor_name = None
-    monitor_serial = None
-    display_range_limits = None
-    other_descriptors = []
-
-    for i in range(4):
-        offset = 54 + i * 18
-        desc = block[offset:offset + 18]
-
-        # DTD: bytes 0-1 (pixel clock) are non-zero
-        if desc[0] != 0 or desc[1] != 0:
-            detailed_timings.append(_parse_detailed_timing(desc))
+    """Keep every physical slot, including unrecognized and duplicate records."""
+    detailed: list[DetailedTiming] = []
+    other: list[DisplayDescriptor] = []
+    warnings = parsed.parse_warnings if parsed else []
+    seen: set[int] = set()
+    name = serial = None
+    limits = None
+    for offset in range(54, 126, 18):
+        desc = bytes(block[offset:offset + 18])
+        if desc[:2] != b"\0\0":
+            timing = _parse_detailed_timing(desc)
+            detailed.append(timing)
+            if parsed is not None:
+                parsed.descriptors.append(timing)
             continue
-
-        # Display descriptor: bytes 0-1 are zero, tag is byte 3
         tag = desc[3]
-
-        if tag == 0xFC:
-            # Monitor Name
-            monitor_name = desc[5:18].decode("ascii", errors="replace").rstrip(" \n")
-        elif tag == 0xFF:
-            # Monitor Serial Number
-            monitor_serial = desc[5:18].decode("ascii", errors="replace").rstrip(" \n")
-        elif tag == 0xFD:
-            # Display Range Limits
-            display_range_limits = DisplayRangeLimits(
-                min_v_rate_hz=desc[5],
-                max_v_rate_hz=desc[6],
-                min_h_rate_khz=desc[7],
-                max_h_rate_khz=desc[8],
-                max_pixel_clock_mhz=desc[9] * 10,
-            )
-        elif tag == 0xFE:
-            # Unspecified Text — store as monitor_name-style string in
-            # other_descriptors for now; callers can inspect the tag.
-            # Actually, per spec we store as generic descriptor.
-            other_descriptors.append(DisplayDescriptor(tag=tag, raw=bytes(desc)))
+        info = DisplayDescriptor(tag, desc)
+        if parsed is not None:
+            parsed.descriptors.append(info)
+        duplicate = tag in seen and tag in (0xFC, 0xFD, 0xFF, 0xF7)
+        seen.add(tag)
+        if duplicate:
+            warnings.append(f"Duplicate base descriptor 0x{tag:02X} at byte {offset}")
+        if issue := _header_issue(desc):
+            warnings.append(f"Byte {offset}: {issue}")
+        if tag == 0xFC and not duplicate:
+            name = info.text
+        elif tag == 0xFF and not duplicate:
+            serial = info.text
+        elif tag == 0xFD and not duplicate:
+            try:
+                limits = parse_range_limits(desc, block[19])
+            except ValueError as error:
+                warnings.append(str(error))
+                other.append(info)
         else:
-            other_descriptors.append(DisplayDescriptor(tag=tag, raw=bytes(desc)))
-
-    return (detailed_timings, monitor_name, monitor_serial,
-            display_range_limits, other_descriptors)
-
-
-# Established timing bit map: (byte_offset, bit, label)
-_ESTABLISHED_TIMINGS: list[tuple[int, int, str]] = [
-    (35, 7, "720x400@70"),
-    (35, 6, "720x400@88"),
-    (35, 5, "640x480@60"),
-    (35, 4, "640x480@67"),
-    (35, 3, "640x480@72"),
-    (35, 2, "640x480@75"),
-    (35, 1, "800x600@56"),
-    (35, 0, "800x600@60"),
-    (36, 7, "800x600@72"),
-    (36, 6, "800x600@75"),
-    (36, 5, "832x624@75"),
-    (36, 4, "1024x768@87i"),
-    (36, 3, "1024x768@60"),
-    (36, 2, "1024x768@70"),
-    (36, 1, "1024x768@75"),
-    (36, 0, "1280x1024@75"),
-    (37, 7, "1152x870@75"),
-]
-
-_ASPECT_RATIO = {0: "16:10", 1: "4:3", 2: "5:4", 3: "16:9"}
+            other.append(info)
+            if parsed is None:
+                continue
+            if tag == 0xFA:
+                parsed.additional_standard_timings.extend(_standard_list(desc[5:17], block[19], warnings))
+            elif tag == 0xF7:
+                parsed.established_timings_iii.extend(
+                    code for bit, code in enumerate(ESTABLISHED_III) if desc[6 + bit // 8] & (128 >> (bit % 8))
+                )
+            elif tag == 0xF8:
+                for pos in range(6, 18, 3):
+                    try:
+                        cvt = parse_cvt_timing(desc[pos:pos + 3])
+                    except ValueError as error:
+                        warnings.append(f"CVT code at byte {offset + pos}: {error}")
+                    else:
+                        if cvt is not None:
+                            parsed.cvt_timings.append(cvt)
+    if parsed is not None:
+        warnings.extend(descriptor_order_issues(parsed))
+    return detailed, name, serial, limits, other
 
 
 def _parse_established_timings(block: bytes) -> list[str]:
@@ -247,24 +528,7 @@ def _parse_established_timings(block: bytes) -> list[str]:
 
 
 def _parse_standard_timings(block: bytes) -> list[StandardTiming]:
-    """Parse 8 standard timing entries (bytes 38-53, 2 bytes each)."""
-    result: list[StandardTiming] = []
-    for i in range(8):
-        offset = 38 + i * 2
-        b0 = block[offset]
-        b1 = block[offset + 1]
-        # Skip unused entries
-        if b0 == 0x01 and b1 == 0x01:
-            continue
-        h_active = (b0 + 31) * 8
-        aspect_ratio = _ASPECT_RATIO[(b1 >> 6) & 0x03]
-        refresh_rate = (b1 & 0x3F) + 60
-        result.append(StandardTiming(
-            h_active=h_active,
-            aspect_ratio=aspect_ratio,
-            refresh_rate=refresh_rate,
-        ))
-    return result
+    return _standard_list(block[38:54], block[19], [])
 
 
 def _parse_chromaticity(block: bytes) -> Chromaticity:
@@ -312,7 +576,7 @@ def parse_base_block(block: bytes) -> BaseBlock:
             f"computed=0x{compute_checksum(block):02X}"
         )
 
-    manufacturer_id = _decode_manufacturer_id(block[8], block[9])
+    manufacturer_id = decode_pnp_id(block[8:10])
     model_code = struct.unpack_from("<H", block, 10)[0]
     serial_number = struct.unpack_from("<I", block, 12)[0]
     edid_version = block[18]
@@ -320,16 +584,8 @@ def parse_base_block(block: bytes) -> BaseBlock:
     extension_count = block[126]
     checksum = block[127]
 
-    (detailed_timings, monitor_name, monitor_serial,
-     display_range_limits, other_descriptors) = _parse_descriptors(block)
-
-    features = _parse_features(block)
-    established_timings = _parse_established_timings(block)
-    standard_timings = _parse_standard_timings(block)
-    chromaticity = _parse_chromaticity(block)
-
-    return BaseBlock(
-        raw=block,
+    result = BaseBlock(
+        raw=bytes(block),
         manufacturer_id=manufacturer_id,
         model_code=model_code,
         serial_number=serial_number,
@@ -337,13 +593,13 @@ def parse_base_block(block: bytes) -> BaseBlock:
         edid_revision=edid_revision,
         extension_count=extension_count,
         checksum=checksum,
-        detailed_timings=detailed_timings,
-        monitor_name=monitor_name,
-        monitor_serial=monitor_serial,
-        display_range_limits=display_range_limits,
-        other_descriptors=other_descriptors,
-        features=features,
-        established_timings=established_timings,
-        standard_timings=standard_timings,
-        chromaticity=chromaticity,
+        features=_parse_features(block),
+        established_timings=_parse_established_timings(block),
+        chromaticity=_parse_chromaticity(block),
     )
+    result.standard_timings = _standard_list(block[38:54], edid_revision, result.parse_warnings)
+    if issue := _analog_issue(block):
+        result.parse_warnings.append(issue)
+    (result.detailed_timings, result.monitor_name, result.monitor_serial,
+     result.display_range_limits, result.other_descriptors) = _parse_descriptors(block, parsed=result)
+    return result

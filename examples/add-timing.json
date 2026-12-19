@@ -1,0 +1,13 @@
+[
+  {
+    "type": "program_timing",
+    "extension": 3,
+    "params": {
+      "target": "displayid",
+      "width": 2560,
+      "height": 1440,
+      "refresh_hz": 100,
+      "method": "cvt-rb2"
+    }
+  }
+]

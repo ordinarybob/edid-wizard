@@ -1,0 +1,115 @@
+/* Local workspace controls. Dialog visibility follows the native open state. */
+#header [hidden],
+#status-bar [hidden],
+#mod-panels [hidden],
+.workspace-dialog [hidden],
+dialog.workspace-dialog:not([open]),
+dialog.history-drawer:not([open]),
+#workspace-tooltip[hidden] { display: none !important; }
+
+#header :disabled,
+#mod-panels :disabled,
+dialog.workspace-dialog :disabled { cursor: not-allowed; opacity: .6; }
+
+#header-left, #header-right, #mod-actions, #connector-select { min-width: 0; }
+#mod-actions { flex-wrap: wrap; }
+#header #file-label { display: inline-block; }
+#header #record-btn[aria-pressed="true"] { border-color: var(--warning); color: var(--warning); }
+#drafts-btn:enabled { color: var(--accent); }
+.workspace-draft {
+    display: grid; gap: .35rem; border-top: 1px solid var(--border);
+    padding: .85rem 0; overflow-wrap: anywhere;
+}
+.workspace-draft :is(h3, p, label) { margin: 0; }
+.workspace-draft p { font-size: .86rem; color: var(--text-secondary); }
+.workspace-draft label { display: flex; align-items: center; gap: .4rem; }
+.workspace-draft-actions { display: flex; flex-wrap: wrap; gap: .4rem; padding-top: .25rem; }
+#workspace-source { color: var(--text-secondary); overflow-wrap: anywhere; }
+#save-original-btn {
+    padding: .18rem .38rem; background: transparent; color: var(--accent);
+    border: 1px solid var(--border); border-radius: 4px; font: inherit; cursor: pointer;
+}
+#save-original-btn:hover { border-color: currentColor; }
+#workspace-dirty, .workspace-warning { color: var(--warning); }
+#status-bar { flex-wrap: wrap; gap: .55rem; }
+#status-bar #warning-text, #status-bar #status-text {
+    overflow: auto; text-overflow: clip; white-space: normal; overflow-wrap: anywhere;
+    max-height: 4.5em; min-width: 0;
+}
+#status-bar #trial-status-btn { border: 1px solid var(--accent); color: var(--text-primary); }
+
+.workspace-dialog[open] {
+    position: fixed; inset: 0; margin: auto; padding: 0;
+    width: min(38rem, 95vw); max-width: calc(100vw - 1rem);
+    max-height: min(90dvh, calc(100vh - 1rem)); overflow: hidden;
+}
+.workspace-dialog::backdrop, .history-drawer::backdrop { background: var(--scrim); }
+.workspace-dialog .modal-header, .workspace-dialog .modal-footer { flex-shrink: 0; }
+.workspace-dialog .modal-footer { flex-wrap: wrap; }
+.workspace-dialog .modal-body { overflow: auto; min-height: 0; overflow-wrap: anywhere; }
+.workspace-dialog .modal-body input[type="number"], .workspace-dialog select {
+    padding: .45rem; border: 1px solid var(--border); color: var(--text-primary); background: var(--bg-primary);
+}
+.workspace-dialog .modal-body input[type="number"] { width: 6rem; }
+.workspace-dialog :is(h3, details, label) { margin: .7rem 0; }
+.workspace-dialog summary, .workspace-section > summary, .workspace-timing > summary {
+    padding: .45rem .1rem; cursor: pointer; color: var(--text-primary);
+}
+.workspace-dialog summary:hover, .workspace-section > summary:hover, .workspace-timing > summary:hover {
+    color: var(--accent);
+}
+.workspace-dialog .diff-table { table-layout: fixed; width: 100%; }
+.workspace-dialog .diff-table :is(td, th) { white-space: pre-wrap; overflow-wrap: anywhere; vertical-align: top; }
+.workspace-dialog .diff-table th { text-align: left; }
+.workspace-dialog .diff-byte-pane { max-height: 24rem; overflow: auto; }
+.workspace-command, .workspace-digest { font: 12px/1.55 var(--mono); overflow-wrap: anywhere; }
+.workspace-message, .workspace-command { white-space: pre-wrap; }
+.workspace-draft-label, .workspace-option { display: block; line-height: 1.5; }
+.workspace-draft-label { padding: .75rem; background: var(--warning-wash); }
+.workspace-dialog input[type="checkbox"] { margin-right: .4rem; }
+.trial-card + .trial-card { border-top: 1px solid var(--border); padding-top: .8rem; }
+
+dialog.history-drawer[open] {
+    margin: 0 0 0 auto; border: none; border-left: 1px solid var(--border);
+    transform: none; padding: 0; max-height: 100dvh; color: var(--text-primary);
+}
+.history-drawer-header h2 { font-size: 1.1rem; }
+.history-drawer details { margin: .6rem 0; }
+.history-drawer summary { cursor: pointer; }
+.history-drawer .history-entry { overflow-wrap: anywhere; }
+#document-fields { font-size: .83rem; line-height: 1.5; overflow-wrap: anywhere; }
+.workspace-section { padding: .2rem 0; border-bottom: 1px solid var(--border); }
+.workspace-section .workspace-section { padding-left: .5rem; border: 0; }
+.workspace-section > summary { font-weight: 600; }
+.workspace-section .field-table { table-layout: fixed; width: 100%; }
+.workspace-section .field-table th { text-align: left; color: var(--text-secondary); font-weight: 500; }
+.workspace-section .field-table :is(th, td) { white-space: normal; text-align: left; padding: .25rem; }
+.workspace-section tr[data-start]:is(:hover, :focus-visible) { background: var(--bg-hover); }
+#hex-viewer .byte-focus { color: var(--diff-byte-highlight-fg); background: var(--diff-byte-highlight-bg); }
+#hex-viewer .diff-byte-diff { text-decoration: underline; text-decoration-thickness: 2px; }
+
+.workspace-list-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: .35rem 0; gap: .6rem; font-size: .8rem;
+}
+.workspace-timing-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 115px), 1fr)); gap: .5rem;
+    padding: .5rem 0;
+}
+.workspace-timing-grid label { display: grid; gap: .3rem; font-size: .75rem; color: var(--text-secondary); }
+.workspace-timing-grid input[type="number"] {
+    min-width: 0; width: 100%; border: 1px solid var(--border);
+    background: var(--bg-primary); color: var(--text-primary); padding: .4rem;
+}
+.workspace-timing-grid input[type="checkbox"] { justify-self: start; }
+#mod-panels [aria-invalid="true"] { border-color: var(--error) !important; }
+#workspace-tooltip { position: fixed; max-width: min(320px, 90vw); max-height: 40vh; overflow: hidden; }
+:is(.workspace-dialog, #mod-panels, #document-fields, #header, #history-drawer, #trial-dialog) :focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+}
+@media (max-width: 640px) {
+    #header #connector-select { max-width: 45vw; }
+    #header-left, #header-right { row-gap: 6px; }
+    .workspace-dialog .modal-header, .workspace-dialog .modal-footer { padding: .6rem; }
+    .workspace-dialog .modal-body { padding: .75rem; }
+}
