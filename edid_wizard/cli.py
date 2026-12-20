@@ -24,21 +24,33 @@ from ._cli_common import EX_IOERR as EX_IOERR
 from ._cli_common import EX_NOPERM as EX_NOPERM
 from ._cli_common import EX_USAGE as EX_USAGE
 from ._cli_files import _build_change_summary as _build_change_summary
-from ._cli_files import cmd_catalog, cmd_diff, cmd_modify, cmd_restore, cmd_validate, load_document, new_path
+from ._cli_files import (
+    cmd_catalog,
+    cmd_diff,
+    cmd_modify,
+    cmd_restore,
+    cmd_validate,
+    load_document,
+    new_path,
+    print_profiles,
+)
 from ._cli_linux import (
     cmd_clear_override,
     cmd_override_status,
     cmd_read,
+    cmd_reprobe,
     cmd_restore_override,
     cmd_write,
     cmd_write_group,
 )
+from ._cli_model import cmd_export_model, cmd_model
 from ._cli_persist import (
     cmd_confirm,
     cmd_grace_revert,
     cmd_persist,
     cmd_persist_group,
     cmd_persist_status,
+    cmd_reset_all,
     cmd_retry_service_reload,
     cmd_unpersist,
     cmd_unpersist_group,
@@ -71,7 +83,12 @@ _format_dtd_line = format_dtd_line
 @command
 def cmd_inspect(args: argparse.Namespace) -> int:
     """Keep the original text labels. JSON also includes all physical records and modes."""
-    edid = load_document(args.file, getattr(args, "input_format", "auto"))
+    if getattr(args, "recovery", False):
+        from ._cli_files import inspect_recovery
+
+        return inspect_recovery(args)
+    profiles: dict[str, Any] = {}
+    edid = load_document(args.file, getattr(args, "input_format", "auto"), profiles)
     fields = format_all_fields(edid)
     document = editor.inspect_document(edid)
     warnings = list(dict.fromkeys([*document["warnings"], *format_warnings(edid)]))
@@ -80,9 +97,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             label: value for label, value in fields
             if not (label.startswith("— ") and label.endswith(" —"))
         }
-        emit({**document, "fields": data, "warnings": warnings})
+        emit({**document, **profiles, "fields": data, "warnings": warnings})
         return EX_OK
 
+    print_profiles(profiles)
     b = edid.base
     print(f"Manufacturer:    {b.manufacturer_id}")
     product = edid.product_information
@@ -577,6 +595,7 @@ def _run_cli(argv: list[str] | None) -> int:
         "write": cmd_write,
         "write-group": cmd_write_group,
         "clear-override": cmd_clear_override,
+        "reprobe": cmd_reprobe,
         "restore-override": cmd_restore_override,
         "override-status": cmd_override_status,
         "gui": cmd_gui,
@@ -584,6 +603,10 @@ def _run_cli(argv: list[str] | None) -> int:
         "persist-group": cmd_persist_group,
         "unpersist": cmd_unpersist,
         "unpersist-group": cmd_unpersist_group,
+        "reset-all": cmd_reset_all,
+        "export-model": cmd_export_model,
+        "persist-model": cmd_model,
+        "unpersist-model": cmd_model,
         "persist-status": cmd_persist_status,
         "retry-service-reload": cmd_retry_service_reload,
         "confirm": cmd_confirm,

@@ -25,7 +25,7 @@ The two methods agreed on all 154 clock, geometry, aspect, scan and polarity tup
 
 [CTA-861-I §7.5.10, Table 93](https://www.scribd.com/document/800341552/ANSI-CTA-861-I-Errata-Updated) uses the same one-byte short video descriptors as §7.5.1. The extended tag takes one byte, leaving room for 30 entries. For example, `C0` means native VIC 64 and `C1` means VIC 193. A preference can name either VIC. A capability map counts regular entries only. [CTA-861.7 §6](https://studylib.net/doc/28165048/cta-861.7-final) distinguishes the restricted list from a regular VIC advertised with additional 4:2:0 support.
 
-The offline check follows these two entries through insertion, a preference edit, a reorder and deletion. It verifies the entire extension after each change to the list. Reserved codes and a native flag on VIC 65 are rejected.
+The offline check follows these two entries through insertion, a preference edit, a reorder and deletion. It verifies the entire extension after each change to the list. Checked entry rejects reserved codes and a native flag on VIC 65. For a [CRU decimal byte](../../STANDARDS.md#manual-codes-in-cru-files), `192` selects native VIC 64 and `193` selects VIC 193. Unassigned bytes 0, 128 and 220–255 require an offline draft.
 
 ### How Linux matches picture aspect
 

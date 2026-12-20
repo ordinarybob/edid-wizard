@@ -13,29 +13,40 @@ import hashlib
 import json
 import math
 import os
+import secrets
 import select
 import stat
 import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TextIO
 
 from ._atomic import atomic_write
+from ._capabilities import cid_manufacturer
 from ._invariants import validate_complete_edid
 from ._logging import get_logger
 from ._naming import extract_card_number, extract_connector_suffix, validate_connector
+from ._pnp_id_codec import decode_pnp_id
 from .backup import _MAX_EDID, _read_file, create_backup, restore_backup
+from .backup import _directory as _backup_directory
+from .parser import parse_edid
 from .validation import validate_candidate
 
 __all__ = [
+    "BypassResult",
+    "BypassReview",
     "DisplayEdit",
     "OverrideRollbackError",
     "OverrideSnapshot",
     "OverrideStatus",
+    "RecoveryUnverified",
+    "ReprobeReview",
     "await_confirmation",
+    "bypass_group",
+    "bypass_override",
     "connector_connected",
     "direct_trial",
     "list_drm_connectors",
@@ -43,9 +54,16 @@ __all__ = [
     "override_status",
     "read_all_edids",
     "read_edid_from_drm",
+    "release_disconnected_override",
+    "reprobe_empty",
+    "reprobe_group",
     "require_root",
     "reset_override",
     "restore_override",
+    "review_bypass",
+    "review_disconnected_override",
+    "review_group_bypass",
+    "review_reprobe",
     "review_restore_override",
     "validate_confirmation",
     "validate_connector_candidate",
@@ -72,6 +90,7 @@ class OverrideRollbackError(OSError):
 
     rollback_failed = True
     snapshots: tuple[OverrideSnapshot, ...] = ()
+    restored_connectors: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -108,6 +127,9 @@ class OverrideStatus:
     override: bytes | None
     activation_issue: str | None = None
     connection_unknown: bool = False
+    # Bind a subsequent slot clear to the node that supplied these bytes.
+    # This is internal review metadata, separate from the displayed state.
+    endpoint: tuple[int, int] | None = field(default=None, compare=False, repr=False)
 
     @property
     def active(self) -> bool:
@@ -116,6 +138,71 @@ class OverrideStatus:
             self.connected and self.override is not None and self.original == self.override
             and self.activation_issue is None
         )
+
+    def summary(self, connector: str) -> dict[str, object]:
+        """Expose the two independent readbacks without exposing the EDID or guessing connection state."""
+        result: dict[str, object] = {
+            "connector": connector,
+            "connected": None if self.connection_unknown else self.connected,
+            "active": None if self.connection_unknown else self.active,
+            "edid_sha256": hashlib.sha256(self.original).hexdigest() if self.original else None,
+            "override_sha256": hashlib.sha256(self.override).hexdigest() if self.override is not None else None,
+        }
+        if self.activation_issue:
+            result["activation_issue"] = self.activation_issue
+        return result
+
+
+@dataclass(frozen=True)
+class ReprobeReview:
+    """Both endpoints and readbacks for one reviewed mode scan."""
+
+    connector: str
+    endpoint: tuple[int, int]
+    status_endpoint: tuple[int, int]
+    current: OverrideStatus
+
+
+@dataclass(frozen=True)
+class BypassReview:
+    """The exact readbacks to set aside for a single connector recovery."""
+
+    connector: str
+    endpoint: tuple[int, int]
+    current: OverrideStatus
+    snapshot_ready: bool
+    display_id: bytes | None
+    status_endpoint: tuple[int, int]
+
+
+@dataclass(frozen=True)
+class BypassResult:
+    """A verified readback, or the reason a group member could not be verified."""
+
+    connector: str
+    backup_path: Path
+    status: OverrideStatus | None
+    cleared: bool
+    issue: str | None = None
+
+
+class RecoveryUnverified(OSError):
+    """A reset was attempted. Its saved override must never be replayed automatically."""
+
+    def __init__(self, backup_path: Path, cleared: bool, problem: str):
+        state = "The override was cleared." if cleared else "The override slot could not be verified."
+        super().__init__(
+            f"Recovery unverified. {state} {problem} Check the display and override-status. Keep {backup_path}."
+        )
+        self.backup_path = backup_path
+        self.cleared = cleared
+        self.problem = problem
+
+    def details(self) -> dict[str, object]:
+        return {
+            "error": str(self), "code": "recovery_unverified", "cleared": self.cleared,
+            "recovery_verified": False, "backup_path": str(self.backup_path),
+        }
 
 
 def require_root(operation: str) -> None:
@@ -349,6 +436,7 @@ def override_status(
         raise ValueError(f"The override endpoint changed at {path}") from exc
     return OverrideStatus(
         connected, original, override, issue, connection_unknown=status not in (b"connected", b"disconnected"),
+        endpoint=identity,
     )
 
 
@@ -471,24 +559,47 @@ def _check_restore_slot(
     raise ValueError(f"Refusing to overwrite a newer override for {snapshot.connector}")
 
 
+def _display_identity(raw: bytes) -> bytes:
+    """Compare product and serial together with the company behind a delegated PNP ID."""
+    validate_complete_edid(raw)
+    identity = raw[8:16]
+    if decode_pnp_id(identity[:2]) == "CID":
+        company = cid_manufacturer(parse_edid(raw))
+        return identity + bytes.fromhex(company.replace("-", ""))
+    return identity
+
+
 def _check_restore_display(snapshot: OverrideSnapshot, actual: bytes) -> None:
     if actual in (snapshot.original, snapshot.applied, snapshot.previous, snapshot.baseline):
         return
     # A reset can expose the native EDID. Require the same display before replay.
-    if snapshot.applied or snapshot.previous is None or actual[8:16] != snapshot.original[8:16]:
+    if (snapshot.applied or snapshot.previous is None
+            or _display_identity(actual) != _display_identity(snapshot.original)):
         raise ValueError(f"The connected display changed for {snapshot.connector}")
     validate_candidate(actual, snapshot.previous)
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Endpoint:
     connector: str
     drm_base: str
     path: Path
     fd: int
     identity: tuple[int, int]
+    reprobe: ReprobeReview | None = None
+    scanned_status: tuple[int, int] | None = None
+    detect_attempted: bool = False
+
+    def status_identity(self) -> tuple[int, int]:
+        identity = _node(Path(self.drm_base) / self.connector / "status", "DRM status")
+        expected = self.reprobe.status_endpoint if self.reprobe is not None else self.scanned_status
+        if expected is not None and identity != expected:
+            raise ValueError(f"The DRM status endpoint changed for {self.connector}")
+        return identity
 
     def read(self) -> bytes | None:
+        if self.reprobe is not None or self.scanned_status is not None:
+            self.status_identity()
         return _read_override(self.path, self.identity)
 
     def require_override(self, expected: bytes | None) -> None:
@@ -548,19 +659,58 @@ class _Endpoint:
         if force != b"unspecified\n":
             raise ValueError(f"Refusing operation on forced or unknown connector state for {self.connector}")
 
-    def detect(self, expected: bytes | None) -> None:
+    def recovery_property(self) -> bytes:
+        """Read even an empty or malformed property for comparison on a connected port."""
+        if not connector_connected(self.connector, drm_base=self.drm_base):
+            raise ValueError(f"Connector {self.connector} is not connected or its status is unknown")
+        return _read_file(Path(self.drm_base) / self.connector / "edid", _MAX_EDID)
+
+    def check_scan_target(
+        self, expected: bytes | None, expected_current: tuple[bytes, ...], identity: tuple[int, int],
+    ) -> None:
+        """Check the reviewed display and slot before a reset or mode scan."""
+        self.require_override(expected)
+        self.check_force()
+        # A force or slot lookup can span a hotplug or independent activation.
+        if self.recovery_property() not in expected_current:
+            raise ValueError(f"The DRM property changed on {self.connector}")
+        # Keep the ownership check after the EDID read, then verify the port itself.
+        self.require_override(expected)
+        if not connector_connected(self.connector, drm_base=self.drm_base):
+            raise ValueError(f"Connector {self.connector} is not connected")
+        if self.status_identity() != identity:
+            raise ValueError(f"The DRM status endpoint changed for {self.connector}")
+
+    def detect(self, expected: bytes | None, *, expected_current: tuple[bytes, ...]) -> None:
         """Request one synchronous DRM mode reprobe while holding the override lock."""
         path = Path(self.drm_base) / self.connector / "status"
-        identity = _node(path, "DRM status")
+        identity = self.status_identity()
         flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         fd = os.open(path, flags)
         try:
-            if _identity(os.fstat(fd)) != identity or _node(path, "DRM status") != identity:
+            if _identity(os.fstat(fd)) != identity or self.status_identity() != identity:
                 raise ValueError(f"The DRM status endpoint changed for {self.connector}")
-            self.check_force()
-            self.require_override(expected)
-            if os.write(fd, b"detect\n") != 7:
+            # A staged reprobe does not write the slot before its scan. The
+            # display must still be the one reviewed, even after backup I/O.
+            if self.reprobe is not None and expected is not None:
+                expected_current = (self.reprobe.current.original,)
+            current = self.recovery_property()
+            if current not in expected_current:
+                raise ValueError(f"The DRM property changed before reprobe for {self.connector}")
+            # Once the driver has published a later state, an earlier one cannot authorize detection again.
+            remaining = expected_current[expected_current.index(current):]
+            self.check_scan_target(expected, remaining, identity)
+            # Once the write starts even an interrupted request can have affected peers.
+            self.detect_attempted = True
+            try:
+                written = os.write(fd, b"detect\n")
+            except (KeyboardInterrupt, InterruptedError):
+                # A signal may arrive after the driver has processed the command.
+                self.scanned_status = identity
+                raise
+            if written != 7:
                 raise OSError(errno.EIO, "Short DRM detect write", str(path))
+            self.scanned_status = identity
         finally:
             os.close(fd)
 
@@ -581,14 +731,26 @@ class _Endpoint:
         """Require the exact property after any requested mode scan."""
         active = self._observed(cleared=override is None)
         if active is None:
+            # Once the driver has cleared the old property, seeing it again is a new change.
             active = self._observed(cleared=True)
+            if active is not None and active != desired:
+                raise ValueError(f"The DRM property changed after clearing {self.connector}")
         # Linux 6.1 can mirror a payload before the driver detects modes.
         # A matching earlier stage or interrupted restore also needs a scan.
         if active == desired and not detect_if_equal:
             return
         if active not in (None, prior, desired) or self.read() != override:
             raise ValueError(f"Display or override changed before reprobe for {self.connector}")
-        self.detect(override)
+        # A write may still be publishing the requested EDID. A reset can clear
+        # the property first. Never let detection mask an unrelated readback.
+        expected_current: tuple[bytes, ...]
+        if active == desired:
+            expected_current = (desired,)
+        elif override is None and active is not None:
+            expected_current = (active, b"", desired)
+        else:
+            expected_current = (active or b"", desired)
+        self.detect(override, expected_current=expected_current)
         deadline = time.monotonic() + _REPROBE_TIMEOUT
         while True:
             active = self._observed(cleared=override is None)
@@ -666,13 +828,33 @@ class _Endpoint:
             raise OSError(f"DRM override inactive on {self.connector}. The active EDID differs from the trial")
         # Reset may immediately expose the original physical EDID.
         if current not in (snapshot.original, snapshot.applied) and (
-            snapshot.applied or current[8:16] != snapshot.original[8:16]
+            snapshot.applied or _display_identity(current) != _display_identity(snapshot.original)
         ):
             raise ValueError(f"The connected display changed for {self.connector}")
 
     def verify_restored(self, snapshot: OverrideSnapshot) -> None:
         if self.current() != snapshot.original or self.read() != snapshot.previous:
             raise OSError(f"Active EDID or override restoration failed for {self.connector}")
+
+    def restore_scan_peer(
+        self, snapshot: OverrideSnapshot, status_endpoint: tuple[int, int], restage: list[OverrideSnapshot] | None,
+    ) -> None:
+        """A shared scan may activate the old staged slot before this peer's requested edit."""
+        previous = snapshot.previous
+        if previous is None or self.status_identity() != status_endpoint:
+            raise ValueError(f"The reviewed status endpoint changed for {self.connector}")
+        self.scanned_status = status_endpoint
+        self.require_override(previous)
+        active = self.current()
+        if active == snapshot.original:
+            self.require_override(previous)
+            return
+        if active != previous:
+            raise ValueError(f"The connected display changed for {self.connector}")
+        self.check_force()
+        # Only the saved slot could have been activated. Exclude the unsent candidate
+        # from recovery and rescan the native mode even if reset immediately mirrors it.
+        self.restore(replace(snapshot, applied=previous), rollback=True, require_active=True, restage=restage)
 
     def restore(
         self,
@@ -682,6 +864,7 @@ class _Endpoint:
         rollback: bool = False,
         require_active: bool = False,
         reviewed: OverrideStatus | None = None,
+        restage: list[OverrideSnapshot] | None = None,
     ) -> None:
         verify_property = snapshot.activate or require_active
         if snapshot.endpoint != self.identity:
@@ -695,6 +878,11 @@ class _Endpoint:
             # A completed trial may have lost ownership. An interrupted command
             # can also be inspected through the descriptor that issued it.
             current = self._read_interrupted() if failed_write is not None else self.read()
+        # Explicit undo needs the same connected port as its preview, even
+        # when a staged write has no previous payload to replay. Compensation
+        # can still remove our own trial after an unplug.
+        if not rollback and not connector_connected(self.connector, drm_base=self.drm_base):
+            raise ValueError(f"Connector {self.connector} is not connected")
         if reviewed is not None:
             if verify_property:
                 self.check_force()
@@ -709,6 +897,13 @@ class _Endpoint:
         # Never put a stored EDID on a replacement display. Removing our own
         # override remains safe even if the connector was unplugged.
         replay_active = False
+        # A reset may mirror native bytes before the driver refreshes its
+        # modes. Only a changed live payload that reached detect needs this
+        # extra scan. In particular, don't retry a denied apply on rollback.
+        scanned_change = (
+            snapshot.activate and snapshot.original != snapshot.applied
+            and (not rollback or self.scanned_status is not None)
+        )
         if snapshot.previous is not None:
             try:
                 validate_connector_candidate(
@@ -757,13 +952,23 @@ class _Endpoint:
             if verify_property and snapshot.previous != snapshot.original and actual != snapshot.original:
                 # A different override was staged but inactive before the trial.
                 # Restore the physical property before staging that override again.
+                deferred = False
                 try:
                     self.send(None)
-                    self.activate(snapshot.original, prior=actual, override=None)
+                    self.activate(
+                        snapshot.original, prior=actual, override=None,
+                        detect_if_equal=scanned_change and actual == snapshot.applied,
+                    )
                 finally:
                     visible = self._observed(cleared=True)
                     if visible is not None and visible in (actual, snapshot.original) and self.read() is None:
-                        self.replay(snapshot.previous, expected=None, active=visible)
+                        if restage is not None and visible == snapshot.original:
+                            restage.append(snapshot)
+                            deferred = True
+                        else:
+                            self.replay(snapshot.previous, expected=None, active=visible)
+                if deferred:
+                    return
                 restored = True
             # A retry can find both properties restored even though the
             # earlier scan failed. A manual live undo still requests one.
@@ -773,6 +978,21 @@ class _Endpoint:
                 self.check_force()
         if not restored:
             if snapshot.previous is None:
+                if scanned_change:
+                    try:
+                        before_reset = self.current()
+                        if reviewed is not None and before_reset != reviewed.original:
+                            raise ValueError(f"The reviewed DRM property changed for {self.connector}")
+                        _check_restore_display(snapshot, before_reset)
+                    except (OSError, ValueError):
+                        # Never leave our trial staged for a replacement screen.
+                        # A changed or unreadable display cannot authorize a scan.
+                        if rollback:
+                            self.require_override(current)
+                            self.send(None)
+                        raise
+                    replay_active = before_reset == snapshot.applied
+                    self.require_override(current)
                 self.send(None)
             else:
                 self.replay(snapshot.previous, expected=current, active=actual)
@@ -785,9 +1005,17 @@ class _Endpoint:
 
 
 @contextmanager
-def _locked(connector: str, drm_base: str, debug_base: str, *, read_only: bool = False) -> Iterator[_Endpoint]:
+def _locked(
+    connector: str, drm_base: str, debug_base: str, *, read_only: bool = False, reprobe: ReprobeReview | None = None,
+    expected_endpoint: tuple[int, int] | None = None,
+) -> Iterator[_Endpoint]:
     path = _override_path(connector, debug_base)
     identity = _node(path)
+    if (
+        reprobe is not None and (reprobe.connector != connector or reprobe.endpoint != identity)
+        or expected_endpoint is not None and expected_endpoint != identity
+    ):
+        raise ValueError(f"The reviewed override endpoint changed for {connector}")
     flags = os.O_RDONLY if read_only else os.O_RDWR
     flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
@@ -795,7 +1023,7 @@ def _locked(connector: str, drm_base: str, debug_base: str, *, read_only: bool =
         _lock(fd)
         if identity != _identity(os.fstat(fd)):
             raise ValueError(f"Override endpoint changed for {connector}")
-        yield _Endpoint(connector, drm_base, path, fd, identity)
+        yield _Endpoint(connector, drm_base, path, fd, identity, reprobe)
     finally:
         os.close(fd)
 
@@ -807,28 +1035,50 @@ def _protected(
     *,
     trial: bool = False,
     already_written: bool = False,
+    scan: Callable[[], None] | None = None,
+    check_peers: Callable[[], None] | None = None,
 ) -> Iterator[Callable[[], None]]:
     """Arm compensation before the first command and retain it through trial I/O."""
-    changed = snapshots.copy() if already_written else []
+    # A prepared snapshot alone never authorizes undo. Track slot commands
+    # separately from scans that can activate an already-staged peer.
+    changed = {s.connector for s in snapshots} if already_written else set()
+    peers = {
+        s.connector: devices[s.connector].status_identity()
+        for s in snapshots
+        if not already_written and s.activate and s.previous is not None and s.previous != s.original
+        and (len(snapshots) > 1 or s.previous == s.applied)
+    }
     pending: tuple[OverrideSnapshot, bytes] | None = None
     committed = False
     retained = not trial
 
+    def verify(*, require_active: bool = False) -> None:
+        for snapshot in snapshots:
+            target = devices[snapshot.connector]
+            if snapshot.activate:
+                target.check_force()
+            target.verify(snapshot, require_active=require_active)
+            if already_written and snapshot.activate and not require_active:
+                target.scanned_status = target.status_identity()
+        if check_peers is not None:
+            check_peers()
+
     def keep() -> None:
         nonlocal retained
-        for snapshot in snapshots:
-            devices[snapshot.connector].verify(snapshot, require_active=True)
+        verify(require_active=True)
         retained = True
 
     try:
-        if not already_written:
+        if scan is not None:
+            scan()
+        elif not already_written:
             for snapshot in snapshots:
                 target = devices[snapshot.connector]
                 if len(snapshots) > 1:
                     target.check_prepared(snapshot)
                 command = snapshot.previous != (snapshot.applied or None)
-                if command or ((trial or snapshot.activate) and snapshot.original != snapshot.applied):
-                    changed.append(snapshot)
+                if command or (trial and not snapshot.activate and snapshot.original != snapshot.applied):
+                    changed.add(snapshot.connector)
                 visible = snapshot.original
                 if snapshot.baseline is not None:
                     # A current cap can hide both the original capabilities and a
@@ -850,39 +1100,68 @@ def _protected(
                     target.activate(
                         snapshot.applied, prior=visible, override=snapshot.applied, detect_if_equal=True,
                     )
-        for snapshot in snapshots:
-            devices[snapshot.connector].verify(snapshot)
+        verify()
         yield keep
         if trial and retained:
-            for snapshot in snapshots:
-                devices[snapshot.connector].verify(snapshot, require_active=True)
+            verify(require_active=True)
         committed = retained
     finally:
-        if not committed:
+        # A shared scan can activate a staged peer only on the same DRM card.
+        scanned_cards = {extract_card_number(name) for name, target in devices.items() if target.detect_attempted}
+        if not committed and (changed or scanned_cards or not any(s.activate for s in snapshots)):
             failures: dict[str, str] = {}
-            for prior in reversed(changed):
+            # A later undo scan can re-activate a peer's staged slot. Finish the
+            # native scans under the group locks before putting those slots back.
+            restage: list[OverrideSnapshot] | None = [] if len(snapshots) > 1 else None
+            for prior in reversed(snapshots):
                 try:
-                    devices[prior.connector].restore(
-                        prior,
-                        failed_write=pending[1] if pending is not None and prior is pending[0] else None,
-                        rollback=True,
-                        require_active=trial and bool(prior.applied),
-                    )
+                    target = devices[prior.connector]
+                    if prior.connector in changed:
+                        target.restore(
+                            prior,
+                            failed_write=pending[1] if pending is not None and prior is pending[0] else None,
+                            rollback=True,
+                            require_active=trial and bool(prior.applied),
+                            restage=restage,
+                        )
+                    elif prior.connector in peers and extract_card_number(prior.connector) in scanned_cards:
+                        target.restore_scan_peer(prior, peers[prior.connector], restage)
+                except BaseException as exc:
+                    failures[prior.connector] = f"{prior.connector} ({exc}), backup {prior.backup_path}"
+            for prior in restage or ():
+                try:
+                    target = devices[prior.connector]
+                    assert prior.previous is not None
+                    target.check_force()
+                    target.replay(prior.previous, expected=None, active=prior.original)
+                    target.verify_restored(prior)
                 except BaseException as exc:
                     failures[prior.connector] = f"{prior.connector} ({exc}), backup {prior.backup_path}"
             # A single compensated target was verified by restore(). A scan can
             # affect other connectors, even when every override already matched.
+            restored: set[str] = set()
             if trial and (not changed or len(snapshots) > 1):
                 for prior in snapshots:
                     if prior.connector not in failures:
                         try:
                             devices[prior.connector].verify_restored(prior)
+                            restored.add(prior.connector)
                         except BaseException as exc:
                             failures[prior.connector] = f"{prior.connector} ({exc}), backup {prior.backup_path}"
             if failures:
                 error = OverrideRollbackError("Rollback incomplete. " + " | ".join(failures.values()))
                 error.snapshots = tuple(snapshots)
+                error.restored_connectors = frozenset(restored)
                 raise error
+            if check_peers is not None:
+                check_peers()
+
+
+def _verify_snapshot_set(snapshots: list[OverrideSnapshot]) -> None:
+    """A later backup must not invalidate an earlier member before the first command."""
+    for snapshot in snapshots:
+        if load_override_snapshot(snapshot.backup_path) != snapshot:
+            raise OSError(f"Override snapshot failed verification at {snapshot.backup_path}")
 
 
 @contextmanager
@@ -893,6 +1172,8 @@ def _operation(
     drm_base: str,
     debug_base: str,
     expected_baseline: bytes | None = None,
+    expected_endpoint: tuple[int, int] | None = None,
+    reprobe: ReprobeReview | None = None,
     trial: bool = False,
     activate: bool = False,
 ) -> Iterator[tuple[list[OverrideSnapshot], Callable[[], None]]]:
@@ -905,7 +1186,12 @@ def _operation(
     for edit in edits:
         validate_driver_capacity(edit.connector, edit.candidate, drm_base=drm_base)
     with ExitStack() as locks:
-        devices = {name: locks.enter_context(_locked(name, drm_base, debug_base)) for name in sorted(connectors)}
+        devices = {
+            name: locks.enter_context(
+                _locked(name, drm_base, debug_base, reprobe=reprobe, expected_endpoint=expected_endpoint)
+            )
+            for name in sorted(connectors)
+        }
         if len(edits) > 1:
             # Reject stale group reviews before creating even the first backup.
             for edit in edits:
@@ -917,6 +1203,8 @@ def _operation(
             )
             for edit in edits
         ]
+        if len(snapshots) > 1:
+            _verify_snapshot_set(snapshots)
         # Verify every member before the first command. Groups repeat this at
         # each target because a peer's scan can change its state.
         for snapshot in snapshots:
@@ -979,6 +1267,7 @@ def write_trial(
     debug_base: str = _DEBUG,
     expected_original: bytes | None = None,
     expected_override: bytes | None = None,
+    reprobe: ReprobeReview | None = None,
 ) -> Iterator[tuple[OverrideSnapshot, Callable[[], None]]]:
     """Keep one lock from preflight through the final readback or verified undo.
 
@@ -991,8 +1280,14 @@ def write_trial(
     validate_connector(connector)
     _validate_input(data)
     require_root("write_trial")
+    if reprobe is not None and (
+        not activate or expected_original != reprobe.current.original
+        or data != reprobe.current.override or expected_override != data
+    ):
+        raise ValueError("A staged mode scan requires the exact reviewed EDID and override")
     with _operation(
         [DisplayEdit(connector, expected_original, data, expected_override)],
+        reprobe=reprobe,
         backup_dir=backup_dir,
         drm_base=drm_base,
         debug_base=debug_base,
@@ -1000,6 +1295,23 @@ def write_trial(
         trial=True,
     ) as (snapshots, keep):
         yield snapshots[0], keep
+
+
+def _disconnected_slot(target: _Endpoint, status_endpoint: tuple[int, int], expected: bytes | None) -> bool:
+    """Require the reviewed slot and disconnected port to agree across both reads."""
+    status = Path(target.drm_base) / target.connector / "status"
+
+    def still_disconnected() -> bool:
+        return _read_file(status, 64) == b"disconnected\n" and target.status_identity() == status_endpoint
+
+    target.require_override(expected)
+    target.check_force()
+    if not still_disconnected():
+        return False
+    # Recheck ownership after reading force and status. A hotplug or a
+    # replacement status node can also occur while reopening the slot.
+    target.require_override(expected)
+    return still_disconnected()
 
 
 def _release_disconnected_override(
@@ -1017,14 +1329,454 @@ def _release_disconnected_override(
     if _read_file(status, 64) != b"disconnected\n":
         return False
     with _locked(connector, drm_base, debug_base) as endpoint:
-        endpoint.require_override(installed)
-        endpoint.check_force()
-        if _read_file(status, 64) != b"disconnected\n" or _node(status, "DRM status") != identity:
+        if not _disconnected_slot(endpoint, identity, installed):
             return False
-        # A writer outside the lock can stage a new payload during either read.
-        endpoint.require_override(installed)
         endpoint.send(None)
         return True
+
+
+def review_reprobe(
+    connector: str, *, drm_base: str = _DRM, debug_base: str = _DEBUG,
+) -> ReprobeReview:
+    """Read the target and reject scans that could silently clear a forced connector."""
+    with _locked(connector, drm_base, debug_base, read_only=True) as target:
+        return _reprobe_review(target, debug_base)
+
+
+def _reprobe_review(target: _Endpoint, debug_base: str) -> ReprobeReview:
+    connector, drm_base = target.connector, target.drm_base
+    status_endpoint = target.status_identity()
+    current = override_status(connector, drm_base=drm_base, debug_base=debug_base, allow_empty=True)
+    if not current.connected:
+        raise ValueError(f"Cannot verify a connected display on {connector}")
+    # A reset can leave no reported EDID until the next scan. Only an
+    # empty slot can be scanned without an original for supervised undo.
+    if current.override is not None and current.activation_issue:
+        raise ValueError(f"Cannot safely test the staged override on {connector}. {current.activation_issue}")
+    target.check_force()
+    if (target._observed(cleared=current.override is None) or b"") != current.original:
+        raise ValueError(f"The DRM property changed while reviewing {connector}")
+    target.require_override(current.override)
+    if target.status_identity() != status_endpoint:
+        raise ValueError(f"The DRM status endpoint changed while reviewing {connector}")
+    return ReprobeReview(connector, target.identity, status_endpoint, current)
+
+
+def reprobe_empty(
+    connector: str,
+    *,
+    reviewed: ReprobeReview,
+    confirm: bool = False,
+    drm_base: str = _DRM,
+    debug_base: str = _DEBUG,
+) -> OverrideStatus:
+    """Request a single detect with no staged bytes. Nonempty slots require write_trial."""
+    _require_confirm(confirm)
+    validate_connector(connector)
+    current = reviewed.current
+    if not current.connected or current.connection_unknown or current.override is not None:
+        raise ValueError("A standalone scan requires a connected display and a reviewed empty override")
+    require_root("reprobe")
+    with _locked(connector, drm_base, debug_base, read_only=True, reprobe=reviewed) as target:
+        return _reprobe_empty(target, debug_base, current.original)
+
+
+def _reprobe_empty(target: _Endpoint, debug_base: str, original: bytes) -> OverrideStatus:
+    result = _scan_empty(target, debug_base, original)
+    # A reset may have left no trustworthy identity until this scan.
+    try:
+        prior = _display_identity(original)
+    except ValueError:
+        return result
+    if prior != _display_identity(result.original):
+        raise ValueError(f"The connected display changed during the mode scan on {target.connector}")
+    return result
+
+
+def _scan_empty(target: _Endpoint, debug_base: str, expected: bytes) -> OverrideStatus:
+    """Detect once while holding the override lock, then require stable independent readbacks."""
+    connector = target.connector
+    target.detect(None, expected_current=(expected,))
+    deadline = time.monotonic() + _REPROBE_TIMEOUT
+    while target._observed(cleared=True) is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise OSError(f"No EDID returned after the mode scan on {connector}. Check the connector.")
+        time.sleep(min(0.05, remaining))
+    result = override_status(connector, drm_base=target.drm_base, debug_base=debug_base)
+    if not result.connected or result.override is not None:
+        raise ValueError(f"Display connection or override changed during the mode scan on {connector}")
+    validate_complete_edid(result.original)
+    target.require_override(None)
+    return result
+
+
+def _check_empty_peer(target: _Endpoint, expected: OverrideStatus) -> None:
+    """Keep a scan-only peer pinned without ever programming its override slot."""
+    target.check_force()
+    if target.recovery_property() != expected.original:
+        raise ValueError(f"The DRM property changed during the group scan on {target.connector}")
+    target.require_override(None)
+
+
+@contextmanager
+def reprobe_group(
+    reviewed: tuple[ReprobeReview, ...],
+    *,
+    confirm: bool = False,
+    backup_dir: str | None = None,
+    drm_base: str = _DRM,
+    debug_base: str = _DEBUG,
+) -> Iterator[tuple[tuple[OverrideStatus, ...], list[OverrideSnapshot], Callable[[], None]]]:
+    """Scan in review order. Only staged overrides participate in supervised undo."""
+    _require_confirm(confirm)
+    require_root("reprobe_group")
+    if not isinstance(reviewed, tuple) or not all(
+        isinstance(item, ReprobeReview) and isinstance(item.connector, str) and isinstance(item.current, OverrideStatus)
+        and isinstance(item.current.original, bytes)
+        and (item.current.override is None or isinstance(item.current.override, bytes))
+        for item in reviewed
+    ):
+        raise ValueError("A group scan needs an ordered review for each connector")
+    names = tuple(item.connector for item in reviewed)
+    by_name = {item.connector: item for item in reviewed}
+    with _group_targets(names, drm_base, debug_base, read_only=False, reprobes=by_name) as devices:
+        # Check every review under the group locks before creating even the first backup.
+        for item in reviewed:
+            if _reprobe_review(devices[item.connector], debug_base) != item:
+                raise ValueError(f"Reviewed display or override changed on {item.connector}. Repeat the dry run.")
+        staged = {}
+        for item in reviewed:
+            override = item.current.override
+            if override is not None:
+                staged[item.connector] = devices[item.connector].prepare(
+                    override, item.current.original, backup_dir, True, expected_override=override,
+                )
+        snapshots = list(staged.values())
+        _verify_snapshot_set(snapshots)
+        # A later backup can disturb an earlier peer, including a connector with no EDID yet.
+        for item in reviewed:
+            target = devices[item.connector]
+            if item.connector in staged:
+                target.check_prepared(staged[item.connector])
+            else:
+                _check_empty_peer(target, item.current)
+
+        after: dict[str, OverrideStatus] = {}
+
+        def scan() -> None:
+            for item in reviewed:
+                name = item.connector
+                target = devices[name]
+                current = item.current
+                if current.override is None:
+                    after[name] = _reprobe_empty(target, debug_base, current.original)
+                else:
+                    target.check_prepared(staged[name])
+                    target.activate(
+                        current.override, prior=current.original, override=current.override, detect_if_equal=True,
+                    )
+                    after[name] = _reprobe_review(target, debug_base).current
+                    if not after[name].active or after[name].override != current.override:
+                        raise ValueError(f"The staged override did not become active on {name}")
+
+        def check_peers() -> None:
+            for name, status in after.items():
+                if name not in staged:
+                    _check_empty_peer(devices[name], status)
+
+        with _protected(devices, snapshots, trial=True, scan=scan, check_peers=check_peers) as keep:
+            yield tuple(after[name] for name in names), snapshots.copy(), keep
+
+
+def _bypass_review(target: _Endpoint) -> BypassReview:
+    # Bind the status node before clearing the slot. The subsequent detect
+    # must use the same endpoint, even if its replacement reports identical bytes.
+    status_endpoint = target.status_identity()
+    target.scanned_status = status_endpoint
+    original = target.recovery_property()
+    previous = target.read()
+    if previous is None:
+        raise ValueError(f"No override to bypass on {target.connector}")
+    display_id = None
+    issue = None
+    try:
+        display_id = _display_identity(original)
+        previous_id = _display_identity(previous)
+    except ValueError:
+        ready = False
+        issue = "Incomplete or invalid EDID. Save both readbacks offline only."
+    else:
+        if previous_id != display_id:
+            raise ValueError(f"The staged override and reported display identities differ on {target.connector}")
+        ready = True
+        try:
+            validate_connector_candidate(target.connector, original, previous, drm_base=target.drm_base)
+        except (OSError, ValueError):
+            issue = "The current driver or display cannot safely replay this override."
+    if target.recovery_property() != original:
+        raise ValueError(f"The display changed while reviewing {target.connector}")
+    target.check_force()
+    target.require_override(previous)
+    current = OverrideStatus(True, original, previous, issue)
+    return BypassReview(target.connector, target.identity, current, ready, display_id, status_endpoint)
+
+
+def review_bypass(
+    connector: str, *, drm_base: str = _DRM, debug_base: str = _DEBUG,
+) -> BypassReview:
+    """Inspect the exact override and display without changing the slot or starting a scan."""
+    with _locked(connector, drm_base, debug_base, read_only=True) as target:
+        return _bypass_review(target)
+
+
+def _offline_capture(review: BypassReview) -> bytes:
+    """Preserve damaged input separately from restorable EDID backups."""
+    assert review.current.override is not None
+    return json.dumps({
+        "connector": review.connector, "edid_hex": review.current.original.hex(),
+        "override_hex": review.current.override.hex(), "offline_only": True,
+    }, sort_keys=True).encode() + b"\n"
+
+
+def _prepare_bypass(target: _Endpoint, review: BypassReview, backup_dir: str | None) -> Path:
+    if review.snapshot_ready:
+        current = review.current
+        return target.prepare(b"", current.original, backup_dir, False, current.override).backup_path
+    directory = _backup_directory(_DEFAULT_BACKUP_DIR if backup_dir is None else backup_dir, create=True)
+    path = directory / f"{review.connector}_{secrets.token_hex(12)}.recovery.json"
+    atomic_write(path, _offline_capture(review), exclusive=True)
+    return path
+
+
+def _check_bypass_capture(review: BypassReview, path: Path) -> None:
+    if review.snapshot_ready:
+        snapshot = OverrideSnapshot(
+            review.connector, review.current.original, review.current.override, path, b"", review.endpoint,
+        )
+        if load_override_snapshot(path) != snapshot:
+            raise OSError(f"Override snapshot failed verification at {path}")
+    else:
+        payload = _offline_capture(review)
+        if _read_file(path, len(payload)) != payload:
+            raise OSError(f"Recovery capture failed verification at {path}")
+
+
+def _disconnected_review(target: _Endpoint) -> BypassReview:
+    # A cached EDID cannot identify an unplugged panel. Preserve only the
+    # actual slot, even if malformed, without authorizing a later replay.
+    status_endpoint = target.status_identity()
+    status = Path(target.drm_base) / target.connector / "status"
+    if _read_file(status, 64) != b"disconnected\n":
+        raise ValueError(f"Connector {target.connector} must be disconnected")
+    previous = target.read()
+    if previous is None:
+        raise ValueError(f"No override to clear on {target.connector}")
+    if not _disconnected_slot(target, status_endpoint, previous):
+        raise ValueError(f"Disconnected status changed while reviewing {target.connector}")
+    current = OverrideStatus(False, b"", previous, endpoint=target.identity)
+    return BypassReview(target.connector, target.identity, current, False, None, status_endpoint)
+
+
+def review_disconnected_override(
+    connector: str, *, drm_base: str = _DRM, debug_base: str = _DEBUG,
+) -> BypassReview:
+    """Review a disconnected port's override without reading a cached EDID or requesting a scan."""
+    with _locked(connector, drm_base, debug_base, read_only=True) as target:
+        return _disconnected_review(target)
+
+
+def release_disconnected_override(
+    review: BypassReview,
+    *,
+    confirm: bool = False,
+    backup_dir: str | None = None,
+    drm_base: str = _DRM,
+    debug_base: str = _DEBUG,
+) -> Path:
+    """Save an offline capture and clear only the reviewed disconnected slot. Never scan or replay."""
+    _require_confirm(confirm)
+    if not isinstance(review, BypassReview):
+        raise ValueError("A disconnected override review is required")
+    connector = review.connector
+    validate_connector(connector)
+    require_root("release_disconnected_override")
+    with _locked(connector, drm_base, debug_base, expected_endpoint=review.endpoint) as target:
+        fresh = _disconnected_review(target)
+        if fresh != review:
+            raise ValueError(f"Reviewed disconnected port or override changed on {connector}. Repeat the dry run.")
+        path = _prepare_bypass(target, fresh, backup_dir)
+        _check_bypass_capture(fresh, path)
+        if not _disconnected_slot(target, fresh.status_endpoint, fresh.current.override):
+            raise ValueError(f"Disconnected status changed on {connector}. Repeat the dry run.")
+        cleared = False
+        try:
+            target.send(None)
+            cleared = True
+            _check_bypass_capture(fresh, path)
+            if not _disconnected_slot(target, fresh.status_endpoint, None):
+                raise ValueError(f"Disconnected status changed after clearing {connector}.")
+        except (ValueError, OSError, KeyboardInterrupt) as error:
+            problem = str(error) if isinstance(error, ValueError) else "Slot or offline backup could not be verified."
+            raise RecoveryUnverified(path, cleared, problem) from error
+        return path
+
+
+def _check_bypass(target: _Endpoint, review: BypassReview, path: Path, expected: OverrideStatus) -> None:
+    """Verify the backup and target around each reset and after any later peer scans."""
+    _check_bypass_capture(review, path)
+    target.check_scan_target(expected.override, (expected.original,), review.status_endpoint)
+
+
+def _apply_bypass(
+    target: _Endpoint, review: BypassReview, path: Path, debug_base: str, retained: OverrideSnapshot | None = None,
+) -> OverrideStatus:
+    """Reset and scan exactly once. Never replay a suspected bad override."""
+    _check_bypass(target, review, path, review.current)
+    cleared = False
+    try:
+        target.send(None)
+        cleared = True
+        visible = target.recovery_property()
+        if visible and review.display_id is not None and _display_identity(visible) != review.display_id:
+            raise ValueError("The connected display changed after reset.")
+        result = _scan_empty(target, debug_base, visible)
+        if review.display_id is None:
+            raise ValueError("The original EDID was unreadable. The display identity cannot be confirmed.")
+        if _display_identity(result.original) != review.display_id:
+            raise ValueError("The connected display changed after the mode scan.")
+        if result.original == review.current.override:
+            raise ValueError("Linux still reports the bypassed override. Its EDID may be cached.")
+        if retained and retained.previous != retained.original and result.original != retained.original:
+            raise ValueError("The EDID differs from the display recorded before the trial.")
+        _check_bypass(target, review, path, result)
+        return result
+    except (ValueError, OSError, KeyboardInterrupt) as error:
+        problem = str(error) if isinstance(error, ValueError) else "Could not verify the display or recovery backup."
+        raise RecoveryUnverified(path, cleared, problem) from error
+
+
+def bypass_override(
+    review: BypassReview,
+    *,
+    confirm: bool = False,
+    backup_dir: str | None = None,
+    drm_base: str = _DRM,
+    debug_base: str = _DEBUG,
+    retained: OverrideSnapshot | None = None,
+) -> tuple[OverrideStatus, Path]:
+    """Set the slot aside and rescan. A failed recovery must not reinstate a suspected bad override."""
+    _require_confirm(confirm)
+    connector = review.connector
+    validate_connector(connector)
+    require_root("bypass_override")
+    with _locked(connector, drm_base, debug_base) as target:
+        if _bypass_review(target) != review:
+            raise ValueError(f"Reviewed display or override changed on {connector}. Repeat the dry run.")
+        if retained is not None and (
+            retained.connector != connector or retained.endpoint != review.endpoint
+            or retained.applied != review.current.override or load_override_snapshot(retained.backup_path) != retained
+        ):
+            raise ValueError("The retained trial no longer matches this override or its backup")
+        path = _prepare_bypass(target, review, backup_dir)
+        return _apply_bypass(target, review, path, debug_base, retained), path
+
+
+@contextmanager
+def _group_targets(
+    names: tuple[str, ...], drm_base: str, debug_base: str, *, read_only: bool,
+    reprobes: dict[str, ReprobeReview] | None = None,
+) -> Iterator[dict[str, _Endpoint]]:
+    operation = "Group recovery" if reprobes is None else "Group scan"
+    if not 2 <= len(names) <= 16:
+        raise ValueError(f"{operation} needs 2 to 16 connectors")
+    for name in names:
+        validate_connector(name)
+    if len(set(names)) != len(names):
+        raise ValueError(f"{operation} needs distinct connectors")
+    with ExitStack() as locks:
+        devices = {}
+        for name in sorted(names):
+            review = reprobes[name] if reprobes is not None else None
+            inspect = read_only or (review is not None and review.current.override is None)
+            devices[name] = locks.enter_context(
+                _locked(name, drm_base, debug_base, read_only=inspect, reprobe=review)
+            )
+        yield devices
+
+
+def review_group_bypass(
+    connectors: list[str] | tuple[str, ...], *, drm_base: str = _DRM, debug_base: str = _DEBUG,
+) -> tuple[BypassReview, ...]:
+    """Review only the selected live slots. Keep the requested order for recovery."""
+    if not isinstance(connectors, (list, tuple)):
+        raise ValueError("Specify the connectors to recover in order")
+    names = tuple(connectors)
+    with _group_targets(names, drm_base, debug_base, read_only=True) as devices:
+        reviews = tuple(_bypass_review(devices[name]) for name in names)
+        for review in reviews[:-1]:
+            if _bypass_review(devices[review.connector]) != review:
+                raise ValueError(f"The display or override changed while reviewing {review.connector}")
+        return reviews
+
+
+def bypass_group(
+    reviews: tuple[BypassReview, ...] | list[BypassReview],
+    *,
+    confirm: bool = False,
+    backup_dir: str | None = None,
+    drm_base: str = _DRM,
+    debug_base: str = _DEBUG,
+) -> tuple[BypassResult, ...]:
+    """Back up every selected slot before the first reset. Verify each recovery independently."""
+    _require_confirm(confirm)
+    require_root("bypass_group")
+    if not isinstance(reviews, (list, tuple)) or not all(isinstance(item, BypassReview) for item in reviews):
+        raise ValueError("Group recovery needs a review for every connector")
+    requested = tuple(reviews)
+    names = tuple(item.connector for item in requested)
+    with _group_targets(names, drm_base, debug_base, read_only=False) as devices:
+        for item in requested:
+            if _bypass_review(devices[item.connector]) != item:
+                raise ValueError(f"Reviewed display or override changed on {item.connector}. Repeat the dry run.")
+        paths = {
+            item.connector: _prepare_bypass(devices[item.connector], item, backup_dir) for item in requested
+        }
+        for item in requested:
+            _check_bypass(devices[item.connector], item, paths[item.connector], item.current)
+
+        results = []
+        interrupted = False
+        for item in requested:
+            name = item.connector
+            path = paths[name]
+            if interrupted:
+                results.append(BypassResult(name, path, None, False, "Not attempted after interruption."))
+                continue
+            try:
+                observed = _apply_bypass(devices[name], item, path, debug_base)
+            except (ValueError, OSError, KeyboardInterrupt) as exc:
+                if not results and not isinstance(exc, RecoveryUnverified):
+                    raise  # No reset was attempted.
+                cleared = isinstance(exc, RecoveryUnverified) and exc.cleared
+                interrupted = isinstance(exc, (KeyboardInterrupt, InterruptedError)) or isinstance(
+                    exc.__cause__, (KeyboardInterrupt, InterruptedError),
+                )
+                issue = exc.problem if isinstance(exc, RecoveryUnverified) else str(exc) or "Recovery interrupted."
+                results.append(BypassResult(name, path, None, cleared, issue))
+            else:
+                results.append(BypassResult(name, path, observed, True))
+
+        # A later scan can disturb a peer even if each individual scan succeeded.
+        for index, result in enumerate(results):
+            if result.status is None:
+                continue
+            name = result.connector
+            try:
+                _check_bypass(devices[name], requested[index], result.backup_path, result.status)
+            except (ValueError, OSError, KeyboardInterrupt) as exc:
+                results[index] = BypassResult(name, result.backup_path, None, True, str(exc) or "Recovery interrupted.")
+        return tuple(results)
 
 
 def reset_override(
@@ -1035,13 +1787,16 @@ def reset_override(
     drm_base: str = _DRM,
     debug_base: str = _DEBUG,
     expected_original: bytes | None = None,
+    expected_override: bytes | None = None,
+    expected_endpoint: tuple[int, int] | None = None,
 ) -> OverrideSnapshot:
     """Save and clear a debugfs override. Replaying the saved bytes requires current validation."""
     _require_confirm(confirm)
     validate_connector(connector)
     require_root("reset_override")
     with _operation(
-        [DisplayEdit(connector, expected_original, b"")],
+        [DisplayEdit(connector, expected_original, b"", expected_override)],
+        expected_endpoint=expected_endpoint,
         backup_dir=backup_dir,
         drm_base=drm_base,
         debug_base=debug_base,
@@ -1154,15 +1909,35 @@ def restore_override(
     drm_base: str = _DRM,
     debug_base: str = _DEBUG,
     reviewed: OverrideStatus | None = None,
+    verify_returned: bool = False,
 ) -> None:
-    """Restore the saved slot. A supplied review also pins the backup pair and both live readbacks."""
+    """Restore the saved slot or verify a previously unconfirmed undo without writing the slot."""
     _require_confirm(confirm)
     validate_connector(snapshot.connector)
     require_root("restore_override")
     _check_restore_options(snapshot, activate)
+    if type(verify_returned) is not bool:
+        raise ValueError("verify_returned must be boolean")
     with _locked(snapshot.connector, drm_base, debug_base) as target:
         if reviewed is not None and load_override_snapshot(snapshot.backup_path) != snapshot:
             raise ValueError("The reviewed override backup changed. Repeat the dry run.")
+        if verify_returned:
+            if (
+                not snapshot.activate or snapshot.endpoint != target.identity
+                or reviewed != OverrideStatus(True, snapshot.original, snapshot.previous)
+            ):
+                raise ValueError("Rechecking an undo requires a review of both saved readbacks")
+            # The EDID may mirror a write before a failed mode scan. Repeat the
+            # scan only for an empty or active slot, never for a staged override.
+            target.check_force()
+            target.verify_restored(snapshot)
+            if snapshot.previous in (None, snapshot.original):
+                target.detect(snapshot.previous, expected_current=(snapshot.original,))
+            if override_status(snapshot.connector, drm_base=drm_base, debug_base=debug_base) != reviewed:
+                raise ValueError(f"Display state changed while verifying recovery on {snapshot.connector}")
+            target.check_force()
+            target.verify_restored(snapshot)
+            return
         target.restore(snapshot, require_active=activate, reviewed=reviewed)
 
 

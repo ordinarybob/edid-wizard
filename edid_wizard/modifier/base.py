@@ -7,6 +7,7 @@ Release A §§2.4–2.6. Timing setters replace only the named list.
 from __future__ import annotations
 
 import math
+import re
 from decimal import Decimal
 
 from .._pnp_id_codec import encode_pnp_id
@@ -16,8 +17,10 @@ from ..parser._common import ESTABLISHED_TIMINGS, SRGB_CHROMATICITY
 from ..parser.base import (
     CVT_ASPECTS,
     CVT_RATES,
+    _descriptor_issues,
     parse_cvt_timing,
     parse_range_limits,
+    parse_standard_timing,
     range_formula_issues,
     standard_aspects,
 )
@@ -30,7 +33,9 @@ from ._descriptors import (
     is_padding,
     is_timing,
     matching_slots,
+    pack_cru_properties,
     replace_descriptors,
+    validate_vtb_links,
     vtb_index,
     write_slots,
     write_vtb,
@@ -62,13 +67,30 @@ def _encode_manufacturer_id(manufacturer_id: str) -> tuple[int, int]:
     return b0, b1
 
 
-def set_manufacturer_id(edid: EdidData, manufacturer_id: str) -> EdidData:
-    if not isinstance(manufacturer_id, str) or len(manufacturer_id) != 3 or not all(
+def set_manufacturer_id(
+    edid: EdidData, manufacturer_id: str, *, cru_device_id: bool = False, allow_nonletters: bool = False,
+) -> EdidData:
+    """Set a three-letter PNP code or explicitly replace the whole seven-character CRU device ID."""
+    base = bytearray(edid.base.raw)
+    boolean("allow_nonletters", allow_nonletters)
+    if boolean("cru_device_id", cru_device_id):
+        if not isinstance(manufacturer_id, str) or not manufacturer_id.isascii():
+            raise ValueError("A CRU device ID must use ASCII characters")
+        device = manufacturer_id.strip().upper()
+        if not re.fullmatch(r"[@-_]{3}[0-9A-F]{4}", device):
+            raise ValueError("A CRU device ID needs three PNP characters and four hexadecimal digits")
+        manufacturer_id = device[:3]
+        nonletters = not manufacturer_id.isalpha()
+        if allow_nonletters != nonletters:
+            raise ValueError("Confirm nonletter PNP codes only for a CRU device ID that needs an offline draft")
+        base[10:12] = int(device[3:], 16).to_bytes(2, "little")
+    elif allow_nonletters:
+        raise ValueError("Nonletter PNP codes require a CRU device ID")
+    elif not isinstance(manufacturer_id, str) or len(manufacturer_id) != 3 or not all(
         "A" <= ch <= "Z" for ch in manufacturer_id
     ):
         raise ValueError("Manufacturer ID must be exactly 3 uppercase ASCII letters (A-Z)")
-    base = bytearray(edid.base.raw)
-    base[8:10] = encode_pnp_id(manufacturer_id)
+    base[8:10] = encode_pnp_id(manufacturer_id, allow_nonletters=allow_nonletters)
     return _commit(edid, base)
 
 
@@ -84,20 +106,38 @@ def set_serial_number(edid: EdidData, serial: int) -> EdidData:
     return _commit(edid, base)
 
 
-def _set_text(edid: EdidData, tag: int, title: str, text: str, create: bool) -> EdidData:
+def _property_payload(row: bytes) -> bytes:
+    """CRU stops at the first NUL or LF. Spaces before it belong to the text."""
+    return row[5:].partition(b"\0")[0].partition(b"\n")[0]
+
+
+def _text_descriptor(tag: int, title: str, text: str, previous: bytes | None) -> bytes:
     if not isinstance(text, str) or not 1 <= len(text) <= 13:
         raise ValueError(f"{title} must be 1-13 characters")
     if not all(32 <= ord(c) <= 126 for c in text):
         raise ValueError(f"{title} must contain only ASCII printable characters")
+    value = text.encode("ascii")
+    if previous:
+        old = (_property_payload(previous) if tag in (0xFC, 0xFF)
+               else previous[5:].partition(b"\n")[0].rstrip(b" \0"))
+        if old == value:
+            return previous
+    payload = value if len(value) == 13 else (value + b"\n").ljust(13, b" ")
+    return bytes([0, 0, 0, tag, 0]) + payload
+
+
+def _set_text(edid: EdidData, tag: int, title: str, text: str, create: bool) -> EdidData:
     slots = base_slots(edid.base.raw)
     matches = matching_slots(slots, tag)
+    previous = slots[matches[0]] if matches else None
+    # A direct name or serial edit can repair legacy padding without changing
+    # the visible text. Merely rearranging the descriptors keeps their bytes.
+    if previous and tag in (0xFC, 0xFF) and b"\0" in previous[5:]:
+        previous = None
+    row = _text_descriptor(tag, title, text, previous)
     if not boolean("create", create) and not matches:
         raise ValueError(f"No {title.lower()} descriptor found")
-    value = text.encode("ascii")
-    if matches and slots[matches[0]][5:].split(b"\n", 1)[0].rstrip(b" \0") == value:
-        return edid
-    payload = value if len(value) == 13 else (value + b"\n").ljust(13, b" ")
-    return replace_descriptors(edid, tag, [bytes([0, 0, 0, tag, 0]) + payload])
+    return replace_descriptors(edid, tag, [row])
 
 
 def set_monitor_name(edid: EdidData, name: str, *, create: bool = False) -> EdidData:
@@ -144,11 +184,30 @@ def set_display_range_limits(
     matches = matching_slots(slots, 0xFD)
     if not boolean("create", create) and not matches:
         raise ValueError("No display range limits descriptor found")
-    revision = edid.base.edid_revision
+    row, enable = _range_descriptor(
+        edid.base.edid_revision, slots[matches[0]] if matches else None,
+        min_v_rate_hz, max_v_rate_hz, min_h_rate_khz, max_h_rate_khz, max_pixel_clock_mhz,
+        timing_support=timing_support, formula_data=formula_data,
+    )
+    result = replace_descriptors(edid, 0xFD, [row])
+    return _enable_frequency_flag(result) if enable else result
+
+
+def _enable_frequency_flag(edid: EdidData) -> EdidData:
+    base = bytearray(edid.base.raw)
+    base[24] |= 1
+    return _commit(edid, base)
+
+
+def _range_descriptor(
+    revision: int, previous: bytes | None,
+    min_v_rate_hz: int | None, max_v_rate_hz: int | None, min_h_rate_khz: int | None, max_h_rate_khz: int | None,
+    max_pixel_clock_mhz: float | None, *, timing_support: int | None = None, formula_data: bytes | None = None,
+) -> tuple[bytes, bool]:
     modern = revision == 4
-    if matches:
-        desc = bytearray(slots[matches[0]])
-        old = parse_range_limits(bytes(desc), revision)
+    if previous is not None:
+        desc = bytearray(previous)
+        old = parse_range_limits(previous, revision)
     else:
         desc = bytearray(b"\0\0\0\xfd" + bytes(6) + bytes([int(modern)]) + b"\n" + b" " * 6)
         old = None
@@ -198,12 +257,99 @@ def set_display_range_limits(
         desc[9] = math.ceil(clock / 10)
         if support == 4:
             desc[12] = (desc[12] & 3) | (int((desc[9] * 10 - clock) * 4) << 2)
-    result = replace_descriptors(edid, 0xFD, [bytes(desc)])
-    if (changed or old is None) and (support == 2 or modern and support in (0, 4)):
-        base = bytearray(result.base.raw)
-        base[24] |= 1
-        result = _commit(result, base)
+    enable = (changed or old is None) and (support == 2 or modern and support in (0, 4))
+    return bytes(desc), enable
+
+
+_PROPERTY_TAGS = {"range": 0xFD, "name": 0xFC, "serial": 0xFF}
+
+
+def set_property_inclusion(
+    edid: EdidData, include: list[str], *, omit: list[str] | None = None,
+    name: str | None = None, text_serial: str | None = None,
+    limits: tuple[int, int, int, int, float] | None = None, range_template: bytes | None = None,
+    cru_inclusion: bool = False,
+) -> EdidData:
+    """Choose range, name and serial after timings. A full block needs explicit omissions.
+
+    Supply limits as minimum and maximum vertical Hz, minimum and maximum
+    horizontal kHz, and the pixel clock in MHz. A missing range can reuse the
+    validated formula of its previously excluded 18-byte descriptor.
+    cru_inclusion encodes a fitted range from just the five limits, ties
+    bit 0 to a fitted EDID 1.4 range and allows EDID 1.3 draft omissions.
+    """
+    boolean("cru_inclusion", cru_inclusion)
+    for keys in (include, [] if omit is None else omit):
+        if (not isinstance(keys, list) or any(not isinstance(k, str) or k not in _PROPERTY_TAGS for k in keys)
+                or len(set(keys)) != len(keys)):
+            raise ValueError("Choose each property at most once from range, name and serial")
+    revision = edid.base.edid_revision
+    slots = base_slots(edid.base.raw)
+    values: dict[str, bytes] = {}
+    for key, tag in _PROPERTY_TAGS.items():
+        if matches := matching_slots(slots, tag):
+            values[key] = slots[matches[0]]
+            slots[matches[0]] = DUMMY
+    if (revision >= 3 or edid.base.raw[24] & 2) and not any(map(is_timing, slots)):
+        raise ValueError("Add a preferred detailed timing before arranging the properties")
+    if name is not None:
+        values["name"] = _text_descriptor(0xFC, "Monitor name", name, values.get("name"))
+    if text_serial is not None:
+        values["serial"] = _text_descriptor(0xFF, "Monitor serial", text_serial, values.get("serial"))
+
+    if range_template is not None:
+        if ("range" in values or limits is None or not isinstance(range_template, bytes)
+                or len(range_template) != 18 or range_template[:4] != b"\0\0\0\xfd"):
+            raise ValueError("A range template requires a missing descriptor and five limits")
+        # Reuse the formula only. Check the template before writing any values.
+        if issue := next(_descriptor_issues(range_template, revision, edid.base.raw[24] | 1), None):
+            raise ValueError(issue)
+    enable = False
+    if limits is not None:
+        if not isinstance(limits, tuple) or len(limits) != 5 or any(value is None for value in limits):
+            raise ValueError("Provide five complete frequency limits")
+        values["range"], enable = _range_descriptor(revision, values.get("range", range_template), *limits)
+        if range_template is not None:
+            enable = range_template[10] == 2 or revision == 4 and range_template[10] in (0, 4)
+
+    available = [i for i, row in enumerate(slots) if is_padding(row)]
+    priority = [key for key in _PROPERTY_TAGS if key in include]
+    for key in priority:
+        if key not in values:
+            raise ValueError(f"Enter a value for {key} before including it")
+    placed, missing = priority[:len(available)], priority[len(available):]
+    if not cru_inclusion:
+        if revision == 3 and "name" not in placed:
+            raise ValueError("EDID 1.3 requires a monitor name")
+        if (revision == 3 or edid.base.raw[24] & 1) and "range" not in placed:
+            raise ValueError("This EDID revision or feature requires frequency limits")
+    if (omit or []) != missing:
+        raise ValueError("Review which properties cannot fit before applying these changes")
+    if cru_inclusion and "range" in placed:
+        # PropertiesClass::WriteRangeLimits writes only the five limits.
+        # Keep hidden formulas intact and never round a CVT clock to fit.
+        fitted = parse_range_limits(values["range"], revision)
+        values["range"], _ = _range_descriptor(
+            revision, None, fitted.min_v_rate_hz, fitted.max_v_rate_hz,
+            fitted.min_h_rate_khz, fitted.max_h_rate_khz, fitted.max_pixel_clock_mhz,
+        )
+    for index, key in zip(available, placed, strict=False):
+        slots[index] = values[key]
+    result = _commit(edid, pack_cru_properties(edid.base.raw, slots, range_flag=cru_inclusion))
+    if not cru_inclusion and enable and "range" in placed:
+        return _enable_frequency_flag(result)
     return result
+
+
+# EstablishedResolutionListClass in CRU 1.5.3 reads and writes three bytes.
+_CRU_ESTABLISHED_MASK = bytes.fromhex("2f cf 00")
+CRU_ESTABLISHED_TIMINGS = tuple(
+    label for pos, bit, label in ESTABLISHED_TIMINGS if _CRU_ESTABLISHED_MASK[pos - 35] & (1 << bit)
+)
+
+
+def _cru_established(base: bytes | bytearray) -> bytes:
+    return bytes(base[35 + i] & mask for i, mask in enumerate(_CRU_ESTABLISHED_MASK))
 
 
 def _canonicalize_established_timing_label(label: str) -> str:
@@ -212,17 +358,26 @@ def _canonicalize_established_timing_label(label: str) -> str:
     return "".join(label.split()).lower().removesuffix("hz")
 
 
-def set_established_timings(edid: EdidData, timings: list[str]) -> EdidData:
-    """Edit just the 17 defined flags, retaining the seven manufacturer bits."""
+def set_established_timings(edid: EdidData, timings: list[str], *, cru_mask: bool = False) -> EdidData:
+    """Set the 17 EDID flags while retaining the seven manufacturer bits.
+
+    With cru_mask, select only CRU's 11 presets and clear all other bits
+    in the three established timing bytes, including manufacturer bits.
+    """
+    boolean("cru_mask", cru_mask)
     if not isinstance(timings, (list, tuple)):
         raise ValueError("Expected a list of established timing labels")
     wanted = {_canonicalize_established_timing_label(label) for label in timings}
     unknown = wanted.difference(label for _, _, label in ESTABLISHED_TIMINGS)
     if unknown:
         raise ValueError(f"Unknown established timing {min(unknown)!r}")
+    if cru_mask and not wanted.issubset(CRU_ESTABLISHED_TIMINGS):
+        raise ValueError("Select only the 11 CRU established resolutions when cru_mask is enabled")
     base = bytearray(edid.base.raw)
     for pos, bit, label in ESTABLISHED_TIMINGS:
         base[pos] = _apply_bit(base[pos], 1 << bit, label in wanted)
+    if cru_mask:
+        base[35:38] = _cru_established(base)
     return _commit(edid, base)
 
 
@@ -263,13 +418,63 @@ def _standard_pair(entry: tuple[int, str, int], revision: int) -> bytes:
     return pair
 
 
+def _standard_descriptors(pairs: list[bytes]) -> list[bytes]:
+    return [
+        b"\0\0\0\xfa\0" + b"".join(pairs[i:i + 6]).ljust(12, b"\1") + b"\n"
+        for i in range(0, len(pairs), 6)
+    ]
+
+
+def _combined_standard(edid: EdidData, pairs: list[bytes]) -> EdidData:
+    """Edit the eight base slots and all six-entry 0xFA descriptors as one ordered list."""
+    raw = edid.base.raw
+    slots = base_slots(raw)
+    existing = matching_slots(slots, 0xFA, multiple=True)
+    offsets = list(range(38, 54, 2))
+    for i in existing:
+        start = 54 + 18 * i + 5
+        offsets.extend(range(start, start + 12, 2))
+    # Do not mistake an unreadable row for a free slot omitted by inspection.
+    occupied = [i for i in offsets if parse_standard_timing(raw[i:i + 2], edid.base.edid_revision) is not None]
+    base = bytearray(raw)
+    if len(pairs) == len(occupied):
+        # A reorder changes only the occupied pairs, even across sparse lists.
+        for i, pair in zip(occupied, pairs, strict=True):
+            base[i:i + 2] = pair
+    else:
+        # CRU fills the base first. Reuse existing descriptors before claiming space.
+        records = _standard_descriptors(pairs[8:])
+        preferred = edid.base.edid_revision >= 3 or raw[24] & 2
+        free = [i for i, row in enumerate(slots) if is_padding(row) and (i or not preferred)]
+        chosen = sorted((existing + free)[:len(records)])
+        if len(chosen) != len(records):
+            raise ValueError("No room for another standard timing descriptor without replacing other data")
+        for i in existing[len(records):]:
+            slots[i] = DUMMY
+        for i, record in zip(chosen, records, strict=True):
+            slots[i] = record[:17] + slots[i][17:] if i in existing else record
+        base[38:54] = b"".join(pairs[:8]).ljust(16, b"\1")
+        base[54:126] = b"".join(slots)
+    result = _commit(edid, base)
+    validate_vtb_links(result)
+    return result
+
+
 def set_standard_timings(
     edid: EdidData, timings: list[tuple[int, str, int]], *,
-    target: str = "base", extension_index: int | None = None,
+    target: str = "base", extension_index: int | None = None, allow_partial_base: bool = False,
 ) -> EdidData:
-    """Replace standard timings in base bytes 38–53, additional descriptors or a VTB."""
+    """Edit standard timings. Use combined for one base and additional list.
+
+    Set allow_partial_base for a VTB standard list in a CRU offline draft
+    before all eight base slots have been filled.
+    """
     if not isinstance(timings, (list, tuple)):
         raise ValueError("Expected a list of standard timings")
+    if boolean("allow_partial_base", allow_partial_base) and (
+        target != "vtb" or not timings or len(edid.base.standard_timings) == 8
+    ):
+        raise ValueError("allow_partial_base requires VTB standard timings and a free base slot")
     if target != "vtb" and extension_index is not None:
         raise ValueError("An extension_index requires target='vtb'")
     if target == "base" and len(timings) > 8:
@@ -278,19 +483,18 @@ def set_standard_timings(
     pairs = [_standard_pair(t, revision) for t in timings]
     if target == "vtb":
         index = vtb_index(edid, extension_index)
-        if pairs and len(edid.base.standard_timings) < 8:
-            raise ValueError("Fill all eight base standard timings before adding VTB standard timings")
-        return write_vtb(edid, index, 2, pairs)
-    if target == "additional":
+        result = write_vtb(edid, index, 2, pairs)
+        if pairs:
+            validate_vtb_links(result, allow_partial_base=allow_partial_base)
+        return result
+    if target in ("additional", "combined"):
         if revision < 2:
             raise ValueError("Additional standard timing descriptors require EDID 1.2 or later")
-        rows = [
-            b"\0\0\0\xfa\0" + b"".join(pairs[i:i + 6]).ljust(12, b"\1") + b"\n"
-            for i in range(0, len(pairs), 6)
-        ]
-        return replace_descriptors(edid, 0xFA, rows, multiple=True)
+        if target == "combined":
+            return _combined_standard(edid, pairs)
+        return replace_descriptors(edid, 0xFA, _standard_descriptors(pairs), multiple=True)
     if target != "base":
-        raise ValueError("Expected 'base', 'additional' or 'vtb' for standard timings")
+        raise ValueError("Expected 'base', 'additional', 'combined' or 'vtb' for standard timings")
     if len(pairs) < 8 and any(e.tag == 0x10 and e.raw[4] for e in edid.extensions):
         raise ValueError("Remove VTB standard timings before reducing the base standard timing count")
     base = bytearray(edid.base.raw)

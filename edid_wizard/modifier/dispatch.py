@@ -103,6 +103,7 @@ from . import (
     set_monitor_name,
     set_monitor_serial,
     set_native_video_resolution,
+    set_property_inclusion,
     set_room_configuration,
     set_serial_number,
     set_speaker_allocation,
@@ -396,7 +397,7 @@ _GROUPS: dict[str, tuple[Setter, ...]] = {
     ),
     "base": (
         set_manufacturer_id, set_model_code, set_serial_number, set_monitor_name, set_monitor_serial,
-        set_display_text, remove_display_descriptor, set_base_features, set_chromaticity,
+        set_property_inclusion, set_display_text, remove_display_descriptor, set_base_features, set_chromaticity,
         set_display_range_limits, set_established_timings, set_established_timings_iii,
     ),
     "timing": (

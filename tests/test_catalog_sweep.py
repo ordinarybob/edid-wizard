@@ -35,7 +35,8 @@ def test_manual_fields_are_scalars_and_accept_the_described_values(lg_g4_raw, na
 
 @pytest.mark.parametrize(("operation", "params", "choices"), [
     ("edit_list", {"group": "standard", "action": "move"},
-     ["clear", "reset", "keep-first", "to-cta", "to-vtb", "to-displayid-1", "to-displayid-2", "to-y420", "to-video"]),
+     ["clear", "reset", "keep-first", "to-cta", "to-vtb", "to-displayid-1", "to-displayid-2", "to-y420", "to-video",
+      "exchange", "replace-cta", "replace-vtb", "replace-displayid-1", "replace-displayid-2"]),
     ("edit_record", {"index": 1, "action": "clear"}, ["add", "replace", "remove", "move", "copy"]),
 ])
 def test_action_choices_match_the_selected_editor(lg_g4_raw, operation, params, choices):

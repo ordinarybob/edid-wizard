@@ -45,7 +45,7 @@ ED-043,edid-a2,Table 2.7 p.18,The extension list is partial. Tags 40 and 50 now 
 ED-044,edid-a2,Table 2.7 p.18 and Appendix C item C-12 p.79,DPVL tag 60 is recognized. Payload needs the separate DPVL standard.,edid_wizard/layout.py,check.py#maps,unavailable
 ED-045,edid-vtb,Purpose p.1 and Tables 2-1 to 2-4 pp.8-11,Version 1 needs base revision at least 3. Up to 122 bytes of 18-byte DTDs then 3-byte CVTs then 2-byte standard timings.,edid_wizard/layout.py,check.py#vtb,normative
 ED-046,edid-vtb,Table 2-7 pp.14-15,VTB permits low byte zero and reserves aspect code 3. Use the highest supported refresh as fallback.,edid_wizard/parser/base.py,check.py#vtb,normative
-ED-047,edid-vtb,Tables 2-8 to 2-10 pp.17-18,Fill eight base standard slots before VTB standard timings. Unused tail is zero.,edid_wizard/modifier/_descriptors.py,check.py#vtb,normative
+ED-047,edid-vtb,Section 2.6 item 1 p.16 and Table 2-9 p.17,Fill eight base standard slots before VTB standard timings. Unused tail is zero.,edid_wizard/modifier/_descriptors.py,check.py#vtb,normative
 ED-048,edid-di,Section 1.1 p.7 and Tables 3-6 to 3-9 pp.14-17,DI depends on version 1.3 or later. Decode clock limits per link including crossover.,edid_wizard/parser/displayinfo.py,check.py#displayinfo,partial
 ED-049,edid-di,Table 3-16 p.23,Scaler frequencies use hundredths of Hz vertically and hundredths of kHz horizontally,edid_wizard/parser/displayinfo.py,check.py#displayinfo,normative
 ED-050,edid-di,Sections 3.5-3.7 and Table 3-27 pp.31-35,One white or three BGR transfer curves use implicit 255 endpoints and zero padding,edid_wizard/parser/displayinfo.py,check.py#displayinfo,normative

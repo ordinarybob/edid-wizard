@@ -19,14 +19,23 @@ from .interchange import (
     DEFAULT_EXPORT_FORMATS,
     EXPORT_FORMATS,
     IMPORT_FORMATS,
-    copy_indexed_extensions,
+    OriginalRequired,
+    cru_file_transfer,
+    cru_indexed_copy,
     encode_default_export,
+    encode_default_template,
     export_edid,
     import_edid,
-    inf_extension_source,
     load_edid,
+    open_document,
     read_input,
+    replace_indexed_extensions,
     resolve_defaults,
+    review_copy_recovery,
+    review_file_recovery,
+    review_indexed_extensions,
+    review_inf_extension,
+    review_recovery,
 )
 from .layout import EDID_HEADER
 from .modifier import serialize
@@ -34,12 +43,45 @@ from .modifier.dispatch import apply_modifications_from_args
 from .parser import EdidData, parse_edid
 
 
-def load_document(path: str, encoding: str = "auto") -> EdidData:
+def _offline_bytes(
+    data: bytes, encoding: str, profiles: dict[str, Any] | None, key: str = "model_profile",
+) -> bytes:
+    """Only offline callers opt into profiles. Their stored original never becomes the working EDID."""
+    if profiles is None:
+        return import_edid(data, encoding)
+    raw, profile = open_document(data, encoding)
+    if profile is not None:
+        profiles[key] = profile
+    return raw
+
+
+def load_document(
+    path: str, encoding: str = "auto", profiles: dict[str, Any] | None = None, key: str = "model_profile",
+) -> EdidData:
     """Allow lossless inspection of binary extension errors. Delivery revalidates all bytes."""
     data = read_input(path)
     if encoding == "bin" or encoding == "auto" and data.startswith(EDID_HEADER):
         return parse_edid(data)
-    return parse_edid(import_edid(data, encoding))
+    return parse_edid(_offline_bytes(data, encoding, profiles, key))
+
+
+def _donor_bytes(path: str, profiles: dict[str, Any]) -> bytes:
+    return _offline_bytes(read_input(path), "auto", profiles, "donor_model_profile")
+
+
+def print_profiles(profiles: dict[str, Any]) -> None:
+    labels = {
+        "model_profile": "Input", "donor_model_profile": "Donor",
+        "first_model_profile": "First", "second_model_profile": "Second",
+    }
+    for key, profile in profiles.items():
+        slots = ", ".join(map(str, profile["default_extensions"])) or "none"
+        print(f"{labels[key]} model profile {profile['model']}")
+        print(f"Profile original SHA-256 {profile['original_sha256']}")
+        print(f"Profile candidate SHA-256 {profile['candidate_sha256']}")
+        print(f"Profile default extensions {slots}")
+    if profiles:
+        print("Using the complete candidate stored in each profile. No default slots were substituted.")
 
 
 def new_path(path: str | Path) -> Path:
@@ -84,7 +126,9 @@ def save_copy(data: bytes, args: argparse.Namespace, *, raw_capture: bool = Fals
 @command
 def cmd_catalog(args: argparse.Namespace) -> int:
     catalog = editor.editor_catalog()
-    catalog.update(import_formats=IMPORT_FORMATS, export_formats=EXPORT_FORMATS)
+    catalog.update(
+        import_formats=IMPORT_FORMATS, export_formats=EXPORT_FORMATS, default_export_formats=DEFAULT_EXPORT_FORMATS,
+    )
     if json_requested(args):
         emit(catalog)
     else:
@@ -103,12 +147,15 @@ def cmd_diff(args: argparse.Namespace) -> int:
     from .diff import compare_documents
 
     encoding = getattr(args, "input_format", "auto")
-    first = load_document(args.file1, encoding)
-    second = load_document(args.file2, encoding)
+    profiles: dict[str, Any] = {}
+    first = load_document(args.file1, encoding, profiles, "first_model_profile")
+    second = load_document(args.file2, encoding, profiles, "second_model_profile")
     identical = first.raw == second.raw
     if json_requested(args):
-        emit({**compare_documents(first, second), "identical": identical})
-    elif identical:
+        emit({**compare_documents(first, second), **profiles, "identical": identical})
+        return EX_OK
+    print_profiles(profiles)
+    if identical:
         print("EDIDs are identical")
     else:
         lines = diff_edid_fields_text(first, second)
@@ -231,67 +278,274 @@ def _exclusive_edit(args: argparse.Namespace, option: str) -> None:
         "command", "file", "output", "input_format", "output_format", option, "draft", "backup", "backup_dir",
         "debug", "verbose", "quiet", "log_format", "dry_run", "confirm", "json",
     }
-    if option != "resolve_defaults":
+    if option == "cru_file_layout":
+        transport.add("replace_extensions" if getattr(args, "replace_extensions", None) else "copy_resolutions")
+    elif option not in ("resolve_defaults", "repair_checksums", "repair_speakers", "recover_copy"):
         transport.add("default_extension")
     for name, val in vars(args).items():
         if name not in transport and val is not None and val is not False:
             raise UsageError(f"--{option.replace('_', '-')} cannot be combined with --{name.replace('_', '-')}")
 
 
-def _edit(original: EdidData, args: argparse.Namespace) -> EdidData:
+def _recovery_report(report: dict[str, Any]) -> None:
+    print(f"Input SHA-256 {report['input_sha256']}")
+    if report.get("kind") == "duplicate-base":
+        print(f"Two matching base blocks. The first declares {report['first_extension_count']} extensions. "
+              "Keep the second complete base only.")
+    elif report.get("kind") == "repeated-inf":
+        print(f"Extract one EDID from {report['copies']} identical INF documents.")
+    elif report.get("kind") == "repeated-slot":
+        print(f"Extract one EDID from {report['copies']} matching CRU slots.")
+    elif report.get("kind") == "missing-checksum":
+        print("Append one final extension checksum. All existing bytes stay unchanged.")
+    decoded_bytes = report["complete_blocks"] * 128 + report["trailing_bytes"]
+    print(f"Decoded EDID SHA-256 {report['decoded_sha256']} ({decoded_bytes} bytes)")
+    for issue in report["issues"]:
+        print(issue)
+    for change in report["checksums"]:
+        stored = "missing" if change["stored"] is None else f"0x{change['stored']:02X}"
+        print(f"Block {change['block']} at byte {change['offset']}: {stored} -> 0x{change['computed']:02X}")
+    for block in report.get("speaker_repairs", []):
+        for record in block["records"]:
+            print(f"Block {block['block']} at byte {record['offset']} · Speaker allocation · "
+                  f"discard hex {record['discarded']} · clear byte 3 mask 0x{record['cleared_mask']:02X}")
+    if report["can_repair"]:
+        print(f"Offline draft SHA-256 {report['draft_sha256']}")
+        print("Correct checksums cannot prove that the data is intact. Verify against the actual display.")
+    elif report["issues"]:
+        print("No available file repair produces a complete draft.")
+    else:
+        print("No checksum corrections are needed.")
+
+
+def inspect_recovery(args: argparse.Namespace) -> int:
+    report, _ = review_file_recovery(read_input(args.file), args.input_format)
+    if json_requested(args):
+        emit(report)
+    else:
+        _recovery_report(report)
+    return EX_OK
+
+
+def _repair_file(args: argparse.Namespace, target: Path, dry: bool, option: str) -> int:
+    _exclusive_edit(args, option)
+    if not args.draft or args.output_format != "bin" or args.backup:
+        raise UsageError(f"--{option.replace('_', '-')} requires --draft and binary output without --backup")
+    data = read_input(args.file)
+    if option == "recover_copy":
+        report, candidate = review_copy_recovery(data, args.input_format)
+    else:
+        speakers = option == "repair_speakers"
+        report, repaired = review_recovery(data, args.input_format)
+        if repaired is None or not report.get("speaker_repairs" if speakers else "checksums"):
+            kind = "speaker allocation" if speakers else "checksum-only"
+            reason = " | ".join(report["issues"]) or "No corrections are needed"
+            raise ValueError(f"No recoverable {kind} draft. {reason}")
+        candidate = repaired
+    if not json_requested(args):
+        _recovery_report(report)
+    if not dry:
+        atomic_write(target, candidate, exclusive=True)
+    if json_requested(args):
+        emit({**report, "draft": True, "output": str(target), "output_format": "bin", "written": not dry})
+    elif not dry:
+        print(f"Written {len(candidate)} bytes to {target}")
+    return preview_exit(args) if dry else EX_OK
+
+
+def _edit(
+    original: EdidData, args: argparse.Namespace, donor: str | None, profiles: dict[str, Any],
+) -> tuple[EdidData, tuple[int, ...]]:
     if getattr(args, "plan", None) is not None:
         _exclusive_edit(args, "plan")
-        return editor.edit_document(original.raw, _plan(args.plan))
-    extension = getattr(args, "copy_inf_extension", None)
-    if extension is not None:
-        _exclusive_edit(args, "copy_inf_extension")
-        if len(extension) != 1:
-            raise UsageError("Supply exactly one --copy-inf-extension FILE BLOCK")
-        path, block = extension[0]
-        if not (block.isascii() and block.isdecimal() and len(block) <= 3 and 1 <= int(block) <= 255):
-            raise UsageError("Supply the physical extension number from 1 to 255")
-        index = int(block)
-        source = inf_extension_source(original.raw, read_input(path), index)
-        transfer = {"source": source.hex(), "source_index": index, "index": index}
-        return editor.edit_document(original.raw, [{"type": "copy_extension", "params": transfer}])
+        edited, _, _ = editor.edit_with_origins(original.raw, _plan(args.plan), original=original.raw)
+        return edited, ()
     if getattr(args, "add_resolution", None) is None:
         if hasattr(args, "method") or getattr(args, "interlaced", False) or getattr(args, "video_optimized", False):
             raise UsageError("--method, --interlaced and --video-optimized require --add-resolution")
         if hasattr(args, "target") and getattr(args, "remove_dtd", None) is None:
             raise UsageError("--target requires --add-resolution or --remove-dtd")
-    donor = getattr(args, "copy_resolutions", None)
     match = getattr(args, "match_descriptors", False)
+    mask = getattr(args, "cru_mask", False)
+    resolve = getattr(args, "resolve_copy_defaults", False)
+    restored: tuple[int, ...] = ()
     if donor is not None:
-        params = {"source": load_edid(donor).hex(), "match_descriptors": match}
+        if resolve:
+            raw, restored = resolve_defaults(original.raw, read_input(donor))
+        else:
+            raw = _donor_bytes(donor, profiles)
+        params: dict[str, Any] = {"source": raw.hex(), "match_descriptors": match, "cru_mask": mask}
+        if restored:
+            params["restored_blocks"] = list(restored)
         original = editor.edit_document(original.raw, [{"type": "copy_resolutions", "params": params}])
-    elif match:
-        raise UsageError("--match-descriptors requires --copy-resolutions")
-    return apply_modifications_from_args(original, args)
+    elif match or mask or resolve:
+        option = "--match-descriptors" if match else "--cru-mask" if mask else "--resolve-copy-defaults"
+        raise UsageError(f"{option} requires --copy-resolutions")
+    return apply_modifications_from_args(original, args), restored
+
+
+def default_extension_numbers(values: list[str]) -> list[int]:
+    if not values or any(not (n.isascii() and n.isdecimal() and 1 <= len(n) <= 3) for n in values):
+        raise UsageError("Supply a physical block number for each --default-extension")
+    return sorted(map(int, values))
+
+
+def _write_cru_draft(args: argparse.Namespace, target: Path, dry: bool) -> int:
+    """Save a separate CRU file without interpreting unresolved slots as a complete EDID."""
+    indexed = getattr(args, "replace_extensions", None)
+    if indexed is not None:
+        _exclusive_edit(args, "cru_file_layout")
+        if (len(indexed) != 1 or not args.draft or args.backup
+                or args.output_format not in ("bin", *DEFAULT_EXPORT_FORMATS)):
+            raise UsageError(
+                "--cru-file-layout with one --replace-extensions FILE requires --draft without --backup "
+                "and bin, cru-bin, dat, txt, csv or inf output"
+            )
+    else:
+        _exclusive_edit(args, "cru_template")
+        if (not args.draft or not args.default_extension or args.backup
+                or args.output_format not in DEFAULT_EXPORT_FORMATS):
+            raise UsageError(
+                "--cru-template requires --draft, --default-extension N and --output-format cru-bin, dat, txt, csv or "
+                "inf without --backup"
+            )
+    data = read_input(args.file)
+    profiles: dict[str, Any] = {}
+    source = _offline_bytes(data, args.input_format, profiles)
+    if indexed is not None:
+        donor = read_input(indexed[0])
+        wire, copied, defaults, declared = cru_indexed_copy(source, donor, output_format=args.output_format)
+        return _save_cru_draft(args, target, dry, data, source, profiles, wire, defaults, declared,
+                               donor=donor, copied=copied)
+    indices = default_extension_numbers(args.default_extension)
+    wire = encode_default_template(source, indices, args.output_format)
+    declared = max(len(source) // 128 - 1, indices[-1])
+    return _save_cru_draft(args, target, dry, data, source, profiles, wire, tuple(indices), declared)
+
+
+def _save_cru_draft(
+    args: argparse.Namespace, target: Path, dry: bool, data: bytes, source: bytes, profiles: dict[str, Any],
+    wire: bytes, indices: tuple[int, ...], declared: int, *, donor: bytes | None = None, copied: tuple[int, ...] = (),
+) -> int:
+    """Preview or write exactly the packed bytes. A sparse EDID has no live review."""
+    existing = len(source) // 128 - 1
+    details: dict[str, Any]
+    if donor is not None:
+        details = {
+            "cru_file_layout": True, "copied_blocks": list(copied), "donor_sha256": hashlib.sha256(donor).hexdigest(),
+        }
+        warning = "Offline CRU draft. This file has no approval for display use."
+        if getattr(args, "copy_resolutions", None):
+            warning += " The recipient keeps its base identity. Timing sizes and manufacturer bits come from the donor."
+        if copied:
+            warning += " Supplied blocks keep the donor's HDMI address and display identifiers."
+        if indices:
+            warning += " Resolve every default from the matching original before Linux use."
+    else:
+        details = {"cru_template": True}
+        warning = "Incomplete CRU template. Resolve every default from the matching original before Linux use."
+    output_hash = hashlib.sha256(wire).hexdigest()
+    if not dry:
+        atomic_write(target, wire, exclusive=True)
+    if json_requested(args):
+        emit({
+            **details, **profiles, "draft": True, "complete": not indices, "default_extensions": indices,
+            "previous_count": existing, "declared_count": declared,
+            "input_sha256": hashlib.sha256(data).hexdigest(), "source_sha256": hashlib.sha256(source).hexdigest(),
+            "output_sha256": output_hash,
+            "output": str(target), "output_format": args.output_format, "output_bytes": len(wire),
+            "written": not dry, "can_activate": False, "can_export": False, "activation_errors": [warning],
+        })
+    else:
+        print_profiles(profiles)
+        print(warning)
+        print(f"Output format {args.output_format}")
+        if donor is not None:
+            slots = ", ".join(map(str, copied)) or "none"
+            label = "Donor" if getattr(args, "copy_resolutions", None) else "Indexed"
+            print(f"Copied extension blocks {slots} of {declared}")
+            print(f"Source EDID SHA-256 {hashlib.sha256(source).hexdigest()}")
+            print(f"{label} file SHA-256 {details['donor_sha256']}")
+        if indices:
+            print(f"Default extensions {', '.join(map(str, indices))} of {declared}")
+        print(f"Output SHA-256 {output_hash}")
+        if not dry:
+            print(f"Written {len(wire)} bytes to {target}")
+    return preview_exit(args) if dry else EX_OK
 
 
 @command
 def cmd_modify(args: argparse.Namespace) -> int:
     dry = preview(args)
+    donor = getattr(args, "copy_resolutions", None)
+    if isinstance(donor, list):
+        if len(donor) != 1:
+            raise UsageError("Supply exactly one --copy-resolutions file")
+        donor = donor[0]
     backup_dir = getattr(args, "backup_dir", None)
     if backup_dir is not None and not args.backup:
         raise UsageError("--backup-dir requires --backup")
     if args.backup:
         backup_dir = backup_location(backup_dir)
     target = new_path(args.output)
-    original = load_document(args.file, getattr(args, "input_format", "auto"))
-    restored: tuple[int, ...] = ()
-    copied: tuple[int, ...] = ()
-    defaults = getattr(args, "default_extension", None)
+    replace = getattr(args, "replace_extensions", None)
+    file_layout = getattr(args, "cru_file_layout", False)
+    if getattr(args, "cru_template", False) or (file_layout and replace is not None):
+        return _write_cru_draft(args, target, dry)
+    for option in ("repair_checksums", "repair_speakers", "recover_copy"):
+        if getattr(args, option, False):
+            return _repair_file(args, target, dry, option)
+    profiles: dict[str, Any] = {}
     encoding = getattr(args, "output_format", "bin")
     draft = bool(getattr(args, "draft", False))
+    if file_layout:
+        _exclusive_edit(args, "cru_file_layout")
+        if not draft or not donor or args.backup:
+            raise UsageError(
+                "--cru-file-layout requires --copy-resolutions FILE or --replace-extensions FILE "
+                "and --draft without --backup"
+            )
+        data = read_input(args.file)
+        source = _offline_bytes(data, args.input_format, profiles)
+        donor_data = read_input(donor)
+        transfer = cru_file_transfer(source, donor_data)
+        if transfer.model_profile is not None:
+            profiles["donor_model_profile"] = transfer.model_profile
+        if transfer.default_extensions:
+            return _save_cru_draft(
+                args, target, dry, data, source, profiles, transfer.encode_partial(encoding),
+                transfer.default_extensions, transfer.declared_count, donor=donor_data, copied=transfer.copied_blocks,
+            )
+        original = parse_edid(source)
+    else:
+        original = load_document(args.file, getattr(args, "input_format", "auto"), profiles)
+    restored: tuple[int, ...] = ()
+    copied: tuple[int, ...] = ()
+    relinked: tuple[int, ...] = ()
+    defaults = getattr(args, "default_extension", None)
+    if encoding == "cru-bin" and defaults is None:
+        raise UsageError("--output-format cru-bin requires --default-extension N. Use bin for a complete EDID.")
     if defaults is not None:
         if encoding not in DEFAULT_EXPORT_FORMATS or draft:
-            raise UsageError("--default-extension requires --output-format dat, txt or csv without --draft")
-        if not defaults or any(not (n.isascii() and n.isdecimal() and 1 <= len(n) <= 3) for n in defaults):
-            raise UsageError("Supply a physical block number for each --default-extension")
+            raise UsageError(
+                "--default-extension requires --output-format cru-bin, dat, txt, csv or inf without --draft"
+            )
+        defaults = default_extension_numbers(defaults)
     overrides = getattr(args, "resolve_defaults", None)
     extensions = getattr(args, "copy_extensions", None)
-    if overrides is not None:
+    single = getattr(args, "copy_inf_extension", None)
+    complete = getattr(args, "import_complete", None)
+    baseline_error = "Supply an independent original EDID to restore default slots. A profile opens its candidate."
+    if profiles:
+        if overrides is not None or getattr(args, "resolve_copy_defaults", False):
+            raise UsageError(baseline_error)
+        if defaults is not None:
+            raise UsageError(
+                "Save the profile candidate as a complete EDID or use --cru-template --draft for unresolved defaults."
+            )
+    if file_layout:
+        candidate = transfer.draft
+    elif overrides is not None:
         _exclusive_edit(args, "resolve_defaults")
         if len(overrides) != 1:
             raise UsageError("Supply exactly one --resolve-defaults file")
@@ -300,21 +554,57 @@ def cmd_modify(args: argparse.Namespace) -> int:
         _exclusive_edit(args, "copy_extensions")
         if len(extensions) != 1:
             raise UsageError("Supply exactly one --copy-extensions file")
-        candidate, copied = copy_indexed_extensions(original.raw, read_input(extensions[0]))
+        candidate, copied, relinked = review_indexed_extensions(original.raw, read_input(extensions[0]))
+    elif replace is not None:
+        _exclusive_edit(args, "replace_extensions")
+        if len(replace) != 1:
+            raise UsageError("Supply exactly one --replace-extensions file")
+        try:
+            candidate, copied, restored = replace_indexed_extensions(
+                original.raw, read_input(replace[0]), allow_defaults=not profiles,
+            )
+        except OriginalRequired as exc:
+            raise UsageError(baseline_error) from exc
+    elif complete is not None:
+        _exclusive_edit(args, "import_complete")
+        if len(complete) != 1:
+            raise UsageError("Supply exactly one --import-complete file")
+        candidate = _donor_bytes(complete[0], profiles)
+    elif single is not None:
+        _exclusive_edit(args, "copy_inf_extension")
+        if len(single) != 1:
+            raise UsageError("Supply exactly one --copy-inf-extension FILE BLOCK")
+        path, block = single[0]
+        if not (block.isascii() and block.isdecimal() and len(block) <= 3 and 1 <= int(block) <= 255):
+            raise UsageError("Supply the physical extension number from 1 to 255")
+        index = int(block)
+        _, candidate, relinked = review_inf_extension(original.raw, read_input(path), index)
+        copied = (index,)
     else:
-        candidate = serialize(_edit(original, args))
+        edited, restored = _edit(original, args, donor, profiles)
+        candidate = serialize(edited)
     modified = parse_edid(candidate)
     review = editor.review_document(original.raw, candidate)
-    result = {**review, "draft": draft, "output": str(target), "output_format": encoding, "written": False}
+    if profiles:
+        notice = "Offline profile edit. Check the complete output against the intended display before use."
+        review.update(can_activate=False, activation_errors=[notice, *review["activation_errors"]])
+        if not json_requested(args):
+            print_profiles(profiles)
+    result = {**review, **profiles, "draft": draft, "output": str(target), "output_format": encoding, "written": False}
     if draft:
         reason = "OFFLINE DRAFT. This file is unsuitable for hardware activation."
+        if file_layout:
+            reason += (" CRU file layout keeps the source timing sizes, manufacturer bits and all extension bytes, "
+                       "including any HDMI address or panel identifiers.")
+            result["cru_file_layout"] = True
         result.update(can_activate=False, activation_errors=[reason, *review["activation_errors"]])
         if not json_requested(args):
             print(reason)
     if defaults is not None:
-        indices = sorted(map(int, defaults))
+        indices = defaults
         wire = encode_default_export(original.raw, candidate, indices, encoding)
-        warning = f"Partial CRU {encoding.upper()}. Resolve it against the same original before Linux use."
+        label = "BIN" if encoding == "cru-bin" else encoding.upper()
+        warning = f"Partial CRU {label}. Resolve it against the same original before Linux use."
         result.update(
             default_extensions=indices, output_sha256=hashlib.sha256(wire).hexdigest(),
             resolved_can_activate=review["can_activate"], can_activate=False,
@@ -325,14 +615,27 @@ def cmd_modify(args: argparse.Namespace) -> int:
             print(warning)
     if restored:
         result["restored_blocks"] = list(restored)
-    if copied:
+    if copied or replace is not None:
         result["copied_blocks"] = list(copied)
+    if single is not None or extensions is not None:
+        result["relinked_blocks"] = list(relinked)
+    if replace is not None:
+        result.update(previous_count=len(original.extensions), replacement_count=len(modified.extensions))
     if not json_requested(args):
         if restored:
             print(f"Restored extension blocks {', '.join(map(str, restored))} from {args.file}")
-        if copied and extensions is not None:
+        if relinked:
+            print(f"Updated timing references in blocks {', '.join(map(str, relinked))}")
+        if replace is not None:
+            print(f"Replacing {len(original.extensions)} extensions with {len(modified.extensions)}")
+        indexed_file = single[0] if single is not None else extensions or replace
+        if file_layout or indexed_file is not None:
+            print(f"Output format {encoding}")
+        if replace is not None and not copied:
+            print(f"Copied extension blocks none of {len(modified.extensions)}")
+        if copied and indexed_file is not None:
             noun = "block" if len(copied) == 1 else "blocks"
-            print(f"Copied extension {noun} {', '.join(map(str, copied))} from {extensions[0]}")
+            print(f"Copied extension {noun} {', '.join(map(str, copied))} from {indexed_file[0]}")
             print("An extension-only file cannot identify the source display. Check compatibility before use.")
         print(_build_change_summary(args, original, modified))
         for warning in review["warnings"]:
@@ -343,7 +646,7 @@ def cmd_modify(args: argparse.Namespace) -> int:
     # The partial encoder already checked the complete document and its exact inverse.
     if defaults is None:
         if draft:
-            validation.validate_draft(candidate)
+            validation.validate_draft(candidate, edited_from=original.raw)
         else:
             validation.validate_export(original.raw, candidate)
         wire = encode_output(candidate, encoding)

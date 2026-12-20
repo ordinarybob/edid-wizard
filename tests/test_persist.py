@@ -1809,7 +1809,7 @@ class TestInstallUdevOverrideOneshot:
         result = lab.install("udev", display_variant(), oneshot=True)
         before = {p: p.read_bytes() for p in result.paths}
         lab.services.run.reset_mock()
-        with pytest.raises(ValueError, match="oneshot"):
+        with pytest.raises(ValueError, match="oneshot install pending.*Confirm or remove"):
             lab.install(method, install_grace=grace)
         assert {p: p.read_bytes() for p in result.paths} == before
         assert not lab.services.run.called and len(lab.writes) == 1
@@ -1875,25 +1875,37 @@ class TestConfirmOneshotGate:
         assert self.keep(lab)
         assert not lab.status()["pending_confirmation"]
 
-    @pytest.mark.parametrize("damaged", [False, True])
-    def test_confirmed_oneshot_requires_removal_before_replacement(self, lab, damaged):
+    @pytest.mark.parametrize("marker", range(5))
+    def test_replacement_requires_intact_confirmed_witnesses_and_no_claims(self, lab, marker):
         result = lab.install("udev", display_variant(), oneshot=True)
         assert self.keep(lab, expected_installation_id=result.installation_id)
-        permanent = lab.roots.trial_files(PORT)[3]
-        if damaged:
-            permanent.write_bytes(b"old")
-        before = {p: p.read_bytes() for p in (*result.paths, permanent, lab.roots.record(PORT))}
+        trial = lab.roots.trial_files(PORT)
+        trial[marker].write_bytes(b"old")
+        before = {p: p.read_bytes() for p in (*result.paths, *trial, result.backup_path, lab.roots.record(PORT))
+                  if p.exists()}
+        assert not lab.status()["apply_verified"]
         lab.services.run.reset_mock()
-        with pytest.raises(ValueError) as rejected:
-            lab.install("udev")
-        message = str(rejected.value)
-        if damaged:
-            assert "Permanent one-shot marker" in message
-        else:
-            assert "already confirmed" in message and "pending" not in message
-            assert f"unpersist {PORT} --installation-id {result.installation_id} --dry-run" in message
+        with pytest.raises(ConfirmGateError, match="Permanent one-shot marker"):
+            lab.install("udev", expected_previous_installation_id=result.installation_id)
         assert {p: p.read_bytes() for p in before} == before
         assert not lab.services.run.called and len(lab.writes) == 1
+
+    def test_confirmed_oneshot_replacement_requires_the_reviewed_id_and_same_dispatcher(self, lab, monkeypatch):
+        result = lab.install("udev", display_variant(), oneshot=True)
+        assert self.keep(lab, expected_installation_id=result.installation_id)
+        options = dict(expected_previous_installation_id=result.installation_id)
+        lab.services.run.reset_mock()
+        with pytest.raises(ConfirmGateError, match="previous installation ID"):
+            lab.install("udev")
+        with pytest.raises(ConfirmGateError, match="prior installation changed"):
+            lab.install("udev", expected_previous_installation_id="0" * 32)
+        with pytest.raises(ValueError, match="trial mode"):
+            lab.install("udev", oneshot=True, **options)
+        monkeypatch.setattr("edid_wizard.persist._paths.uses_systemd_udev", lambda: False)
+        with pytest.raises(ValueError, match="Service management changed"):
+            lab.install("udev", **options)
+        assert not lab.services.run.called and len(lab.writes) == 1
+        assert lab.status()["installation_id"] == result.installation_id
 
     @pytest.mark.parametrize("marker", [1, 2])
     @pytest.mark.parametrize("content", [None, b"", b"\xff", b"old-boot"])
@@ -1908,6 +1920,12 @@ class TestConfirmOneshotGate:
             self.keep(lab)
         assert isinstance(exc.value, ValueError)
         assert not lab.roots.trial_files(PORT)[3].exists()
+        record = lab.roots.record(PORT).read_bytes()
+        lab.services.run.reset_mock()
+        with pytest.raises(ValueError, match="Prior recovery state is incomplete"):
+            lab.install("udev")
+        assert lab.roots.record(PORT).read_bytes() == record
+        assert not lab.services.run.called and len(lab.writes) == 1
 
     @pytest.mark.parametrize("marker", [0, 4])
     def test_pending_or_interrupted_claim_invalidates_old_witness(self, lab, marker):
@@ -1916,6 +1934,8 @@ class TestConfirmOneshotGate:
         trial[marker].write_bytes(trial[2].read_bytes())
         with pytest.raises(ConfirmGateError, match="pending"):
             self.keep(lab)
+        with pytest.raises(ValueError, match="Prior recovery state is incomplete"):
+            lab.install("udev")
 
     def test_changed_binary_cannot_be_kept_even_with_witness(self, lab):
         result = lab.install("udev", oneshot=True)

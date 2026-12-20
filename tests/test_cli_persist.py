@@ -15,6 +15,7 @@ from edid_wizard._bootloader_backends import BootTarget
 from edid_wizard.cli import build_parser, main
 from edid_wizard.modifier.goals import cap_refresh
 from edid_wizard.parser import parse_edid
+from edid_wizard.persist import _state
 from edid_wizard.persist._io import Transaction, encode_json
 from edid_wizard.persist._paths import Paths
 from edid_wizard.persist.apply import apply_installed
@@ -725,6 +726,31 @@ def test_one_shot_requires_active_evidence_and_same_generation(lab, capsys, monk
     assert main(keep) == 0
     confirmed = capsys.readouterr().out
     assert "Confirmed" in confirmed and "apply the override again on later display events and boots" in confirmed
+
+
+def test_cli_replaces_a_confirmed_one_shot_using_its_verified_display_baseline(lab, capsys, monkeypatch):
+    monkeypatch.setattr(_state, "read_installation", partial(_state.read_installation, state_dir=lab.roots.state))
+    reduced = cap_refresh(parse_edid(DISPLAY), 100).raw
+    assert reduced != DISPLAY
+    lab.file.write_bytes(reduced)
+    prior = install(lab, "udev", "--oneshot")
+    assert main(["confirm", PORT, "--installation-id", prior, "--confirm"]) == 0
+    capsys.readouterr()
+    lab.file.write_bytes(DISPLAY)
+    args = ["persist", PORT, str(lab.file), "--method", "udev", "--grace"]
+    assert main([*args, "--dry-run"]) == 0
+    preview = capsys.readouterr().out
+    assert f"--previous-installation-id {prior}" in preview
+    assert "confirmed one-shot rule" in preview and "restore the prior installation" in preview
+    pin, = re.findall(r"--review-sha256 ([0-9a-f]{64}) --confirm$", preview, re.M)
+    assert main([*args, "--confirm"]) == 64
+    assert main([*args, "--previous-installation-id", "0" * 32, "--confirm"]) == 64
+    assert lab.status()["installation_id"] == prior and lab.status()["apply_verified"]
+    assert main([*args, "--previous-installation-id", prior, "--review-sha256", pin, "--confirm"]) == 0
+    status = lab.status()
+    assert status["installation_id"] != prior and status["pending_confirmation"] and not status["udev_oneshot"]
+    assert status["backup_verified"] and not status["apply_verified"] and status["persisted_hex"] == DISPLAY.hex()
+    assert lab.active == reduced and lab.writes == [(PORT, reduced)] and not lab.restores
 
 
 def test_one_shot_owner_boot_must_match_both_witnesses_and_current_boot(lab, capsys):

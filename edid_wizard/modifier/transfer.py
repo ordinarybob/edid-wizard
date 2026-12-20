@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 
-from .._capabilities import drm_reads_vdb
+from .._capabilities import check_cid_match, drm_reads_vdb
 from ..layout import (
     Record,
     checksum_block,
@@ -23,18 +23,20 @@ from ..layout import (
     vtb_sections,
 )
 from ..modes import CTA_MODES
-from ..parser import EdidData, parse_edid
+from ..parser import EdidData, Extension, parse_edid
 from ..parser._common import OUI_HDMI
-from ..parser.base import _parse_detailed_timing, parse_range_limits, parse_standard_timing
+from ..parser.base import _descriptor_issues, _parse_detailed_timing, parse_range_limits, parse_standard_timing
 from ..parser.cta import _is_microsoft_display_vsdb, _parse_3d_from_hdmi_vsdb
 from ..parser.displayid import displayid_version_issue
 from ..signals import HDMI_VICS, hdmi_codes, video_code
 from ..video_formats import resolve_video_reference
-from ._common import rebind, rebind_replacement
+from ._common import rebind, rebind_replacement, replace_extension
 from ._cta_records import rewrite_collections
-from ._cta_video import _type8_code, _vtdb_targets, remap_vtdb_references
-from ._descriptors import DUMMY, base_slots, is_padding, is_timing, matching_slots
+from ._cta_video import _type8_code, _vtdb_targets, check_reference, remap_vtdb_references
+from ._descriptors import DUMMY, base_slots, is_padding, is_timing, matching_slots, pack_cru_properties
+from .base import _cru_established, _property_payload, _range_descriptor, _text_descriptor
 from .blocks import paste_block_with_index, set_block_map
+from .displayid import _recalculate_displayid_checksums
 from .dtd import _image_size, remap_dtd_references
 
 # A resolution copy replaces all timing-dependent data together. This preserves
@@ -60,7 +62,7 @@ def _local_dtd(row: bytes, target: EdidData, local: Sequence[bytes]) -> bytes:
         raise ValueError("Cannot copy a timing with a zero active dimension")
     # A matching local row already has an exact size, including an
     # unspecified one. Other timings on this grid can have different sizes.
-    if row in local:
+    if row in local or row in base_slots(target.base.raw):
         return row
     w, h = _image_size(target, timing.h_active, timing.frame_v_active)
     return row[:12] + bytes([w & 255, h & 255, (w >> 8) << 4 | (h >> 8)]) + row[15:]
@@ -68,7 +70,7 @@ def _local_dtd(row: bytes, target: EdidData, local: Sequence[bytes]) -> bytes:
 
 def _copy_slots(
     rows: Sequence[bytes], local: Sequence[bytes], target: EdidData, revision: int,
-    *, capacity: int, match_descriptors: bool = False,
+    *, capacity: int, match_descriptors: bool = False, keep_source_size: bool = False,
 ) -> bytes:
     """Keep target metadata slots and all source timings, or fail without dropping either."""
     new = target.base.edid_revision
@@ -88,7 +90,8 @@ def _copy_slots(
     available = []
     for i, row in enumerate(rows):
         if is_timing(row):
-            slots[i] = _local_dtd(row, target, local)
+            if not keep_source_size:
+                slots[i] = _local_dtd(row, target, local)
         elif metadata(row) or is_padding(row):
             available.append(i)
             if metadata(row):
@@ -116,16 +119,45 @@ def _copy_slots(
     return b"".join(slots)
 
 
-def _copy_base(target: EdidData, donor: EdidData, match_descriptors: bool) -> bytes:
+def _cru_range_slots(source: bytes, revision: int) -> list[bytes]:
+    """CRU transfers five limits, then writes the recipient's range format."""
+    rows = base_slots(source)
+    for index in matching_slots(rows, 0xFD):
+        row = rows[index]
+        if issue := next(_descriptor_issues(row, source[19], source[24]), None):
+            raise ValueError(issue)
+        limits = parse_range_limits(row, source[19])
+        # Reuse the editor's exactness and overflow checks. Never round a CVT
+        # clock up or wrap an extended rate to fit an older EDID.
+        rows[index], _ = _range_descriptor(
+            revision, None, limits.min_v_rate_hz, limits.max_v_rate_hz, limits.min_h_rate_khz,
+            limits.max_h_rate_khz, limits.max_pixel_clock_mhz,
+        )
+    return rows
+
+
+def _copy_base(
+    target: EdidData, donor: EdidData, match_descriptors: bool, *, cru_properties: bool, file_layout: bool = False,
+    retained: Sequence[bytes] = (),
+) -> bytes:
     base = bytearray(target.base.raw)
     source = donor.base.raw
     old, new = source[19], base[19]
     _standards(source[38:54], old, new)
     base[35:54] = source[35:54]
-    base[37] = (source[37] & 128) | (target.base.raw[37] & 127)  # manufacturer-specific modes
+    rows = _cru_range_slots(source, new) if cru_properties else base_slots(source)
     base[54:126] = _copy_slots(
-        base_slots(source), base_slots(target.base.raw), target, old, capacity=4, match_descriptors=match_descriptors,
+        rows, base_slots(target.base.raw), target, old, capacity=4, match_descriptors=match_descriptors,
+        keep_source_size=file_layout,
     )
+    if retained:
+        slots = base_slots(bytes(base))
+        free = [i for i, row in enumerate(slots) if is_padding(row)]
+        if len(free) < len(retained):
+            raise ValueError("Not enough descriptor slots to restore the destination text")
+        for index, row in zip(free, retained, strict=False):
+            slots[index] = row
+        base[54:126] = b"".join(slots)
     preferred = is_timing(bytes(base[54:72]))
     if new >= 3 and not preferred:
         raise ValueError("The destination requires a preferred detailed timing in the first base slot")
@@ -134,6 +166,21 @@ def _copy_base(target: EdidData, donor: EdidData, match_descriptors: bool) -> by
         # The interface nibble and physical characteristics belong to the target.
         base[20] = (base[20] & 0x8F) | (source[20] & 0x70)
         base[24] = (base[24] & 0xE7) | (source[24] & 0x18)
+    base[126] = source[126]
+    if file_layout:
+        # Before CRU DisplayClass::FixData, byte 37 belongs to the source
+        # and the recipient still supplies the native/preferred bit.
+        if new == 4 and base[20] & 0xF0 == 0xF0:
+            base[20] &= 0x8F  # CRU reads reserved digital depth as undefined.
+        raw = bytes(base)
+        slots = base_slots(raw)
+        for tag, title in ((0xFC, "Monitor name"), (0xFF, "Monitor serial")):
+            for index in matching_slots(slots, tag):
+                # CRU stops at NUL or LF, then writes LF and space padding.
+                value = _property_payload(slots[index])
+                slots[index] = _text_descriptor(tag, title, value.decode("ascii"), None) if value else DUMMY
+        return checksum_block(pack_cru_properties(raw, slots, range_flag=True))
+    base[37] = (source[37] & 128) | (target.base.raw[37] & 127)  # manufacturer-specific modes
     if (old == 4) == (new == 4):
         base[24] = (base[24] & 0xFC) | (source[24] & 3)
     elif new == 4:
@@ -141,7 +188,6 @@ def _copy_base(target: EdidData, donor: EdidData, match_descriptors: bool) -> by
         base[24] = (base[24] & 0xFC) | int(donor.base.display_range_limits is not None)
     else:
         base[24] = (base[24] & 0xFC) | (2 if preferred else 0)
-    base[126] = source[126]
     return checksum_block(base)
 
 
@@ -153,9 +199,7 @@ def _display_use(raw: bytes, use: int) -> bytes:
     """Set the first section's product type or primary use case."""
     section = bytearray(raw)
     section[3] = use
-    end = 5 + section[2]
-    section[end] = -sum(section[1:end]) & 255
-    return checksum_block(section)
+    return _recalculate_displayid_checksums(section)
 
 
 def _copy_displayid(raw: bytes, local: bytes | None) -> bytes:
@@ -205,15 +249,21 @@ def _local_section(target: EdidData, donor: EdidData, raw: bytes, local: bytes |
     return raw
 
 
-def _copy_extensions(target: EdidData, donor: EdidData) -> bytes:
-    cta = [e.raw for e in target.extensions if e.tag == 2]
-    vtb = (e.raw for e in target.extensions if e.tag == 0x10)
-    did = displayid_chains(e.raw for e in target.extensions)
+def _copy_extensions(target: EdidData, donor: EdidData, *, defaults: frozenset[int] = frozenset()) -> bytes:
+    # Reserve defaults before matching by type. An earlier type change must
+    # not consume the metadata of a block that stays in its original slot.
+    available = [e for e in target.extensions if e.index not in defaults]
+    cta = [e.raw for e in available if e.tag == 2]
+    vtb = (e.raw for e in available if e.tag == 0x10)
+    did = displayid_chains(e.raw for e in available)
     # DI-EXT and LS-EXT carry display properties and localized identity text.
     # Their complete local blocks can be kept when both lists have matching slots.
-    local_info = {tag: [e.raw for e in target.extensions if e.tag == tag] for tag in (0x40, 0x50)}
+    local_info = {tag: [e.raw for e in available if e.tag == tag] for tag in (0x40, 0x50)}
     result = []
     for ext in donor.extensions:
+        if ext.index in defaults:
+            result.append(target.extension(ext.index).raw)
+            continue
         if ext.tag in local_info:
             if not local_info[ext.tag]:
                 raise ValueError("Cannot copy foreign display information or localized strings")
@@ -245,12 +295,12 @@ class _Carrier:
     fields: dict[int, list[bytes]] = field(default_factory=lambda: {2: [], 0x21: [], 8: []})
 
 
-def _hardware(edid: EdidData, index: int | None) -> dict[int, _Carrier]:
+def _hardware(edid: EdidData, index: int | None, defaults: frozenset[int]) -> dict[int, _Carrier]:
     """Match direct CTA and each DisplayID generation independently, as in _copy_extensions."""
     carriers: dict[int, _Carrier] = {}
     extensions = edid.extensions if index is None else (edid.extension(index),)
     for ext in extensions:
-        if ext.tag not in (2, 0x70):
+        if ext.index in defaults or ext.tag not in (2, 0x70):
             continue
         key = ext.raw[1] >> 4 if ext.tag == 0x70 else 0
         carrier = carriers.setdefault(key, _Carrier())
@@ -267,9 +317,13 @@ def _hardware(edid: EdidData, index: int | None) -> dict[int, _Carrier]:
     return carriers
 
 
-def _retain_hardware(target: EdidData, result: EdidData, *, index: int | None = None) -> EdidData:
-    current = _hardware(target, index)
-    incoming = _hardware(result, index)
+def _retain_hardware(
+    target: EdidData, result: EdidData, *, index: int | None = None, defaults: frozenset[int] = frozenset(),
+) -> EdidData:
+    # A restored slot already owns its records. Neither borrow its identifiers
+    # for a supplied block nor rewrite it as the surrounding block types move.
+    current = _hardware(target, index, defaults)
+    incoming = _hardware(result, index, defaults)
     preserve_usage = any(carrier.usage for carrier in current.values())
     for key in sorted(current.keys() | incoming.keys()):
         local = current.get(key, _Carrier())
@@ -382,34 +436,53 @@ def _reference_targets(
     return video, links
 
 
-def _linked_positions(blocks: Sequence[bytes], video_count: int) -> tuple[set[int], set[int]]:
-    positions: set[int] = set()
-    references: set[int] = set()
+@dataclass
+class _LinkedPositions:
+    positions: set[int] = field(default_factory=set)
+    references: set[int] = field(default_factory=set)
+    hdmi_vics: set[int] = field(default_factory=set)
+    only_420: set[int] = field(default_factory=set)
+
+    def check_hdmi(self, regular: set[int], *, allow_unknown: bool) -> None:
+        # HDMI aliases require regular CTA modes, unlike named preference and native references.
+        for code in self.hdmi_vics:
+            alias = HDMI_VICS.get(code)
+            if alias is None and allow_unknown:
+                continue
+            if alias not in regular:
+                raise ValueError("An HDMI resolution needs its matching CTA code in the supplied blocks")
+
+
+def _linked_positions(blocks: Sequence[bytes], video_count: int) -> _LinkedPositions:
+    linked = _LinkedPositions()
     for block in blocks:
         if block[0] == 2 and block[1] >= 2:
             # The native count is an implicit reference to the first N DTDs.
-            references.update(range(129, 129 + (block[3] & 15)))
+            linked.references.update(range(129, 129 + (block[3] & 15)))
         for group in record_groups(block):
             for r in group:
                 p = r.payload
                 if r.tag == 7 and p[0] in (8, 13):
-                    references.update(p[1:2] if p[0] == 8 else p[1:])
+                    linked.references.update(p[1:2] if p[0] == 8 else p[1:])
+                elif r.tag == 7 and p[0] == 14:
+                    linked.only_420.update(video_code(v) for v in p[1:])
                 elif r.tag == 7 and p[0] == 15:
                     if len(p) == 1:
-                        positions.update(range(video_count))
+                        linked.positions.update(range(video_count))
                     else:
                         mask = int.from_bytes(p[1:], "little")
-                        positions.update(i for i in range(mask.bit_length()) if mask & 1 << i)
+                        linked.positions.update(i for i in range(mask.bit_length()) if mask & 1 << i)
                 elif r.tag == 3 and p.startswith(OUI_HDMI):
+                    linked.hdmi_vics.update(hdmi_codes(p))
                     issues: list[str] = []
                     for mode in _parse_3d_from_hdmi_vsdb(p, issues):
                         if mode.vic_index == -1:
-                            positions.update(range(min(16, video_count)))
+                            linked.positions.update(range(min(16, video_count)))
                         else:
-                            positions.add(mode.vic_index)
+                            linked.positions.add(mode.vic_index)
                     if issues:
                         raise ValueError("Cannot copy ambiguous HDMI 3D references")
-    return positions, references
+    return linked
 
 
 def _reference_key(ref: int) -> int:
@@ -472,7 +545,7 @@ def _remap_retained_timings(
     """Keep each recipient link on its original block and local timing slot."""
     retained = frozenset(e.index for e in after.extensions if e.tag in (2, 0x70) and e.index not in supplied)
     blocks = [before.extension(origins[i] if origins else i).raw for i in retained]
-    _, refs = _linked_positions(blocks, 0)
+    refs = _linked_positions(blocks, 0).references
     after = _remap_cta_timings(before, after, refs, retained, new_owners=origins)
     if not any(129 <= ref <= 144 for ref in refs):
         return after
@@ -499,7 +572,10 @@ def _check_links(
     """Default blocks keep literal ordinals. Paste remaps owned links before this check."""
     old, original = _reference_targets(before, old_owners)
     new, current = _reference_targets(after, new_owners)
-    positions, references = _linked_positions(blocks, max(len(old), len(new)))
+    linked = _linked_positions(blocks, max(len(old), len(new)))
+    if linked.hdmi_vics:
+        linked.check_hdmi({vic for _, vic in new}, allow_unknown=True)
+    positions = linked.positions
     if any(i >= min(len(old), len(new)) or old[i] != new[i] for i in positions):
         raise ValueError("Paste would redirect a 4:2:0 or HDMI 3D reference. Copy all resolutions together.")
     if positions and drm_reads_vdb(after):
@@ -508,13 +584,16 @@ def _check_links(
         old_drm, new_drm = _drm_video(old), _drm_video(new)
         if any(old_drm[i] != new_drm[i] for i in positions if i < 64):
             raise ValueError("Paste would redirect a Linux 4:2:0 or HDMI 3D reference. Copy all resolutions together.")
-    for ref in references:
+    for ref in linked.references:
         if (retained and 129 <= ref <= 160) or (old_owners is not None and 145 <= ref <= 160):
             # The retained records and supplied Type VII/X links have already been remapped.
             continue
         key = _reference_key(ref)
         if key not in original and key not in current:
-            continue  # A direct VIC is a name, not a slot.
+            # A named VIC may move, but a restored preference still needs
+            # the mode in the new ordinary or 4:2:0-only list.
+            check_reference(after, ref)
+            continue
         if key not in original or key not in current or original[key][0] != current[key][0]:
             raise ValueError("Paste would redirect a donor preference or native timing to another slot")
         previous, revised = original[key][1], current[key][1]
@@ -529,41 +608,59 @@ def _check_links(
         raise ValueError("Paste would redirect a video preference or native timing. Copy all resolutions together.")
 
 
-def _check_indexed_links(donor: EdidData, indices: frozenset[int], blocks: list[bytes]) -> None:
-    """An indexed file proves only the modes in the supplied physical blocks."""
+def _check_default_links(before: EdidData, after: EdidData, indices: Collection[int]) -> None:
+    """A default keeps its physical slot and cannot supply a missing 2.x primary."""
+    def first_v2(document: EdidData) -> int | None:
+        return next((e.index for e in document.extensions if e.tag == 0x70 and e.raw[1] >> 4 == 2), None)
+
+    # CRU can already use zero in the first header. Compare positions, not the use byte
+    # or the section contents, since several continuations can be byte-identical.
+    first = first_v2(after)
+    if first is not None and first in indices and first != first_v2(before):
+        raise ValueError("A default cannot promote a DisplayID 2.x continuation to the primary section")
+    _check_links(before, after, [e.raw for e in after.extensions if e.index in indices])
+
+
+def _check_indexed_links(
+    donor: EdidData, indices: frozenset[int], blocks: list[bytes], *, template_defaults: tuple[int, ...] | None = None,
+) -> None:
+    """Prove the selected targets using the supplied base and block map when present."""
     video, links = _reference_targets(donor)
-    positions, refs = _linked_positions(blocks, len(video))
-    # Positions depend on earlier collections. An omitted CTA or DisplayID
-    # section could contain video even if its local counterpart has none.
-    omitted = [e.index for e in donor.extensions if e.tag in (2, 0x70) and e.index not in indices]
-    missing = omitted[0] if omitted else len(donor.extensions) + 1
+    if template_defaults is None:
+        omitted = [(e.index, e.tag) for e in donor.extensions if e.index not in indices]
+    else:
+        # The retained map fixes omitted tags. Without it any omitted slot
+        # might be a physical CTA, first in Linux order even after DisplayID.
+        first_block = donor.extension(1).raw if 1 in indices else b""
+        mapped = first_block[:1] == b"\xf0"
+        omitted = [(i, first_block[i - 1] if mapped else 2) for i in template_defaults]
+    missing_video = [(i, tag) for i, tag in omitted if tag in (2, 0x70)]
+    missing = missing_video[0][0] if missing_video else len(donor.extensions) + 1
+    # Only physical CTAs add extension DTDs.
+    missing_cta = next((i for i, tag in missing_video if tag == 2), None)
+    # An all-modes map or shared HDMI 3D flag could also claim the first unseen mode.
+    unseen = template_defaults is not None and bool(missing_video)
+    linked = _linked_positions(blocks, len(video) + int(unseen))
+    positions = linked.positions
     if any(i >= len(video) or video[i][0].owner >= missing for i in positions):
         raise ValueError("A 4:2:0 or HDMI 3D reference may use another block. Supply the missing source blocks.")
-    if positions and omitted and drm_reads_vdb(donor):
+    if positions and missing_video and drm_reads_vdb(donor):
         drm = _drm_video(video)
-        first = min(_drm_key(donor, index) for index in omitted)
+        first = min((tag == 0x70, i) for i, tag in missing_video)
         if any(_drm_key(donor, drm[i][0].owner) >= first for i in positions if i < 64):
             raise ValueError("A Linux 4:2:0 or HDMI 3D reference may use another block. Supply the source blocks.")
     regular = {vic for slot, vic in video if slot.owner in indices}
-    codes = regular.copy()
-    for block in blocks:
-        for group in record_groups(block):
-            for record in group:
-                p = record.payload
-                if record.tag == 7 and p[0] == 14:
-                    codes.update(video_code(v) for v in p[1:])
-                if record.tag == 3 and p.startswith(OUI_HDMI) and any(
-                    HDMI_VICS.get(code) not in regular for code in hdmi_codes(p)
-                ):
-                    raise ValueError("An HDMI resolution needs its matching CTA code in the supplied blocks")
-    for ref in sorted(refs):
+    linked.check_hdmi(regular, allow_unknown=template_defaults is not None)
+    codes = regular | linked.only_420
+    for ref in sorted(linked.references):
         if ref in CTA_MODES and ref not in codes:
             raise ValueError("A video preference needs its matching VIC in the supplied blocks")
-        if 129 <= ref <= 144:
-            # DTD numbering always starts in the absent donor base block.
+        if template_defaults is None and 129 <= ref <= 144:
+            # DTD numbering in extension-only files starts in the absent donor base block.
             raise ValueError("A preference or native timing can refer to another block. Supply the donor base block.")
         key = _reference_key(ref)
-        if key in links and links[key][0].owner >= missing:
+        limit = missing_cta if 129 <= ref <= 144 else missing
+        if key in links and limit is not None and links[key][0].owner >= limit:
             raise ValueError("Cannot verify a video preference without its source blocks")
 
 
@@ -580,7 +677,7 @@ def copy_indexed_blocks(target: EdidData, donor: EdidData, indices: tuple[int, .
         if local == block:
             continue
         localized = _local_section(target, donor, block, local)
-        if block[0] == 2:
+        if block[:2] == b"\x02\x03":
             # The combined donor already agrees with any retained CTA headers.
             localized = _local_cta_header(donor, localized, local, index)
         parts[index] = localized
@@ -594,11 +691,124 @@ def copy_indexed_blocks(target: EdidData, donor: EdidData, indices: tuple[int, .
     return result
 
 
-def copy_resolutions(edid: EdidData, source: bytes, *, match_descriptors: bool = False) -> EdidData:
+def replace_indexed_blocks(
+    original: EdidData, donor: EdidData, indices: tuple[int, ...],
+) -> EdidData:
+    """An indexed file must prove the meaning of any links without a donor base or omitted blocks."""
+    selected = frozenset(indices)
+    _check_indexed_links(donor, selected, [donor.extension(i).raw for i in indices])
+    reserved = frozenset(ext.index for ext in donor.extensions if ext.index not in selected)
+    return _replace_sections(original, donor, donor.base.raw, reserved)
+
+
+def _replace_sections(original: EdidData, donor: EdidData, base: bytes, reserved: frozenset[int]) -> EdidData:
+    """Keep the original bytes of reserved slots and verify references from both sets of blocks."""
+    from ..validation import validated_document
+
+    for index in sorted(reserved):
+        if not 1 <= index <= min(len(original.extensions), len(donor.extensions)):
+            raise ValueError(f"Missing extension {index}. Each display must supply the selected original block.")
+    raw = base + _copy_extensions(original, donor, defaults=reserved)
+    result = validated_document(_retain_hardware(original, parse_edid(raw), defaults=reserved).raw)
+    for index in sorted(reserved):
+        if result.extension(index).raw != original.extension(index).raw:
+            raise ValueError(f"Cannot retain original extension {index} intact. Supply that block explicitly.")
+    _check_default_links(original, result, reserved)
+    _check_links(donor, result, [ext.raw for ext in donor.extensions if ext.index not in reserved])
+    return result
+
+
+def copy_model_resolutions(
+    edid: EdidData, source: bytes, defaults: tuple[int, ...], *, match_descriptors: bool = False,
+) -> EdidData:
+    """A model transfer has the whole donor even when a recipient keeps its own selected blocks."""
+    from ..validation import validated_document
+
+    if not defaults:
+        return copy_resolutions(edid, source, match_descriptors=match_descriptors)
+    target = validated_document(edid.raw)
+    donor = validated_document(source)
+    base = _copy_base(target, donor, match_descriptors, cru_properties=False)
+    return rebind_replacement(edid, _replace_sections(target, donor, base, frozenset(defaults)))
+
+
+def _cru_base(base: bytes, rows: Sequence[bytes] | None = None) -> bytes:
+    """CRU 1.5.3 filters established modes and emits range, name, then serial after timings."""
+    result = pack_cru_properties(base, base_slots(base) if rows is None else rows, range_flag=True)
+    # CRU DisplayClass::FixData marks the first detailed timing preferred.
+    # In 1.4 the bit also declares the native format. Only the requested
+    # CRU mode makes that assertion, and only for an actual first timing.
+    if base[19] in (3, 4) and is_timing(bytes(result[54:72])):
+        result[24] |= 2
+    result[35:38] = _cru_established(base)
+    return checksum_block(bytes(result))
+
+
+def _retained_text(
+    target: bytes, source: bytes, name: str | None, serial: str | None,
+) -> list[bytes]:
+    """A donor requests presence only. It never supplies the recipient's text."""
+    rows = []
+    for tag, label, text in ((0xFC, "Monitor name", name), (0xFF, "Monitor serial", serial)):
+        if text is None:
+            continue
+        if matching_slots(base_slots(target), tag):
+            raise ValueError(f"{label} is already present on the destination")
+        row = _text_descriptor(tag, label, text, None)
+        if matching_slots(base_slots(source), tag):
+            rows.append(row)
+    return rows
+
+
+def _cru_file_base(
+    target: bytes, source: EdidData, retained_name: str | None, retained_serial: str | None,
+) -> bytes:
+    """Apply the same selective base rules whether the donor supplies every extension or leaves defaults."""
+    from ..validation import validated_document
+
+    if not isinstance(target, bytes) or len(target) > 8 * 128:
+        raise ValueError("CRU file layout requires a complete recipient of up to eight blocks")
+    local = validated_document(target)
+    if local.base.edid_revision < 3 or source.raw[18:20] not in (b"\x01\x03", b"\x01\x04"):
+        raise ValueError("CRU file layout requires EDID 1.3 or 1.4")
+    retained = _retained_text(target, source.raw, retained_name, retained_serial)
+    return _copy_base(local, source, match_descriptors=True, cru_properties=True, file_layout=True, retained=retained)
+
+
+def cru_file_copy(
+    target: bytes, donor: bytes, *, retained_name: str | None = None, retained_serial: str | None = None,
+) -> bytes:
+    """Reproduce CRU selective file import before display normalization, for an offline draft only.
+
+    The donor supplies the detailed timing sizes, manufacturer timing bits and
+    entire extension list, including any HDMI address or panel identifiers.
+    As with paste, requested name and serial text may come from hidden local fields.
+    This file operation is deliberately outside the display edit registry.
+    """
+    from ..validation import validate_draft, validated_document
+
+    if not isinstance(donor, bytes) or len(donor) > 8 * 128:
+        raise ValueError("CRU file layout requires a complete donor of up to eight blocks")
+    base = _cru_file_base(target, validated_document(donor), retained_name, retained_serial)
+    candidate = base + donor[128:]
+    validate_draft(candidate)
+    return candidate
+
+
+def copy_resolutions(
+    edid: EdidData, source: bytes, *, match_descriptors: bool = False, cru_mask: bool = False,
+    retained_name: str | None = None, retained_serial: str | None = None,
+    restored_blocks: list[int] | None = None,
+) -> EdidData:
     """Copy a complete set of timings and extensions while retaining the local display.
 
     Always use local identity, geometry and connector details. With match_descriptors,
     omit local base name or serial text if the source lacks that descriptor.
+    Retained text supplies previously excluded local values when the source
+    requests those fields again. Existing local descriptors cannot be replaced.
+    With cru_mask, match inclusion, pack property slots, set the range flag and filter established timings.
+    For a resolved partial override, restored_blocks identifies unchanged
+    physical slots. Keep them out of metadata matching and preserve their bytes.
     Copy related timing ranges and compatible digital color format fields together.
     A full file import instead returns every source byte, including its identity.
     """
@@ -606,13 +816,44 @@ def copy_resolutions(edid: EdidData, source: bytes, *, match_descriptors: bool =
 
     if type(match_descriptors) is not bool:
         raise ValueError("match_descriptors must be a boolean")
+    if type(cru_mask) is not bool:
+        raise ValueError("cru_mask must be a boolean")
     if not isinstance(source, bytes):
         raise ValueError("A complete source EDID is required")
     target = validated_document(edid.raw)
+    donor = target if source == edid.raw else validated_document(source)
+    reserved: frozenset[int] = frozenset()
+    if restored_blocks is not None:
+        count = min(len(target.extensions), len(donor.extensions))
+        if (not isinstance(restored_blocks, list) or not restored_blocks
+                or any(type(i) is not int or not 1 <= i <= count for i in restored_blocks)
+                or len(set(restored_blocks)) != len(restored_blocks)):
+            raise ValueError("Choose distinct restored extensions present in both documents")
+        if (target.raw[8:18] != source[8:18]
+                or any(target.extension(i).raw != donor.extension(i).raw for i in restored_blocks)):
+            raise ValueError("The resolved override must match the recipient identity and restored extensions")
+        check_cid_match(target, donor)
+        reserved = frozenset(restored_blocks)
+    retained: list[bytes] = []
+    if retained_name is not None or retained_serial is not None:
+        if not (match_descriptors or cru_mask):
+            raise ValueError("Retained text requires matching the source fields")
+        retained = _retained_text(target.base.raw, donor.base.raw, retained_name, retained_serial)
     if source == edid.raw:
+        if cru_mask:
+            filtered = _cru_base(target.base.raw, _cru_range_slots(target.base.raw, source[19])) + source[128:]
+            if filtered != source:
+                return rebind(edid, validated_document(filtered))
         return edid
-    donor = validated_document(source)
-    base = _copy_base(target, donor, match_descriptors)
+    base = _copy_base(target, donor, match_descriptors or cru_mask, cru_properties=cru_mask, retained=retained)
+    if cru_mask:
+        base = _cru_base(base)
+    if reserved:
+        checked = _replace_sections(target, donor, base, reserved)
+        if checked.raw[128:] == target.raw[128:]:
+            return rebind_replacement(edid, checked)
+        origins = [ext.index if ext.index in reserved else None for ext in checked.extensions if ext.tag != 0xF0]
+        return rebind(edid, checked, origins=origins)
     result = parse_edid(base + _copy_extensions(target, donor))
     if extension_override(result.raw) is None:
         mapped = any(e.tag == 0xF0 for e in result.extensions)
@@ -625,19 +866,58 @@ def copy_resolutions(edid: EdidData, source: bytes, *, match_descriptors: bool =
     return rebind_replacement(edid, checked)
 
 
-def copy_extension(edid: EdidData, source: bytes, source_index: int, *, index: int | None = None) -> EdidData:
-    """Paste one extension from a complete EDID. Omit index to append a new block."""
+def _transfer_pair(
+    target: EdidData, donor: EdidData, source_index: int, index: int | None,
+) -> tuple[Extension, Extension | None]:
+    incoming = donor.extension(source_index)
+    previous = target.extension(index) if index is not None else None
+    for ext in (incoming, previous):
+        if ext and (ext.tag not in (2, 0x10, 0x70) or ext.tag == 2 and ext.raw[1] not in (1, 2, 3)):
+            raise ValueError("Choose a CTA revision 1–3, VTB or DisplayID data extension, not a map or opaque block")
+    return incoming, previous
+
+
+def cru_extension_copy(target: bytes, donor: bytes, source_index: int, *, index: int | None = None) -> bytes:
+    """Copy one complete source extension to a separate offline file, outside the display edit registry.
+
+    The donor supplies all 128 bytes, including physical addresses and panel identifiers. The recipient
+    supplies the base and every other data block. Keep references valid on both sides or refuse the paste.
+    """
+    from ..validation import validate_draft, validated_document
+
+    if not isinstance(target, bytes) or not isinstance(donor, bytes):
+        raise ValueError("A complete target EDID and a complete source EDID are required")
+    local, source = validated_document(target), validated_document(donor)
+    if min(local.base.edid_revision, source.base.edid_revision) < 3:
+        raise ValueError("CRU extension file copy requires EDID 1.3 or 1.4")
+    incoming, previous = _transfer_pair(local, source, source_index, index)
+    for ext in (incoming, previous):
+        if ext and ext.tag == 0x70 and (issue := displayid_version_issue(ext.raw[1])):
+            raise ValueError(issue)
+    # Changing enumeration can remove maps and shift the requested physical destination.
+    if cta_extension_override(incoming.raw) is not None:
+        if any(ext.tag == 0xF0 for ext in local.extensions):
+            raise ValueError("Remove the block map before importing an extension count override")
+    elif previous and cta_extension_override(previous.raw) is not None:
+        raise ValueError("Disable the extension count override before replacing the first CTA")
+    result = _paste_checked(local, source, source_index, incoming.raw, index, require_exact=True, file_copy=True)
+    validate_draft(result.raw, edited_from=target)
+    return result.raw
+
+
+def copy_extension(
+    edid: EdidData, source: bytes, source_index: int, *, index: int | None = None, require_exact: bool = False,
+) -> EdidData:
+    """Paste a data block, appending if index is omitted. Require exact to reject any change to its 128 bytes."""
     from ..validation import validated_document
 
     if not isinstance(source, bytes):
         raise ValueError("A complete source EDID is required")
+    if type(require_exact) is not bool:
+        raise ValueError("Require exact must be a boolean")
     target = rebind(edid, validated_document(edid.raw))
     donor = validated_document(source)
-    incoming = donor.extension(source_index)
-    previous = target.extension(index) if index is not None else None
-    for ext in (incoming, previous):
-        if ext and (ext.tag not in (2, 0x10, 0x70) or ext.tag == 2 and ext.raw[1] != 3):
-            raise ValueError("Choose a CTA revision 3, VTB or DisplayID data extension, not a map or opaque block")
+    incoming, previous = _transfer_pair(target, donor, source_index, index)
     if previous and previous.raw == incoming.raw and target.raw == donor.raw:
         return edid
     local = previous.raw if previous else None
@@ -650,28 +930,69 @@ def copy_extension(edid: EdidData, source: bytes, source_index: int, *, index: i
             _copy_slots((), cta_descriptors(previous.raw), target, donor.base.edid_revision, capacity=0)
         local = None
     block = _local_section(target, donor, incoming.raw, local)
-    if incoming.tag == 2:
+    if incoming.tag == 2 and block[1] == 3:
         block = _local_cta_header(target, block, local, index)
+    elif incoming.tag == 2:
+        # CEA 1/2 have no revision 3 data collection. Never repack their
+        # reserved bytes as records, or silently drop the destination override.
+        if local and cta_extension_override(local) is not None:
+            raise ValueError("Disable the extension count override before pasting a legacy CTA block")
+        if block[1] == 2:
+            flags = next((e.raw[3] for e in target.extensions
+                          if e.tag == 2 and e.index != index and e.raw[1] >= 2), block[3])
+            block = checksum_block(block[:3] + bytes([flags]) + block[4:])
     elif incoming.tag == 0x70 and not block[3]:
         # Use the first section of the same generation for a pasted continuation.
         major = block[1] >> 4
         if not any(e.tag == 0x70 and e.raw[1] >> 4 == major for e in target.extensions):
             first = next(e for e in donor.extensions if e.tag == 0x70 and e.raw[1] >> 4 == major)
             block = _display_use(block, first.raw[3])
+    return _paste_checked(target, donor, source_index, block, index, require_exact=require_exact)
+
+
+def _paste_checked(
+    target: EdidData, donor: EdidData, source_index: int, block: bytes, index: int | None, *,
+    require_exact: bool, restore_local: bool = False, file_copy: bool = False,
+) -> EdidData:
+    """Keep both sets of references. Only a local reset or an offline file may skip localization."""
+    from ..validation import validated_document
+
+    incoming = donor.extension(source_index)
     pasted, destination = paste_block_with_index(target, block, index)
+    if file_copy and incoming.tag == 0x70:
+        # List edits normally retain the recipient's DisplayID product type and section count.
+        # Prefer the donor's exact header here. The final validation checks the entire chain.
+        pasted = replace_extension(pasted, destination, incoming.raw)
+    elif restore_local and incoming.tag == 0x70:
+        # Replacing a section can temporarily turn an older counted chain into
+        # a single section. Restore its count only when it fits the chain again.
+        major = block[1] >> 4
+        count = displayid_chains(e.raw for e in donor.extensions)[major][0][4]
+        chain = [e for e in pasted.extensions if e.tag == 0x70 and e.raw[1] >> 4 == major]
+        if count and count == len(chain) - 1 and not chain[0].raw[4]:
+            header = bytearray(chain[0].raw)
+            header[4] = count
+            pasted = replace_extension(pasted, chain[0].index, _recalculate_displayid_checksums(header))
     supplied = frozenset({destination})
     origins = _append_origins(target, pasted, destination) if index is None else None
     pasted = _remap_retained_timings(target, pasted, supplied, origins=origins)
     donor_owners = _donor_owners(donor, source_index)
     result_owners = _donor_owners(pasted, destination)
-    _, incoming_refs = _linked_positions([incoming.raw], 0)
+    incoming_refs = _linked_positions([incoming.raw], 0).references
     pasted = _remap_cta_timings(
         donor, pasted, incoming_refs, supplied, old_owners=donor_owners, new_owners=result_owners,
     )
     # A replacement owns one physical slot. Only an append has no existing slot to match.
-    localized = _retain_hardware(target, pasted, index=index)
-    result = validated_document(localized.raw)
+    localized = pasted if restore_local or file_copy else _retain_hardware(target, pasted, index=index)
+    # A complete donor can supply VTB standards before the recipient's base list is full.
+    # Only the separate file download may introduce this draft layout.
+    vtb_draft = file_copy and incoming.tag == 0x10 and incoming.raw[4] != 0 and len(target.base.standard_timings) < 8
+    result = validated_document(
+        localized.raw, draft=restore_local or vtb_draft, draft_origin=target.raw if vtb_draft else None,
+    )
     retained = [e.raw for e in target.extensions if e.index != index]
     _check_links(target, result, retained, retained=True, new_owners=origins)
     _check_links(donor, result, [incoming.raw], old_owners=donor_owners, new_owners=result_owners)
-    return rebind(edid if result.raw == edid.raw else localized, result)
+    if require_exact and result.extension(destination).raw != incoming.raw:
+        raise ValueError("The destination requires changes to the copied block. Cannot paste all 128 bytes exactly.")
+    return rebind(target if result.raw == target.raw else localized, result)

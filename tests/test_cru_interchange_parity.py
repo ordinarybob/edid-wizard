@@ -13,6 +13,7 @@ from edid_wizard import modifier as edit
 from edid_wizard._invariants import validate_complete_edid
 from edid_wizard.editor import edit_document, editor_catalog
 from edid_wizard.interchange import EXPORT_FORMATS, copy_resolutions, export_edid, import_edid
+from edid_wizard.modifier.transfer import copy_model_resolutions
 from edid_wizard.parser import parse_edid
 from edid_wizard.validation import validate_draft, validate_export
 from tests import browser_workspace
@@ -187,6 +188,34 @@ def test_resolve_installer_defaults_requires_the_exact_unused_suffix(monkeypatch
     for changed in (image[:-1] + b"!", image[:-1], image[:2] + image[3:] + b"~"):
         with pytest.raises(ValueError, match="Extension 6"):
             interchange.resolve_defaults(original, changed)
+
+
+@pytest.mark.parametrize(("unused", "hdmi"), [(4, False), (5, True), (6, False), (7, True)])
+def test_partial_installer_donor_requires_the_exact_unused_suffix(monkeypatch, unused, hdmi):
+    vtb = _block(b"\x10\x01")
+    target = _edid(_cta("e2 78 03"), vtb, vtb, count=1)
+    # Never borrow the target's count when slot 1 is absent. An explicit HF-EEODB supplies its own count.
+    blocks = [vtb] * (unused - 1)
+    blocks[0] = _cta("e2 78 07") if hdmi else bytes(128)
+    count = 1 if hdmi else 7
+    supplied = _edid(*blocks, count=count, foreign=True)
+    prefix = b"MZ".ljust(40_912, b".") + _MARKER
+    suffix = b"!".ljust(54_272 - len(prefix) - len(supplied), b"~")
+    image = prefix + supplied + suffix
+    with pytest.raises(ValueError, match=f"checksum invalid for block {unused}"):
+        interchange.cru_file_transfer(target, image)
+    monkeypatch.setitem(interchange._CRU_153_SUFFIXES, unused, hashlib.sha256(suffix).hexdigest())
+    copy = interchange.cru_file_transfer(target, image)
+    assert copy == interchange.cru_file_transfer(target, image, "exe")
+    assert copy.draft == _edid(*blocks, count=count) and copy.declared_count == 7 and copy.donor is None
+    assert copy.copied_blocks == tuple(range(1 if hdmi else 2, unused))
+    assert copy.default_extensions == (() if hdmi else (1,)) + tuple(range(unused, 8))
+    with pytest.raises(ValueError):
+        import_edid(image)
+    damaged = supplied[:-1] + bytes([supplied[-1] ^ 1])
+    for invalid in (image[:-1], image[:-1] + b"!", prefix + supplied, prefix + damaged + suffix):
+        with pytest.raises(ValueError):
+            interchange.cru_file_transfer(target, invalid)
 
 
 @pytest.mark.parametrize("bogus", [bytes(128), _edid(foreign=True)])
@@ -483,10 +512,68 @@ def test_default_export_keeps_the_hdmi_count_visible_to_cru(fmt: str) -> None:
     assert interchange.resolve_defaults(original, sparse) == (original, (2, 3))
 
 
-@pytest.mark.parametrize("fmt", ["bin", "hex", "inf", "exe", "auto", "TXT", "", None])
-def test_default_export_accepts_only_cru_text_formats(fmt: str) -> None:
+def test_cru_bin_default_export_preserves_physical_slots_and_trims_only_the_tail() -> None:
+    # CRU DisplayClass::ExportFile case 1 writes through the last non-default block.
+    mapping, last = _block(b"\xf0\x02\x02"), _cta("41 13")
+    original = _edid(mapping, _cta("42 10 04"), last, rev=3)
+    candidate = _edid(mapping, _cta("41 10"), last, rev=3)
+    assert export_edid(candidate, "bin") == candidate
+    assert "cru-bin" not in EXPORT_FORMATS and "cru-bin" not in interchange.IMPORT_FORMATS
+    with pytest.raises(ValueError):
+        export_edid(candidate, "cru-bin")
+    for indices, expected in (
+        ([1], candidate[:128] + bytes(128) + candidate[256:]),
+        ([3], candidate[:384]),
+        ([3, 1], candidate[:128] + bytes(128) + candidate[256:384]),
+    ):
+        sparse = interchange.encode_default_export(original, candidate, indices, "cru-bin")
+        assert sparse == expected
+        assert interchange.resolve_defaults(original, sparse, "bin") == (candidate, tuple(sorted(indices)))
+        with pytest.raises(ValueError):
+            import_edid(sparse, "bin")
+    assert interchange.encode_default_export(original, original, [1, 2, 3], "cru-bin") == original[:128]
+    with pytest.raises(ValueError, match="Extension 2"):
+        interchange.encode_default_export(original, candidate, [2], "cru-bin")
+    counted = _edid(_cta("e2 78 03"), _cta("41 04"), last, count=1)
+    with pytest.raises(ValueError, match="Extension 1"):
+        interchange.encode_default_export(counted, counted, [1], "cru-bin")
+    assert interchange.encode_default_export(counted, counted, [2, 3], "cru-bin") == counted[:256]
+
+
+def test_cli_cru_bin_export_requires_defaults_and_stays_offline(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    from edid_wizard.cli import main
+
+    source, partial, complete = [tmp_path / name for name in ("display.bin", "defaults.bin", "resolved.bin")]
+    original = _edid(_cta("41 04"), _cta("41 10"), _cta("41 13"))
+    source.write_bytes(original)
+    args = ["modify", str(source), "-o", str(partial), "--json"]
+    select = ["--default-extension", "3", "--default-extension", "1"]
+    for options in (
+        ["--output-format", "cru-bin"], ["--output-format", "bin", *select],
+        ["--output-format", "cru-bin", *select, "--draft"],
+    ):
+        assert main([*args, *options, "--confirm"]) == 64
+        assert "error" in json.loads(capsys.readouterr().out) and not partial.exists()
+    expected = original[:128] + bytes(128) + original[256:384]
+    for step in ("--dry-run", "--confirm"):
+        assert main([*args, "--output-format", "cru-bin", *select, step]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["written"] == partial.exists() == (step == "--confirm")
+        assert report["output_format"] == "cru-bin" and report["default_extensions"] == [1, 3]
+        assert not report["can_activate"] and "Partial CRU BIN" in report["activation_errors"][0]
+        assert report["sha256"] == hashlib.sha256(original).hexdigest()
+        assert report["output_sha256"] == hashlib.sha256(expected).hexdigest()
+    assert partial.read_bytes() == expected
+    assert main(["validate", str(partial), "--json"]) != 0
+    assert not json.loads(capsys.readouterr().out)["ok"]
+    assert main(["modify", str(source), "--resolve-defaults", str(partial), "-o", str(complete), "--confirm"]) == 0
+    assert complete.read_bytes() == source.read_bytes() == original
+
+
+@pytest.mark.parametrize("fmt", ["bin", "hex", "INF", "exe", "auto", "TXT", "", None])
+def test_default_export_rejects_ordinary_binary_and_unsupported_formats(fmt: str) -> None:
     original = _edid(_cta("41 10"))
-    with pytest.raises(ValueError, match="DAT, TXT or CSV"):
+    with pytest.raises(ValueError, match="DAT, TXT, CSV or INF"):
         interchange.encode_default_export(original, original, [1], fmt)
 
 
@@ -527,6 +614,45 @@ def test_resolve_defaults_preserves_targets_of_omitted_video_maps(fmt: str) -> N
         interchange.resolve_defaults(original, _cru_text(reordered[:256], fmt))
     shorter = _edid(_cta("41 04"), mapping)
     assert interchange.resolve_defaults(original, _cru_text(shorter[:256], fmt)) == (shorter, (2,))
+
+
+def test_displayid_default_cannot_promote_a_continuation_to_the_primary_section() -> None:
+    continuation = _nested("41 04", use=0)
+    original = _edid(_nested("41 10", use=3), continuation, continuation)
+    donor = _edid(_cta("41 10"), _nested("41 04", use=3), continuation)
+    wire = interchange.encode_default_template(donor, [2, 3], "cru-bin")
+    with pytest.raises(ValueError, match="Default extensions have ambiguous references"):
+        interchange.resolve_defaults(original, wire)
+    with pytest.raises(ValueError, match="DisplayID 2.x continuation"):
+        copy_model_resolutions(parse_edid(original), donor, (2, 3))
+
+    # The identical third section is still a continuation and can remain a default.
+    promoted = _edid(_cta("41 10"), continuation, continuation)
+    assert interchange.default_extension_indices(original, promoted) == [3]
+    assert copy_model_resolutions(parse_edid(original), donor, (3,)).raw == donor
+
+
+def test_displayid_default_keeps_an_imported_zero_primary_after_a_legacy_section_changes() -> None:
+    legacy = _block(bytes.fromhex("70 12 00 03 00 eb"))
+    primary = _nested("41 04", use=0)
+    original = _edid(legacy, primary)
+    donor = _edid(_cta("41 10"), primary)
+    wire = interchange.encode_default_template(donor, [2], "cru-bin")
+    assert interchange.resolve_defaults(original, wire) == (donor, (2,))
+    assert interchange.default_extension_indices(original, donor) == [2]
+    assert copy_model_resolutions(parse_edid(original), donor, (2,)).raw == donor
+
+
+def test_displayid_default_can_follow_a_new_primary_in_its_original_slot() -> None:
+    # Block 2 has a zero use case and count, so its header already fits a continuation.
+    retained = _nested("41 04", use=0)
+    original = _edid(_cta("41 10"), retained)
+    donor = _edid(_nested("41 10", use=3), retained)
+    assert interchange.default_extension_indices(original, donor) == [2]
+    wire = interchange.encode_default_template(donor, [2], "cru-bin")
+    assert wire == donor[:256]
+    assert interchange.resolve_defaults(original, wire) == (donor, (2,))
+    assert copy_model_resolutions(parse_edid(original), donor, (2,)).raw == donor
 
 
 def test_resolve_defaults_checks_linux_order_for_interior_defaults() -> None:
@@ -743,7 +869,7 @@ def test_indexed_inf_extension_requires_one_valid_row_and_the_same_slot() -> Non
     for index in (0, -1, True, 1.0, "1", 3, 256):
         with pytest.raises(ValueError):
             interchange.inf_extension_source(target, row, index)
-    for unsupported in (_block(b"\xff\x01"), _block(b"\xf0\x02"), _block(b"\x02\x02\x04")):
+    for unsupported in (_block(b"\xff\x01"), _block(b"\xf0\x02"), _block(b"\x02\x04\x04")):
         with pytest.raises(ValueError):
             interchange.inf_extension_source(_edid(unsupported, first), _reg(1, unsupported), 1)
     with pytest.raises(ValueError, match="checksum"):
@@ -1044,6 +1170,7 @@ def test_cli_copy_inf_extension_preserves_local_hardware(tmp_path: Path, capsys:
     assert main([*args, *flag, "--dry-run"]) == 0
     preview = json.loads(capsys.readouterr().out)
     assert not output.exists() and not preview["written"]
+    assert preview["copied_blocks"] == [2] and preview["relinked_blocks"] == []
     assert preview["sha256"] == hashlib.sha256(expected).hexdigest()
     assert main([*args, *flag, "--confirm"]) == 0
     assert json.loads(capsys.readouterr().out)["written"] and output.read_bytes() == expected
@@ -1326,7 +1453,8 @@ def test_reset_block_after_cross_type_paste_uses_the_original_slot(
         assert not reset.count()
     assert display_page.bodies("/api/modify")[-1]["modifications"] == [{
         "type": "edit_list",
-        "params": {"group": "extension", "action": "reset", "source": original.hex(), "block": 2},
+        "params": {"group": "extension", "action": "reset", "source": original.hex(),
+                   "block": 2, "restore_local": True},
     }]
     assert not display_page.bodies("/api/write")
 

@@ -15,6 +15,7 @@
     const openEntryNotice = "Choose Add or Cancel in Expert → Fields before switching to Quick fix.";
     let original = null;
     let current = null;
+    let previousFile = null;
     let key = null;
     let sourceName = "";
     let preparingBatch = false;
@@ -22,6 +23,7 @@
     let bound = false;
     let loading = false;
     let connectors = [];
+    let identities = new Map();
     let listing = 0;
     let reviewOpen = false;
     let catalogPromise;
@@ -148,11 +150,18 @@
         if (!reference || !current || loading || reference.revision !== revision) throw stale();
     }
 
+    function reviewPost(reference, path, value) {
+        // A failed review belongs to the same source and revision as a successful one.
+        const response = value instanceof FormData ? request(path, {method: "POST", body: value}) : post(path, value);
+        return response.finally(() => fresh(reference));
+    }
+
     function checked(data, connector, source = null) {
         if (!data?.document?.base || !data.review || !data.parsed?.base || !data.review_token ||
             !Array.isArray(data.document.extensions) || data.document.extensions.length + 1 !== data.size_bytes / 128 ||
             data.document.extensions.some((ext, i) => ext?.index !== i + 1) ||
             !data.origin?.token || data.origin.connector !== connector ||
+            data.origin.model_profile !== (source ? source.origin.model_profile : data.model_profile ? true : undefined) ||
             !/^(?:[0-9a-f]{256})+$/.test(data.edid_hex) || data.edid_hex.length !== data.size_bytes * 2 ||
             data.review.sha256 !== data.document.sha256 ||
             data.origin.original_sha256 !== data.review.original_sha256 ||
@@ -164,7 +173,56 @@
         return freeze(data);
     }
 
-    function checkedEdit(response, source, input) {
+    const propertyFields = [["range", 253, "limits"], ["name", 252, "name"], ["serial", 255, "text_serial"]];
+
+    // Excluded property values belong to a single reviewed copy in this tab.
+    // Keep them out of EDID bytes, device writes and unrelated edit requests.
+    function excludedProperties(input, data, operations = []) {
+        const saved = {};
+        const base = data.document.base;
+        const change = operations.findLast(op => ["set_property_inclusion", "copy_resolutions"].includes(op.type));
+        const edit = data.property_inclusion ?? (change?.type === "set_property_inclusion" ? change.params : null);
+        const before = input.document?.base;
+        const range = before?.display_range_limits;
+        const requested = input.pastedChoices;
+        for (const [key, tag, field] of propertyFields) {
+            if (base.descriptors.some(d => d.tag === tag)) continue;
+            const previous = input.excludedProperties?.[key];
+            if (!change) {
+                if (previous) saved[key] = previous;
+                continue;
+            }
+            // Omitted CRU properties stay in this tab. Copy the five requested limits,
+            // but only the inclusion choices for the recipient's own name and serial.
+            if (key === "range" && requested?.range) {
+                const value = requested.range;
+                if (value[4] % 10 || (base.edid_revision < 4 && value.slice(0, 4).some(rate => rate > 255)))
+                    throw new Error("The omitted limits cannot be copied exactly. Check the target revision and use a 10 MHz clock step.");
+                saved.range = {value, include: true, template: null};
+                continue;
+            }
+            // A paste changes the inclusion flags, never the recipient's identity.
+            // An uploaded plan may also leave the value implicit in the input EDID.
+            let value = edit?.[field];
+            if (data.property_inclusion) value ??= previous?.value;
+            if (value == null && (!edit || requested)) {
+                value = previous?.value ?? (key === "range" ? range && [
+                    range.min_v_rate_hz, range.max_v_rate_hz, range.min_h_rate_khz, range.max_h_rate_khz,
+                    range.max_pixel_clock_mhz,
+                ] : input.document.property_text[field]);
+            }
+            if (!value) continue;
+            const item = {value, include: edit?.include.includes(key) ?? Boolean(requested?.[key])};
+            if (key === "range") {
+                const row = before?.descriptors.find(d => d.tag === tag);
+                item.template = edit?.range_template || row?.raw || previous?.template || null;
+            }
+            saved[key] = item;
+        }
+        return saved;
+    }
+
+    function checkedEdit(response, source, input, operations = []) {
         const data = checked(response, source.origin.connector, source);
         // A move refers to the request's input slots. A reset of the entire extension
         // list can instead restart the chain at the authenticated original.
@@ -184,12 +242,17 @@
             seen.add(position);
             return previous[position - 1];
         });
-        return freeze({...data, blockOrigins});
+        return freeze({...data, blockOrigins, excludedProperties: excludedProperties(input, data, operations)});
+    }
+
+    function sameProperties(a, b) {
+        return JSON.stringify(a.excludedProperties || {}) === JSON.stringify(b.excludedProperties || {});
     }
 
     function sameCopy(a, b) {
-        // Equal EDID bytes can still have different Reset targets after a move.
-        return a.edid_hex === b.edid_hex && a.blockOrigins.every((index, i) => index === b.blockOrigins[i]);
+        // Equal EDID bytes can still have different reset targets or excluded values.
+        return a.edid_hex === b.edid_hex && sameProperties(a, b) &&
+            a.blockOrigins.every((index, i) => index === b.blockOrigins[i]);
     }
 
     function hasPending() {
@@ -202,17 +265,22 @@
 
     function readyForDevice() {
         return !!(current && bound && !loading && original.origin.connector &&
-            selector.value === original.origin.connector && !trials.busy());
+            selector.value === original.origin.connector && !api.statusBar?.isMarked(selector.value) && !trials.busy());
     }
 
     function updateControls() {
         $("read-btn").disabled = !selector.value;
+        $("display-sources-btn").disabled = !selector.value || loading;
         $("mod-actions").hidden = !current;
         $("mod-actions-expert").hidden = !current;
         $("history-btn").disabled = !current;
         const draftButton = $("drafts-btn");
-        draftButton.textContent = "Drafts (" + drafts.size + ")";
-        draftButton.disabled = !drafts.size || loading || preparingBatch;
+        const marked = api.statusBar?.marked().length || 0;
+        draftButton.textContent = "Drafts (" + drafts.size + ")" + (marked ? " · " + marked + " marked" : "");
+        draftButton.disabled = !(drafts.size || marked) || loading || preparingBatch;
+        const cancel = $("cancel-all-btn");
+        cancel.hidden = !(marked || drafts.size || hasPending() || ui.hasHistory() || api.hasOrganizerCopies?.());
+        cancel.disabled = cancel.hidden || sessionBusy();
         $("workspace-dirty").hidden = !hasPending();
         if (warning.textContent === openEntryNotice && !forms.hasOpenEntry()) {
             warning.textContent = warning.title = "";
@@ -222,7 +290,9 @@
         $("workspace-source").textContent = !current ? "" : !original.origin.connector ? "Offline file · " + sourceName :
             readyForDevice() ? original.origin.connector : `${original.origin.connector} · offline`;
         $("mod-reset-btn").disabled = !hasEdits();
-        const reason = !current ? "" : !readyForDevice() ? "Read the intended connector before a display trial." :
+        const reason = !current ? "" : api.statusBar?.isMarked(original.origin.connector) ?
+            "Undo the removal mark in Drafts before testing this display." :
+            !readyForDevice() ? "Read the intended connector before a display trial." :
             hasPending() ? "Review and apply pending edits first." :
                 !current.review.changed ? "Make a change before starting a trial." :
                     !current.review.can_activate ? current.review.activation_errors.join(" ") : "";
@@ -232,6 +302,13 @@
 
     function refresh() {
         const state = snapshot();
+        const profile = $("model-profile-source");
+        profile.hidden = !original?.profileNote;
+        profile.textContent = original?.profileNote || "";
+        const save = $("save-original-btn");
+        save.textContent = original?.origin.model_profile ? "Save candidate" : "Save original";
+        save.title = original?.origin.model_profile ?
+            "Save the profile candidate without any browser edits" : "Save the original EDID without any edits";
         ui.display(state, loading);
         forms.populate(state, ui.collapsed());
         if (current) drafts.capture(key, sourceName, original, current);
@@ -249,7 +326,7 @@
     function invalidate() {
         bound = false;
         revision++;
-        loading = false;
+        if (loading) return cancelLoad();
         updateControls();
         announce("edid-workspace-change");
     }
@@ -257,7 +334,6 @@
     function selected() {
         if (loading || original?.origin.connector) {
             invalidate();
-            if (!current) refresh();
             notify("The selected connector changed. Read it before applying an override.", "warning");
         } else {
             updateControls();
@@ -272,36 +348,167 @@
         selected();
     }
 
-    async function refreshConnectors() {
+    function identifiedDisplays(result) {
+        const labels = new Map();
+        const invalid = new Error("The display inventory is incomplete. Identify the displays again.");
+        const valid = api.statusBar.validConnector;
+        if (!Array.isArray(result.connected_displays) || !result.read_errors ||
+            typeof result.read_errors !== "object" || Array.isArray(result.read_errors)) throw invalid;
+        for (const display of result.connected_displays) {
+            if (!valid(display?.connector) || labels.has(display.connector) || !validDigest(display.edid_sha256) ||
+                typeof display.monitor_name !== "string" || typeof display.display_id !== "string") throw invalid;
+            const label = [display.connector, display.display_id, display.monitor_name, "connected"].filter(Boolean).join(" · ");
+            labels.set(display.connector, {label, digest: display.edid_sha256});
+        }
+        // An unreadable EDID might be a permission error, an empty property or a disconnected port.
+        for (const name of Object.keys(result.read_errors)) {
+            if (!valid(name) || labels.has(name)) throw invalid;
+            labels.set(name, {label: name + " · EDID unavailable"});
+        }
+        if (labels.size !== result.connector_count) throw invalid;
+        return labels;
+    }
+
+    async function refreshConnectors(identify = false) {
         const order = ++listing;
-        const result = await request("/api/connectors");
+        const result = await request(identify ? "/api/status" : "/api/connectors");
         if (order !== listing) return connectors.slice();
-        if (!Array.isArray(result.connectors) || !result.connectors.every(name => typeof name === "string")) {
+        const displays = identify ? identifiedDisplays(result) : new Map();
+        const names = identify ? [...displays.keys()] : result.connectors;
+        if (!Array.isArray(names) || !names.every(name => typeof name === "string")) {
             throw new Error("The connector inventory is unavailable.");
         }
         const previous = selector.value;
-        connectors = [...new Set(result.connectors)];
-        const options = connectors.map(name => new Option(name, name));
+        identities = displays;
+        connectors = [...new Set(names)];
+        const options = connectors.map(name => new Option(displays.get(name)?.label || name, name));
         if (!options.length) options.push(new Option("No connectors found", ""));
         selector.replaceChildren(...options);
         if (connectors.includes(previous)) selector.value = previous;
         selector.disabled = !connectors.length;
         if (previous && previous !== selector.value && (loading || original?.origin.connector)) selected();
+        else if (identify && bound && displays.get(previous)?.digest !== original.origin.original_sha256) {
+            invalidate();
+            notify("The display changed or could not be identified. Read it again before applying an override.", "warning");
+        }
         updateControls();
         announce("edid-connectors-change");
         return connectors.slice();
     }
 
+    const validDigest = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+
+    async function inspectSources() {
+        const connector = selector.value;
+        if (!api.statusBar.validConnector(connector) || loading) throw new Error("Select an available display first.");
+        const order = revision;
+        const inventory = listing;
+        const currentSource = () => connector === selector.value && order === revision &&
+            inventory === listing && !loading;
+        const [slot, saved] = await Promise.all([
+            post("/api/override-status", {connector}).catch(error => ({error: error.message})),
+            api.statusBar.statusFor(connector),
+        ]);
+        if (!currentSource()) return;
+        if (!slot.error && (slot.connector !== connector || ![true, false, null].includes(slot.connected) ||
+            ![true, false, null].includes(slot.active) || (slot.edid_sha256 !== null && !validDigest(slot.edid_sha256)) ||
+            (slot.override_sha256 !== null && !validDigest(slot.override_sha256)))) {
+            throw new Error("The temporary override status could not be verified.");
+        }
+        const content = ui.node("div", null, "workspace-review");
+        const item = (label, message, digest) => {
+            content.append(ui.node("strong", label), ui.node("p", message));
+            if (validDigest(digest)) content.append(ui.node("p", "SHA-256 " + digest, "workspace-digest"));
+        };
+        const live = saved.effective_hex ? (await hashEdid(saved.effective_hex)).digest : null;
+        const changed = !slot.error && !saved.error && live !== slot.edid_sha256;
+        const state = changed ? "The display changed during the check. Check again." :
+            slot.connected === false ? "Disconnected" : slot.connected === null ? "Connection unknown" :
+            slot.edid_sha256 || live ? "Connected · Linux may already be using an override." :
+            slot.connected ? "Connected · no readable EDID" : "Connection unknown";
+        item("Current DRM EDID", state, changed ? null : slot.edid_sha256 || live);
+        item("Temporary override", slot.error ? "Unavailable. " + slot.error :
+            !slot.override_sha256 ? "No override in the slot." :
+            changed || slot.activation_issue || slot.active === null ? "Staged · activation unverified" :
+            slot.active ? "Matches the current DRM EDID. Check the picture separately." : "Staged · inactive",
+            slot.override_sha256);
+        if (slot.activation_issue) content.append(ui.node("p", slot.activation_issue));
+        // A drifted installation can still have a readable file. Its bytes differ from the record.
+        const stored = saved.persisted_hex ? await hashEdid(saved.persisted_hex).catch(() => null) : null;
+        const drift = validDigest(saved.installation_sha256) && stored?.digest !== saved.installation_sha256;
+        const issues = saved.error || saved.issues?.join(" ") ||
+            (drift ? "The installed EDID differs from its record or could not be read." : "");
+        item("Startup installation", issues ? "Unverified. " + issues :
+            saved.transaction_pending || saved.service_reload_id ? "Recovery pending" :
+            !saved.installation_id ? "No managed installation found." :
+            saved.installed_method + (saved.pending_confirmation ? " · trial pending" : "") +
+                (api.statusBar.verified(saved) && !changed ? " · active" : " · activation unverified"),
+            stored?.digest);
+        if (drift) item("Installation record", "Expected digest when the installation was saved.", saved.installation_sha256);
+        if (!issues && validDigest(saved.pre_install_sha256)) {
+            item("Before installation", "Open this backup offline from Installations. It may already contain an override.",
+                saved.pre_install_sha256);
+        }
+        if (!slot.error && !changed && slot.connected) {
+            const details = ui.node("details", null, "guided-command");
+            details.append(ui.node("summary", "Preview a display scan or temporary override change in a terminal"));
+            const cli = document.querySelector('meta[name="admin-cli"]').content;
+            const preview = (command, option = "") => details.append(ui.node("code",
+                "sudo " + cli + " " + command + " " + connector + option + " --dry-run"));
+            if (slot.override_sha256) {
+                if (slot.edid_sha256) preview("clear-override");
+                preview("clear-override", " --rescan");
+                details.append(ui.node("p", "A confirmed rescan bypasses this override and can blank the display. " +
+                    "There is no automatic replay if the scan fails."));
+            }
+            if (!slot.override_sha256 || !slot.activation_issue) preview("reprobe");
+            details.append(ui.node("p", "These previews leave the display unchanged. Check the recovery steps before confirming."));
+            content.append(details);
+        }
+        const actions = [{label: "Close", value: null}];
+        if (!slot.error && !changed && slot.override_sha256) {
+            actions.push({label: "Open temporary copy offline", id: "open-staged-btn", value: "open"});
+        }
+        if (!currentSource()) return;
+        const choice = await ui.dialog({title: "Display sources · " + connector, content, actions});
+        if (choice !== "open" || !currentSource()) return;
+        return replaceSource(async () => {
+            const check = () => {
+                if (!currentSource()) throw stale();
+            };
+            check();
+            const copy = await post("/api/override-status", {connector, sha256: slot.override_sha256}).finally(check);
+            if (copy.connector !== connector || copy.override_sha256 !== slot.override_sha256)
+                throw new Error("The temporary override changed. Check the display sources again.");
+            const bytes = await verifiedBytes(copy.override_hex, slot.override_sha256).finally(check);
+            return loadFile(new File([bytes], connector + "-temporary.bin", {type: "application/octet-stream"}));
+        });
+    }
+
     function leaveSource() {
         if (key && !original?.origin.connector && !drafts.get(key)) ui.forgetHistory(key);
-        key = original = current = null;
+        key = original = current = previousFile = null;
         bound = false;
     }
 
+    function cancelLoad() {
+        loading = false;
+        if (previousFile) {
+            ({original, current} = previousFile);
+            previousFile = null;
+        } else leaveSource();
+        refresh();
+    }
+
     async function load(connector, action, name, expected = null) {
+        const identified = identities.get(connector);
         const order = ++revision;
+        // Overlapping reads share the last offline file until one replacement passes validation.
         loading = true;
-        leaveSource();
+        if (current && !original.origin.connector) {
+            previousFile = {original, current};
+            original = current = null;
+        } else if (!previousFile) leaveSource();
         refresh();
         notify(connector ? `Reading ${connector}…` : "Reading file…");
         try {
@@ -311,6 +518,11 @@
             const saved = expected || drafts.get(newKey);
             const candidate = saved ? await drafts.restore(saved, data) : data;
             if (revision !== order || (connector && selector.value !== connector)) throw stale();
+            // Identify can finish while the read or a saved draft is still being checked.
+            if (connector && [identified, identities.get(connector)].some(
+                label => label && label.digest !== data.origin.original_sha256
+            )) throw new Error("This display changed since identification. Identify the displays again before reading.");
+            if (previousFile) leaveSource();
             key = newKey;
             sourceName = name;
             original = data;
@@ -323,17 +535,19 @@
             return snapshot();
         } catch (error) {
             if (revision !== order) throw stale();
-            loading = false;
-            leaveSource();
-            refresh();
+            cancelLoad();
             notify(error.message, "error");
             throw error;
         }
     }
 
     async function replaceSource(action) {
+        // A newer read advances the revision even while both snapshots are empty.
+        const order = revision;
+        const check = () => {
+            if (order !== revision) throw stale();
+        };
         if (hasEdits()) {
-            const reference = snapshot();
             const choice = await ui.dialog({
                 title: "Switch source?",
                 message: "Reviewed edits stay in Drafts until this tab is closed or reloaded." +
@@ -342,10 +556,13 @@
                     {label: hasPending() ? "Discard pending fields" : "Continue", id: "replace-document",
                         value: "replace", danger: hasPending()}],
             });
-            if (choice !== "replace") return;
-            fresh(reference);
+            if (choice !== "replace" || order !== revision) return;
         }
-        return action();
+        try {
+            return await action(check);
+        } catch (error) {
+            if (error?.name !== "StaleReview") throw error;
+        }
     }
 
     function loadConnector(name, expected = null) {
@@ -357,11 +574,37 @@
         return load(name, () => post("/api/read/" + encodeURIComponent(name), {}), name, expected);
     }
 
-    function loadFile(file) {
-        if (!(file instanceof File)) throw new Error("Choose an EDID file.");
+    function modelProfileNote(profile, digest) {
+        const slots = profile?.default_extensions;
+        const modelLabel = /^(?:CID[0-9A-F]{4}(?:-[0-9A-F]{2}){3}|(?!CID)[A-Z]{3}[0-9A-F]{4})$/;
+        if (typeof profile?.model !== "string" || !modelLabel.test(profile.model) ||
+            !validDigest(profile.original_sha256) ||
+            profile.candidate_sha256 !== digest || !Array.isArray(slots) || !slots.every((index, i) =>
+                Number.isInteger(index) && index > (slots[i - 1] ?? 0) && index <= 7))
+            throw new Error("The model profile does not match the candidate EDID.");
+        return "Model profile · " + profile.model + " · Default blocks · " + (slots.join(", ") || "None") +
+            ". The offline source is the complete candidate." +
+            (slots.length ? " Only model installation substitutes the listed blocks." : "");
+    }
+
+    async function readDocumentFile(file, inspect = false) {
         const body = new FormData();
         body.append("file", file);
-        return load(null, () => request("/api/parse", {method: "POST", body}), file.name);
+        const result = await request(inspect ? "/api/parse" : "/api/import", {method: "POST", body});
+        if ("model_profile" in result) {
+            const {digest} = await hashEdid(result.edid_hex);
+            if (result.origin?.connector !== null || result.origin.model_profile !== true ||
+                result.origin.original_sha256 !== digest ||
+                result.document?.sha256 !== digest)
+                throw new Error("A model profile must open as an offline candidate.");
+            result.profileNote = modelProfileNote(result.model_profile, digest);
+        }
+        return result;
+    }
+
+    function loadFile(file) {
+        if (!(file instanceof File)) throw new Error("Choose an EDID file or model profile.");
+        return load(null, () => readDocumentFile(file, true), file.name);
     }
 
     async function reviewSelection(selection, removals = []) {
@@ -388,6 +631,40 @@
         }
     }
 
+    function sessionBusy() {
+        return loading || preparingBatch || trials.busy() || api.recovery?.busy();
+    }
+
+    async function cancelAll() {
+        if (sessionBusy() || reviewOpen) throw new Error("Finish the current action before cancelling this tab’s edits.");
+        const order = revision;
+        const marked = api.statusBar.marked();
+        const content = ui.node("div");
+        const changes = ["all edit history", "copied timings, resolution sets and extension blocks"];
+        if (drafts.size) changes.push(drafts.size === 1 ? "1 draft" : drafts.size + " drafts");
+        if (hasPending()) changes.push("pending fields");
+        if (marked.length) changes.push(marked.length === 1 ? "1 removal mark" : marked.length + " removal marks");
+        content.append(ui.node("p", "This clears " + new Intl.ListFormat("en").format(changes) + " from this tab."));
+        if (marked.length) content.append(ui.node("p", "Installations kept · " + marked.map(r => r.connector).join(", ")));
+        if (current) content.append(ui.node("p", "The open editor will return to its original bytes."));
+        const answer = await ui.dialog({
+            title: "Cancel all edits in this tab?", content,
+            message: "This cannot be undone. Files, displays, saved installations and trials stay unchanged.",
+            actions: [{label: "Keep editing", value: null},
+                {label: "Discard all edits and marks", id: "confirm-cancel-all", value: "discard", danger: true}],
+        });
+        if (answer !== "discard") return;
+        if (order !== revision || sessionBusy() || reviewOpen) throw stale();
+        drafts.clear();
+        ui.clearHistory();
+        api.statusBar.clearMarks();
+        current = original;
+        revision++;
+        announce("edid-workspace-cancelled");
+        refresh();
+        notify("Edits, history, copied items and removal marks cleared from this tab.");
+    }
+
     async function showDrafts() {
         const order = revision;
         const check = () => {
@@ -399,6 +676,15 @@
         if (!choice) return;
         check();
         const {action, draft, selection} = choice;
+        if (action === "unmark") {
+            if (!api.statusBar.mark(draft.connector, draft.installation_id, false)) throw stale();
+            notify("Removal mark cleared for " + draft.connector + ". Draft edits are unchanged.");
+            return;
+        }
+        if (action === "remove") {
+            if (sessionBusy()) throw new Error("Finish the current action before reviewing removals.");
+            return api.recovery.reviewMarked(choice.removals);
+        }
         if (action === "review") {
             if (trials.busy()) throw new Error("Check the current trial before reviewing other displays.");
             return reviewSelection(selection, choice.removals);
@@ -425,34 +711,36 @@
             refresh();
             notify(current.review.changed ?
                 "Draft open offline. Export to keep a file or read the display to verify it." :
-                "Draft open offline. Only the original blocks used for Reset differ. These stay in this tab.");
+                Object.keys(current.excludedProperties || {}).length ?
+                    "Draft open offline. Excluded property values stay in this tab." :
+                    "Draft open offline. Only the original blocks used for Reset differ. These stay in this tab.");
         }
     }
 
     async function reviewReference(reference, input, operations) {
         fresh(reference);
-        const response = await post("/api/modify", {
+        const response = await reviewPost(reference, "/api/modify", {
             original_hex: reference.original_hex, origin: reference.origin,
             edid_hex: input.edid_hex, modifications: operations,
         });
-        fresh(reference);
-        return checkedEdit(response, original, input);
+        return checkedEdit(response, original, input, operations);
     }
 
     async function reviewed(reference, data, operations, pending) {
         const before = reference.data.edid_hex;
         let diff = data.diff;
         if (pending === null) {
-            diff = await post("/api/diff", {original_hex: before, modified_hex: data.edid_hex});
+            diff = await reviewPost(reference, "/api/diff", {original_hex: before, modified_hex: data.edid_hex});
             data = freeze({...data, diff});
         }
-        const overallDiff = before === reference.original_hex ? diff : await post("/api/diff", {
+        const overallDiff = before === reference.original_hex ? diff : await reviewPost(reference, "/api/diff", {
             original_hex: reference.original_hex, modified_hex: data.edid_hex,
         });
         fresh(reference);
         const changed = !sameCopy(reference.data, data);
         const resetNotice = changed && before === data.edid_hex ?
-            "Only the original blocks used for Reset will change." : "";
+            sameProperties(reference.data, data) ? "Only the original blocks used for Reset will change." :
+                "The saved choices in this tab will change. The EDID bytes stay the same." : "";
         const preview = freeze({
             ...reference, data, before_hex: before, overallDiff, operations, pending, changed, resetNotice,
         });
@@ -460,13 +748,51 @@
         return preview;
     }
 
-    async function prepare(operations = []) {
+    function includeRetainedText(packet, reference) {
+        const saved = reference.data.excludedProperties;
+        if (saved?.name) packet.retained_name = saved.name.value;
+        if (saved?.serial) packet.retained_serial = saved.serial.value;
+    }
+
+    function fitPastedProperties(data) {
+        // A later timing edit may have freed slots since the source's choices
+        // were saved. Use the actual recipient layout and only its own text.
+        const include = [];
+        const params = {include, cru_inclusion: true};
+        let present = 0;
+        for (const [key, tag, field] of propertyFields) {
+            if (data.document.base.descriptors.some(d => d.tag === tag)) {
+                present++;
+            } else {
+                const held = data.excludedProperties[key];
+                if (!held?.include) continue;
+                params[field] = held.value;
+            }
+            include.push(key);
+        }
+        if (include.length === present) return null;
+        params.omit = include.slice(present + data.document.free_descriptors);
+        return {type: "set_property_inclusion", params};
+    }
+
+    async function prepare(operations = [], pastedChoices = null) {
         const reference = snapshot();
         if (!reference) throw new Error("Read a display or open a file first.");
         if (!Array.isArray(operations)) throw new Error("Edit operations must be an ordered list.");
         const pending = forms.collect();
         const steps = [...pending, ...structuredClone(operations)];
-        const data = await reviewReference(reference, reference.data, steps);
+        const copy = steps.length === 1 && steps[0]?.type === "copy_resolutions" && steps[0].params;
+        if (copy?.match_descriptors || copy?.cru_mask) includeRetainedText(copy, reference);
+        const input = copy?.cru_mask && pastedChoices ? {...reference.data, pastedChoices} : reference.data;
+        let data = await reviewReference(reference, input, steps);
+        if (input.pastedChoices && data.document.free_descriptors) {
+            const fit = fitPastedProperties(data);
+            if (fit) {
+                steps.push(fit);
+                // Review both changes together against the unmodified input.
+                data = await reviewReference(reference, input, steps);
+            }
+        }
         return reviewed(reference, data, steps, JSON.stringify(pending));
     }
 
@@ -478,12 +804,12 @@
         const packet = {edid_hex: reference.data.edid_hex, original_hex: reference.original_hex, origin: reference.origin};
         body.set("document", new Blob([JSON.stringify(packet)], {type:"application/json"}), "document.json");
         body.set("plan", plan, "plan.json");
-        const reply = await request("/api/modify", {method:"POST",body});
-        fresh(reference);
-        const data = checkedEdit(reply, original, reference.data);
-        if (!Array.isArray(data.applied) || !data.applied.every(name=>typeof name === "string"))
+        const reply = await reviewPost(reference, "/api/modify", body);
+        if (!Array.isArray(reply.applied) || !reply.applied.every(name=>typeof name === "string"))
             throw new Error("The server did not identify the reviewed operations.");
-        return reviewed(reference, data, data.applied.map(type=>({type})), JSON.stringify([]));
+        const operations = reply.applied.map(type=>({type}));
+        const data = checkedEdit(reply, original, reference.data, operations);
+        return reviewed(reference, data, operations, JSON.stringify([]));
     }
 
     function timingLinksOnly(ext, before, after) {
@@ -528,28 +854,63 @@
         return relinked;
     }
 
+    async function importWithContext(reference, file, context, block) {
+        fresh(reference);
+        if (hasPending()) throw new Error("Apply or reset pending fields before importing a file.");
+        const body = new FormData();
+        const packet = {original_hex: reference.original_hex, origin: reference.origin};
+        if (["replace_extensions", "cru_file_copy", "cru_indexed_copy", "cru_extension_copy"].includes(context)) {
+            packet.edid_hex = reference.data.edid_hex;
+            packet.review_token = reference.data.review_token;
+        }
+        if (context === "cru_file_copy") includeRetainedText(packet, reference);
+        if (context === "cru_extension_copy") {
+            packet.source_index = block.sourceIndex;
+            packet.index = block.index;
+        }
+        body.set(context, new Blob([JSON.stringify(packet)], {type:"application/json"}), context + ".json");
+        body.set("file", file);
+        return reviewPost(reference, "/api/import", body);
+    }
+
+    function coversExtensions(count, copied, defaults) {
+        const valid = rows => Array.isArray(rows) && rows.every((index, i) =>
+            Number.isInteger(index) && index > (rows[i - 1] ?? 0) && index <= count);
+        return Number.isInteger(count) && count > 0 && valid(copied) && valid(defaults) &&
+            copied.length + defaults.length === count && defaults.every(index => !copied.includes(index));
+    }
+
     async function prepareOverride(operation, file) {
         const copy = operation === "copy_extensions";
         const complete = operation === "import_complete_edid";
-        const context = complete ? "complete" : copy ? "copy_extensions" : "defaults";
+        const replace = operation === "replace_extensions";
+        const context = complete ? "complete" : copy || replace ? operation : "defaults";
         const reference = snapshot();
-        if (!reference || hasEdits())
+        if (context === "defaults" && reference?.origin.model_profile)
+            throw new Error("Open an independent original EDID to resolve default blocks.");
+        if (!reference || (!replace && hasEdits()))
             throw new Error("Use the unedited original. Save your edits before resetting.");
-        const body = new FormData();
-        const packet = {original_hex: reference.original_hex, origin: reference.origin};
-        body.set(context, new Blob([JSON.stringify(packet)], {type:"application/json"}), context + ".json");
-        body.set("file", file);
-        const reply = await request("/api/import", {method:"POST", body});
-        fresh(reference);
+        const reply = await importWithContext(reference, file, context);
         const data = checked(reply, reference.origin.connector, reference);
         const unchanged = index => data.edid_hex.slice(index * 256, (index + 1) * 256) ===
             reference.original_hex.slice(index * 256, (index + 1) * 256);
-        if (complete) {
-            // A complete file can replace, move or add blocks. Only an exact
+        if (replace) {
+            const count = data.document.extensions.length;
+            const copied = data.copied_blocks, restored = data.restored_blocks;
+            if (!coversExtensions(count, copied, restored) || (reference.origin.model_profile && restored.length) ||
+                !restored.every(unchanged) ||
+                data.edid_hex.slice(0, 252) !== reference.data.edid_hex.slice(0, 252) ||
+                data.document.effective_extension_count !== count)
+                throw new Error("The replacement changed the working base or failed to account for every extension.");
+        }
+        if (complete || replace) {
+            // A replacement can move or add blocks. Only an exact
             // match in its original slot gives an extension a known Reset target.
             const blockOrigins = data.document.extensions.map(ext =>
                 unchanged(ext.index) ? original.blockOrigins[ext.index - 1] : null);
-            return reviewed(reference, {...data, blockOrigins}, [{type:operation}], JSON.stringify([]));
+            const retained = replace ? excludedProperties(reference.data, data) : {};
+            return reviewed(reference, {...data, blockOrigins, excludedProperties: retained},
+                [{type:operation}], JSON.stringify([]));
         }
         const indices = copy ? data.copied_blocks : data.restored_blocks;
         if (!Array.isArray(indices) || !indices.length || !indices.every((index, i) =>
@@ -594,7 +955,8 @@
             throw error;
         }
         if (preview.changed) ui.remember(snapshot(), preview.operations);
-        notify("Changes applied in this browser. The original remains available through Reset.");
+        notify(preview.origin.model_profile ? "Changes applied in this browser. Reset restores the profile candidate." :
+            "Changes applied in this browser. The original remains available through Reset.");
     }
 
     async function showPreview(preview, fileName) {
@@ -622,7 +984,7 @@
         const picker = ui.node("input");
         picker.type = "file";
         picker.id = "review-file-input";
-        picker.accept = $("file-input").accept;
+        picker.accept = $("file-input").accept.split(",").filter(type => type !== ".json").join(",");
         const label = ui.node("label", "Complete EDID file");
         label.append(picker);
         picker.addEventListener("change", () => { $("compare-file-btn").disabled = !picker.files.length; });
@@ -658,7 +1020,7 @@
         }
     }
 
-    async function delivery(replacementId = "") {
+    async function reviewDelivery(replacementId = "") {
         const reference = snapshot();
         if (!readyForDevice()) throw new Error("Read this connector to bind the current display before continuing.");
         if (hasPending()) throw new Error("Review and apply pending edits before changing the display.");
@@ -671,42 +1033,312 @@
         const data = await reviewReference(reference, active, []);
         if (!readyForDevice() || hasPending() || data.edid_hex !== active.edid_hex ||
             !eligible(data.review) || !data.review.changed) throw stale();
-        return freeze({original_hex: reference.original_hex, origin: reference.origin,
+        const payload = freeze({original_hex: reference.original_hex, origin: reference.origin,
             edid_hex: data.edid_hex, review_token: data.review_token});
+        return {payload, data};
+    }
+
+    async function delivery(replacementId) {
+        return (await reviewDelivery(replacementId)).payload;
+    }
+
+    async function hashEdid(hex) {
+        if (typeof hex !== "string" || hex.length > 65536 || !/^(?:[0-9a-f]{256})+$/.test(hex))
+            throw new Error("The EDID bytes are incomplete. Check the display sources again.");
+        const bytes = Uint8Array.from(hex.match(/../g), pair => Number.parseInt(pair, 16));
+        return {bytes, digest: await digestOf(bytes)};
+    }
+
+    async function digestOf(bytes) {
+        const hash = await crypto.subtle.digest("SHA-256", bytes);
+        return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
     }
 
     async function verifiedBytes(hex, expected) {
-        const bytes = Uint8Array.from(hex.match(/../g), pair => Number.parseInt(pair, 16));
-        const hash = await crypto.subtle.digest("SHA-256", bytes);
-        const digest = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+        const {bytes, digest} = await hashEdid(hex);
         if (digest !== expected) throw new Error("The stored bytes do not match the expected EDID. Read the source again.");
         return bytes;
+    }
+
+    function reviewSpeakerRepairs(report, source, content) {
+        if (report.checksums.length) throw new Error("Recover only one kind of file damage at a time.");
+        content.append(ui.node("p", "CRU keeps the first 20 speaker bits. This discards the following data " +
+            "from oversized allocations and repacks their blocks. Keep the original file.", "workspace-warning"));
+        const seen = new Set();
+        for (const {block, before, records} of report.speaker_repairs) {
+            const start = block * 128;
+            if (!Number.isInteger(block) || block < 1 || start + 128 > source.length || seen.has(block) ||
+                !/^(02|70)[0-9a-f]{254}$/.test(before) || !records.length)
+                throw new Error("The speaker repair blocks do not match the file.");
+            seen.add(block);
+            const original = Uint8Array.from(before.match(/../g), pair => Number.parseInt(pair, 16));
+            const after = report.draft_hex.slice(start * 2, start * 2 + 256);
+            if (original[0] !== source[start] || before === after || (original.reduce((a,b) => a+b,0) & 255))
+                throw new Error("The speaker repair requires a block with a valid original checksum.");
+            source.set(original, start);
+            for (const {offset, discarded, cleared_mask} of records) {
+                const header = source[offset];
+                const end = offset + 1 + (header & 31);
+                if (!Number.isInteger(offset) || offset < start + 4 || end > start + 127 ||
+                    (header >> 5) !== 4 || (header & 31) <= 3 || (source[offset + 3] & 240) !== cleared_mask ||
+                    before.slice((offset - start + 4) * 2, (end - start) * 2).match(/../g).join(" ") !== discarded)
+                    throw new Error("Discarded speaker bytes do not match the original record.");
+                content.append(ui.node("p", "Block " + block + " · byte " + offset + " · Discard hex " +
+                    discarded.toUpperCase() + " · Clear byte 3 mask 0x" + cleared_mask.toString(16).padStart(2,"0").toUpperCase()));
+            }
+            const details = ui.node("details");
+            details.append(ui.node("summary", "Compare block " + block + " before and after repair"),
+                ui.node("p", "Original " + before, "workspace-digest"),
+                ui.node("p", "Draft " + after, "workspace-digest"));
+            content.append(details);
+        }
+    }
+
+    function reviewRecoveredCopy(report, draft, inputSize, content) {
+        const {kind, copies, checksums} = report;
+        if (inputSize !== report.input_bytes || draft.length !== report.size_bytes ||
+                report.can_activate !== false || report.speaker_repairs)
+            throw new Error("The recovery preview does not match the selected file.");
+        if (kind === "missing-checksum") {
+            const [item] = checksums, end = draft.length - 1;
+            if (checksums.length !== 1 || !item || item.stored !== null || copies !== 1 ||
+                    item.offset !== end || item.block * 128 + 127 !== end || item.computed !== draft[end] ||
+                    (draft.slice(-128).reduce((a,b)=>a+b,0) & 255))
+                throw new Error("The missing checksum does not match the final extension.");
+            content.append(ui.node("p", "Missing final checksum · block " + item.block + " · byte " + end +
+                " · Append " + item.computed + ". All earlier bytes stay unchanged."));
+            return draft.subarray(0, end);
+        }
+        const names = new Map([
+            ["duplicate-base", "Matching base blocks"],
+            ["repeated-inf", "Repeated monitor INF copies"],
+            ["repeated-slot", "Matching EDID slots in the installer"],
+        ]);
+        if (!names.has(kind) || !Number.isInteger(copies) || copies < 2 || checksums.length)
+            throw new Error("The file does not identify one unambiguous copy.");
+        content.append(ui.node("p", names.get(kind) + " · " + copies + " found. " +
+            "Download one complete " + draft.length + "-byte EDID as a separate file."));
+        if (kind === "duplicate-base")
+            content.append(ui.node("p", "Only the complete base is retained. A second base is not an extension."));
+        if (kind === "repeated-slot")
+            content.append(ui.node("p", "Only the EDID data was read. The installer was never run."));
+        return draft;
+    }
+
+    function reviewCopiedBlock(reference, block, report, content) {
+        const {source, sourceIndex, index} = block;
+        const incoming = source.slice(256 * sourceIndex, 256 * (sourceIndex + 1));
+        const parts = report.draft_hex.match(/.{256}/g).slice(1);
+        const data = parts.filter(hex => !hex.startsWith("f0"));
+        const before = reference.data.document.extensions.filter(ext => ext.tag !== 240);
+        const add = index === undefined;
+        // Count data slots independently of generated maps. An existing identical block cannot prove insertion.
+        const later = before.findIndex(ext => ext.tag === 0x70 && (incoming.startsWith("02") ||
+            (incoming.startsWith("70") && Number.parseInt(incoming[2], 16) < Number.parseInt(ext.raw[2], 16))));
+        const copied = add ? data[later < 0 ? before.length : later] : parts[index - 1];
+        if (report.source_index !== sourceIndex || report.index !== (index ?? null) ||
+            report.draft_hex.slice(0, 252) !== reference.data.edid_hex.slice(0, 252) ||
+            data.length !== before.length + Number(add) || copied !== incoming)
+            throw new Error("The draft does not contain the requested block in the reviewed layout.");
+        content.append(ui.node("p", (add ? "Insert a new block" : "Replace block " + index) +
+            " with all 128 bytes of " + block.label + ". Check the extension order, counts and timing links.",
+            "workspace-message"));
+        if (incoming.startsWith("10")) {
+            if (incoming.slice(8, 10) !== "00" && reference.data.document.base.standard_timings.length < 8)
+                content.append(ui.node("p", "This draft has VTB standard timings. Fill all eight base standard " +
+                    "timing slots before checked export or display use.", "workspace-warning"));
+        } else content.append(ui.node("p", "This includes any HDMI physical address and display identifiers in " +
+            "that block. They may belong to a different input or display.", "workspace-warning"));
+    }
+
+    function reviewDraftSlots(reference, report, draft, content, indexed) {
+        const {copied_blocks: copied, default_extensions: defaults, declared_count: count, complete} = report;
+        // Only a visible HF-EEODB in the first CTA can carry the count instead of byte 126.
+        const hdmi = draft[128] === 2 && draft[129] >= 3 && draft[130] >= 7 && draft[130] <= 127 &&
+            draft[132] === 0xe2 && draft[133] === 0x78;
+        if (count > 7 || !coversExtensions(count, copied, defaults) ||
+            complete !== (defaults.length === 0) || Boolean(report.diff) !== complete ||
+            (indexed && report.draft_hex.slice(0, 252) !== reference.data.edid_hex.slice(0, 252)) ||
+            draft[126] !== (hdmi ? 1 : count) || (hdmi && draft[134] !== count) ||
+            draft.length !== ((copied.at(-1) ?? 0) + 1) * 128)
+            throw new Error("The draft does not match the working base and declared extension positions.");
+        for (let i = 0; i < draft.length / 128; i++) {
+            const block = draft.subarray(i * 128, (i + 1) * 128);
+            if ((block.reduce((a, b) => a + b, 0) & 255) || (i && block.some(Boolean) !== copied.includes(i)))
+                throw new Error("The draft has unexpected bytes or a bad checksum in block " + i + ".");
+        }
+        content.append(ui.node("p", (indexed ? "The draft keeps the working base and declares " :
+            "The draft declares ") + count +
+            (count === 1 ? " extension." : " extensions."), "workspace-message"),
+            ui.node("p", "Copied blocks · " + (copied.join(", ") || "None")),
+            ui.node("p", "Default blocks · " + (defaults.join(", ") || "None")));
+        if (indexed && copied.length) content.append(ui.node("p", "Copied blocks include any HDMI physical address and " +
+            "display identifiers from the file. They may belong to another display or input.", "workspace-warning"));
+        if (!complete) content.append(ui.node("p", "This file is incomplete. Open the matching original and " +
+            "choose Resolve defaults to restore the omitted blocks before use.", "workspace-warning"));
+    }
+
+    async function reviewCruFile(reference, file, {block, clipboard, indexed = false} = {}) {
+        if (reviewOpen) return;
+        const clip = block || clipboard;
+        const checkSource = () => {
+            fresh(reference);
+            if (hasPending() || (clip && !clip.current())) throw stale();
+        };
+        reviewOpen = true;
+        try {
+            if (clip) {
+                const {bytes} = await hashEdid(clip.source);
+                file = new File([bytes], "clipboard-edid.bin", {type:"application/octet-stream"});
+            }
+            const context = indexed ? "cru_indexed_copy" : block ? "cru_extension_copy" : "cru_file_copy";
+            checkSource();
+            const report = await importWithContext(reference, file, context, block);
+            // A partial donor has no complete EDID digest or comparison. Every missing slot is reviewed instead.
+            const partial = !indexed && !clip && report.complete === false;
+            const slots = indexed || partial;
+            if (report.can_activate !== false || ["review_token", "review", "origin", "connector", "edid_hex"]
+                .some(key => key in report) || report.target_sha256 !== reference.data.document.sha256 ||
+                (slots ? "donor_sha256" in report || "model_profile" in report :
+                    !validDigest(report.donor_sha256) || !report.diff || "default_extensions" in report) ||
+                (clip && report.donor_sha256 !== report.input_sha256) ||
+                report.input_sha256 !== await digestOf(await file.arrayBuffer()))
+                throw new Error("The draft does not match the selected files. Select the source again.");
+            const draft = await verifiedBytes(report.draft_hex, report.draft_sha256);
+            const content = ui.node("div");
+            if ("model_profile" in report) {
+                const note = modelProfileNote(report.model_profile, report.donor_sha256);
+                content.append(ui.node("p", note, "workspace-message"));
+            }
+            if (block) reviewCopiedBlock(reference, block, report, content);
+            else if (!indexed) {
+                const recipient = await verifiedBytes(reference.data.edid_hex, report.target_sha256);
+                // Before byte 35 only digital 1.4 depth/color and the fitted range bit may change.
+                const digital = recipient[19] === 4 && (recipient[20] & 0x80);
+                if (recipient.subarray(0, 35).some((value, index) => {
+                    const allowed = index === 20 && digital ? 0x70 : index === 24 ? (digital ? 0x19 : 1) : 0;
+                    return (draft[index] ^ value) & ~allowed;
+                })) throw new Error("The draft does not match the working display.");
+                if (clipboard) {
+                    if (report.draft_hex.slice(256) !== clipboard.source.slice(256))
+                        throw new Error("The draft does not match the copied extensions or working display.");
+                    content.append(ui.node("p", "This offline file uses only the EDID bytes saved when you copied " +
+                        clipboard.label + ". Later edits and the paste options do not affect this copy."));
+                }
+                content.append(ui.node("p", "The draft keeps the working EDID’s base identity. " +
+                    "The file chooses whether to include the name and text serial. Their values come from this tab, " +
+                    "including previously excluded text.", "workspace-message"),
+                    ui.node("p", "The file supplies " +
+                    "timings and their image sizes, manufacturer timing bits and " +
+                    (partial ? "the supplied extensions" : "complete extensions") + ", including any HDMI physical " +
+                    "address. These values may belong to another display or input.", "workspace-warning"));
+            }
+            if (slots) reviewDraftSlots(reference, report, draft, content, indexed);
+            content.append(ui.node("p", "Working EDID SHA-256 " + report.target_sha256, "workspace-digest"),
+                ui.node("p", file.name + " · SHA-256 " + report.input_sha256, "workspace-digest"));
+            if (!slots && report.donor_sha256 !== report.input_sha256)
+                content.append(ui.node("p", "Decoded EDID SHA-256 " + report.donor_sha256, "workspace-digest"));
+            content.append(ui.node("p", "Draft SHA-256 " + report.draft_sha256, "workspace-digest"));
+            if (!slots || report.complete) content.append(ui.comparison(null, report.diff));
+            checkSource();
+            const choice = await ui.dialog({
+                title: indexed ? "Review CRU indexed file copy" : block ? "Review exact block copy" :
+                    clipboard ? "Review CRU clipboard file copy" : "Review CRU file copy", content, wide:true,
+                message: "Download a separate offline draft. Your working document and display settings stay unchanged.",
+                actions: [{label:"Cancel", value:null},
+                    {label:"Download offline draft", id:"download-cru-file", value:"save"}],
+            });
+            if (choice === "save") {
+                checkSource();
+                ui.download(new Blob([draft], {type:"application/octet-stream"}),
+                    indexed ? "edid-cru-indexed-draft.bin" : block ? "edid-cru-block-draft.bin" : "edid-cru-copy-draft.bin");
+            }
+        } catch (error) {
+            // A late failure belongs to the same display and clipboard as a successful review.
+            checkSource();
+            throw error;
+        } finally {
+            reviewOpen = false;
+        }
+    }
+
+    async function recoverFile(file) {
+        if (reviewOpen) return;
+        reviewOpen = true;
+        try {
+            const body = new FormData();
+            body.set("file", file);
+            const report = await request("/api/import/recovery", {method:"POST", body});
+            if (await digestOf(await file.arrayBuffer()) !== report.input_sha256)
+                throw new Error("The file changed during the check. Select it again.");
+            const content = ui.node("div");
+            content.append(ui.node("p", file.name + " · " + file.size + " input bytes"),
+                ui.node("p", "Input SHA-256 " + report.input_sha256, "workspace-digest"));
+            for (const issue of report.issues) content.append(ui.node("p", issue, "workspace-warning"));
+            let draft;
+            if (report.can_repair) {
+                draft = await verifiedBytes(report.draft_hex, report.draft_sha256);
+                const source = report.kind ? reviewRecoveredCopy(report, draft, file.size, content) : draft.slice();
+                if (!report.kind) {
+                    if (report.speaker_repairs?.length) reviewSpeakerRepairs(report, source, content);
+                    for (const {block, offset, stored, computed} of report.checksums) {
+                        if (offset !== block * 128 + 127 || draft[offset] !== computed)
+                            throw new Error("The checksum locations do not match the draft.");
+                        source[offset] = stored;
+                        content.append(ui.node("p", "Block " + block + " · byte " + offset + " · " + stored + " → " + computed));
+                    }
+                }
+                if (await digestOf(source) !== report.decoded_sha256)
+                    throw new Error("The draft changed data outside the reviewed repairs.");
+                content.append(ui.node("p", "Draft SHA-256 " + report.draft_sha256, "workspace-digest"),
+                    ui.node("p", "A valid checksum cannot establish that the data is intact. " +
+                        "Compare this offline draft with a fresh read before using it.", "workspace-warning"));
+            } else {
+                content.append(ui.node("p", report.issues.length ?
+                    "No available repair produces a complete draft." : "No checksum corrections are needed."));
+            }
+            const choice = await ui.dialog({
+                title: "Review file recovery", content, wide:true,
+                message: "Your current document, original file and display settings stay unchanged.",
+                actions: draft ? [{label:"Cancel", value:null},
+                    {label:"Download offline draft", id:"download-recovery", value:"save"}] : undefined,
+            });
+            if (choice === "save" && draft)
+                ui.download(new Blob([draft], {type:"application/octet-stream"}), "edid-recovered-draft.bin");
+        } finally {
+            reviewOpen = false;
+        }
     }
 
     async function saveOriginal() {
         const source = snapshot();
         fresh(source);
+        const profile = source.origin.model_profile;
         const digest = source.origin.original_sha256;
         const bytes = await verifiedBytes(source.original_hex, digest);
         fresh(source);
         const content = ui.node("div");
-        content.append(ui.node("p", source.origin.connector
+        content.append(ui.node("p", profile
+            ? "This binary contains the complete profile candidate. Default slots have not been replaced. " +
+                "Keep a separate original EDID from the display to resolve defaults."
+            : source.origin.connector
             ? "Linux may have already applied an override when you read this display."
             : "The binary contains the EDID decoded from the file you opened."));
         content.append(ui.node("p", "Keep this copy private. It may contain a serial number. Saving it does not check compatibility or approve installation."));
         content.append(ui.node("p", `${bytes.length} bytes · SHA-256 ${digest}`, "workspace-digest"));
         const action = await ui.dialog({
-            title: "Save original EDID?",
+            title: profile ? "Save profile candidate?" : "Save original EDID?",
             message: `Source · ${source.origin.connector || sourceName}. This copy excludes all browser edits.`,
             content, actions: [
                 {label: "Cancel", value: null},
-                {label: "Download original", id: "download-original", value: "save"},
+                {label: profile ? "Download candidate" : "Download original", id: "download-original", value: "save"},
             ],
         });
         if (action !== "save") return;
         fresh(source);
-        ui.download(new Blob([bytes], {type: "application/octet-stream"}), "edid-original.bin");
-        notify("Original EDID download requested. Your edits are unchanged.");
+        ui.download(new Blob([bytes], {type: "application/octet-stream"}),
+            profile ? "edid-profile-candidate.bin" : "edid-original.bin");
+        notify((profile ? "Profile candidate" : "Original EDID") + " download requested. Your edits are unchanged.");
     }
 
     async function exportFile() {
@@ -718,19 +1350,33 @@
         const {data} = preview;
         const payload = {original_hex: preview.original_hex, origin: preview.origin,
             edid_hex: data.edid_hex, review_token: data.review_token, ...options};
-        const blob = await exchange("/api/export", {method: "POST", body: JSON.stringify(payload)}, true);
-        verifyPreview(preview);
-        if (options.format === "bin") {
+        const blob = await exchange("/api/export", {method: "POST", body: JSON.stringify(payload)}, true)
+            .finally(() => verifyPreview(preview));
+        const binary = options.format === "bin" || options.format === "cru-bin";
+        if (binary) {
             const bytes = new Uint8Array(await blob.arrayBuffer());
-            if (bytes.length !== data.size_bytes || bytes.some((value, i) =>
-                value !== Number.parseInt(data.edid_hex.slice(2 * i, 2 * i + 2), 16))) {
+            const defaults = options.format === "cru-bin" ? options.template_extensions || options.default_extensions : [];
+            const expected = await verifiedBytes(data.edid_hex, data.document.sha256);
+            if (options.template_extensions) {
+                // The declared count includes the missing blocks. Only one count and checksum can change.
+                const hdmi = data.document.extension_override != null;
+                const checksum = hdmi ? 255 : 127;
+                expected[hdmi ? 134 : 126] = Math.max(data.document.extensions.length, ...defaults);
+                expected[checksum] = -expected.subarray(checksum - 127, checksum).reduce((a, b) => a + b, 0);
+            }
+            // Only trailing defaults are omitted. Interior defaults occupy a full zero block.
+            let size = data.size_bytes;
+            while (defaults.includes(size / 128 - 1)) size -= 128;
+            if (bytes.length !== size || bytes.some((value, i) => defaults.includes(Math.floor(i / 128)) ?
+                value !== 0 : value !== expected[i])) {
                 throw new Error("The download did not match the reviewed EDID.");
             }
         }
         verifyPreview(preview);
-        const prefix = options.default_extensions ? "edid-cru-defaults" :
+        const prefix = options.template_extensions ? "edid-cru-template-draft" :
+            options.default_extensions ? "edid-cru-defaults" :
             options.draft ? "edid-draft" : "edid-modified";
-        ui.download(blob, `${prefix}.${options.format}`);
+        ui.download(blob, `${prefix}.${binary ? "bin" : options.format}`);
         notify("Download requested. Browser edits have not changed.");
     }
 
@@ -739,7 +1385,9 @@
         const reference = snapshot();
         if (hasEdits()) {
             const action = await ui.dialog({title: "Reset edits?", message:
-                "Discard pending and applied edits in this browser and restore the original EDID. Device and boot settings are unchanged.",
+                "Discard pending and applied edits in this browser and restore the " +
+                (reference.origin.model_profile ? "profile candidate" : "original EDID") +
+                ". Device and boot settings are unchanged.",
             actions: [{label: "Cancel", value: null}, {label: "Reset", value: "reset"}]});
             if (action !== "reset") return;
         }
@@ -747,7 +1395,7 @@
         current = original;
         revision++;
         refresh();
-        notify("Original EDID restored in this browser.");
+        notify((reference.origin.model_profile ? "Profile candidate" : "Original EDID") + " restored in this browser.");
     }
 
     async function recall(reference, entry) {
@@ -777,19 +1425,25 @@
         return true;
     }
 
-    const ui = api.createWorkspaceUI({run, notify, recall, toggleSections: value => forms.collapse(value)});
+    const ui = api.createWorkspaceUI({
+        run, notify, recall, toggleSections: value => forms.collapse(value), historyChanged: updateControls,
+    });
     const drafts = api.createWorkspaceDrafts({ui, post, checked, checkedEdit, sameCopy});
     const forms = api.createWorkspaceFields({run, notify, edited, reviewAndApply, ui, catalog});
-    const trials = api.createWorkspaceTrials({run, notify, snapshot, fresh, delivery, post, request, ui,
+    const trials = api.createWorkspaceTrials({run, notify, snapshot, fresh, reviewDelivery, post, request, ui,
         readyForDevice, hasPending, invalidate, updateControls});
 
     api.workspace = Object.freeze({
         snapshot, readyForDevice, hasPending, hasEdits, prepare, preparePlan, showPreview, commit, delivery, request,
         prepareDefaults: file => prepareOverride("resolve_defaults", file),
         prepareExtensions: file => prepareOverride("copy_extensions", file), checkedRelinks,
-        loadConnector, loadFile, replaceSource, verifiedBytes, exportFile, reset, notify, setMode, dialog: ui.dialog,
+        prepareReplacement: file => prepareOverride("replace_extensions", file),
+        reviewCruFile: (reference, file, options) => run(() => reviewCruFile(reference, file, options)),
+        reviewCruBlock: (reference, block) => run(() => reviewCruFile(reference, null, {block})),
+        loadConnector, loadFile, readDocumentFile, replaceSource, verifiedBytes, exportFile, reset,
+        notify, setMode, dialog: ui.dialog,
         displayDrafts: () => drafts.displays(revision),
-        getConnectors: () => connectors.slice(), refreshConnectors, selectConnector, catalog,
+        getConnectors: () => connectors.slice(), refreshConnectors, inspectSources, selectConnector, catalog,
         originalDocument: () => original?.document ?? null,
         comparison: ui.comparison, startTrial: trials.start,
     });
@@ -799,7 +1453,8 @@
     forms.init();
     trials.init();
     action("read-btn", () => replaceSource(() => loadConnector(selector.value)));
-    action("refresh-btn", refreshConnectors);
+    action("refresh-btn", () => refreshConnectors(true));
+    action("display-sources-btn", inspectSources);
     action("mod-preview-btn", reviewAndApply);
     action("mod-apply-btn", reviewAndApply);
     action("mod-reset-btn", reset);
@@ -809,6 +1464,19 @@
     action("settings-btn", ui.settings);
     action("history-btn", () => ui.showHistory(snapshot()));
     action("drafts-btn", showDrafts);
+    action("cancel-all-btn", cancelAll);
+    document.addEventListener("edid-removal-change", () => {
+        if (!loading) revision++;
+        updateControls();
+    });
+    document.addEventListener("edid-guided-change", updateControls);
+    document.addEventListener("edid-copy-change", updateControls);
+    $("recover-file-btn").addEventListener("click", () => $("recover-file-input").click());
+    $("recover-file-input").addEventListener("change", event => {
+        const file = event.target.files[0];
+        event.target.value = "";
+        if (file) run(() => recoverFile(file));
+    });
     $("file-label").addEventListener("click", () => $("file-input").click());
     $("file-input").addEventListener("change", event => {
         const file = event.target.files[0];

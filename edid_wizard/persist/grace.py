@@ -13,7 +13,7 @@ from pathlib import Path
 from .._atomic import atomic_write
 from .._errors import ConfirmGateError, PersistError
 from .._naming import validate_connector
-from ._io import Transaction, command, connector_lock, encode_json, regular_file, service_enabled
+from ._io import RemovalReview, Transaction, command, connector_lock, encode_json, regular_file, service_enabled
 from ._paths import (
     GRACE_SCRIPT_DIR,
     GRACE_STATE_DIR,
@@ -218,14 +218,14 @@ def _write_rehearsal_log(rehearsal_marker_dir: str, connector: str, method: str,
     atomic_write(directory / f"rehearsal-{outcome}-{connector}-{stamp}.log", body.encode(), exclusive=True)
 
 
-def _finish_rehearsal(record: Installation, *, keep: bool) -> None:
+def _finish_rehearsal(record: Installation, *, keep: bool, reviewed: RemovalReview | None = None) -> None:
     roots = record.roots
     unit = roots.grace_files(record.connector)[-1]
     tx = Transaction(roots, record.connector, record.files, record.method)
     record.check_files(missing_ok=True)
     if keep:
         require_trial(record)
-    with tx.protect([unit]):
+    with tx.protect([unit], reviewed=reviewed):
         tx.check_owner()
         retire(record, tx)
         tx.consume(record.record)
@@ -262,6 +262,7 @@ def confirm_grace(
 ) -> bool:
     from . import require_root
     from ._manage import _firmware_lock, _retain_removal
+    from ._state import _check_running_mapping
     from .firmware import _check_firmware_journals
 
     if confirm is not True:
@@ -299,13 +300,18 @@ def confirm_grace(
             require_mapping = status["firmware_runtime_mapping"] is True
 
         def verify_confirmation() -> None:
-            # The final service query can block. Check the writer and display
-            # after it returns, while the transaction can still restore the trial.
+            # Service queries and display reads can both block while the trial is being confirmed.
             if record.method == "firmware":
                 _verify_firmware_confirmation(record, require_mapping=require_mapping)
             else:
                 _require_writer_enabled(record)
                 record.verify_active()
+            # Either service can change during the display read without changing its unit file.
+            tx.check_activation()
+            _require_writer_enabled(record)
+            record.check_live_writer()
+            if record.method == "firmware":
+                _check_running_mapping(connector, required=require_mapping)
 
         unit = record.roots.grace_files(connector)[-1]
         with tx.protect([unit], verify_display=verify_confirmation):

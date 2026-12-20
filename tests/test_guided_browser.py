@@ -114,6 +114,56 @@ def test_sources_stepper_and_failed_read_cannot_reuse_an_old_target(display_page
     assert not model.bodies("/api/write") and not model.bodies(PERSIST)
 
 
+@pytest.mark.parametrize("late", [False, True])
+def test_header_file_replaces_quick_read_without_a_stale_alert(display_page, late):  # noqa: F811
+    model, page = display_page, display_page.page
+    path = "/api/read/" + PORT
+    model.failures[path] = (400, {"error": "Read failed."})
+    if late:
+        model.delay.add(path)
+    with page.expect_request("**" + path):
+        page.locator("#guided-read-btn").click()
+    if not late:
+        page.locator("#guided-step1-error", has_text="Read failed.").wait_for()
+        page.locator("#guided-feedback").wait_for(state="hidden")
+
+    model.upload(display_variant())
+    if late:
+        page.locator("#guided-heading-2").click()
+        model.release()
+        page.locator("#guided-feedback").wait_for(state="hidden")
+    assert not page.locator("#guided-step1-error").text_content()
+    assert not page.locator("#warning-text").text_content()
+    assert page.locator("#guided-heading-2").get_attribute("aria-expanded") == "true"
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == display_variant().hex()
+
+
+@pytest.mark.parametrize("temporary_copy", [False, True])
+def test_new_file_supersedes_delayed_quick_display_sources(display_page, temporary_copy):  # noqa: F811
+    model, page = display_page, display_page.page
+    path = "/api/override-status"
+    trigger = "#guided-sources-btn"
+    if temporary_copy:
+        model.replies[path] = lambda body: {
+            **body, "connected": True, "active": False, "edid_sha256": hashlib.sha256(DISPLAY).hexdigest(),
+            "override_sha256": hashlib.sha256(display_variant(2)).hexdigest(),
+        }
+        page.locator(trigger).click()
+        trigger = "#open-staged-btn"
+        page.locator(trigger).wait_for()
+    model.delay.add(path)
+    model.failures[path] = (409, {"error": "The temporary override changed."})
+    with page.expect_request("**" + path):
+        page.locator(trigger).click()
+    model.upload(display_variant())
+    page.locator("#guided-heading-2").click()
+    model.release()
+    page.locator("#guided-feedback").wait_for(state="hidden")
+    assert not page.locator("#warning-text").text_content()
+    assert page.locator("#guided-heading-2").get_attribute("aria-expanded") == "true"
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == display_variant().hex()
+
+
 def test_cancel_opening_quick_fix_releases_controls_before_catalog_returns(display_page):  # noqa: F811
     model = display_page
     p = model.page
@@ -139,6 +189,25 @@ def test_cancel_opening_quick_fix_releases_controls_before_catalog_returns(displ
     assert not model.bodies("/api/modify") and not model.bodies("/api/write")
 
 
+def test_expert_audio_and_video_require_different_cta_space(display_page):  # noqa: F811
+    from edid_wizard.editor import OperationError, edit_document
+    from tests.test_web_workspace import read_in_fields
+
+    # The existing lists have room for one video code but no three-byte audio descriptor.
+    read_in_fields(display_page)
+    p = display_page.page
+    assert p.locator("#mod-add-video-btn").is_enabled()
+    assert p.locator("#mod-add-audio-btn").is_disabled()
+    assert "No room" in p.locator("#mod-add-audio-btn").get_attribute("title")
+    with pytest.raises(OperationError, match="Not enough space"):
+        edit_document(DISPLAY, [{
+            "type": "add_audio_format", "extension": 2,
+            "params": {"format_code": 2, "channels": 2, "sample_rates_khz": [48], "max_bitrate_kbps": 640},
+        }])
+    assert p.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
+    assert not display_page.bodies("/api/modify") and not display_page.bodies("/api/write")
+
+
 @pytest.mark.parametrize(("kind", "field", "value", "key"), [
     ("video", "video-vic", "219", None),
     ("audio", "audio-format", "2", "Enter"),
@@ -150,6 +219,10 @@ def test_quick_fix_waits_for_open_expert_entry(display_page, kind, field, value,
     p = display_page.page
     quick = p.locator("#mode-toggle-quick")
     assert quick.get_attribute("aria-pressed") == "true"
+    if kind == "audio":
+        from tests.browser_workspace import display_with_cta_timing
+
+        display_page.devices[PORT] = display_with_cta_timing()
     read_in_fields(display_page)
     p.locator("#mod-gamma").fill("2.40")
     p.locator(f"#mod-add-{kind}-btn").click()
@@ -257,6 +330,54 @@ def test_saved_vrr_rejects_unreachable_maximum_and_cancel_preserves_each_display
         p.locator(f"#guided-body-{step}").wait_for()
         assert p.evaluate("EDIDWIZ.workspace.snapshot().origin.connector") == connector
         assert p.evaluate(current) == expected
+    assert not model.bodies("/api/write") and not model.bodies(PERSIST)
+
+
+@pytest.mark.parametrize("path", ["/api/diff", "/api/modify", "/api/export"])
+@pytest.mark.parametrize("outcome", ["superseded", "superseded-error", "current-error"])
+def test_quick_file_review_only_reports_the_current_copy(display_page, path, outcome):  # noqa: F811
+    from tests.test_web_workspace import read_in_fields
+
+    model, page = display_page, display_page.page
+    if path == "/api/modify":
+        read_in_fields(model)
+        page.locator("#mod-gamma").fill("2.4")
+        page.locator("#mode-toggle-quick").click()
+    else:
+        model.read()
+    downloads = []
+    page.on("download", downloads.append)
+    if outcome != "current-error":
+        model.delay.add(path)
+    if outcome.endswith("-error"):
+        model.failures[path] = (400, {"error": "File review failed."})
+    if path == "/api/export":
+        page.locator("#guided-heading-4").click()
+        page.locator("#guided-export-btn").click()
+    else:
+        page.locator("#guided-heading-3").click()
+    with page.expect_request("**" + path):
+        page.locator("#export-download" if path == "/api/export" else "#guided-preview-btn").click()
+    if outcome != "current-error":
+        # The header remains available while Quick fix waits for the server.
+        page.locator("#file-input").set_input_files({
+            "name": "new.bin", "mimeType": "application/octet-stream", "buffer": display_variant(),
+        })
+        if path == "/api/modify":
+            page.locator("#replace-document").click()
+        page.locator("#workspace-source", has_text="new.bin").wait_for(state="attached")
+        message = page.locator("#status-text").text_content()
+        model.release()
+    else:
+        page.locator("#warning-text", has_text="File review failed.").wait_for()
+    page.locator("#guided-feedback").wait_for(state="hidden")
+    warning = page.locator("#warning-text").text_content()
+    if outcome == "current-error":
+        assert warning == "File review failed."
+    else:
+        assert not warning and page.locator("#status-text").text_content() == message
+        assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == display_variant().hex()
+    assert page.locator("#modal-root").is_hidden() and not downloads
     assert not model.bodies("/api/write") and not model.bodies(PERSIST)
 
 
@@ -717,6 +838,34 @@ def _installed_copy(model):
     p.locator("#guided-open-saved-btn:enabled").wait_for()
     assert OWNER not in model.devices and p.locator("#guided-recovery-select").input_value() == OWNER
     return p
+
+
+def test_late_pre_install_copy_cannot_supersede_a_read_from_an_empty_workspace(display_page):  # noqa: F811
+    model, page = display_page, display_page.page
+    model.status[OWNER] = _record(
+        pending_confirmation=False, transaction_pending=False, backup_verified=True,
+        persisted_hex_source="override_file",
+        installation_sha256=hashlib.sha256(DISPLAY).hexdigest(),
+        pre_install_sha256=hashlib.sha256(display_variant()).hexdigest(),
+    )
+    page.reload()
+    page.locator("#status-manage-btn", has_text="Installations (1)").click()
+    assert page.evaluate("EDIDWIZ.workspace.snapshot()") is None
+    saved = "/api/installation-original"
+    live = "/api/read/" + PORT
+    model.replies[saved] = lambda body: {**body, "edid_hex": display_variant().hex()}
+    model.delay.update((saved, live))
+    with page.expect_request("**" + saved):
+        page.locator("#guided-open-original-btn").click()
+    with page.expect_request("**" + live):
+        page.locator("#read-btn").click()
+    model.release()
+    page.locator("#guided-feedback").wait_for(state="hidden")
+    assert not model.bodies("/api/parse") and not page.locator("#warning-text").text_content()
+    model.release()
+    page.locator("#workspace-source", has_text=PORT).wait_for(state="attached")
+    assert page.evaluate("EDIDWIZ.workspace.readyForDevice()")
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
 
 
 def test_open_saved_copy_offline_keeps_reviewed_edits_and_drops_device_binding(display_page):  # noqa: F811

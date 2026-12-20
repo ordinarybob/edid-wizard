@@ -262,17 +262,26 @@ def _video_list(y420_only: bool) -> tuple[int, bytes]:
     return (7, b"\x0e") if boolean("y420_only", y420_only) else (2, b"")
 
 
+def _before_video_edit(edid: EdidData, vic: int, y420_only: bool, allow_repeats: bool) -> list[int]:
+    """A repeated VIC may have separate slots but cannot be both ordinary and 4:2:0-only."""
+    regular = _vics(edid)
+    restricted = _vics(edid, restricted=True)
+    same, other = (restricted, regular) if y420_only else (regular, restricted)
+    if vic in other or (not allow_repeats and vic in same):
+        raise ValueError(f"VIC {vic} already present in the EDID")
+    return regular
+
+
 def add_video_mode(
     edid: EdidData, vic: int, *, native: bool = False, position: int | None = None,
     record_index: int | None = None, create: bool = False,
-    y420_only: bool = False, allow_unassigned: bool = False,
+    y420_only: bool = False, allow_unassigned: bool = False, allow_repeats: bool = False,
 ) -> EdidData:
     """Insert an SVD without granting map or 3D capabilities. Unassigned VICs are for offline drafts."""
     tag, prefix = _video_list(y420_only)
     value = _svd(vic, native, allow_unassigned=allow_unassigned)
-    before = _vics(edid)
-    if vic in before or vic in _vics(edid, restricted=True):
-        raise ValueError(f"VIC {vic} already present in the EDID")
+    boolean("allow_repeats", allow_repeats)
+    before = _before_video_edit(edid, vic, y420_only, allow_repeats)
     result, local = insert_item(edid, tag, bytes([value]), record_index, position, prefix=prefix, create=create)
     if y420_only:
         return result
@@ -315,9 +324,11 @@ def remove_video_mode(
 def set_video_mode(
     edid: EdidData, index: int, *, vic: int | None = None, native: bool | None = None,
     record_index: int | None = None, y420_only: bool = False, allow_unassigned: bool = False,
+    allow_repeats: bool = False,
 ) -> EdidData:
     """Edit an SVD and drop lost references. Unassigned VICs are for offline drafts."""
     tag, prefix = _video_list(y420_only)
+    boolean("allow_repeats", allow_repeats)
     row, slot, data = item_at(list_items(edid, tag, record_index, prefix=prefix), index)
     old = video_code(data[0])
     value = _svd(
@@ -328,9 +339,7 @@ def set_video_mode(
         return edid
     if vic is None or vic == old:
         return replace_item(edid, tag, row, slot, bytes([value]), prefix=prefix)
-    before = _vics(edid)
-    if vic in before or vic in _vics(edid, restricted=True):
-        raise ValueError(f"VIC {vic} already present in the EDID")
+    before = _before_video_edit(edid, vic, y420_only, allow_repeats)
     result = replace_item(edid, tag, row, slot, bytes([value]), prefix=prefix)
     positions: list[int | None] = list(range(len(before)))
     if not y420_only:
@@ -379,10 +388,11 @@ def set_y420_capability_map(
 
 def set_y420_video_modes(
     edid: EdidData, vics: list[int], *, native_vics: list[int] | None = None, record_index: int | None = None,
-    create: bool = False, allow_unassigned: bool = False,
+    create: bool = False, allow_unassigned: bool = False, allow_repeats: bool = False,
 ) -> EdidData:
-    """Set a 4:2:0-only list. Empty removes the block. Unassigned VICs require an offline draft."""
+    """Set a 4:2:0-only list. Empty removes the block. Edit mixed native flags by slot."""
     boolean("allow_unassigned", allow_unassigned)
+    boolean("allow_repeats", allow_repeats)
     if boolean("create", create) and (record_index is not None or not vics):
         raise ValueError("A new 4:2:0-only list needs at least one VIC and no record_index")
     match = None if create else find_record(edid, 7, b"\x0e", record_index)
@@ -390,8 +400,13 @@ def set_y420_video_modes(
     old = [video_code(value) for value in previous]
     if not isinstance(vics, (list, tuple)) or any(type(v) is not int for v in vics):
         raise ValueError("Expected a list of CTA VICs")
+    # A whole-list native selection refers to a VIC, not an occurrence.
+    # Do not promote a surviving ordinary slot to native by guessing.
+    inherited = [video_code(v) for v in previous if 129 <= v <= 192 and video_code(v) in vics]
+    if any(v in previous for v in inherited):
+        raise ValueError("Edit repeated 4:2:0-only VICs with mixed native flags by individual slot")
     if native_vics is None:
-        native_vics = [video_code(v) for v in previous if 129 <= v <= 192 and video_code(v) in vics]
+        native_vics = inherited
     if not isinstance(native_vics, (list, tuple)) or any(type(v) is not int or v not in vics for v in native_vics):
         raise ValueError("A native VIC must be present in the 4:2:0-only list")
     data = bytes(_svd(v, v in native_vics, allow_unassigned=allow_unassigned) for v in vics)
@@ -401,7 +416,8 @@ def set_y420_video_modes(
     for v in old:
         others.remove(v)
     normal = _vics(edid)
-    if len(vics) != len(set(vics)) or set(vics).intersection(normal + others):
+    repeats = len(vics) != len(set(vics)) or bool(set(vics).intersection(others))
+    if set(vics).intersection(normal) or (not allow_repeats and repeats):
         raise ValueError("4:2:0-only video modes must be unique and absent from regular Video Data Blocks")
     result = write_record(edid, match[0] if match else None, 7, b"\x0e" + data if data else None)
     return remap_video_references(result, list(range(len(normal))), removed_vics=old)

@@ -4,11 +4,72 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from ..parser import EdidData
+from ..parser import DetailedTiming, DisplayIdTiming, EdidData
 from ..parser.base import _parse_detailed_timing
-from ..timing import calculate_timing
+from ..timing import TimingParams, _calculate_signal
 from ._common import rebind
 from .dtd import _location, _position, _timings, add_detailed_timing, set_detailed_timing
+
+
+def _timing_source(
+    edid: EdidData, target: str, extension_index: int | None,
+    replace_index: int | None, record_index: int | None,
+) -> tuple[EdidData, int, DetailedTiming | DisplayIdTiming | None]:
+    """Select the same descriptor for calculation and encoding, including record-local indices."""
+    if target != "displayid":
+        if replace_index is None:
+            return edid, 0, None
+        rows = _timings(edid, _location(edid, target, extension_index))
+        return edid, 0, _parse_detailed_timing(rows[_position(replace_index, len(rows))])
+    if extension_index is not None:
+        edid = edid.with_extension(extension_index)
+        if edid.displayid_index != extension_index:
+            raise ValueError("Choose a DisplayID extension")
+    if not edid.displayid:
+        raise ValueError("Add a DisplayID extension before adding a DisplayID resolution")
+    kind = 1 if edid.displayid.version_major == 1 else 7
+    if replace_index is None:
+        return edid, kind, None
+    timings = edid.displayid.timings
+    if record_index is not None:
+        timings = [t for t in timings if t.record_index == record_index]
+    if type(replace_index) is not int or not 0 <= replace_index < len(timings):
+        raise ValueError("DisplayID timing index out of range")
+    previous = timings[replace_index]
+    if previous.timing_type != kind:
+        raise ValueError("Selected timing belongs to another DisplayID version")
+    return edid, kind, previous
+
+
+def _program_signal(
+    kind: int, previous: DetailedTiming | DisplayIdTiming | None,
+    width: int, height: int, refresh_hz: float | None, *, method: str,
+    interlaced: bool, video_optimized: bool, manual: Mapping[str, object] | None,
+    polarity: tuple[bool, bool] | None, clipboard: bool, cru_image_size: bool,
+) -> TimingParams:
+    # Both the calculator and the descriptor writer produce separate sync.
+    composite = previous if isinstance(previous, DetailedTiming) and previous.sync_type != 3 else None
+    if composite is not None and not cru_image_size:
+        raise ValueError("Use explicit CRU conversion or keep composite sync in the raw editor")
+    if polarity is None and method in ("exact", "exact-reduced") and previous is not None:
+        if composite is not None:
+            # CRU reads bits 1 and 2 as polarities even for sync on green and serration.
+            h = composite.h_sync_positive
+            polarity = (h if h is not None else not composite.sync_on_green), bool(composite.serrated)
+        elif previous.h_sync_positive is not None and previous.v_sync_positive is not None:
+            polarity = previous.h_sync_positive, previous.v_sync_positive
+    return _calculate_signal(
+        width, height, refresh_hz, method=method, interlaced=interlaced, dtd=kind == 0,
+        clock_step_khz=1 if kind == 7 else 10, video_optimized=video_optimized,
+        manual=manual, polarity=polarity, clipboard=clipboard,
+    )
+
+
+def _check_cru_size(target: str, enabled: bool, width_mm: int | None, height_mm: int | None) -> None:
+    if type(enabled) is not bool:
+        raise ValueError("cru_image_size must be a boolean")
+    if enabled and (target == "displayid" or width_mm is not None or height_mm is not None):
+        raise ValueError("cru_image_size requires an EDID timing without explicit image dimensions")
 
 
 def program_timing(
@@ -17,11 +78,11 @@ def program_timing(
     extension_index: int | None = None, position: int | None = None, replace_index: int | None = None,
     video_optimized: bool = False, manual: Mapping[str, object] | None = None,
     polarity: tuple[bool, bool] | None = None,
-    h_image_size_mm: int | None = None, v_image_size_mm: int | None = None,
+    h_image_size_mm: int | None = None, v_image_size_mm: int | None = None, cru_image_size: bool = False,
     preferred: bool | None = None, ycbcr420: bool | None = None,
     h_border: int | None = None, v_border: int | None = None,
     stereo_mode: int | None = None, stereo: int | None = None, aspect_code: int | None = None,
-    record_index: int | None = None, create: bool = False,
+    record_index: int | None = None, create: bool = False, cru_type_i: bool = False,
 ) -> EdidData:
     """Use full-frame pixels, field refresh and an explicit destination.
 
@@ -30,7 +91,10 @@ def program_timing(
     Exact and Exact reduced retain the replaced timing's separate sync
     polarities unless an explicit pair is supplied. EDID stereo_mode and
     DisplayID stereo use separate encodings. Omission preserves existing flags.
+    CRU mode uses the encoded active counts, including field height, to set
+    image size. Only that mode converts a composite descriptor to separate sync.
     """
+    _check_cru_size(target, cru_image_size, h_image_size_mm, v_image_size_mm)
     if replace_index is not None and position is not None:
         raise ValueError("Choose insert position or replace index, never both")
     displayid = target == "displayid"
@@ -38,50 +102,31 @@ def program_timing(
         raise ValueError(f"Unknown timing target {target!r}")
     if type(create) is not bool:
         raise ValueError("create must be a boolean")
+    if type(cru_type_i) is not bool:
+        raise ValueError("cru_type_i must be a boolean")
+    if cru_type_i and not create:
+        raise ValueError("CRU revision 1 requires a new Type I list")
     if not displayid and (record_index is not None or create):
         raise ValueError("A timing record requires a DisplayID target")
     if create and replace_index is not None:
         raise ValueError("Cannot replace an existing timing in a new list")
-    kind = 0
     before = edid
-    previous = None
     if displayid:
         if h_border is not None or v_border is not None or stereo_mode is not None:
             raise ValueError("EDID borders and stereo mode do not apply to DisplayID timings")
         if h_image_size_mm is not None or v_image_size_mm is not None:
             raise ValueError("DisplayID Type I/VII timings carry no physical image size")
-        if extension_index is not None:
-            edid = edid.with_extension(extension_index)
-            if edid.displayid_index != extension_index:
-                raise ValueError("Choose a DisplayID extension")
-        if not edid.displayid:
-            raise ValueError("Add a DisplayID extension before adding a DisplayID resolution")
-        kind = 1 if edid.displayid.version_major == 1 else 7
-        timings = edid.displayid.timings
-        if record_index is not None:
-            timings = [t for t in timings if t.record_index == record_index]
-        if type(replace_index) is int and 0 <= replace_index < len(timings):
-            previous = timings[replace_index]
-            if previous.timing_type != kind:
-                raise ValueError("Selected timing belongs to another DisplayID version")
     elif aspect_code is not None:
         raise ValueError("An explicit aspect code requires a DisplayID timing")
     elif stereo is not None:
         raise ValueError("Use stereo_mode for EDID detailed timings")
     elif preferred is not None or ycbcr420 is not None:
         raise ValueError("Use the native list order for an EDID detailed timing")
-    if polarity is None and method in ("exact", "exact-reduced") and replace_index is not None:
-        if previous is not None:
-            polarity = previous.h_sync_positive, previous.v_sync_positive
-        elif not displayid:
-            rows = _timings(edid, _location(edid, target, extension_index))
-            original = _parse_detailed_timing(rows[_position(replace_index, len(rows))])
-            if original.h_sync_positive is not None and original.v_sync_positive is not None:
-                polarity = original.h_sync_positive, original.v_sync_positive
-    timing = calculate_timing(
-        width, height, refresh_hz, method=method, interlaced=interlaced, dtd=not displayid,
-        clock_step_khz=10 if kind == 1 else 1, video_optimized=video_optimized,
-        manual=manual, polarity=polarity,
+    edid, kind, previous = _timing_source(edid, target, extension_index, replace_index, record_index)
+    timing = _program_signal(
+        kind, previous, width, height, refresh_hz, method=method, interlaced=interlaced,
+        video_optimized=video_optimized, manual=manual, polarity=polarity, clipboard=False,
+        cru_image_size=cru_image_size,
     )
     if displayid:
         from ..signals import displayid_aspect_code
@@ -101,18 +146,23 @@ def program_timing(
             assert aspect_code is not None
             result = add_displayid_timing(
                 edid, **timing.as_displayid(kind), timing_type=kind, index=position,
-                preferred=preferred or False, ycbcr420=ycbcr420 or False, stereo=0 if stereo is None else stereo,
-                aspect_code=aspect_code, record_index=record_index, create=create,
+                preferred=False if preferred is None else preferred,
+                ycbcr420=False if ycbcr420 is None else ycbcr420, stereo=0 if stereo is None else stereo,
+                aspect_code=aspect_code, record_index=record_index, create=create, cru_type_i=cru_type_i,
             )
         return rebind(before, result) if extension_index is not None else result
+    fields = timing.as_dtd()
+    if cru_image_size:
+        h_image_size_mm = fields["h_active"] // 4
+        v_image_size_mm = fields["v_active"] // 4
     if replace_index is not None:
         return set_detailed_timing(
-            edid, replace_index, **timing.as_dtd(), sync_type=3, target=target, extension_index=extension_index,
+            edid, replace_index, **fields, sync_type=3, target=target, extension_index=extension_index,
             h_image_size_mm=h_image_size_mm, v_image_size_mm=v_image_size_mm,
             h_border=h_border, v_border=v_border, stereo_mode=stereo_mode,
         )
     return add_detailed_timing(
-        edid, **timing.as_dtd(), position=position, target=target, extension_index=extension_index,
+        edid, **fields, position=position, target=target, extension_index=extension_index,
         h_image_size_mm=h_image_size_mm, v_image_size_mm=v_image_size_mm,
         h_border=0 if h_border is None else h_border, v_border=0 if v_border is None else v_border,
         stereo_mode=0 if stereo_mode is None else stereo_mode,

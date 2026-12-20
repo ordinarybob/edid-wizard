@@ -193,9 +193,10 @@ def set_speaker_allocation(
     lfe2: bool | None = None, tpbc: bool | None = None, sil_sir: bool | None = None,
     tpsil_tpsir: bool | None = None, tpbl_tpbr: bool | None = None, btfc: bool | None = None,
     btfl_btfr: bool | None = None, tpls_tprs: bool | None = None, record_index: int | None = None,
-    layout: str | None = None,
+    layout: str | None = None, clear_reserved_bits: bool = False,
 ) -> EdidData:
-    """Set individual positions or replace all known positions with a layout from the catalog."""
+    """Edit positions or choose a layout. Optionally clear reserved bits 20–23 as in CRU."""
+    boolean("clear_reserved_bits", clear_reserved_bits)
     index, data = _record(edid, b"", 3, record_index, tag=4)
     if len(data) != 3:
         raise ValueError("Speaker Allocation requires three bytes")
@@ -212,6 +213,8 @@ def set_speaker_allocation(
     if index is None and all(v is None for v in values):
         return edid
     _flags(data, 0, values)
+    if clear_reserved_bits:
+        data[2] &= 0x0F
     return write_record(edid, index, 4, bytes(data))
 
 

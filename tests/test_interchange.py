@@ -12,6 +12,7 @@ from edid_wizard.interchange import (
     IMPORT_FORMATS,
     MAX_INPUT_BYTES,
     copy_resolutions,
+    encode_default_export,
     export_edid,
     import_edid,
     load_edid,
@@ -100,6 +101,21 @@ def test_hex_editor_inputs(delimiter):
     raw = _doc()
     text = "EDID (in hex):\n" + delimiter.join(f"0x{x:02x}" for x in raw)
     assert import_edid(text.encode()) == raw
+
+
+def test_monitor_inf_rejects_reserved_manufacturer_bit_even_with_default_extensions():
+    source = _doc(_cta("41 10"))
+    base = bytearray(source[:127])
+    base[8] |= 0x80
+    raw = _checked(bytes(base)) + source[128:]
+    # Both IDs decode as ACM, but the damaged one cannot identify a monitor in an INF.
+    assert parse_edid(raw).base.manufacturer_id == "ACM"
+    assert export_edid(raw, "bin") == raw
+    assert encode_default_export(raw, raw, [1], "cru-bin") == raw[:128]
+    with pytest.raises(ValueError, match="manufacturer"):
+        export_edid(raw, "inf")
+    with pytest.raises(ValueError, match="manufacturer"):
+        encode_default_export(raw, raw, [1], "inf")
 
 
 def test_monitor_inf_indexed_override_and_real_cru_delreg():

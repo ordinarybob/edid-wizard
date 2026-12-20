@@ -186,6 +186,15 @@ class Installation:
         return [*paths, self.record]
 
     @property
+    def settled_files(self) -> list[Path]:
+        """Existing paths to archive or replay for a verified, settled predecessor."""
+        paths = self.primary
+        if self.oneshot:
+            # Both pending and consuming claims must be absent after confirmation.
+            paths.extend(self.roots.trial_files(self.connector)[1:4])
+        return [*paths, self.record]
+
+    @property
     def tracked(self) -> list[Path]:
         paths = [] if self.rehearsal else self.primary
         if self.grace:
@@ -271,8 +280,7 @@ class Installation:
 
             # Older archives pin only the original EDID. Check the actual files
             # that recovery would publish before allowing the trial to run.
-            saved: dict[Path, bytes] = {}
-            for path in [self.record, *primary]:
+            def saved(path: Path) -> bytes:
                 entry = files[str(path)]
                 mode = entry["mode"]
                 required = 0o500 if self.method == "udev" and path == primary[2] else 0o400
@@ -280,16 +288,33 @@ class Installation:
                     os.name == "posix" and (mode & 0o022 or mode & required != required)
                 ):
                     raise ValueError(f"Invalid saved permissions for {path}")
-                saved[path] = bytes.fromhex(entry["data"])
-            prior = _decode_installation(self.connector, self.record, saved[self.record])
-            if (prior.grace or prior.oneshot or prior.installation_id == self.installation_id
-                    or prior.method != self.method or prior.roots != self.roots or prior.primary != primary
+                return bytes.fromhex(entry["data"])
+
+            prior = _decode_installation(self.connector, self.record, saved(self.record))
+            if (prior.grace or prior.installation_id == self.installation_id
+                    or prior.method != self.method or prior.roots != self.roots
+                    or (self.method == "udev" and prior.systemd_udev != self.systemd_udev)
                     or prior.original_sha256 != self.original_sha256):
                 raise ValueError("The saved owner is not a matching prior installation")
+            if prior.oneshot:
+                from .oneshot import witness
+
+                # This transition always archives the complete confirmed set.
+                # A new trial has no published artifacts yet. A stored one must
+                # pin this archive before it can reinstate a permanent writer.
+                pending, installed, applied, permanent, claim = self.roots.trial_files(self.connector)
+                expected = witness(prior, prior.boot)
+                if (
+                    prior.activation != "confirmed" or prior.artifacts.get(str(prior.backup)) is None
+                    or (self.artifacts and self.artifacts.get(str(self.backup)) is None)
+                    or any(files[str(p)] is not None for p in (primary[1], pending, claim))
+                    or any(saved(p) != expected for p in (installed, applied, permanent))
+                ):
+                    raise ValueError("Invalid saved one-shot confirmation evidence")
             if self.method == "firmware" and (prior.bootloader, prior.initramfs) != (self.bootloader, self.initramfs):
                 raise ValueError("The saved firmware adapters differ from the trial")
-            for path in primary:
-                if digest(saved[path]) != prior.artifacts.get(str(path)):
+            for path in prior.primary:
+                if digest(saved(path)) != prior.artifacts.get(str(path)):
                     raise ValueError(f"The saved file differs from the prior installation: {path}")
             if self.method == "systemd" and type(backup["services"][primary[1].name]) is not bool:
                 raise ValueError("Invalid prior service activation")
@@ -318,8 +343,18 @@ class Installation:
     def check_writer(self) -> None:
         """Check ownership and competing files before writing or retiring recovery."""
         self.check_files()
+        if self.oneshot and self.activation == "confirmed":
+            from .oneshot import confirmed_oneshot
+
+            confirmed_oneshot(self)
         if conflict := writer_conflict(self.connector, self.roots, self):
             raise ConfirmGateError(conflict)
+
+    def check_live_writer(self) -> None:
+        """A local writer cannot claim a firmware selection. File-only removal remains available."""
+        self.check_writer()
+        if self.method != "firmware":
+            check_unmanaged_firmware(self.connector)
 
     def verify_active(self, *, require_firmware_mapping: bool = False) -> None:
         from . import read_edid_from_drm
@@ -332,6 +367,8 @@ class Installation:
             raise ConfirmGateError("The display does not report the exact installed EDID. Refusing confirmation.")
         if self.method == "firmware":
             _check_running_mapping(self.connector, required=require_firmware_mapping)
+        # A competing writer or firmware mapping can appear during DRM reads.
+        self.check_live_writer()
 
 
 def read_installation(connector: str, state_dir: str = GRACE_STATE_DIR) -> Installation | None:
@@ -396,9 +433,15 @@ def _state_entries(state_dir: str) -> Iterator[tuple[str, str, Path]]:
             if index >= _MAX_STATE_ENTRIES:
                 raise PersistError("Too many entries in the installation state directory")
             prefix, _, tail = entry.name.partition("-")
-            if prefix not in {"installation", "transaction"} or not tail.endswith(".json"):
+            if prefix in {"installation", "transaction"} and tail.endswith(".json"):
+                connector = tail[:-len(".json")]
+            elif prefix in {"pending", "install", "test", "udev"} and "-card" in entry.name:
+                # A marker can outlive its owner. Match only the exact paths
+                # generated for this connector, never a similarly named backup.
+                prefix = "recovery"
+                connector = entry.name[entry.name.index("-card") + 1:].removesuffix(".consuming")
+            else:
                 continue
-            connector = tail[:-len(".json")]
             if not connector.isascii():
                 continue
             try:
@@ -406,6 +449,10 @@ def _state_entries(state_dir: str) -> Iterator[tuple[str, str, Path]]:
             except ValueError:
                 continue
             path = root / entry.name
+            if prefix == "recovery":
+                roots = Paths(state=state_dir)
+                if path.absolute() not in (*roots.grace_files(connector)[:3], *roots.trial_files(connector)):
+                    continue
             if prefix == "transaction" and regular_file(path) is None:
                 continue
             yield prefix, connector, path
@@ -423,7 +470,7 @@ def list_installations(*, state_dir: str = GRACE_STATE_DIR) -> list[str]:
     names = set()
     for kind, connector, _ in _state_entries(state_dir):
         # The filename identifies a blocked port. Only status can offer a verified reload.
-        if kind == "transaction" or read_installation(connector, state_dir) is not None:
+        if kind != "installation" or read_installation(connector, state_dir) is not None:
             names.add(connector)
     names.update(pending_group(Paths(state=state_dir)))
     return sorted(names)
@@ -455,12 +502,13 @@ def validate_delivery(connector: str, active: bytes, candidate: bytes) -> str | 
     except ValueError:
         owner = read_installation(connector)
         if (
-            not owner or owner.method not in {"systemd", "udev"} or owner.grace or owner.oneshot
+            not owner or owner.method not in {"systemd", "udev"} or owner.grace
+            or (owner.oneshot and (owner.activation != "confirmed" or owner.artifacts.get(str(owner.backup)) is None))
             or owner.original_sha256 == owner.sha256 or digest(active) != owner.sha256
             or regular_file(owner.roots.journal(connector)) is not None or connector in pending_group(owner.roots)
         ):
             raise
-        owner.check_files()
+        owner.check_live_writer()
         original = owner.baseline()
         if not owner.matches_active(active, baseline=original):
             raise
@@ -491,7 +539,7 @@ def validate_baseline(
     _validate_edid_data(actual)
     if expected is not None and expected != actual:
         raise ValueError("Connector EDID changed since preview. Read the selected display again.")
-    if previous is None:
+    if previous is None or method != "firmware":
         check_unmanaged_firmware(connector)
     original = previous.baseline() if previous else actual
     if previous and digest(actual) not in (previous.original_sha256, previous.sha256):
@@ -546,7 +594,7 @@ def validate_baseline(
 
 
 def check_unmanaged_firmware(connector: str) -> None:
-    """An unowned mapping cannot establish a clean baseline for the first installation."""
+    """Only a managed firmware installation may rely on a boot or live firmware mapping."""
     try:
         selected = running_firmware_override(connector)
     except (OSError, ValueError, PersistError) as exc:
@@ -556,8 +604,8 @@ def check_unmanaged_firmware(connector: str) -> None:
         ) from exc
     if selected:
         raise ConfirmGateError(
-            f"A boot or running setting selects an EDID firmware file for {connector} without an installation record. "
-            "Reboot without this mapping and read the display again before installing."
+            f"A boot or running setting selects an unmanaged EDID firmware file for {connector}. "
+            "Reboot without this mapping and read the display again before installing or applying an override."
         )
 
 
@@ -567,19 +615,21 @@ def reject_conflicts(connector: str, roots: Paths, previous: Installation | None
     trial = roots.trial_files(connector)
     if any(regular_file(p) is not None for p in grace):
         raise ValueError(f"grace install pending for {connector}. Confirm or remove it first.")
-    if any(regular_file(p) is not None for p in trial):
-        from .oneshot import confirmed_oneshot
+    if previous and previous.oneshot:
+        from .oneshot import confirmed_oneshot, witnessed
 
-        if previous and previous.oneshot and confirmed_oneshot(previous):
-            raise ValueError(
-                f"The udev one-shot on {connector} is already confirmed. Remove it before installing another override. "
-                f"Preview removal with sudo {admin_cli()} unpersist {connector} "
-                f"--installation-id {previous.installation_id} --dry-run"
-            )
+        if not confirmed_oneshot(previous):
+            # Only an application witnessed on this boot can still be confirmed.
+            if previous.activation != "applied" or not witnessed(previous, boot_id()):
+                raise ValueError("Prior recovery state is incomplete for this boot. Remove the installation first.")
+            raise ValueError(f"udev oneshot install pending for {connector}. Confirm or remove it first.")
+        if previous.artifacts.get(str(previous.backup)) is None:
+            raise ConfirmGateError(f"The confirmed one-shot has no verified backup for {connector}")
+    elif any(regular_file(p) is not None for p in trial):
         raise ValueError(f"udev oneshot install pending for {connector}. Confirm or remove it first.")
     if previous:
         previous.check_files()
-        if previous.oneshot or previous.grace:
+        if previous.grace:
             raise ValueError("Prior recovery state is incomplete. Remove the prior installation first.")
     if conflict := writer_conflict(connector, roots, previous):
         raise ValueError(conflict)

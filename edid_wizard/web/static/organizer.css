@@ -141,7 +141,7 @@
     min-width: 0;
 }
 .ew-fields > :is(.ew-hint,.ew-axes,fieldset,.ew-wide),
-.ew-axis > :first-child, .ew-data-row > :is(fieldset,.ew-inline) { grid-column: 1 / -1; }
+.ew-axis > :first-child, .ew-data-row > :is(fieldset,.ew-inline,.ew-wide) { grid-column: 1 / -1; }
 .ew-field { display: grid; gap: .3rem; color: var(--text-secondary); min-width: 0; }
 .ew-field :is(input,select,textarea) { width: 100%; }
 .ew-field textarea { resize: vertical; }
@@ -163,6 +163,12 @@
 .ew-dialog input[type="checkbox"] { accent-color: var(--accent); width: 1rem; height: 1rem; flex: none; }
 .ew-data-row { border-bottom: 1px solid var(--border); margin-bottom: .8rem; padding-bottom: .8rem; }
 .ew-data-row .ew-inline { justify-content: flex-end; }
+.ew-signal { margin-block: .6rem; font-size: .87rem; font-variant-numeric: tabular-nums; }
+.ew-signal p { margin: .2rem 0; }
+.ew-signal table { table-layout: fixed; border-collapse: collapse; width: 100%; margin-block: .45rem; }
+.ew-signal :is(th,td) { border-bottom: 1px solid var(--border); padding: .3rem .2rem; text-align: right; overflow-wrap: anywhere; }
+.ew-signal th { font-weight: 550; color: var(--text-secondary); }
+.ew-signal th:first-child { text-align: left; }
 .ew-review table { table-layout: fixed; width: 100%; }
 .ew-review :is(th,td) { overflow-wrap: anywhere; white-space: normal; }
 .ew-review pre { overflow-x: auto; }

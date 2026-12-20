@@ -2,10 +2,11 @@
 
 import pytest
 
-from edid_wizard.editor import edit_document, edit_with_origins, review_document
+from edid_wizard.editor import edit_document, edit_with_origins, inspect_document, review_document
 from edid_wizard.layout import checksum_block, cta_records
 from edid_wizard.modifier import (
     add_extension,
+    copy_extension,
     edit_list,
     edit_record,
     move_detailed_timing,
@@ -19,6 +20,7 @@ from edid_wizard.modifier import (
     set_extension_override,
     set_manufacturer_id,
     set_model_code,
+    set_property_inclusion,
     set_serial_number,
     set_standard_timings,
     set_video_mode,
@@ -73,12 +75,389 @@ def test_reset_one_base_timing_group_keeps_its_neighbors(group, slot):
     assert edit_list(cleared, group, "reset", source=saved.raw).raw == current.raw
 
 
+def _standard_group(raw):
+    return bytes.fromhex("00 00 00 fa 00") + raw.ljust(12, b"\1") + b"\n"
+
+
+def test_combined_standard_reorder_preserves_sparse_slots_headers_and_unrelated_bytes():
+    first = _standard_group(bytes.fromhex("01 01 81 c1 00 00 81 c2"))[:-1] + b"\0"
+    last = _standard_group(bytes.fromhex("01 01 01 01 81 c3"))
+    source = _edid(_cta("41 10"), descriptors=first + _NAME + last)
+    base = bytearray(source[:128])
+    base[38:42] = bytes.fromhex("00 00 81 c0")
+    original = checksum_block(base) + source[128:]
+    rows = [[1280, "16:9", 60 + i] for i in (3, 2, 0, 1)]
+    operation = {"type": "set_standard_timings", "params": {"target": "combined", "timings": rows}}
+    moved = edit_document(original, [operation])
+    for offset, index in zip((40, 79, 83, 117), (3, 2, 0, 1), strict=True):
+        base[offset:offset + 2] = bytes([0x81, 0xC0 + index])
+    assert moved.raw == checksum_block(base) + source[128:]
+    edited = set_serial_number(moved, 1357)
+    reset = edit_list(edited, "combined", "reset", source=original)
+    assert reset.raw == set_serial_number(parse_edid(original), 1357).raw
+    assert edit_list(edit_list(edited, "combined", "clear"), "combined", "reset", source=original).raw == reset.raw
+
+
+@pytest.mark.parametrize("count", [1, 8, 9, 14, 15, 20, 21, 26])
+def test_combined_standard_packs_base_then_six_per_available_descriptor(count):
+    source = _edid(descriptors=_DUMMY * 3)
+    rows = [(1280, "16:9", 60 + i) for i in range(count)]
+    result = set_standard_timings(parse_edid(source), rows, target="combined")
+    wire = b"".join(bytes([0x81, 0xC0 + i]) for i in range(count))
+    groups = [_standard_group(wire[i:i + 12]) for i in range(16, len(wire), 12)]
+    expected = source[:38] + wire[:16].ljust(16, b"\1") + _DTD + b"".join(groups) + _DUMMY * (3 - len(groups))
+    assert result.raw == _block(expected)
+    assert edit_list(result, "combined", "clear").raw == source
+    assert edit_list(result, "combined", "reset", source=source).raw == source
+    if count > 8:
+        shorter = set_standard_timings(result, rows[:8], target="combined")
+        assert shorter.raw == _block(source[:38] + wire[:16] + source[54:127])
+
+
+def test_combined_standard_uses_four_descriptors_only_without_a_required_first_timing():
+    base = bytearray(_edid(rev=2))
+    base[24] &= ~2
+    base[54:126] = _DUMMY * 4
+    source = parse_edid(checksum_block(base))
+    rows = [(1280, "1:1", 60 + i) for i in range(32)]
+    packed = set_standard_timings(source, rows, target="combined")
+    assert packed.raw[38:54] == b"".join(bytes([0x81, i]) for i in range(8))
+    assert len(packed.base.additional_standard_timings) == 24
+    assert edit_list(packed, "combined", "reset", source=source.raw).raw == source.raw
+    with pytest.raises(ValueError, match="No room"):
+        set_standard_timings(source, rows + rows[:1], target="combined")
+    base[24] |= 2
+    protected = parse_edid(checksum_block(base))
+    with pytest.raises(ValueError, match="No room"):
+        set_standard_timings(protected, rows[:27], target="combined")
+    result = set_standard_timings(protected, rows[:26], target="combined")
+    assert result.raw[54:72] == _DUMMY
+
+
+def test_combined_standard_growth_protects_occupied_slots_and_does_not_replace_undecoded_rows():
+    source = parse_edid(_edid(descriptors=_NAME + _DUMMY + _SERIAL))
+    rows = [(1280, "16:9", 60 + i) for i in range(15)]
+    full = set_standard_timings(source, rows[:14], target="combined")
+    assert full.raw[72:90] == _NAME and full.raw[108:126] == _SERIAL
+    with pytest.raises(ValueError, match="No room"):
+        set_standard_timings(full, rows, target="combined")
+    occupied = parse_edid(_edid(descriptors=_NAME + _TEXT + _DUMMY))
+    with pytest.raises(ValueError, match="descriptor slot 3"):
+        edit_list(occupied, "combined", "reset", source=full.raw)
+    broken = parse_edid(_edid(descriptors=_NAME + _standard_group(b"\0\x12") + _SERIAL))
+    with pytest.raises(ValueError, match="reserved horizontal"):
+        set_standard_timings(broken, rows[:9], target="combined")
+    malformed = _standard_group(b"\x81\xc0").replace(b"\xfa\0", b"\xfa\x11")
+    with pytest.raises(ValueError, match="Invalid header"):
+        set_standard_timings(parse_edid(_edid(descriptors=malformed + _NAME + _DUMMY)), rows, target="combined")
+    with pytest.raises(ValueError, match="1.2"):
+        set_standard_timings(parse_edid(_edid(rev=1)), rows, target="combined")
+
+
+def test_combined_standard_respects_vtb_priority_on_edit_clear_and_reset():
+    source = parse_edid(_edid(_block(b"\x10\x01")))
+    rows = [(1280, "16:9", 60 + i) for i in range(9)]
+    full = set_standard_timings(source, rows, target="combined")
+    linked = set_standard_timings(full, [(1920, "16:9", 60)], target="vtb")
+    with pytest.raises(ValueError, match="eight"):
+        set_standard_timings(linked, rows[:7], target="combined")
+    with pytest.raises(ValueError, match="eight"):
+        edit_list(linked, "combined", "clear")
+    with pytest.raises(ValueError, match="eight"):
+        edit_list(linked, "combined", "reset", source=source.raw)
+    ordered = set_standard_timings(linked, rows[::-1], target="combined")
+    assert ordered.raw[128:] == linked.raw[128:] and ordered.raw[38:40] == bytes.fromhex("81 c8")
+
+
 def test_identity_reset_restores_only_vendor_and_product(lg_g4):
     changed = set_serial_number(lg_g4, 137)
     other = set_model_code(set_manufacturer_id(changed, "XYZ"), 810)
     assert edit_list(other, "identity", "reset", source=lg_g4.raw).raw == changed.raw
     with pytest.raises(ValueError, match="cannot|not cleared"):
         edit_list(changed, "identity", "clear")
+
+
+@pytest.mark.parametrize("room", [0, 1, 2, 3])
+def test_property_inclusion_requires_review_for_every_omitted_slot(room):
+    priority = ["range", "name", "serial"]
+    limits = bytes.fromhex("00 00 00 fd 00 18 90 0f aa 1e 01 0a") + b" " * 6
+    timings = _DTD * (3 - room)
+    original = _edid(descriptors=timings + _DUMMY * room)
+    values = dict(name="Local panel", text_serial="Local 123", limits=[24, 144, 15, 170, 300])
+    params = {"include": priority[::-1], "omit": priority[room:], **values}
+    plan = [{"type": "set_property_inclusion", "params": params}]
+    result = edit_document(original, plan)
+    assert result.raw == _edid(descriptors=timings + (limits + _NAME + _SERIAL)[:room * 18])
+    assert result.raw[8:54] == original[8:54]
+    params["omit"] = [] if room < 3 else ["serial"]
+    with pytest.raises(ValueError, match="cannot fit"):
+        edit_document(original, plan)
+
+
+@pytest.mark.parametrize("restore", ["include", "match_descriptors", "cru_mask"])
+def test_exact_property_text_survives_exclusion_and_paste(restore):
+    # All 13 name bytes are text. Only the spaces after the serial's LF are padding.
+    name = _NAME.replace(b"\n ", b"  ")
+    serial = _SERIAL.replace(b"\n   ", b"  \n ")
+    source = _edid(descriptors=name + serial + _DUMMY)
+    info = inspect_document(parse_edid(source))
+    assert info["base"]["monitor_name"] == info["display_name"] == "Local panel"
+    assert info["base"]["monitor_serial"] == "Local 123"
+    assert info["property_text"] == {"name": "Local panel  ", "text_serial": "Local 123  "}
+    if restore == "include":
+        hide = {"type": "set_property_inclusion", "params": {"include": []}}
+        show = {"type": "set_property_inclusion", "params": {"include": ["name", "serial"]}}
+    else:
+        absent = _edid(descriptors=_DUMMY * 3, foreign=True)
+        donor = _edid(descriptors=(_NAME + _SERIAL).replace(b"Local", b"Other") + _DUMMY, foreign=True)
+        hide = {"type": "copy_resolutions", "params": {"source": absent.hex(), restore: True}}
+        show = {"type": "copy_resolutions", "params": {"source": donor.hex(), restore: True}}
+    hidden = {}
+    assert edit_with_origins(source, [hide], excluded=hidden)[0].raw == _edid(descriptors=_DUMMY * 3)
+    assert hidden == {"include": [], **info["property_text"]}
+    assert edit_document(source, [hide, show]).raw == source
+    trim = [{"type": "set_monitor_name", "params": {"name": "Local panel"}},
+            {"type": "set_monitor_serial", "params": {"serial": "Local 123"}}]
+    assert edit_document(source, trim).raw == _edid()
+
+
+def test_legacy_property_text_stops_at_nul_and_preserves_unedited_descriptors():
+    name = _NAME[:5] + b"Panel  \0     "
+    serial = _SERIAL[:5] + b"Unit 42\0junk "
+    source = _edid(descriptors=name + serial + _DUMMY)
+    doc = parse_edid(source)
+    values = {"name": "Panel  ", "text_serial": "Unit 42"}
+    assert inspect_document(doc)["property_text"] == values
+    assert set_property_inclusion(doc, ["name", "serial"], **values).raw == source
+    hide = {"type": "set_property_inclusion", "params": {"include": []}}
+    show = {"type": "set_property_inclusion", "params": {"include": ["name", "serial"]}}
+    expected = _NAME[:5] + b"Panel  \n     " + _SERIAL[:5] + b"Unit 42\n     " + _DUMMY
+    assert edit_document(source, [hide, show]).raw == _edid(descriptors=expected)
+    repair = [
+        {"type": "set_monitor_name", "params": {"name": "Panel  "}},
+        {"type": "set_monitor_serial", "params": {"serial": "Unit 42"}},
+    ]
+    assert edit_document(source, repair).raw == _edid(descriptors=expected)
+    for field in ("name", "text_serial"):
+        with pytest.raises(ValueError, match="ASCII printable"):
+            set_property_inclusion(doc, [], **{field: "Panel\0junk"})
+
+
+def test_ordered_property_plan_tracks_only_excluded_local_values_until_reincluded():
+    limits = bytes.fromhex("00 00 00 fd 00 18 90 0f aa 1e 01 0a") + b" " * 6
+    changed = limits[:6] + b"\x78" + limits[7:]
+    original = _edid(descriptors=limits + _NAME + _SERIAL)
+    plan = [
+        {"type": "set_monitor_name", "params": {"name": "Saved panel"}},
+        {"type": "set_monitor_serial", "params": {"serial": "New text"}},
+        {"type": "set_display_range_limits", "params": {"max_v_rate_hz": 120}},
+        {"type": "set_property_inclusion", "params": {"include": ["range"]}},
+        {"type": "set_property_inclusion", "params": {"include": [], "text_serial": "Typed 123"}},
+        {"type": "set_property_inclusion", "params": {"include": ["name"]}},
+    ]
+    hidden = {}
+    current, _, _ = edit_with_origins(original, plan, excluded=hidden)
+    assert current.raw == _edid(descriptors=_NAME.replace(b"Local", b"Saved") + _DUMMY * 2)
+    assert hidden == {"include": ["name"], "text_serial": "Typed 123", "range_template": changed.hex(),
+                      "limits": [24, 120, 15, 170, 300]}
+    restore = {"type": "set_property_inclusion", "params": {"include": ["name", "serial", "range"]}}
+    expected = changed + _NAME.replace(b"Local", b"Saved") + _SERIAL.replace(b"Local", b"Typed")
+    assert edit_document(original, [*plan, restore]).raw == _edid(descriptors=expected)
+    assert restore["params"] == {"include": ["name", "serial", "range"]}
+    # Neither a later request nor a failed plan can consume or alter this state.
+    with pytest.raises(ValueError, match="Enter a value"):
+        edit_with_origins(current.raw, [restore], excluded=hidden)
+    assert hidden["text_serial"] == "Typed 123"
+    with pytest.raises(ValueError, match="ASCII printable"):
+        edit_with_origins(original, [*plan, {"type": "set_monitor_name", "params": {"name": "bad\n"}}],
+                          excluded=hidden)
+    assert hidden["text_serial"] == "Typed 123"
+
+
+def test_ordered_hidden_range_keeps_cvt_formula_and_original_fractional_clock():
+    cvt = bytes.fromhex("00 00 00 fd 0e 30 ff 01 91 11 04 11 1a 40 10 00 00 3c")
+    original = bytearray(_edid(descriptors=cvt + _NAME + _SERIAL))
+    original[24] |= 1
+    source = _block(bytes(original[:127]))
+    hide = {"type": "set_property_inclusion", "params": {"include": [], "cru_inclusion": True}}
+    restore = {"type": "set_property_inclusion", "params": {"include": ["range", "name", "serial"]}}
+    assert edit_document(source, [hide, hide, restore]).raw == source
+
+
+@pytest.mark.parametrize("option", ["match_descriptors", "cru_mask"])
+def test_ordered_resolution_paste_reuses_only_the_local_hidden_values(option):
+    own = _edid()
+    donor = _edid(descriptors=(_NAME + _SERIAL).replace(b"Local", b"Other") + _DUMMY, foreign=True)
+    absent = _edid(descriptors=_DUMMY * 3, foreign=True)
+    plan = [
+        {"type": "set_monitor_name", "params": {"name": "Saved panel"}},
+        {"type": "copy_resolutions", "params": {"source": absent.hex(), option: True}},
+        {"type": "copy_resolutions", "params": {"source": donor.hex(), option: True}},
+    ]
+    expected = _edid(descriptors=_NAME.replace(b"Local", b"Saved") + _SERIAL + _DUMMY)
+    assert edit_document(own, plan).raw == expected
+
+
+def test_property_inclusion_keeps_cvt_formula_and_unrelated_descriptor():
+    cvt = bytes.fromhex("00 00 00 fd 0e 30 ff 01 91 11 04 11 1a 40 10 00 00 3c")
+    original = bytearray(_edid(descriptors=_NAME + cvt + _TEXT))
+    original[24] |= 1
+    source = parse_edid(_block(original[:127]))
+    edited = set_property_inclusion(
+        source, ["name", "range"], name="Panel B", limits=(48, 510, 256, 400, 168.5),
+    )
+    assert edited.raw[72:108] == _TEXT + cvt
+    assert edited.base.monitor_name == "Panel B" and edited.raw[24] == source.raw[24]
+    restored = set_property_inclusion(
+        parse_edid(_edid(descriptors=_DUMMY * 3)), ["range"], limits=(48, 510, 256, 400, 168.5), range_template=cvt,
+    )
+    assert restored.raw[72:90] == cvt and restored.raw[24] & 1
+    with pytest.raises(ValueError, match="requires frequency limits"):
+        set_property_inclusion(restored, [])
+
+
+def test_retained_resolution_text_cannot_replace_visible_or_unrelated_metadata():
+    from edid_wizard.modifier import copy_resolutions
+
+    visible = parse_edid(_edid())
+    with pytest.raises(ValueError, match="already present"):
+        copy_resolutions(visible, _edid(foreign=True), match_descriptors=True, retained_name="Other")
+    local = parse_edid(_edid(descriptors=_TEXT + _DUMMY * 2))
+    donor = _edid(descriptors=_DTD + _NAME + _SERIAL, foreign=True)
+    with pytest.raises(ValueError, match="Not enough descriptor"):
+        copy_resolutions(local, donor, cru_mask=True, retained_name="Saved", retained_serial="123")
+    with pytest.raises(ValueError, match="ASCII printable"):
+        copy_resolutions(local, donor, cru_mask=True, retained_name="Bad\nname")
+    with pytest.raises(ValueError, match="matching the source"):
+        copy_resolutions(local, donor, retained_name="Saved")
+
+
+def test_property_inclusion_rejects_duplicates_required_omissions_and_bad_templates():
+    gtf = bytes.fromhex("00 00 00 fd 00 18 90 0f aa 1e 00 0a") + b" " * 6
+    duplicate = parse_edid(_edid(descriptors=_NAME + _NAME + _DUMMY))
+    with pytest.raises(ValueError, match="Ambiguous"):
+        set_property_inclusion(duplicate, ["name"])
+    required = parse_edid(_edid(rev=3, descriptors=_NAME + gtf + _SERIAL))
+    for include in (["range"], ["name"]):
+        with pytest.raises(ValueError, match="requires"):
+            set_property_inclusion(required, include)
+    flag = bytearray(_edid(rev=2, descriptors=gtf + _DUMMY * 2))
+    flag[24] |= 1
+    with pytest.raises(ValueError, match="requires frequency limits"):
+        set_property_inclusion(parse_edid(_block(flag[:127])), [])
+    blank = parse_edid(_edid(descriptors=_DUMMY * 3))
+    for bad in (_NAME, gtf[:-1], gtf[:-1] + b"\x00", gtf[:10] + b"\x07" + gtf[11:]):
+        with pytest.raises(ValueError):
+            set_property_inclusion(blank, ["range"], limits=(24, 144, 15, 170, 300), range_template=bad)
+    for invalid in ({"include": ["name", "name"]}, {"include": ["other"]}, {"include": ["serial"]},
+                    {"include": [], "name": "invalid\n"}, {"include": [], "limits": [24, 144, 15, 170, True]},
+                    {"include": [], "limits": [24, 144, 15, 170]}, {"include": [], "limits": [144, 24, 15, 170, 300]}):
+        with pytest.raises(ValueError):
+            edit_document(blank.raw, [{"type": "set_property_inclusion", "params": invalid}])
+
+
+@pytest.mark.parametrize("include", [["name"], ["range"], []])
+def test_cru_property_omissions_are_only_an_offline_draft_for_edid_13(include):
+    gtf = bytes.fromhex("00 00 00 fd 00 18 90 0f aa 1e 00 0a") + b" " * 6
+    original = bytearray(_edid(rev=3, descriptors=gtf + _NAME + _SERIAL))
+    original[24] |= 1
+    source = _block(bytes(original[:127]))
+    result = set_property_inclusion(parse_edid(source), include, cru_inclusion=True)
+    assert result.raw[24] == source[24] & ~1
+    assert bool(result.base.monitor_name) == ("name" in include)
+    assert bool(result.base.display_range_limits) == ("range" in include)
+    review = review_document(source, result.raw)
+    assert review["can_draft"] and not review["valid_export"] and not review["can_activate"]
+    assert any("requires" in error for error in review["errors"])
+
+
+@pytest.mark.parametrize(("revision", "formula"), [
+    (3, "02 00 1a 58 58 02 80 28"),
+    (4, "02 00 1a 58 58 02 80 28"),
+    (4, "04 11 00 00 80 08 00 3c"),
+    (4, "00 0a 20 20 20 20 20 20"),
+])
+def test_cru_inclusion_rebuilds_only_a_fitted_range_from_the_five_limits(revision, formula):
+    prefix = bytes.fromhex("00 00 00 fd 00 18 90 0f aa 1e")
+    descriptor = prefix + bytes.fromhex(formula)
+    raw = bytearray(_edid(rev=revision, descriptors=descriptor + _NAME + _SERIAL))
+    raw[24] |= 1
+    original = checksum_block(raw)
+    doc = parse_edid(original)
+    include = ["range", "name", "serial"]
+    assert set_property_inclusion(doc, include).raw == original
+    expected = prefix + bytes([int(revision == 4)]) + b"\n" + b" " * 6
+    result = set_property_inclusion(doc, include, cru_inclusion=True)
+    assert result.raw == checksum_block(
+        original[:24] + bytes([3 if revision == 4 else 2]) + original[25:72] + expected + original[90:]
+    )
+    assert set_property_inclusion(result, include, cru_inclusion=True).raw == result.raw
+    hidden = set_property_inclusion(doc, [], cru_inclusion=True)
+    restored = set_property_inclusion(
+        hidden, include, name="Local panel", text_serial="Local 123", limits=(24, 144, 15, 170, 300),
+        range_template=descriptor, cru_inclusion=True,
+    )
+    assert restored.raw == result.raw
+
+
+def test_property_arrangement_requires_the_preferred_timing_and_complete_limits():
+    original = _edid()
+    missing = _block(original[:54] + _DUMMY + original[72:127])
+    doc = parse_edid(missing)
+    with pytest.raises(ValueError, match="preferred detailed timing"):
+        set_property_inclusion(doc, ["name", "serial"], cru_inclusion=True)
+    assert doc.raw == missing
+    doc = parse_edid(original)
+    for limits in ((24, 144, 15, 170), (24, 144, 15, 170, None)):
+        with pytest.raises(ValueError, match="five complete frequency limits"):
+            set_property_inclusion(doc, ["range", "name"], name="Edited", limits=limits)
+        assert doc.raw == original
+
+
+def test_cru_inclusion_requires_an_exact_clock_only_when_the_range_fits():
+    cvt = bytes.fromhex("00 00 00 fd 00 18 90 0f aa 1e 04 11 04 00 80 08 00 3c")
+    raw = bytearray(_edid(descriptors=cvt + _NAME + _SERIAL))
+    raw[24] |= 1
+    original = parse_edid(checksum_block(raw))
+    include = ["range", "name", "serial"]
+    assert set_property_inclusion(original, include).raw == original.raw
+    with pytest.raises(ValueError, match="multiple of 10"):
+        set_property_inclusion(original, include, cru_inclusion=True)
+    adjusted = set_property_inclusion(original, include, limits=(24, 144, 15, 170, 290), cru_inclusion=True)
+    assert adjusted.raw[81:90] == b"\x1d\x01\n" + b" " * 6
+    full = parse_edid(_edid(descriptors=_DTD * 3))
+    omitted = set_property_inclusion(
+        full, ["range"], omit=["range"], limits=(24, 144, 15, 170, 299.75), range_template=cvt, cru_inclusion=True,
+    )
+    assert omitted.raw == full.raw
+
+
+def test_cru_frequency_flag_follows_only_a_fitted_range_and_never_proves_support():
+    limits = (24, 144, 15, 170, 300)
+    blank = parse_edid(_edid(descriptors=_DUMMY * 3))
+    normal = set_property_inclusion(blank, ["range"], limits=limits)
+    assert normal.raw[24] == blank.raw[24]
+    enabled = set_property_inclusion(normal, ["range"], cru_inclusion=True)
+    assert enabled.raw[24] == normal.raw[24] | 1 and enabled.raw[25:127] == normal.raw[25:127]
+    assert not review_document(normal.raw, enabled.raw)["can_activate"]
+    assert set_property_inclusion(enabled, [], cru_inclusion=True).raw == blank.raw
+    full = parse_edid(_edid(descriptors=_DTD * 3))
+    assert set_property_inclusion(full, ["range"], limits=limits, omit=["range"], cru_inclusion=True).raw == full.raw
+    with pytest.raises(ValueError, match="boolean"):
+        set_property_inclusion(blank, [], cru_inclusion=1)
+
+
+@pytest.mark.parametrize("group,block", [("identity", 0), ("records", 1), ("extension", 1), ("extensions", 0)])
+def test_opened_document_reset_requires_original_even_for_same_type(group, block):
+    original = _edid(_cta("65 03 0c 00 10 00 41 04"))
+    other = _edid(_cta("65 03 0c 00 20 00 41 10"), foreign=True)
+    params = {"group": group, "block": block, "action": "reset", "source": other.hex()}
+    plan = [{"type": "edit_list", "params": params}]
+    with pytest.raises(ValueError, match="opened for editing"):
+        edit_with_origins(original, plan, original=original)
+    params["source"] = original.hex()
+    result, positions, reseed = edit_with_origins(original, plan, original=original)
+    assert result.raw == original and positions == (1,) and reseed == (group == "extensions")
 
 
 def test_property_restore_is_bound_to_original_and_preserves_local_fields():
@@ -558,6 +937,323 @@ def test_source_block_only_names_a_saved_extension_for_a_specific_reset(lg_g4):
 
 def _timing_vtb(*rows):
     return _block(bytes([0x10, 1, len(rows), 0, 0]) + b"".join(rows))
+
+
+@pytest.mark.parametrize(("kind", "empty"), [
+    ("cta", _cta()), ("vtb", _timing_vtb()),
+    ("displayid-1", _section(bytes(121), version=0x12, product=0)),
+    ("displayid-2", _section(bytes(121))),
+])
+def test_replace_populated_extension_preserves_slot_and_reset_origin(kind, empty):
+    sibling = _timing_vtb(_INTERLACED)
+    original = _edid(_block(bytes.fromhex("f0 10 02")), sibling, _cta("41 04", tail=_DTD))
+    plan = [{"type": "edit_list", "params": {"group": "extension", "action": "replace-" + kind, "block": 3}}]
+    result, origins, reseed = edit_with_origins(original, plan)
+    assert result.raw == _edid(_block(bytes([0xf0, 0x10, empty[0]])), sibling, empty)
+    assert origins == (None, 2, 3) and not reseed
+    assert change(result.raw, "extension", "reset", 3, source=original.hex()) == original
+
+
+@pytest.mark.parametrize("original", [
+    _cta("65 03 0c 00 10 00", tail=_INTERLACED + _TEXT),
+    _block(bytes.fromhex("02 02 08 00 00 00 00 00") + _INTERLACED + _TEXT),
+    _section(_record(0x0C, bytes([1]) * 13), version=0x12),
+])
+def test_reset_after_replacement_restores_local_hardware_only_from_opened_bytes(original):
+    opened = _edid(original, _timing_vtb())
+    swapped = change(opened, "extension", "exchange", 1, index=2)
+    changed = change(swapped, "extension", "replace-vtb", 2)
+    params = {"group": "extension", "action": "reset", "block": 2, "source_block": 1,
+              "source": opened.hex(), "restore_local": True}
+    plan = [{"type": "edit_list", "params": params}]
+    result, positions, _ = edit_with_origins(changed, plan, original=opened)
+    assert result.raw == swapped and positions == (1, 2)
+    with pytest.raises(ValueError, match="opened for editing"):
+        edit_with_origins(changed, plan, original=_edid(original, _timing_vtb(), foreign=True))
+    with pytest.raises(ValueError):
+        copy_extension(parse_edid(changed), opened, 1, index=2, require_exact=True)
+
+
+def test_type_change_keeps_shared_detailed_timings_and_relinks_siblings():
+    # The base and the later CTA each have the same DTD. Follow the latter across both changes.
+    first = _cta("41 04", tail=_INTERLACED + _DTD + _TEXT)
+    last = _cta("e2 0d 84", tail=_DTD)
+    source = _edid(first, last)
+    moved = change(source, "extension", "replace-vtb", 1, keep_shared=True)
+    assert moved == _edid(_timing_vtb(_INTERLACED, _DTD), _cta("e2 0d 82", tail=_DTD))
+    restored, _, _ = edit_with_origins(moved, [{"type": "edit_list", "params": {
+        "group": "extension", "action": "reset", "block": 1, "source": source.hex(), "restore_local": True,
+    }}], original=source)
+    assert restored.raw == source
+    vtb = _block(bytes.fromhex("10 01 02 01 01") + _INTERLACED + _DTD + bytes.fromhex("7f 14 29 d1 c0"))
+    current = set_standard_timings(parse_edid(_edid(vtb, _cta("e2 0d 82", tail=_DTD))),
+                                   [(1280, "16:9", hz) for hz in range(60, 68)])
+    result = change(current.raw, "extension", "replace-cta", 1, keep_shared=True)
+    assert result == current.raw[:128] + _cta(tail=_INTERLACED + _DTD) + last
+    with pytest.raises(ValueError, match="referenced detailed"):
+        change(_edid(first, _cta("e2 0d 82")), "extension", "replace-vtb", 1, keep_shared=True)
+    with pytest.raises(ValueError, match="4:2:0"):
+        change(_edid(first, _cta("41 10 e2 0f 01")), "extension", "replace-vtb", 1, keep_shared=True)
+    with pytest.raises(ValueError, match="redirect"):
+        edit_with_origins(_edid(_timing_vtb(), _cta("41 10 e2 0f 01")), [{"type": "edit_list", "params": {
+            "group": "extension", "action": "reset", "block": 1, "source": source.hex(), "restore_local": True,
+        }}], original=source)
+
+
+@pytest.mark.parametrize(("version", "tag", "clock", "destination"), [
+    (0x12, 3, 14850, 0x20), (0x20, 0x22, 148500, 0x12),
+])
+def test_displayid_version_change_keeps_raw_records_as_draft(version, tag, clock, destination):
+    rows = _record(tag, _timing(clock), 1) + _record(0x81, bytes.fromhex("41 04 e2 0f 01"))
+    original = _edid(_section(rows, version=version))
+    action = "replace-displayid-" + str(destination >> 4)
+    changed = change(original, "extension", action, 1, keep_shared=True)
+    assert changed == _edid(_section(rows.ljust(121, b"\0"), version=destination, product=0))
+    review = review_document(original, changed)
+    assert review["can_draft"] and not review["valid_export"] and not review["can_activate"]
+    assert "another DisplayID version" in review["errors"][0]
+    plan = [{"type": "edit_list", "params": {"action": "reset", "group": "extension", "block": 1,
+                                              "source": original.hex(), "restore_local": True}}]
+    assert edit_with_origins(changed, plan, original=original)[0].raw == original
+
+
+@pytest.mark.parametrize(("action", "extra"), [
+    ("replace-cta", {"keep_shared": True}), ("replace-vtb", {"keep_shared": True}),
+    ("replace-displayid-2", {"keep_shared": True}), ("replace-vtb", {"restore_local": True}),
+    ("to-vtb", {"keep_shared": True}), ("replace-vtb", {"keep_shared": 1}),
+    ("reset", {"source": _edid(_cta()), "restore_local": True}),
+])
+def test_type_change_rejects_unrelated_lists_and_unbound_reset_options(action, extra):
+    with pytest.raises(ValueError):
+        edit_list(parse_edid(_edid(_cta("41 10"))), "extension", action, block=1, **extra)
+
+
+@pytest.mark.parametrize(("source", "reason"), [
+    (_edid(_cta(tail=_DTD), _cta("e2 0d 82", tail=_DTD)), "referenced detailed"),
+    (_edid(_cta("41 10"), _cta("41 10 e2 0f 01")), "4:2:0"),
+    (_edid(_cta("41 5f"), _cta("6b 03 0c 00 10 00 00 44 20 00 20 01")), "matching CTA"),
+    (_edid(_cta("e2 78 02"), _timing_vtb(), count=1), "override"),
+    (_edid(_cta("41 04"), rev=2), "requires EDID"),
+])
+def test_empty_replacement_refuses_redirected_links_and_invalid_headers(source, reason):
+    doc = parse_edid(source)
+    with pytest.raises(ValueError, match=reason):
+        edit_list(doc, "extension", "replace-vtb", block=1)
+    assert doc.raw == source
+
+
+def test_exchange_nonadjacent_extensions_preserves_middle_owner_and_relinks():
+    first = _cta("41 10", tail=_DTD)
+    middle = _cta("41 04 e2 0f 01 e2 0d 82", tail=_DTD)
+    moved = _cta("41 04 e2 0f 02 e2 0d 83", tail=_DTD)
+    last = _timing_vtb(_INTERLACED)
+    source = _edid(_block(bytes.fromhex("f0 02 02 10")), first, middle, last)
+    expected = _edid(_block(bytes.fromhex("f0 10 02 02")), last, moved, first)
+    plan = [{"type": "edit_list", "params": {"group": "extension", "action": "exchange", "block": 2, "index": 4}}]
+    result, origins, reseed = edit_with_origins(source, plan)
+    assert result.raw == expected and origins == (None, 4, 3, 2) and not reseed
+    assert change(result.raw, "extension", "exchange", 4, index=2) == source
+    selected = parse_edid(source).with_extension(2)
+    assert edit_list(selected, "extension", "exchange", block=2, index=4).cta_index == 4
+    for index in (None, True, 0, 1, 5):
+        with pytest.raises(ValueError):
+            edit_list(selected, "extension", "exchange", block=2, index=index)
+    override = _edid(_cta("e2 78 02"), last, count=1)
+    with pytest.raises(ValueError, match="first"):
+        change(override, "extension", "exchange", 1, index=2)
+
+
+@pytest.mark.parametrize(("first", "second", "links"), [
+    ("e3 23 01 48", "e3 23 01 49", "e2 08 fe e2 0d fe"),
+    ("e3 23 01 48", "e3 23 01 48 41 10", "e2 0d fe"),
+    ("c3 01 88 92", "c3 41 88 92", "e2 08 a6"),
+])
+def test_exchange_never_drops_or_redirects_first_only_references(first, second, links):
+    source = _edid(_cta(first), _timing_vtb(), _cta(second), _nested(links))
+    with pytest.raises(ValueError, match="Reordering would redirect a video preference or native timing"):
+        change(source, "extension", "exchange", 1, index=3)
+    assert change(source, "extension", "exchange", 1, index=2) == _edid(
+        _timing_vtb(), _cta(first), _cta(second), _nested(links),
+    )
+
+
+@pytest.mark.parametrize(("first", "second", "links"), [
+    ("e3 23 01 48", "e3 23 01 49", "e2 08 fe e2 0d fe"),
+    ("e3 23 01 48", "e3 23 01 48 41 10", "e2 0d fe"),
+    ("c3 01 88 92", "c3 41 88 92", "e2 08 a6"),
+])
+def test_move_and_insert_keep_the_original_first_only_target(first, second, links):
+    a, b, vtb, linked = _cta(first), _cta(second), _timing_vtb(), _nested(links)
+    for blocks in ((a, b, linked), (a, vtb, b, linked)):
+        source = _edid(*blocks)
+        doc = parse_edid(source)
+        last = len(blocks) - 1
+        with pytest.raises(ValueError, match="Reordering would redirect"):
+            move_extension(doc, 1, last)
+        with pytest.raises(ValueError, match="Reordering would redirect"):
+            move_extension(doc, last, 1)
+        with pytest.raises(ValueError, match="Reordering would redirect"):
+            add_extension(doc, copy_from=last, before=1)
+        assert doc.raw == source
+    # The first record can move past a block that does not contain its target type.
+    moved = move_extension(parse_edid(_edid(a, vtb, b, linked)), 1, 2)
+    assert moved.raw == _edid(vtb, a, b, linked)
+    assert move_extension(moved, 2, 1).raw == _edid(a, vtb, b, linked)
+    assert move_extension(parse_edid(_edid(a, b)), 1, 2).raw == _edid(b, a)
+
+
+def test_first_only_target_follows_original_past_an_automatic_block_map():
+    linked = _cta("e3 23 01 48 e2 08 fe e2 0d fe")
+    doc = parse_edid(_edid(linked, rev=3))
+    moved = add_extension(doc, "vtb", before=1)
+    assert moved.raw == _edid(_block(bytes.fromhex("f0 10 02")), _timing_vtb(), linked, rev=3)
+    assert move_extension(moved, 3, 2).raw == _edid(
+        _block(bytes.fromhex("f0 02 10")), linked, _timing_vtb(), rev=3,
+    )
+
+
+@pytest.mark.parametrize("block", [2, 4])
+def test_reset_repairs_the_original_count_only_when_the_displayid_chain_fits(block):
+    primary = _section(_record(0x81, bytes.fromhex("41 04")), product=3, following=1)
+    continuation = _section(_record(0x81, bytes.fromhex("41 10")), product=0)
+    source = _edid(_block(bytes.fromhex("f0 70 10 70")), primary, _timing_vtb(), continuation)
+    changed = change(source, "extension", "replace-vtb", block)
+    plan = [{"type": "edit_list", "params": {
+        "group": "extension", "action": "reset", "source": source.hex(), "block": block, "restore_local": True,
+    }}]
+    restored, positions, _ = edit_with_origins(changed, plan, original=source)
+    assert restored.raw == source and positions == (None, 2, 3, 4)
+    if block == 2:
+        # Removing its continuation makes the saved first header inapplicable.
+        reduced = _edid(_block(bytes.fromhex("f0 10 10")), _timing_vtb(), _timing_vtb())
+        with pytest.raises(ValueError, match="128 bytes"):
+            edit_with_origins(reduced, plan, original=source)
+
+
+def test_exchange_and_exact_paste_preserve_counted_displayid_headers():
+    mapping = _block(bytes.fromhex("f0 70 10 70"))
+
+    def doc(first, last):
+        primary = _section(_record(0x81, bytes([0x41, first])), product=3, following=1)
+        continuation = _section(_record(0x81, bytes([0x41, last])), product=0)
+        return _edid(mapping, primary, _timing_vtb(), continuation)
+
+    source = doc(4, 16)
+    swapped = change(source, "extension", "exchange", 2, index=4)
+    assert swapped == doc(16, 4)
+    assert change(swapped, "extension", "exchange", 4, index=2) == source
+    pasted = copy_extension(parse_edid(source), doc(31, 4), 2, index=2, require_exact=True)
+    assert pasted.raw == doc(31, 16)
+
+
+@pytest.mark.parametrize("revision", [1, 2, 3])
+def test_require_exact_copy_keeps_cta_revision_and_padding(revision):
+    padded = _block(bytes([2, revision, 8, 0]) + bytes(4) + _DTD)
+    source = _edid(padded, foreign=True)
+    current = _edid(_timing_vtb())
+    params = {"source": source.hex(), "source_index": 1, "index": 1, "require_exact": True}
+    result = edit_document(current, [{"type": "copy_extension", "params": params}])
+    assert result.raw == _edid(padded)
+    assert inspect_document(result)["extensions"][0]["free"] == (105 if revision == 3 else 101)
+    assert change(result.raw, "extension", "reset", 1, source=current.hex()) == current
+
+
+def test_exact_extension_copy_refuses_to_overwrite_local_addresses_or_counts():
+    local = parse_edid(_edid(_cta("65 03 0c 00 10 00 41 04")))
+    source = _edid(_cta("65 03 0c 00 20 00 41 10"))
+    with pytest.raises(ValueError, match="128 bytes"):
+        copy_extension(local, source, 1, index=1, require_exact=True)
+    assert copy_extension(local, source, 1, index=1).raw == _edid(_cta("65 03 0c 00 10 00 41 10"))
+    override = parse_edid(_edid(_cta("e2 78 02"), _timing_vtb(), count=1))
+    with pytest.raises(ValueError, match="override"):
+        copy_extension(override, _edid(_block(bytes.fromhex("02 02 04"))), 1, index=1)
+    with pytest.raises(ValueError, match="128 bytes"):
+        copy_extension(override, _edid(_cta("41 10")), 1, index=1, require_exact=True)
+
+
+@pytest.mark.parametrize("carrier", [_cta, _nested])
+@pytest.mark.parametrize("codes", ["00 05 ff", "01 01"])
+def test_hdmi_draft_reset_restores_only_original_codes_in_the_moved_block(carrier, codes):
+    def block(address, vics):
+        payload = bytes.fromhex(f"03 0c 00 {address} 00 00 44 20 00") + bytes([len(vics) << 5]) + vics
+        return carrier("41 5f " + (bytes([0x60 + len(payload)]) + payload).hex())
+
+    vics = bytes.fromhex(codes)
+    original = _edid(_cta(), block("10", vics))
+    current = _edid(block("20", b""), _cta())
+    params = {"group": "hdmi", "action": "reset", "block": 1, "source_block": 2, "source": original.hex()}
+    if carrier is _nested:
+        params["collection_index"] = 0
+    plan = [{"type": "edit_list", "params": params}]
+    result, origins, _ = edit_with_origins(current, plan, original=original)
+    assert result.raw == _edid(block("20", vics), _cta()) and origins == (1, 2)
+    review = review_document(original, result.raw)
+    assert review["can_draft"] and not review["valid_export"] and not review["can_activate"]
+    with pytest.raises(ValueError, match="opened for editing"):
+        edit_with_origins(current, plan, original=current)
+
+
+@pytest.mark.parametrize("carrier", [_cta, _nested])
+@pytest.mark.parametrize("codes", [b"\0", b"\x05", b"\xff", b"\x01\x01"])
+def test_repaired_hdmi_codes_allow_file_export_but_do_not_authorize_activation(carrier, codes):
+    def doc(vics):
+        payload = bytes.fromhex("03 0c 00 10 00 00 44 20 00") + bytes([len(vics) << 5]) + vics
+        return _edid(carrier("41 5f " + (bytes([0x60 + len(payload)]) + payload).hex()))
+
+    original = doc(codes)
+    cleared = doc(b"")
+    review = review_document(original, cleared)
+    assert review["valid_export"] and not review["can_activate"]
+    assert review["activation_errors"]
+    assert not review_document(cleared, original)["valid_export"]
+
+
+@pytest.mark.parametrize("added", [False, True])
+def test_hdmi_reset_tracks_only_a_sole_shifted_collection(added):
+    timing = _record(0x22, _timing(148500))
+    other = _record(0x81, bytes.fromhex("41 10"))
+    original = _record(0x81, bytes.fromhex("41 5f 6c 03 0c 00 10 00 00 44 20 00 40 01 01"))
+    cleared = _record(0x81, bytes.fromhex("41 5f 6a 03 0c 00 20 00 00 44 20 00 00"))
+    expected = _record(0x81, bytes.fromhex("41 5f 6c 03 0c 00 20 00 00 44 20 00 40 01 01"))
+    before, after = (b"", timing) if added else (timing, b"")
+
+    def reset(source, current, index):
+        return edit_list(parse_edid(_edid(_section(*current))), "hdmi", "reset", block=1,
+                         source=_edid(_section(*source)), collection_index=index)
+
+    result = reset((before, original), (after, cleared), int(added))
+    assert result.raw == _edid(_section(after, expected))
+    assert result.cta_collection_index == int(added)
+    with pytest.raises(ValueError, match="not a CTA collection"):
+        reset((before, original), (after, cleared), int(not added))
+    # One HDMI record is insufficient to identify a shifted owner among multiple collections.
+    with pytest.raises(ValueError, match="HDMI VSDB not found" if added else "not a CTA collection"):
+        reset((before, original, other), (after, cleared), int(added))
+    with pytest.raises(ValueError, match="not a CTA collection"):
+        reset((before, original), (after, cleared, other), int(added))
+
+
+def test_hdmi_draft_reset_refuses_ambiguous_records_and_lost_aliases():
+    hdmi = "6b 03 0c 00 10 00 00 44 20 00 20 01 "
+    saved = _edid(_cta("41 5f " + hdmi))
+    ambiguous = _edid(_cta("41 5f " + hdmi * 2))
+    for source, current in ((saved, ambiguous), (ambiguous, saved)):
+        with pytest.raises(ValueError, match="exactly one"):
+            change(current, "hdmi", "reset", 1, source=source.hex())
+    with pytest.raises(ValueError, match="matching CTA"):
+        change(_edid(_cta("65 03 0c 00 20 00")), "hdmi", "reset", 1, source=saved.hex())
+
+
+def test_vtb_standard_reset_counts_cvt_bytes_before_replacing_any_list():
+    def doc(vtb):
+        return set_standard_timings(parse_edid(_edid(vtb)), [(1280, "16:9", hz) for hz in range(60, 68)])
+
+    saved = doc(_block(bytes.fromhex("10 01 00 00 02 81 c0 81 c1")))
+    full = _block(bytes.fromhex("10 01 06 04 00") + _DTD * 6 + bytes.fromhex("7f 14 29") * 4)
+    current = doc(full)
+    with pytest.raises(ValueError, match="122 bytes"):
+        edit_list(current, "standard", "reset", block=1, source=saved.raw)
+    assert current.extension(1).raw == full
 
 
 @pytest.mark.parametrize("revision", [1, 2])

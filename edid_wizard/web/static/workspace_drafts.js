@@ -49,6 +49,10 @@
 
         async function prepareBatch(selection, revision, check, removals = []) {
             const connectors = selection.map(d => d.original.origin.connector);
+            if (connectors.some(name => api.statusBar.isMarked(name)) ||
+                removals.some(item => connectors.includes(item.connector))) {
+                throw new Error("An installation cannot be removed and edited together. Undo its removal mark first.");
+            }
             if (typeof api.batch?.review !== "function" || connectors.length < (removals.length ? 1 : 2) ||
                 new Set(connectors).size !== connectors.length ||
                 selection.some(d => !d.original.origin.connector || !groupEligible(d.data))) {
@@ -130,6 +134,15 @@
                 choice = {action, draft};
                 document.getElementById("modal-root").close();
             };
+            const marked = api.statusBar.marked();
+            const combinable = marked.every(record => record.installed_method === "systemd");
+            for (const record of marked) {
+                const row = ui.node("article", null, "workspace-draft");
+                row.append(ui.node("h3", record.connector + " · marked for removal"),
+                    ui.node("p", record.installed_method + " · " + record.installation_id, "workspace-digest"),
+                    ui.button("Undo removal mark", () => pick("unmark", record), "mod-btn mod-btn-secondary"));
+                content.append(row);
+            }
             for (const draft of saved.values()) {
                 const {key, name, original, data} = draft;
                 const {connector, original_sha256} = original.origin;
@@ -138,9 +151,12 @@
                 const title = connector || `${name} · File ${key.slice(5)}`;
                 row.append(ui.node("h3", title + (active === key ? " · current" : "")),
                     ui.node("p", `${data.document?.display_name || data.parsed.base.monitor_name || "EDID"} · Original ${original_sha256.slice(0, 12)} · Draft ${data.review.sha256.slice(0, 12)}`));
-                if (!data.review.changed) row.append(ui.node("p",
+                if (!data.review.changed) row.append(ui.node("p", Object.keys(data.excludedProperties || {}).length ?
+                    "Excluded properties stay in this tab. The EDID bytes are unchanged." :
                     "Only the original blocks used for Reset differ. These stay in this tab."));
                 else if (!connector) row.append(ui.node("p", "Offline file. Export a copy to keep it."));
+                else if (api.statusBar.isMarked(connector)) row.append(ui.node("p",
+                    "This draft stays in the tab. Undo the removal mark before using the edits on this display."));
                 else if (!available) row.append(ui.node("p", "Connector unavailable. Refresh the display list after reconnecting."));
                 else if (!groupEligible(data)) row.append(ui.node("p", "Direct trial unavailable. " + data.review.activation_errors.join(" ")));
                 else {
@@ -156,7 +172,8 @@
                         document.getElementById("drafts-review").disabled =
                             distinct.size < 2 || distinct.size !== selected.size;
                         document.getElementById("drafts-combine").disabled =
-                            !distinct.size || distinct.size > 15 || distinct.size !== selected.size;
+                            !combinable || !distinct.size || distinct.size + (marked.length || 1) > 16 ||
+                            distinct.size !== selected.size;
                     });
                     label.append(input, "Include " + connector + (data.review.can_activate ?
                         " in a display trial" : " in a next-boot replacement only"));
@@ -170,14 +187,20 @@
                 content.append(row);
             }
             const action = await ui.dialog({title: "Drafts in this tab", wide: true, content,
-                message: "Reloading or closing this tab clears its drafts. Select two or more displays for a trial, " +
-                    "or combine one or more drafts with systemd removals. Each selected display will be read again.",
+                message: "Reloading or closing this tab clears drafts and removal marks. " +
+                    (marked.length ? "Review removals separately" + (combinable ?
+                        " or combine them with selected edits on other displays." : ". Only systemd supports group changes.") :
+                        "Select two or more displays for a trial, or combine drafts with systemd removals."),
                 actions: [{label: "Close", value: null},
-                    {label: "Combine with removals\u2026", id: "drafts-combine", value: "combine", disabled: true},
+                    ...(marked.length ? [{label: "Review marked removals", id: "drafts-remove", value: "remove",
+                        disabled: trialBusy || marked.length > 16}] : []),
+                    {label: marked.length ? "Review edits and removals" : "Combine with removals\u2026",
+                        id: "drafts-combine", value: "combine", disabled: true},
                     {label: "Review selected displays", id: "drafts-review", value: "review", disabled: true}]});
+            if (action === "remove") return {action, removals: marked};
             if (action === "combine") {
                 const selection = [...selected];
-                const removals = await chooseRemovals(selection);
+                const removals = marked.length ? marked : await chooseRemovals(selection);
                 return removals && {action: "review", selection, removals};
             }
             return action === "review" ? {action, selection: [...selected]} : choice;
@@ -186,6 +209,7 @@
         return {identify, capture, restore, displays, choose, prepareBatch,
             get size() { return saved.size; },
             get: key => saved.get(key),
+            clear: () => saved.clear(),
             discard(key) {
                 saved.delete(key);
                 ui.forgetHistory(key);

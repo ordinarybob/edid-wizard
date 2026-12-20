@@ -93,6 +93,7 @@
             });
         }
 
+        const standardSizes = [];
         function standardTimings(base) {
             const first = base.edid_revision < 3 ? "1:1" : "16:10";
             const rows = Array.from({length: 8}, (_, index) => {
@@ -104,12 +105,18 @@
                 bind(width, row?.h_active);
                 bind(aspect, row?.aspect_ratio ?? first);
                 bind(rate, row?.refresh_rate);
-                return controls;
+                const mode = field("std-timing-" + index + "-mode");
+                const height = field("std-timing-" + index + "-height");
+                standardSizes[index] ??= api.editorFields.standardSize(mode,width,height,aspect,rate,true);
+                standardSizes[index]();
+                values.set(height, fingerprint(height));
+                return [...controls, height];
             });
             sections.set(rows, () => {
                 if (!rows.flat().some(changed)) return null;
                 const timings = [];
-                for (const [width, aspect, rate] of rows) {
+                for (const [width, aspect, rate, height] of rows) {
+                    if (!height.validity.valid) fail(height, height.validationMessage);
                     if (!width.value && !rate.value && !width.validity.badInput && !rate.validity.badInput) {
                         if (changed(aspect)) fail(width, "Specify width and refresh rate for this aspect ratio.");
                         continue;
@@ -129,14 +136,14 @@
                 ui.node("p", warning, "workspace-warning mod-record-choice"));
         }
 
-        function baseFields(base) {
+        function baseFields(base, propertyText) {
             for (const section of ["base-identity", "established-timings", "standard-timings", "detailed-timings"]) {
                 field(section).hidden = false;
             }
             bindOperation("set_manufacturer_id", [["manufacturer-id", "manufacturer_id", base.manufacturer_id]]);
             bindOperation("set_model_code", [["model-code", "model_code", base.model_code]]);
             bindOperation("set_serial_number", [["serial-number", "serial", base.serial_number]]);
-            bindDescriptor(base, 0xfc, "set_monitor_name", [["monitor-name", "name", base.monitor_name]],
+            bindDescriptor(base, 0xfc, "set_monitor_name", [["monitor-name", "name", propertyText.name]],
                 base.monitor_name == null ? {create: true} : {});
             const features = base.features;
             if (features) {
@@ -314,6 +321,12 @@
         function media(cta, index) {
             field("video-modes").hidden = false;
             field("audio").hidden = false;
+            for (const kind of ["audio", "video"]) {
+                const {button} = subform(kind);
+                const space = api.editorFields.ctaListSpace(selected.ctaExtension, null, kind);
+                button.disabled = !space.available;
+                button.title = button.disabled ? "No room in this CTA section for another " + kind + " entry." : "";
+            }
             for (const mode of cta.video_data_block || []) {
                 const row = ui.node("div", null, "workspace-list-row");
                 const native = mode.native ? " · native" : "";
@@ -325,7 +338,9 @@
             for (const item of cta.audio_data_block || []) {
                 const row = ui.node("div", null, "workspace-list-row");
                 const channels = item.max_channels == null ? "" : ` · ${item.max_channels} ch`;
-                const description = `Format ${item.format_code}${channels} · ${item.sample_rates_khz.join(", ")} kHz`;
+                const label = api.opaqueAudioLabel(item) || `Format ${item.format_code}${channels}`;
+                const rates = item.sample_rates_khz.length ? item.sample_rates_khz.join(", ") + " kHz" : "No sample rates";
+                const description = label + " · " + rates;
                 row.append(ui.node("span", description), removeButton(operation("remove_audio_format",
                     {record_index: item.record_index, index: item.index}, index), description));
                 field("audio-list").append(row);
@@ -612,7 +627,7 @@
             if (!snapshot) return;
             const parsed = snapshot.data.parsed;
             selected = {cta: parsed.cta, cta_index: parsed.cta_index, free: snapshot.data.document.free_descriptors};
-            baseFields(parsed.base);
+            baseFields(parsed.base, snapshot.data.document.property_text);
             parsed.base.detailed_timings.forEach((item, i) => timing(item, i, "base"));
             if (parsed.cta && parsed.cta_index != null) {
                 const cta = parsed.cta;

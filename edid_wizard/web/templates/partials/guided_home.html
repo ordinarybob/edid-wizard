@@ -14,14 +14,17 @@
                 </button>
             </h3>
             <div class="guided-step-body" id="guided-body-1">
-                <p>Read the connected display to test or install changes. Open a file to edit a copy offline.</p>
+                <p>Read the connected display to test or install changes. Open an EDID file or model profile to edit a copy offline.</p>
                 <div class="guided-pick-row">
                     <label for="guided-connector-select">Display</label>
                     <select id="guided-connector-select" disabled><option value="">Checking connectors…</option></select>
                     <button type="button" id="guided-read-btn" class="mod-btn mod-btn-primary" disabled>Read display</button>
-                    <button type="button" id="guided-refresh-btn" class="mod-btn">Refresh</button>
+                    <button type="button" id="guided-refresh-btn" class="mod-btn"
+                            title="Refresh connectors and read their display names">Identify displays</button>
+                    <button type="button" id="guided-sources-btn" class="mod-btn"
+                            aria-haspopup="dialog" disabled>Display sources</button>
                     <button type="button" id="guided-open-btn" class="mod-btn">Open file</button>
-                    <input type="file" id="guided-file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe" hidden>
+                    <input type="file" id="guided-file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe,.json" hidden>
                 </div>
                 <p id="guided-source-hint" class="guided-hint">Select a connector or open a file.</p>
                 <p id="guided-step1-error" class="guided-step1-error" role="alert" hidden></p>
@@ -103,15 +106,27 @@
                 <div id="guided-recovery-details"></div>
                 <div class="guided-actions">
                     <button type="button" class="mod-btn" id="guided-open-saved-btn" aria-describedby="guided-recovery-notice" disabled>Open saved copy offline</button>
+                    <button type="button" class="mod-btn" id="guided-open-original-btn"
+                            aria-describedby="guided-recovery-notice" disabled
+                            title="The EDID saved before installation may already include an override.">Open pre-install copy offline</button>
                     <button type="button" class="mod-btn mod-btn-primary" id="guided-confirm-btn" aria-describedby="guided-recovery-notice" disabled>Keep installation</button>
                     <button type="button" class="mod-btn" id="guided-reload-btn" aria-describedby="guided-recovery-notice" disabled hidden>Retry service reload</button>
+                    <button type="button" class="mod-btn" id="guided-mark-btn"
+                            aria-describedby="guided-recovery-notice" disabled>Mark for removal</button>
                     <button type="button" class="mod-btn" id="guided-revert-btn" aria-describedby="guided-recovery-notice" disabled>Remove installation</button>
                 </div>
                 <fieldset id="guided-remove-group" hidden disabled>
                     <legend>Remove several systemd installations</legend>
                     <p id="guided-remove-group-help">Choose 2 to 16 saved installations, including disconnected displays.
+                        Check an installation to mark it for removal in this tab. Review it here or combine it with edits in Drafts.
                         Removal stops future loading. Active displays and existing backups stay unchanged.</p>
                     <div id="guided-remove-group-list"></div>
+                    <details id="guided-remove-group-command" class="guided-command" hidden>
+                        <summary>Preview these removals in an administrator terminal</summary>
+                        <code></code>
+                        <p>Review every installation. To remove the same set, replace <samp>--dry-run</samp>
+                            with <samp>--review-sha256 DIGEST --confirm</samp> using the digest from that preview.</p>
+                    </details>
                     <div class="guided-actions">
                         <button type="button" class="mod-btn" id="guided-remove-group-review"
                                 aria-describedby="guided-remove-group-help guided-remove-group-notice" disabled>Review removal</button>

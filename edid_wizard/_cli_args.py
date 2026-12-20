@@ -54,9 +54,9 @@ def _input(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--input-format", default="auto", choices=IMPORT_FORMATS, help="Input encoding (default auto)")
 
 
-def _output(parser: argparse.ArgumentParser) -> None:
+def _output(parser: argparse.ArgumentParser, *, formats: tuple[str, ...] = EXPORT_FORMATS) -> None:
     parser.add_argument("--output", "-o", required=True, help="New destination file, must not exist")
-    parser.add_argument("--output-format", default="bin", choices=EXPORT_FORMATS, help="Output encoding (default bin)")
+    parser.add_argument("--output-format", default="bin", choices=formats, help="Output encoding (default bin)")
 
 
 def _confirm(parser: argparse.ArgumentParser, *, preview: bool = False) -> None:
@@ -327,6 +327,10 @@ def build_parser() -> argparse.ArgumentParser:
     inspect = sub.add_parser("inspect", help="Inspect all EDID blocks, modes and warnings")
     inspect.add_argument("file")
     inspect.add_argument("--format", choices=("text", "json"), default="text")
+    inspect.add_argument(
+        "--recovery", action="store_true",
+        help="Review checksum changes, discarded speaker bytes or repeated copies before offline recovery",
+    )
     _json(inspect)
     _input(inspect)
 
@@ -335,8 +339,13 @@ def build_parser() -> argparse.ArgumentParser:
     modify.add_argument("--plan", help="Ordered JSON operation array from a file or - for stdin")
     modify.add_argument(
         "--default-extension", action="append", metavar="N",
-        help="Leave unchanged physical extension N to CRU. Repeat for more slots. "
-             "Requires --output-format dat, txt or csv. Produces a partial file for offline transfer.",
+        help="Use the original for physical extension N. Checked exports require unchanged slots. "
+             "Requires --output-format cru-bin, dat, txt, csv or inf. Produces a partial file for offline transfer.",
+    )
+    modify.add_argument(
+        "--cru-template", action="store_true",
+        help="Use --draft and repeat --default-extension N to omit existing blocks, including edited ones, "
+             "or reserve consecutive new positions through 7. Resolve against the matching original before use.",
     )
     modify.add_argument(
         "--resolve-defaults", metavar="FILE", action="append",
@@ -346,22 +355,64 @@ def build_parser() -> argparse.ArgumentParser:
     modify.add_argument(
         "--copy-extensions", metavar="FILE", action="append",
         help="Copy all indexed rows from an extension-only INF or DAT into matching blocks. "
-             "Use separately from other edits.",
+             "Use separately from other edits. With --json, copied_blocks lists supplied blocks and "
+             "relinked_blocks lists retained blocks with updated timing references.",
+    )
+    modify.add_argument(
+        "--replace-extensions", metavar="FILE", action="append",
+        help="Replace the extension list from indexed INF or DAT rows. Gaps come from the original "
+             "unless --cru-file-layout leaves them for later resolution.",
+    )
+    modify.add_argument(
+        "--import-complete", metavar="FILE", action="append",
+        help="Review a complete file against the original, including all identity, timing and extension data",
+    )
+    modify.add_argument(
+        "--repair-checksums", action="store_true",
+        help="With --draft, correct only outer EDID checksums in a new offline binary. Inspect with --recovery first.",
+    )
+    modify.add_argument(
+        "--repair-speakers", action="store_true",
+        help="With --draft, trim oversized CTA speaker allocations to three bytes and clear bits 20–23 "
+             "in those records. Review discarded bytes with inspect --recovery.",
+    )
+    modify.add_argument(
+        "--recover-copy", action="store_true",
+        help="With --draft, extract one matching copy or append a missing final extension checksum. "
+             "Review with inspect --recovery.",
     )
     modify.add_argument(
         "--copy-inf-extension", action="append", nargs=2, metavar=("FILE", "BLOCK"),
-        help="Copy one extension-only INF row into its matching physical block. Use separately from other edits.",
+        help="Copy one extension-only INF row into its matching physical block. Use separately from other edits. "
+             "With --json, copied_blocks lists that block and relinked_blocks lists other blocks "
+             "with updated timing references.",
     )
     modify.add_argument(
-        "--copy-resolutions", metavar="FILE",
-        help="Copy timings, ranges and extensions from another EDID before applying the other edits",
+        "--copy-resolutions", metavar="FILE", action="append",
+        help="Copy timings, ranges and extensions from one donor EDID before applying the other edits",
     )
     modify.add_argument(
         "--match-descriptors", action="store_true",
         help="With --copy-resolutions, omit the local name or serial text if the source omits that field",
     )
+    modify.add_argument(
+        "--cru-file-layout", action="store_true",
+        help="With --draft, use --copy-resolutions for a complete or partial file with a base, or "
+             "--replace-extensions for indexed DAT/INF blocks alone. Retains donor extension bytes including "
+             "HDMI addresses. For unresolved slots choose --output-format cru-bin, dat, txt, csv or inf.",
+    )
+    modify.add_argument(
+        "--cru-mask", action="store_true",
+        help="With --copy-resolutions, match CRU 1.5.3 text inclusion, descriptor order and established modes. "
+             "Copy the five frequency limits without custom GTF or CVT parameters. "
+             "Mark the first detailed timing as native on EDID 1.4.",
+    )
+    modify.add_argument(
+        "--resolve-copy-defaults", action="store_true",
+        help="With --copy-resolutions, fill default extensions from the matching original before copying",
+    )
     _input(modify)
-    _output(modify)
+    _output(modify, formats=(*EXPORT_FORMATS, "cru-bin"))
     _json(modify)
     _legacy_flags(modify)
 
@@ -446,14 +497,55 @@ def build_parser() -> argparse.ArgumentParser:
         reviewed.add_argument(
             "--review-sha256", metavar="DIGEST", action=_ReviewDigest, help="Required group digest from the dry run",
         )
+    reset = sub.add_parser("reset-all", help="Remove reviewed installations, including disconnected displays")
+    reset.add_argument("--dry-run", action="store_true", help="List the exact installations and their review digest")
+    reset.add_argument("--confirm", action="store_true", help="Remove each installation in a separate transaction")
+    reset.add_argument("--review-sha256", metavar="DIGEST", action=_ReviewDigest, help="Digest from the dry run")
+    _json(reset)
     group.add_argument("--grace", type=int, default=30, metavar="SECONDS", help="Time to confirm all displays (30s)")
     group.add_argument("--confirm-word", default="KEEP", help="Trial confirmation word (default KEEP)")
     group.add_argument("--backup-dir", help="Directory for per-display backups and override snapshots")
 
-    clear = sub.add_parser("clear-override", help="Back up and clear a debugfs override")
-    clear.add_argument("connector")
-    clear.add_argument("--backup-dir", help="Directory for the backup and override snapshot")
-    _confirm(clear)
+    clear = sub.add_parser("clear-override", help="Back up and clear live debugfs overrides")
+    clear.add_argument("connector", metavar="CONNECTOR")
+    clear.add_argument(
+        "additional_connectors", nargs="*", metavar="CONNECTOR",
+        help="Use --rescan to recover up to 16 distinct connectors in the listed order",
+    )
+    clear.add_argument("--backup-dir", help="Directory for the backups and override snapshots")
+    clear.add_argument(
+        "--disconnected", action="store_true",
+        help="Save an offline copy of the staged override and clear one verified unplugged port. "
+             "Requires the review digest. No rescan or replay. Startup settings stay in place.",
+    )
+    clear.add_argument(
+        "--rescan", action="store_true",
+        help="Back up all selected overrides before bypassing and rescanning each. Requires the review digest. "
+             "Leaves startup intact and never automatically replays a suspect slot",
+    )
+    _confirm(clear, preview=True)
+    _json(clear)
+    clear.add_argument(
+        "--review-sha256", metavar="DIGEST", action=_ReviewDigest,
+        help="With --confirm, require the same ordered displays, overrides and backup location as the dry run",
+    )
+    scan = sub.add_parser(
+        "reprobe", help="Review and request mode scans on up to 16 unforced DRM connectors",
+        description="Check the connectors with --dry-run first. Empty slots need only a mode scan. "
+                    "Staged overrides share one supervised trial. Check every picture before typing KEEP.",
+    )
+    scan.add_argument("connector", metavar="CONNECTOR")
+    scan.add_argument(
+        "additional_connectors", nargs="*", metavar="CONNECTOR",
+        help="Scan 1 to 16 distinct connectors in the listed order",
+    )
+    scan.add_argument("--grace", type=int, metavar="SECONDS", help="Time to confirm all staged overrides (default 30s)")
+    scan.add_argument("--backup-dir", help="Directory for the supervised trial backups")
+    scan.add_argument(
+        "--review-sha256", metavar="DIGEST", action=_ReviewDigest, help="Required with --confirm after the dry run",
+    )
+    _confirm(scan, preview=True)
+    _json(scan)
     undo = sub.add_parser(
         "restore-override", help="Recheck and restore a saved override, or clear it if none was set",
         description="Use --dry-run to compare the backup with the current DRM property and override slot. "
@@ -520,6 +612,56 @@ def build_parser() -> argparse.ArgumentParser:
     remove.add_argument("--method", default="auto", choices=methods, help="Check the installed method")
     _identifier(remove)
     _confirm(remove, preview=True)
+
+    model_help = (
+        "EDID Wizard matches the manufacturer and product code in the original EDID. A CID model such as "
+        "CID1234-12-34-56 also requires a company ID from the first CTA Product Information Data Block (PIDB) "
+        "or DisplayID 2.x Product Identification. Missing or conflicting company IDs block CID model matching."
+    )
+    model_export = sub.add_parser(
+        "export-model", help="Save a data-only profile with both EDIDs and any defaults", description=model_help,
+    )
+    model_export.add_argument("original", help="Unedited binary EDID. The profile includes this monitor's identity")
+    model_export.add_argument("candidate", help="Complete EDID with the proposed changes")
+    model_export.add_argument("--output", "-o", required=True, help="New profile file, must not exist")
+    model_export.add_argument("--dry-run", action="store_true", help="Preview the model and profile without saving")
+    model_export.add_argument("--confirm", action="store_true", help="Write a new profile without installing it")
+    _json(model_export)
+    model_install = sub.add_parser(
+        "persist-model", help="Stage boot trials on matching connected displays", description=model_help,
+    )
+    model_remove = sub.add_parser(
+        "unpersist-model", help="Remove owned boot overrides for one original display model", description=model_help,
+    )
+    for model in (model_install, model_remove):
+        model.add_argument("original", nargs="?", help="Separate, unedited binary EDID selecting the display model")
+        model.add_argument("--profile", action="append", metavar="FILE",
+                           help="Use one profile from export-model instead of separate EDID files")
+        model.add_argument(
+            "--dry-run", action="store_true",
+            help="Show every recipient. Only a verified plan with changes supplies a review digest.",
+        )
+        model.add_argument(
+            "--confirm", action="store_true",
+            help="Apply the exact reviewed model plan. On failure, check each result and repeat --dry-run.",
+        )
+        model.add_argument("--review-sha256", metavar="DIGEST", action=_ReviewDigest, help="Digest from the dry run")
+        _json(model)
+    model_install.add_argument(
+        "candidate", nargs="?",
+        help="Complete EDID with the proposed changes. For a display with a different original EDID, "
+             "review changes to fields such as the DisplayID primary use case individually.",
+    )
+    for model in (model_export, model_install):
+        model.add_argument(
+            "--default-extension", action="append", metavar="N",
+            help="Keep physical extension N from each display's own original. Repeat for other unchanged slots. "
+                 "The source candidate must still be complete.",
+        )
+        _input(model)
+    model_install.add_argument("--method", default="auto", choices=methods,
+                               help="Prefer a joint systemd trial for multiple displays and keep existing methods")
+    model_install.set_defaults(input_format=None)  # An explicit format cannot accompany a self-contained profile.
 
     status = sub.add_parser("persist-status", help="Check installed, active and next-boot configuration")
     status.add_argument("connector", nargs="?")

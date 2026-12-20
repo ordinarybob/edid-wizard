@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from edid_wizard.interchange import model_selector
 from edid_wizard.layout import checksum_block, encode_displayid, pack_displayid
 from edid_wizard.modifier.base import set_base_features
 from edid_wizard.modifier.cta import (
@@ -234,21 +235,82 @@ def test_cid_cannot_delegate_to_an_inherited_truncated_pidb(lg_g4, nested):
     original = _edid(lg_g4, "41 01 e3 21 56 34", nested=nested)
     assert original.product_information.identifier is None
     delegated = set_manufacturer_id(original, "CID")
+    with pytest.raises(ValueError, match="CID"):
+        model_selector(delegated.raw)
     with pytest.raises(ValueError, match="CID requires"):
         validate_export(original.raw, delegated.raw)
 
 
-@pytest.mark.parametrize("pidb", [
-    "e5 21 00 00 00 00",  # Three zero octets and version zero are present.
-    "e6 21 56 34 12 00 80",  # An inherited invalid name leaves the identifier readable.
-    "e7 21 56 34 12 01 fe ff",  # A future version leaves the rest of the payload opaque.
+@pytest.mark.parametrize("pidb,company", [
+    ("e5 21 00 00 00 00", "00-00-00"),  # Three zero octets and version zero are present.
+    ("e6 21 56 34 12 00 80", "12-34-56"),  # An inherited invalid name leaves the identifier readable.
+    ("e7 21 56 34 12 01 fe ff", "12-34-56"),  # A future version leaves the rest of the payload opaque.
 ])
-def test_cid_uses_the_identifier_independently_of_the_product_name(lg_g4, pidb):
+def test_cid_uses_the_identifier_independently_of_the_product_name(lg_g4, pidb, company):
     from edid_wizard.modifier.base import set_manufacturer_id
     from edid_wizard.validation import validate_export
 
     original = _edid(lg_g4, "41 01 " + pidb)
-    validate_export(original.raw, set_manufacturer_id(original, "CID").raw)
+    delegated = set_manufacturer_id(original, "CID")
+    validate_export(original.raw, delegated.raw)
+    assert model_selector(delegated.raw) == f"CID{original.base.model_code:04X}-{company}"
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["cta", "embedded"])
+def test_cid_model_selector_uses_the_cta_company_and_base_product(lg_g4, nested):
+    from edid_wizard.modifier.base import set_manufacturer_id
+
+    original = _edid(lg_g4, "41 01 e4 21 56 34 12", nested=nested)
+    delegated = set_manufacturer_id(original, "CIDB24A", cru_device_id=True)
+    assert model_selector(delegated.raw) == "CIDB24A-12-34-56"
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["cta", "embedded"])
+def test_cid_model_selector_rejects_a_conflicting_second_pidb(lg_g4, nested):
+    from edid_wizard.modifier.base import set_manufacturer_id
+
+    source = _edid(lg_g4, "41 01 e4 21 56 34 12 e4 21 33 22 11", nested=nested)
+    delegated = set_manufacturer_id(source, "CID")
+    assert delegated.product_information.identifier == "12-34-56"
+    with pytest.raises(ValueError, match="CID"):
+        model_selector(delegated.raw)
+
+
+def test_cid_model_selector_rejects_conflicting_identities_in_one_displayid_section(lg_g4):
+    from edid_wizard.modifier.base import set_manufacturer_id
+
+    source = set_manufacturer_id(_edid(lg_g4, "41 01", nested=True), "CIDB24A", cru_device_id=True)
+    product = bytes.fromhex("4a b2 01 00 00 00 01 1a 00")
+    first = encode_displayid(0x20, 0, bytes.fromhex("12 34 56") + product)
+    second = encode_displayid(0x20, 0, bytes.fromhex("11 22 33") + product)
+    base, section = source.base.raw, source.raw[128:]
+    assert model_selector(base + pack_displayid(section, [first])) == "CIDB24A-12-34-56"
+    with pytest.raises(ValueError, match="CID"):
+        model_selector(base + pack_displayid(section, [first, second]))
+
+
+def test_cid_model_selector_requires_agreement_between_displayid_and_cta(lg_g4):
+    from edid_wizard.modifier.base import set_manufacturer_id
+    from edid_wizard.modifier.displayid import set_displayid_product_identity
+    from edid_wizard.validation import validate_candidate, validate_export
+
+    def identified(pidb):
+        source = _edid(lg_g4, "41 01 " + pidb, nested=True)
+        delegated = set_manufacturer_id(source, "CIDB24A", cru_device_id=True)
+        return set_displayid_product_identity(
+            delegated.with_extension(1), create=True, manufacturer="12-34-56", product_code=1,
+        ).raw
+
+    displayid = identified("")
+    agreed = identified("e4 21 56 34 12")
+    conflict = identified("e4 21 12 34 56")
+    assert model_selector(displayid) == model_selector(agreed) == "CIDB24A-12-34-56"
+    validate_export(displayid, agreed)
+    with pytest.raises(ValueError, match="CID"):
+        model_selector(conflict)
+    for check in validate_export, validate_candidate:
+        with pytest.raises(ValueError, match="CID"):
+            check(agreed, conflict)
 
 
 def test_cid_with_truncated_pidb_needs_the_displayid_identity(lg_g4):
@@ -262,6 +324,7 @@ def test_cid_with_truncated_pidb_needs_the_displayid_identity(lg_g4):
         missing.with_extension(1), create=True, manufacturer="12-34-56", product_code=1,
     )
     validate_export(source.raw, identified.raw)
+    assert model_selector(identified.raw) == f"CID{source.base.model_code:04X}-12-34-56"
     for check in validate_export, validate_candidate:
         with pytest.raises(ValueError, match="CID requires"):
             check(identified.raw, missing.raw)
@@ -275,6 +338,8 @@ def test_cid_requires_an_extended_manufacturer_id(lg_g4):
     missing = set_manufacturer_id(_edid(lg_g4, "41 01"), "CID")
     assert good.base.raw[8:10].hex() == "0d24"
     validate_export(missing.raw, good.raw)
+    with pytest.raises(ValueError, match="CID"):
+        model_selector(missing.raw)
     for check in validate_export, validate_candidate:
         with pytest.raises(ValueError, match="CID requires"):
             check(good.raw, missing.raw)

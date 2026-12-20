@@ -23,6 +23,7 @@ from .layout import (
     cta_collection,
     cta_descriptors,
     cta_records,
+    cta_start,
     displayid_records,
     extension_override,
     vtb_sections,
@@ -31,10 +32,14 @@ from .modes import CTA_MODES, DMT_MODES, DMT_STANDARD_CODES, ESTABLISHED_III, Vi
 from .modifier._adaptive import drm_vrr_range
 from .modifier._common import EditingDocument
 from .modifier._depth import six_bpc_restriction
-from .modifier._descriptors import base_slots, is_padding
-from .modifier._parameters import describe_parameters
+from .modifier._descriptors import base_slots, integer, is_padding
+from .modifier._displayid_section import _Section as _DisplayIdSection
+from .modifier._parameters import describe_parameters, parameters
+from .modifier.base import CRU_ESTABLISHED_TIMINGS, _property_payload
 from .modifier.blocks import EXTENSION_KINDS
-from .modifier.dispatch import apply_modification_from_op, iter_modifier_specs
+from .modifier.dispatch import _select, apply_modification_from_op, iter_modifier_specs
+from .modifier.displayid import _timing_insertion
+from .modifier.program import _check_cru_size, _program_signal, _timing_source, program_timing
 from .parser import (
     AUDIO_EXTENSION_NAMES,
     AUDIO_FORMAT_NAMES,
@@ -51,9 +56,9 @@ from .parser import (
     parse_edid,
 )
 from .parser._common import AUDIO_CODEC_FLAGS, SPEAKER_IDS, SPEAKER_LAYOUTS
-from .parser.displayid import displayid_version_issue
-from .signals import HDMI_VICS, Mode, Signal, inventory
-from .timing import TIMING_METHODS, _recover_refresh_hz
+from .parser.displayid import displayid_version_issue, tile_fields
+from .signals import HDMI_VICS, Mode, Signal, displayid_aspect_code, inventory
+from .timing import TIMING_METHODS, TimingParams, _cru_starting_signal, _recover_refresh_hz
 from .validation import (
     DSC_SLICES,
     FRL_GBPS,
@@ -112,13 +117,108 @@ def _edit_rates(timing: DetailedTiming | DisplayIdTiming) -> dict[str, float | N
     else:
         ht, vt = timing.h_active + timing.h_blank, timing.v_active + timing.v_blank
         step = 1 if timing.timing_type == 7 else 10
+    return _signal_rates(timing.pixel_clock_khz, ht, vt, timing.interlaced, step)
 
+
+def _signal_rates(clock_khz: int, ht: int, vt: int, interlaced: bool, step: int) -> dict[str, float | None]:
     def recover(tick: int) -> float | None:
         # CRU rounds a copied clock upward before running Init at the destination.
-        clock = (timing.pixel_clock_khz + tick - 1) // tick * tick
-        return _recover_refresh_hz(clock, ht, vt, interlaced=timing.interlaced, clock_step_khz=tick)
+        clock = (clock_khz + tick - 1) // tick * tick
+        return _recover_refresh_hz(clock, ht, vt, interlaced=interlaced, clock_step_khz=tick)
 
     return {"edit_refresh_hz": recover(step), "other_step_refresh_hz": recover(1 if step == 10 else 10)}
+
+
+def _preview_signal(t: TimingParams, kind: int) -> dict[str, Any]:
+    result: dict[str, Any] = _json_value(t)
+    result.update(_signal_rates(t.pixel_clock_khz, t.h_total, t.v_total, t.interlaced, 1 if kind == 7 else 10))
+    result.update(refresh_rate=t.refresh_rate, frame_rate=t.frame_rate)
+    if not kind:
+        # Frame units are explicit even when a source DTD could not hold this calculation.
+        for field in ("v_active", "v_blanking", "v_front_porch", "v_sync_width"):
+            result["frame_" + field] = result.pop(field)
+        result.update(sync_type=3, frame_v_total=t.v_total)
+    return result
+
+
+def preview_timing(raw: bytes, operation: dict[str, Any]) -> dict[str, Any]:
+    """Calculate an uncommitted signal. Never edit the document or issue an approval."""
+    if operation.get("type") == "cru_starting_timing":
+        p = operation.get("params")
+        if (set(operation) != {"type", "params"} or not isinstance(p, dict) or set(p) != {"target"}
+                or p["target"] not in ("base", "cta", "vtb", "displayid")):
+            raise ValueError("A CRU starting timing needs only a target timing list")
+        validate_complete_edid(raw)
+        base = parse_edid(raw).base
+        first = base.detailed_timings[0] if base.detailed_timings else None
+        t = _cru_starting_signal(first, bool(base.raw[20] & 128))
+        result = _preview_signal(t, 0)
+        result.update(cru_start=True, h_border=0, v_border=0, stereo_mode=0)
+        # CalculateNative leaves the measured rate in the EDID form. SetType
+        # reruns Init for DisplayID, recovering the rate at its own clock step.
+        if first is not None and p["target"] != "displayid":
+            scale = 2_000_000 if t.interlaced else 1_000_000
+            result["edit_refresh_hz"] = (t.pixel_clock_khz * scale // (t.h_total * t.v_total)) / 1000
+        return result
+    if (operation.get("type") != "program_timing" or not isinstance(operation.get("params"), dict)
+            or operation.keys() - {"type", "params", "extension"}):
+        raise ValueError("A preview requires one program_timing operation")
+    if "extension" in operation and type(operation["extension"]) is not int:
+        raise ValueError("An extension must be a physical block number")
+    validate_complete_edid(raw)
+    p = parameters(program_timing, operation["params"])
+    edid = _select(parse_edid(raw), "timing", p, operation.get("extension"))
+    target, replace, record = p.get("target", "base"), p.get("replace_index"), p.get("record_index")
+    _check_cru_size(target, p.get("cru_image_size", False), p.get("h_image_size_mm"), p.get("v_image_size_mm"))
+    if target not in ("base", "cta", "vtb", "displayid"):
+        raise ValueError("Choose a detailed timing list")
+    if p.get("cru_type_i") and not p.get("create"):
+        raise ValueError("CRU revision 1 requires a new Type I list")
+    if replace is not None and ("position" in p or p.get("create")):
+        raise ValueError("Choose insertion or replacement")
+    if p.get("create") and record is not None:
+        raise ValueError("Choose a new timing list or an existing record")
+    if target != "displayid" and (record is not None or p.get("create")):
+        raise ValueError("A timing record requires a DisplayID target")
+    edid, kind, previous = _timing_source(edid, target, p.get("extension_index"), replace, record)
+    t = _program_signal(
+        kind, previous, p["width"], p["height"], p.get("refresh_hz"), method=p.get("method", "cvt-rb2"),
+        interlaced=p.get("interlaced", False), video_optimized=p.get("video_optimized", False),
+        manual=p.get("manual"), polarity=p.get("polarity"), clipboard=True,
+        cru_image_size=p.get("cru_image_size", False),
+    )
+    result = _preview_signal(t, kind)
+    if not kind:
+        if p.keys() & {"preferred", "ycbcr420", "stereo", "aspect_code"}:
+            raise ValueError("DisplayID flags do not apply to an EDID timing")
+        for field, maximum in (("h_border", 255), ("v_border", 255), ("stereo_mode", 7)):
+            result[field] = integer(field, p.get(field, getattr(previous, field, 0)), 0, maximum)
+        return result
+    if p.keys() & {"h_border", "v_border", "stereo_mode", "h_image_size_mm", "v_image_size_mm"}:
+        raise ValueError("EDID descriptor fields do not apply to a DisplayID timing")
+    old = previous if isinstance(previous, DisplayIdTiming) else None
+    preferred = p.get("preferred", bool(old and old.preferred))
+    y420 = p.get("ycbcr420", bool(old and old.ycbcr420))
+    if old:
+        revision = old.revision
+    else:
+        _, _, _, flags = _timing_insertion(
+            _DisplayIdSection(edid), index=p.get("position"), record_index=record,
+            create=p.get("create", False), preferred=preferred, ycbcr420=y420,
+            cru_type_i=p.get("cru_type_i", False),
+        )
+        revision = flags & 7
+    if (preferred and revision >= 2) or (y420 and (kind != 7 or revision < 2)):
+        raise ValueError("The selected timing revision cannot carry those flags")
+    grid = t.h_active, t.v_active
+    aspect = old.aspect_code if old and (old.h_active, old.v_active) == grid else displayid_aspect_code(*grid)
+    result.update(
+        timing_type=kind, revision=revision, preferred=preferred, ycbcr420=y420,
+        stereo=integer("stereo", p.get("stereo", old.stereo if old else 0), 0, 2),
+        aspect_code=integer("aspect_code", p.get("aspect_code", aspect), 0, 8),
+        h_blank=result.pop("h_blanking"), v_blank=result.pop("v_blanking"),
+    )
+    return result
 
 
 def _json_value(value: Any) -> Any:
@@ -194,6 +294,9 @@ def _records(records: Sequence[Record], base_offset: int = 0) -> list[dict[str, 
             "index": i, "offset": base_offset + r.offset, "size": len(r.wire), "name": name, "tag": r.tag,
             "revision": r.revision, "wire": r.wire.hex(), "payload": p.hex(), "children": nested,
         })
+        if r.revision is not None and r.tag in (0x12, 0x28) and len(p) >= 22:
+            # CRU's editable prefix is a preview, never evidence of a valid tile for Linux.
+            rows[-1]["tile_fields"] = _json_value(tile_fields(p[:22], r.tag == 0x28))
         if r.revision is None and (summary := cta_record_summary(r.tag, p)):
             rows[-1]["summary"] = summary
     return rows
@@ -212,8 +315,11 @@ def _extension(section: Extension) -> dict[str, Any]:
         if tag == 2:
             rows = cta_records(raw)
             result["records"] = _records(rows)
-            if raw[1] == 3:
-                result["free"] = 123 - sum(len(r.wire) for r in rows) - 18 * len(cta_descriptors(raw))
+            if raw[1] in (1, 2, 3):
+                # Legacy CEA keeps the original descriptor offset. Only
+                # revision 3 can reclaim padding inside the collection.
+                start = 4 + sum(len(r.wire) for r in rows) if raw[1] == 3 else cta_start(raw)
+                result["free"] = 127 - start - 18 * len(cta_descriptors(raw))
             if raw[1] >= 2:
                 result["header"] = {
                     "underscan": bool(raw[3] & 128), "basic_audio": bool(raw[3] & 64),
@@ -237,6 +343,18 @@ def _extension(section: Extension) -> dict[str, Any]:
     return result
 
 
+def _property_text(edid: EdidData) -> dict[str, str]:
+    """Keep editable text up to NUL or LF. Display labels deliberately trim trailing spaces."""
+    names = {0xFC: "name", 0xFF: "text_serial"}
+    values: dict[str, str] = {}
+    for row in edid.base.descriptors:
+        if isinstance(row, DisplayDescriptor) and row.tag in names:
+            payload = _property_payload(row.raw)
+            if payload:
+                values.setdefault(names[row.tag], payload.decode("ascii", errors="replace"))
+    return values
+
+
 def inspect_document(edid: EdidData) -> dict[str, Any]:
     """Return the same physical inventory for file, device and operation results."""
     modes = inventory(edid)
@@ -252,6 +370,7 @@ def inspect_document(edid: EdidData) -> dict[str, Any]:
     return {
         "sha256": hashlib.sha256(edid.raw).hexdigest(), "size": len(edid.raw),
         "display_name": edid.display_name, "product_information": _json_value(edid.product_information),
+        "property_text": _property_text(edid),
         "base": _json_value(edid.base), "free_descriptors": sum(is_padding(s) for s in base_slots(edid.base.raw)),
         "extensions": [_extension(e) for e in edid.extensions],
         "extension_override": extension_override(edid.raw),
@@ -271,6 +390,7 @@ def editor_catalog() -> dict[str, Any]:
         },
         "timing_methods": dict(TIMING_METHODS), "extensions": dict(EXTENSION_KINDS),
         "established": [item[2] for item in ESTABLISHED_TIMINGS], "established_iii": list(ESTABLISHED_III),
+        "cru_established": list(CRU_ESTABLISHED_TIMINGS),
         "cta_modes": _json_value(CTA_MODES), "dmt_modes": _json_value(DMT_MODES),
         "hdmi_vics": _json_value(HDMI_VICS),
         "dmt_standard_codes": _json_value(DMT_STANDARD_CODES),
@@ -335,23 +455,91 @@ def edit_document(source: bytes, operations: list[dict[str, Any]]) -> EdidData:
     return edit_with_origins(source, operations)[0]
 
 
+def _use_excluded(step: dict[str, Any], saved: dict[str, Any]) -> dict[str, Any]:
+    """Supply only values hidden earlier in this plan, through the normal setter checks."""
+    params = step.get("params")
+    if not saved or not isinstance(params, dict):
+        return step
+    values = params.copy()
+    if step.get("type") == "set_property_inclusion" and isinstance(params.get("include"), list):
+        for key, field in (("name", "name"), ("serial", "text_serial"), ("range", "limits")):
+            if key in params["include"] and field in saved:
+                values.setdefault(field, saved[field])
+        if "limits" in values and "range_template" in saved:
+            values.setdefault("range_template", saved["range_template"])
+    elif step.get("type") == "copy_resolutions" and (params.get("match_descriptors") or params.get("cru_mask")):
+        for field, argument in (("name", "retained_name"), ("text_serial", "retained_serial")):
+            if field in saved:
+                values.setdefault(argument, saved[field])
+    else:
+        return step
+    return {**step, "params": values}
+
+
+def _remember_excluded(
+    saved: dict[str, Any], before: EdidData, after: EdidData, step: dict[str, Any],
+) -> None:
+    """Keep local values from immediately before exclusion, including preceding edits."""
+    if step["type"] in ("set_property_inclusion", "copy_resolutions"):
+        base = before.base
+        saved.update(_property_text(before))
+        if limits := base.display_range_limits:
+            saved["limits"] = [limits.min_v_rate_hz, limits.max_v_rate_hz, limits.min_h_rate_khz,
+                               limits.max_h_rate_khz, limits.max_pixel_clock_mhz]
+            for row in base.descriptors:
+                if isinstance(row, DisplayDescriptor) and row.tag == 0xFD:
+                    saved["range_template"] = row.raw.hex()
+                    break
+        params = step["params"] if step["type"] == "set_property_inclusion" else {}
+        saved["include"] = params.get("include", [])
+        for field in ("name", "text_serial", "limits", "range_template"):
+            if field in params:
+                saved[field] = params[field]
+    if saved:
+        for row in after.base.descriptors:
+            if isinstance(row, DisplayDescriptor):
+                if row.tag == 0xFC:
+                    saved.pop("name", None)
+                elif row.tag == 0xFF:
+                    saved.pop("text_serial", None)
+                elif row.tag == 0xFD:
+                    saved.pop("limits", None)
+                    saved.pop("range_template", None)
+
+
 def edit_with_origins(
     source: bytes, operations: list[dict[str, Any]], *, original: bytes | None = None,
+    excluded: dict[str, Any] | None = None,
 ) -> tuple[EdidData, tuple[int | None, ...], bool]:
     """Track surviving request slots across a plan, including automatic map changes."""
     document = EditingDocument.track(parse_edid(source))
     from_original = False
+    saved: dict[str, Any] = {}
     for i, step in enumerate(_operations(operations), start=1):
         try:
-            if step.get("type") != "remove_extension":
+            # A reviewed CRU repair may start with an overlong tile. Its selected row is
+            # byte-matched before trimming and all framing must pass immediately after it.
+            fields = step.get("params")
+            tile_repair = (step.get("type") == "set_displayid_tiled_topology"
+                           and isinstance(fields, dict) and "reviewed_tile" in fields)
+            if step.get("type") != "remove_extension" and not tile_repair:
                 validate_complete_edid(document.raw)
+            step = _use_excluded(step, saved)
             updated = apply_modification_from_op(document, step)
+            if tile_repair:
+                validate_complete_edid(updated.raw)
+            _remember_excluded(saved, document, updated, step)
             params = step.get("params", {})
-            if (step["type"] == "edit_list" and params.get("group") == "property"
-                    and bytes.fromhex(params["source"]) != (original if original is not None else source)):
-                raise ValueError("Restore properties only from the display or file opened for editing")
-            if (original is not None and step["type"] == "edit_list" and params.get("group") == "extensions"
-                    and params.get("action") == "reset" and bytes.fromhex(params["source"]) == original):
+            reset = step["type"] == "edit_list" and params.get("action") == "reset"
+            if reset:
+                # A reset can restore physical identifiers verbatim, even on
+                # same-type blocks. Transfers from another device use copy operations.
+                local = params["group"] in ("property", "hdmi") or params.get("restore_local")
+                if original is not None or local:
+                    baseline = original if original is not None else source
+                    if bytes.fromhex(params["source"]) != baseline:
+                        raise ValueError("Reset only from the display or file opened for editing")
+            if original is not None and reset and params["group"] == "extensions":
                 document = EditingDocument.track(updated)
                 from_original = True
             elif isinstance(updated, EditingDocument):
@@ -362,7 +550,11 @@ def edit_with_origins(
         except ValueError as exc:
             raise OperationError(i, str(exc)) from exc
     validate_complete_edid(document.raw)
-    return parse_edid(document.raw), document.block_origins, from_original
+    result = parse_edid(document.raw)
+    if excluded is not None:
+        excluded.clear()
+        excluded.update(saved)
+    return result, document.block_origins, from_original
 
 
 def change_advice(before: EdidData, after: EdidData) -> list[str]:
@@ -430,7 +622,7 @@ def review_document(original: bytes, candidate: bytes) -> dict[str, Any]:
     warnings: list[str] = []
     existing: set[str] = set()
     try:
-        validate_draft(candidate)
+        validate_draft(candidate, edited_from=original)
     except ValueError as exc:
         draft.append(str(exc))
     try:

@@ -27,6 +27,7 @@ from .base import (  # noqa: F401
     set_model_code,
     set_monitor_name,
     set_monitor_serial,
+    set_property_inclusion,
     set_serial_number,
     set_standard_timings,
 )
@@ -195,6 +196,7 @@ __all__: list[str] = [
     "set_cvt_timings",
     "set_established_timings_iii",
     "set_monitor_serial",
+    "set_property_inclusion",
     "set_display_text",
     "EdidData",
     "set_video_formats",

@@ -23,6 +23,22 @@ FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "..", "fixtures")
 LG_G4_BIN = os.path.join(FIXTURE_DIR, "lg-g4-oled.bin")
 
 
+@pytest.fixture(scope="session", autouse=True)
+def isolate_debugfs(tmp_path_factory):
+    """Leave simulated endpoints intact, even when the host also has a matching connector."""
+    from edid_wizard import system
+
+    empty = str(tmp_path_factory.mktemp("debugfs"))
+    resolve = system._override_path
+
+    def isolated_path(connector, debug_base):
+        return resolve(connector, empty if debug_base == system._DEBUG else debug_base)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(system, "_override_path", isolated_path)
+        yield
+
+
 @pytest.fixture
 def lg_g4_raw():
     """Load the LG G4 OLED fixture as raw bytes."""

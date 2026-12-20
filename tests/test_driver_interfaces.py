@@ -175,6 +175,7 @@ def test_equal_bytes_do_not_mask_driver_refusal(monkeypatch, large, capsys):
 
 def test_clear_requires_readable_edid_before_restoring_prior_override(tmp_path, guard, monkeypatch, capsys):
     snapshot = system.OverrideSnapshot(PORT, DISPLAY, DISPLAY, tmp_path / "saved.bin", b"")
+    monkeypatch.setattr(system, "override_status", lambda connector: system.OverrideStatus(True, DISPLAY, DISPLAY))
     monkeypatch.setattr(system, "require_root", lambda operation: None)
     monkeypatch.setattr(system, "reset_override", lambda *args, **kwargs: snapshot)
     assert main(["clear-override", PORT, "--confirm"]) == 0
@@ -185,6 +186,8 @@ def test_clear_requires_readable_edid_before_restoring_prior_override(tmp_path, 
 def test_clear_does_not_recommend_an_unavailable_restore(tmp_path, large, guard, monkeypatch, capsys):
     saved = tmp_path / "saved.bin"
     snapshot = system.OverrideSnapshot(PORT, DISPLAY, large, saved, b"")
+    current = system.OverrideStatus(True, DISPLAY, large, MESSAGE)
+    monkeypatch.setattr(system, "override_status", lambda connector: current)
     monkeypatch.setattr(system, "require_root", lambda operation: None)
     monkeypatch.setattr(system, "reset_override", lambda *args, **kwargs: snapshot)
     assert main(["clear-override", PORT, "--confirm"]) == 0
@@ -194,7 +197,7 @@ def test_clear_does_not_recommend_an_unavailable_restore(tmp_path, large, guard,
 
 def test_unconfirmed_recovery_does_not_offer_an_unknown_flag(guard, caplog, capsys):
     assert main(["clear-override", PORT]) == 1
-    assert "--confirm" in caplog.text and "--dry-run" not in caplog.text
+    assert "--dry-run to preview" in caplog.text and "--confirm" in caplog.text
 
     caplog.clear()
     args = ["restore-override", "saved.bin"]

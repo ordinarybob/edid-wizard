@@ -23,11 +23,13 @@ def group(display_page, live, monkeypatch):
     device = live.device
     screen.devices = {name: device.original for name in (DP, HDMI)}
     screen.forward.update({"/api/read/" + name for name in screen.devices})
-    screen.forward.update({"/api/write-group", "/api/trial", "/api/trials"})
+    screen.forward.update({"/api/write-group", "/api/trial", "/api/trials", "/api/trial/recovery"})
     read = partial(system.read_edid_from_drm, drm_base=device.options["drm_base"])
     monkeypatch.setattr("edid_wizard.web.app.read_edid_from_drm", read)
     monkeypatch.setattr(system, "read_edid_from_drm", read)
-    monkeypatch.setattr(system, "write_group_trial", partial(system.write_group_trial, **device.options))
+    for name in ("override_status", "review_restore_override", "restore_override", "review_bypass", "bypass_override",
+                 "write_group_trial"):
+        monkeypatch.setattr(system, name, partial(getattr(system, name), **device.options))
     monkeypatch.setattr(_state, "read_installation", lambda connector: None)
     screen.page.evaluate("EDIDWIZ.workspace.refreshConnectors()")
     try:
@@ -62,6 +64,71 @@ def _review(screen):
         assert section.locator(".diff-byte-pane").count() == 1
     assert not screen.bodies("/api/write-group")
     return candidate
+
+
+@pytest.mark.parametrize("operation", ["restore", "bypass", "stale"])
+def test_retained_trial_recovery_needs_an_explicit_fresh_review(group, live, operation):
+    page, device = group.page, live.device
+    _review(group)
+    page.locator("#start-group-trial").click()
+    panel = page.locator("#trial-dialog[open]")
+    panel.locator("[data-decision=keep]").click()
+    panel.locator("[role=status]", has_text="kept").wait_for()
+    endpoint = "/api/trial/recovery"
+    button = panel.get_by_role("button", name=("Review restore" if operation == "restore" else "Review bypass")
+                               + " for " + DP, exact=True)
+    writes, scans = device.commands.copy(), live.notices.copy()
+    button.click()
+    confirm = page.locator("#confirm-trial-recovery")
+    confirm.wait_for()
+    assert hashlib.sha256(device.node().read_bytes()).hexdigest() in page.locator("#modal-body").inner_text()
+    first, = group.bodies(endpoint)
+    assert first["dry_run"] and first["connector"] == DP and "backup_path" not in first
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    button.click()
+    confirm.wait_for()
+    assert writes == device.commands and scans == live.notices
+    if operation == "stale":
+        device.node().write_bytes(device.previous)
+    confirm.click()
+    if operation == "stale":
+        page.locator('#modal-root[role="alertdialog"][open]').wait_for()
+        assert writes == device.commands and scans == live.notices
+        assert device.node().read_bytes() == device.previous
+    else:
+        message = "Previous settings restored" if operation == "restore" else "Live override bypassed"
+        panel.locator("p", has_text=message + " on " + DP).wait_for()
+        assert not device.node().read_bytes() and live.active.read_bytes() == device.original
+        assert device.node(HDMI).read_bytes() and button.count() == 0
+    preview, repeated, applied = group.bodies(endpoint)
+    assert preview == repeated and applied["confirm"] and len(applied["review_sha256"]) == 64
+    assert applied["connector"] == DP and "backup_path" not in applied
+
+
+def test_group_review_identifies_the_existing_override_per_connector(group, live):
+    device = live.device
+    device.node().write_bytes(device.previous)
+    _review(group)
+    cards = group.page.locator("#modal-body .trial-card")
+    prior = cards.filter(has_text=DP).inner_text()
+    assert "differs from the reported EDID" in prior and hashlib.sha256(device.previous).hexdigest() in prior
+    assert "Existing override slot is empty" in cards.filter(has_text=HDMI).inner_text()
+    group.page.keyboard.press("Escape")
+    assert not group.bodies("/api/write-group") and not device.commands and not live.notices
+
+
+def test_single_trial_displays_the_fresh_review_instead_of_the_saved_draft(group, live):
+    page, device = group.page, live.device
+    page.locator("#mode-toggle-expert").click()
+    _source(page, DP, 2.3)
+    page.locator('#organizer button[data-area="fields"]').click()
+    device.node().write_bytes(device.previous)
+    page.locator("#mod-write-debugfs-details summary").click()
+    page.locator("#mod-write-btn").click()
+    page.locator("#start-display-trial").wait_for()
+    assert hashlib.sha256(device.previous).hexdigest() in page.locator("#modal-body").inner_text()
+    page.keyboard.press("Escape")
+    assert not group.bodies("/api/write") and not device.commands and not live.notices
 
 
 @pytest.mark.parametrize("decision", ["undo", "keep"])
@@ -147,6 +214,24 @@ def test_group_cannot_write_without_a_fresh_confirmed_review(group, live, action
     assert page.evaluate("EDIDWIZ.workspace.displayDrafts().length") == 2
 
 
+def test_f8_undo_restores_the_entire_pending_group_once(group, live):
+    page, device = group.page, live.device
+    _review(group)
+    assert "F8" in page.locator("#modal-body").inner_text()
+    page.locator("#start-group-trial").click()
+    panel = page.locator("#trial-dialog[open]")
+    panel.locator('[data-decision=undo][aria-keyshortcuts="F8"]').wait_for()
+    trial, = group.client.get("/api/trials").json["trials"]
+    page.keyboard.press("F8")
+    panel.locator("[role=status]", has_text="restored").wait_for()
+    page.keyboard.press("F8")
+    assert group.bodies("/api/trial") == [{"trial_id": trial["trial_id"], "decision": "undo", "shortcut": "F8"}]
+    assert not group.bodies("/api/trial/recovery")
+    for name in (DP, HDMI):
+        assert not device.node(name).read_bytes()
+        assert (device.drm / name / "edid").read_bytes() == device.original
+
+
 def test_group_reports_server_timeout_and_restores_both(group, live):
     page = group.page
     _review(group)
@@ -157,7 +242,7 @@ def test_group_reports_server_timeout_and_restores_both(group, live):
     assert all(not live.device.node(name).read_bytes() for name in (DP, HDMI))
 
 
-def test_group_failure_exposes_recovery_for_each_target(group, live):
+def test_group_failure_offers_recovery_only_for_unverified_targets(group, live):
     page = group.page
     _review(group)
     live.actions.extend(["adopt", "adopt", "ignore", "adopt"])
@@ -168,8 +253,55 @@ def test_group_failure_exposes_recovery_for_each_target(group, live):
     page.locator('#modal-root[role="alertdialog"][open]').wait_for()
     page.keyboard.press("Escape")
     panel.locator("[role=status]", has_text="Recovery failed").wait_for()
-    assert panel.locator("code.workspace-command").count() == 2
+    failed, restored = live.notices[-2:]
+    assert failed != restored and (live.device.drm / restored / "edid").read_bytes() == live.device.original
+    panel.locator("p", has_text="Previous settings restored on " + restored).wait_for()
+    assert panel.locator("code.workspace-command").count() == 1
+    for label in ("Review restore for ", "Review bypass for "):
+        assert panel.get_by_role("button", name=label + failed, exact=True).count() == 1
+        assert panel.get_by_role("button", name=label + restored, exact=True).count() == 0
     assert panel.locator("[data-decision=keep]").is_hidden()
+
+
+def test_reviewed_group_recheck_after_a_transient_final_read_failure(group, live, monkeypatch):
+    page, device = group.page, live.device
+    _review(group)
+    page.locator("#start-group-trial").click()
+    panel = page.locator("#trial-dialog[open]")
+    panel.locator("[data-decision=undo]").wait_for()
+    verify = system._Endpoint.verify_restored
+    count = 0
+
+    def transient(target, saved):
+        nonlocal count
+        verify(target, saved)
+        if target.connector == DP:
+            count += 1
+            if count == 2:
+                raise OSError("Final read unavailable")
+
+    monkeypatch.setattr(system._Endpoint, "verify_restored", transient)
+    page.keyboard.press("F8")
+    page.locator('#modal-root[role="alertdialog"][open]').wait_for()
+    page.keyboard.press("Escape")
+    panel.locator("[role=status]", has_text="Recovery failed").wait_for()
+    assert count == 2 and live.active.read_bytes() == device.original and not device.node().read_bytes()
+    button = panel.get_by_role("button", name="Review restore for " + DP, exact=True)
+    writes, scans = device.commands.copy(), live.notices.copy()
+    button.click()
+    confirm = page.locator("#confirm-trial-recovery")
+    confirm.wait_for()
+    assert confirm.inner_text() == "Verify previous settings"
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    button.click()
+    confirm.wait_for()
+    assert device.commands == writes and live.notices == scans
+    confirm.click()
+    panel.locator("[role=status]", has_text="Recovery verified").wait_for()
+    assert device.commands == writes and live.notices == scans + [DP]
+    first, second, applied = group.bodies("/api/trial/recovery")
+    assert first == second and first["dry_run"] and applied["confirm"] and applied["connector"] == DP
+    assert not panel.locator("code.workspace-command").count()
 
 
 def _owner(identifier, active):

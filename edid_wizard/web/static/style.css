@@ -388,6 +388,23 @@ h3.mod-sub-title {
     flex: 1;
 }
 
+#mod-standard-timings .mod-field-row {
+    display: grid;
+    grid-template-columns: minmax(9rem,1.8fr) repeat(4,minmax(0,1fr));
+}
+#mod-standard-timings .mod-field-row > div { min-width: 0; }
+#mod-standard-timings .mod-field-row label { display: none; }
+@container (max-width: 34rem) {
+    #mod-standard-timings .mod-field-row {
+        grid-template-columns: repeat(2,minmax(0,1fr));
+        border-bottom: 1px solid var(--border);
+        padding-bottom: .5rem;
+    }
+    #mod-standard-timings .mod-field-row > div:first-child { grid-column: 1 / -1; }
+    #mod-standard-timings .mod-field-col-header { display: none; }
+    #mod-standard-timings .mod-field-row label { display: block; }
+}
+
 .mod-checkbox-group {
     margin: 4px 0 6px 0;
 }

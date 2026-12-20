@@ -42,6 +42,8 @@ class _Slots:
     codes: set[int] = field(default_factory=set)
     first_type8: bytes | None = None
     first_format: bytes | None = None
+    first_owners: dict[int, _Location] = field(default_factory=dict)
+    first_links: set[int] = field(default_factory=set)
 
     # Compare declarations before remapping. Raw incoming collections own
     # their new links, even if they reuse exactly the same bitmap bytes.
@@ -62,8 +64,15 @@ class _Slots:
                 self.codes.add(code)
         elif row.tag == 6 and self.first_format is None:
             self.first_format = p
+            self.first_owners[161] = key
         elif row.tag == 7:
-            if p[0] == 15:
+            if p[0] in (8, 13):
+                for ref in p[1:2] if p[0] == 8 else p[1:]:
+                    if ref == 254:
+                        self.first_links.add(254)
+                    elif 161 <= ref <= 175:
+                        self.first_links.add(161)
+            elif p[0] == 15:
                 self.maps[None if supplied else p] += 1
             elif p[0] == 14:
                 self.codes.update(video_code(v) for v in p[1:])
@@ -71,6 +80,7 @@ class _Slots:
                 self.timings.extend((key, target) for target in _vtdb_targets(row))
             elif p[0] == 0x23 and self.first_type8 is None:
                 self.first_type8 = p
+                self.first_owners[254] = key
 
 
 def _locations(
@@ -193,6 +203,15 @@ def relink(
     new = _locations(
         after, origins, edited, record_order, collection_index, restored=restored, supplied=supplied, blocks=blocks,
     )
+    # Type VIII and video format references can only designate the first
+    # record. A move, swap or insertion must retain its original owner even
+    # for byte-identical copies. Explicit removal can still retire links.
+    if origins is not None and old.first_links and len(origins) >= sum(e.tag != 0xF0 for e in before.extensions):
+        for key in old.first_links:
+            if key not in old.first_owners or key not in new.first_owners:
+                raise ValueError("Resolve missing video preferences and native timing references before reordering")
+            if old.first_owners[key] != new.first_owners[key]:
+                raise ValueError("Reordering would redirect a video preference or native timing. Edit that link first.")
     same_blocks = not restored or edited is not None
     video = timings = None
     if old.video != new.video or old.codes != new.codes or (origin and origin.video):

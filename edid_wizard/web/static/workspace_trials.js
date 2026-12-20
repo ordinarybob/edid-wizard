@@ -4,7 +4,7 @@
     const api = window.EDIDWIZ ||= {};
 
     api.createWorkspaceTrials = function ({
-        run, notify, snapshot, fresh, delivery, post, request, ui, readyForDevice, hasPending, invalidate, updateControls,
+        run, notify, snapshot, fresh, reviewDelivery, post, request, ui, readyForDevice, hasPending, invalidate, updateControls,
     }) {
         const byId = id => document.getElementById(id);
         const statusButton = byId("trial-status-btn");
@@ -42,6 +42,26 @@
             return action || unknown || recent.some(trial => running.has(trial.state));
         }
 
+        function awaitingDecision(trial) {
+            return trial?.state === "pending" && trial.pending_confirmation === true && trial.seconds_remaining > 0;
+        }
+
+        function shortcutTarget() {
+            if (action || unknown) return null;
+            const active = recent.filter(t => running.has(t.state));
+            return active.length === 1 && awaitingDecision(active[0]) ? active[0] : null;
+        }
+
+        function undoWithKey(event) {
+            if (event.key !== "F8" || !event.isTrusted || event.defaultPrevented || event.repeat || event.isComposing ||
+                event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || document.hidden || !document.hasFocus()) return;
+            const target = shortcutTarget();
+            if (!target) return;
+            event.preventDefault();
+            run(() => decide(target.trial_id, "undo", "F8"));
+            open();
+        }
+
         function open() {
             if (!panel.open) {
                 panel.showModal();
@@ -62,19 +82,110 @@
                 new Set(item.targets.map(t => t.connector)).size === item.targets.length;
         }
 
+        async function recoverTarget(id, item, operation) {
+            if (busy() || !panel.open) return;
+            const route = "/api/trial/recovery";
+            const request = {trial_id: id, connector: item.connector, action: operation};
+            const correct = row => row?.trial_id === id && row.connector === item.connector && row.action === operation;
+            const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+            const bypass = operation === "bypass";
+            generation++;
+            action = true;
+            render();
+            let submitted = false;
+            try {
+                const plan = await post(route, {...request, dry_run: true});
+                if (!panel.open) return;
+                const priorSlot = !bypass && !!plan && plan.override_sha256 === plan.restore_override_sha256;
+                const retry = priorSlot && plan.edid_sha256 === item.sha256;
+                const returned = priorSlot && plan.edid_sha256 === plan.restore_edid_sha256;
+                if (!correct(plan) || plan.dry_run !== true || plan.backup_path !== item.backup_path ||
+                    !hash(plan.review_sha256) || !hash(plan.metadata_sha256) || !hash(item.sha256) ||
+                    plan.verify_returned !== returned || (plan.override_sha256 !== item.sha256 && !retry && !returned) ||
+                    plan.connected !== true ||
+                    (plan.edid_sha256 !== null && !hash(plan.edid_sha256)) ||
+                    (!bypass && !hash(plan.restore_edid_sha256)) ||
+                    (plan.restore_override_sha256 !== null && !hash(plan.restore_override_sha256))) {
+                    throw new Error("The recovery preview does not match this display and trial.");
+                }
+                const content = ui.node("div");
+                content.append(ui.node("p", "Trial backup " + plan.backup_path, "workspace-command"),
+                    ui.node("p", "Current override SHA-256 " + (plan.override_sha256 || "empty"), "workspace-digest"),
+                    ui.node("p", "Reported EDID SHA-256 " + (plan.edid_sha256 || "unavailable"), "workspace-digest"));
+                if (bypass) {
+                    content.append(ui.node("p", plan.snapshot_ready ?
+                        "Save a separate backup, clear the live override and request one mode scan." :
+                        "Only an offline capture is possible. The display identity will remain unverified.",
+                        plan.snapshot_ready ? "" : "workspace-warning"));
+                } else {
+                    if (returned) content.append(ui.node("p",
+                        "Both saved values are present. Verify them again without writing the override slot. " +
+                        (plan.override_sha256 && plan.override_sha256 !== plan.edid_sha256 ?
+                            "The staged override will stay inactive." : "This requests a new mode scan.")));
+                    content.append(ui.node("p", "Restore reported EDID SHA-256 " + plan.restore_edid_sha256, "workspace-digest"),
+                        ui.node("p", plan.restore_override_sha256 ?
+                            "Restore previous override SHA-256 " + plan.restore_override_sha256 :
+                            "Restore an empty override slot.", "workspace-digest"));
+                }
+                const choice = await ui.dialog({
+                    title: (bypass ? "Bypass the live override on " : "Restore the previous settings on ") + item.connector + "?",
+                    message: "Only this connector will change. Startup settings stay in place. The display may go blank. " +
+                        (bypass ? "The saved override will not be reapplied automatically." :
+                            "Restoring the saved state can rescan modes. Check the picture afterwards."),
+                    content, actions: [{label: "Cancel", value: null},
+                        {label: bypass ? "Bypass and rescan" : returned ? "Verify previous settings" : "Restore previous settings",
+                            id: "confirm-trial-recovery", value: "confirm", danger: true}],
+                });
+                if (choice !== "confirm" || !panel.open) return;
+                submitted = true;
+                const result = await post(route, {...request, confirm: true, review_sha256: plan.review_sha256});
+                if (!correct(result) || result.dry_run !== false || result.recovery_verified !== true ||
+                    !hash(result.edid_sha256) || !result.backup_path ||
+                    result.override_sha256 !== plan.restore_override_sha256 ||
+                    (!bypass && result.edid_sha256 !== plan.restore_edid_sha256)) {
+                    throw new Error("The server did not verify the requested recovery.");
+                }
+            } catch (error) {
+                if (submitted) error.message += " Check the picture and current state before making another change.";
+                if (error.data?.backup_path || error.data?.needs_sudo) throw error;
+                await ui.dialog({title: submitted ? "Recovery unverified" : "Review unavailable",
+                    message: error.message, error: true});
+            } finally {
+                action = false;
+                if (submitted) {
+                    invalidate();
+                    unknown = true;
+                    await synchronize(false);
+                }
+                render();
+            }
+        }
+
         function describe(trial) {
             const content = document.createDocumentFragment();
             const recover = ["kept", "rollback_failed"].includes(trial.state);
-            if (recover && targets(trial).some(t => t.recovery_preview_command)) {
-                content.append(ui.node("p", "Preview recovery with your root-owned administrator installation. " +
+            if (recover && targets(trial).some(t => !t.recovery && t.recovery_preview_command)) {
+                content.append(ui.node("p", "Review a recovery here or use the administrator command below. " +
                     "The preview checks the backup and current override without changing the display."));
             }
             for (const item of targets(trial)) {
                 if (trial.targets) content.append(ui.node("h4", item.connector));
                 if (item.sha256) content.append(ui.node("p", "EDID SHA-256 " + item.sha256, "workspace-digest"));
                 if (item.backup_path) content.append(ui.node("p", "Recorded backup " + item.backup_path, "workspace-message"));
-                if (recover && item.recovery_preview_command) {
-                    content.append(ui.node("code", item.recovery_preview_command, "workspace-command"));
+                if (item.recovery) {
+                    const bypassed = item.recovery.action === "bypass";
+                    content.append(ui.node("p", (bypassed ? "Live override bypassed" : "Previous settings restored") +
+                        " on " + item.connector + ". Check the picture."));
+                    if (bypassed) content.append(ui.node("p", "Bypass backup " + item.recovery.backup_path, "workspace-command"));
+                } else if (recover && item.recovery_preview_command) {
+                    const controls = ui.node("div", null, "modal-footer");
+                    for (const operation of ["restore", "bypass"]) {
+                        const label = operation === "bypass" ? "Review bypass" : "Review restore";
+                        const button = ui.button(label, () => run(() => recoverTarget(trial.trial_id, item, operation)));
+                        button.setAttribute("aria-label", label + " for " + item.connector);
+                        controls.append(button);
+                    }
+                    content.append(controls, ui.node("code", item.recovery_preview_command, "workspace-command"));
                 } else if (recover && !item.backup_path) {
                     content.append(ui.node("p", "No recovery backup was recorded for this display.", "workspace-warning"));
                 }
@@ -172,24 +283,31 @@
                     cards.delete(id);
                 }
             }
+            const shortcut = shortcutTarget();
             for (const trial of [...recent].reverse()) {
                 const card = cardFor(trial.trial_id);
                 if (!card.container.isConnected) body.prepend(card.container);
-                const pending = trial.state === "pending" && trial.pending_confirmation && trial.seconds_remaining > 0;
+                const pending = awaitingDecision(trial);
                 const name = trial.targets ? `all ${trial.targets.length} displays` : trial.connector;
                 const check = trial.targets ? "Check every picture." : "Check the picture.";
-                const prompt = `${check} ${trial.seconds_remaining} seconds remain. Closing this window does not keep the change.`;
+                const prompt = `${check} ${trial.seconds_remaining} seconds remain. Closing this window does not keep the change.` +
+                    (trial === shortcut ? " Press F8 in this tab to undo." : "");
+                if (trial === shortcut) card.undo.setAttribute("aria-keyshortcuts", "F8");
+                else card.undo.removeAttribute("aria-keyshortcuts");
                 card.name.textContent = trial.targets ? "Group trial for " + name : name;
+                const recovered = targets(trial).every(item => item.recovery);
                 card.state.textContent = unknown ? "Status unavailable. Waiting for server confirmation." :
-                    pending ? prompt : [messages[trial.state] || "Checking the outcome…", trial.error].filter(Boolean).join(" ");
-                card.state.classList.toggle("workspace-warning", ["failed", "rollback_failed"].includes(trial.state));
+                    pending ? prompt : recovered ? "Recovery verified. Check the picture." :
+                    [messages[trial.state] || "Checking the outcome…", trial.error].filter(Boolean).join(" ");
+                card.state.classList.toggle("workspace-warning", !recovered && ["failed", "rollback_failed"].includes(trial.state));
                 card.observe.hidden = checkingDisabled;
                 const key = JSON.stringify([trial.state, trial.targets ??
-                    [trial.sha256, trial.backup_path, trial.recovery_preview_command]]);
+                    [trial.sha256, trial.backup_path, trial.recovery_preview_command, trial.recovery]]);
                 if (card.key !== key) {
                     card.key = key;
                     card.details.replaceChildren(describe(trial));
                 }
+                for (const button of card.details.querySelectorAll("button")) button.disabled = checkingDisabled;
                 card.keep.textContent = trial.targets ? "Keep all" : "Keep";
                 card.undo.textContent = trial.targets ? "Undo all" : "Undo now";
                 card.controls.hidden = !pending;
@@ -295,11 +413,10 @@
             }
         }
 
-        async function decide(id, decision) {
+        async function decide(id, decision, shortcut) {
             const trial = recent.find(item => item.trial_id === id);
-            if (action || unknown || trial?.state !== "pending" || !trial.pending_confirmation || !(trial.seconds_remaining > 0) ||
-                (decision === "keep" && !trial.apply_verified)) return;
-            await mutation("/api/trial", {trial_id: id, decision});
+            if (action || unknown || !awaitingDecision(trial) || (decision === "keep" && !trial.apply_verified)) return;
+            await mutation("/api/trial", {trial_id: id, decision, shortcut});
         }
 
         function duration(content, initial) {
@@ -312,7 +429,7 @@
             seconds.required = true;
             seconds.value = String(initial);
             label.append(seconds);
-            content.append(label);
+            content.append(label, ui.node("p", "During the countdown, press F8 in this tab to undo the trial."));
             return () => {
                 const timeout = seconds.valueAsNumber;
                 if (!seconds.checkValidity() || !Number.isInteger(timeout)) throw new Error("Enter a whole number from 1 to 120.");
@@ -328,7 +445,8 @@
             const names = [...sources.map(s => s.origin.connector), ...removals.map(r => r.connector)];
             if (busy() || hasPending() || !sources.length || names.length < 2 ||
                 (removals.length && names.length > 16) || new Set(names).size !== names.length ||
-                !sources.every(s => available.has(s.origin.connector) && s.data.review.changed &&
+                !sources.every(s => available.has(s.origin.connector) && !api.statusBar.isMarked(s.origin.connector) &&
+                    s.data.review.changed &&
                     (s.data.review.can_activate || s.data.review.replacement_id) &&
                     current.some(d => s.key === d.key && s.revision === d.revision &&
                         s.data.review.replacement_id === d.data.review.replacement_id &&
@@ -467,6 +585,7 @@
             updateControls();
             try {
                 installed = targetsFor(await post(route, {...payload, confirm: true, review_sha256}), true);
+                if (mixed && removals.every(r => api.statusBar.isMarked(r.connector))) api.statusBar.clearMarks();
             } catch (error) {
                 error.message += " Check every connector in Installations before trying again.";
                 throw error;
@@ -506,10 +625,26 @@
                     "Keep a trial only after checking the picture."});
         }
 
+        function overrideReview(review) {
+            const slot = review.live_override;
+            if (!slot) return ui.node("p", "Existing override unavailable. A live trial requires an empty slot.",
+                "workspace-warning");
+            if (!slot.override_sha256) return ui.node("p", "Existing override slot is empty.");
+            const state = slot.active ? "matches the reported EDID" :
+                slot.replayable ? "differs from the reported EDID" : "could not be validated";
+            const note = ui.node("div");
+            note.append(ui.node("p", "Existing override " + state + ". SHA-256"),
+                ui.node("p", slot.override_sha256, "workspace-command"));
+            if (!slot.replayable) note.append(ui.node("p",
+                "Live trial unavailable. The driver may be unable to restore this override.", "workspace-warning"));
+            return note;
+        }
+
         async function reviewGroup(sources, removals = []) {
             checkGroup(sources, removals);
             const content = ui.node("div");
-            const direct = !removals.length && sources.every(s => s.data.review.can_activate);
+            const unsafePrior = sources.some(s => s.data.review.live_override?.replayable === false);
+            const direct = !removals.length && !unsafePrior && sources.every(s => s.data.review.can_activate);
             const durationSeconds = direct ? duration(content, 30) : null;
             const comparisons = ui.node("div");
             content.append(comparisons);
@@ -522,6 +657,7 @@
                 if (!diff.total_byte_changes) throw new Error("No changes to test on " + connector);
                 const block = ui.node("section", null, "trial-card");
                 block.append(ui.node("h3", connector), ui.comparison(data, diff));
+                if (!removals.length && data.review.can_activate) block.append(overrideReview(data.review));
                 comparisons.append(block);
                 displays.push({connector, origin, original_hex, edid_hex, review_token});
             }
@@ -531,6 +667,7 @@
                 message: direct ? "The trial requests one mode scan per display. Any screen may go blank. " +
                     "Keep the server running for timed recovery and check every picture before choosing Keep all. " +
                     "A next-boot trial has a separate installation review." :
+                    unsafePrior ? "Check the existing overrides. A live trial requires a safe undo on every display." :
                     "An edit relies on a saved original. Only a next-boot replacement is available for this group.",
                 content, actions: [{label: "Cancel", value: null},
                     {label: "Check next-boot trial", id: "check-group-boot", value: "boot"},
@@ -545,20 +682,22 @@
         async function start() {
             if (busy()) throw new Error("Resolve the current trial before testing another override.");
             const source = snapshot();
-            const payload = await delivery();
+            const {payload, data} = await reviewDelivery();
             fresh(source);
             const connector = source.origin.connector;
             const content = ui.node("div");
-            content.append(ui.renderReview(source.data));
-            const durationSeconds = duration(content, 15);
+            // Show the fresh server review bound to this one-time ticket.
+            content.append(ui.renderReview(data), overrideReview(data.review));
+            const blocked = data.review.live_override?.replayable === false;
+            const durationSeconds = blocked ? null : duration(content, 15);
             const choice = await ui.dialog({
                 title: `Test a live override on ${connector}?`,
                 message: "The trial requests one mode scan. The screen may go blank. Keep rechecks the EDID without " +
                     "another scan. Leave this server running so it can try to restore the previous settings if time runs out.",
                 content, actions: [{label: "Cancel", value: null},
-                    {label: "Start trial", id: "start-display-trial", value: "write", danger: true}],
+                    {label: "Start trial", id: "start-display-trial", value: "write", danger: true, disabled: blocked}],
             });
-            if (choice !== "write") return;
+            if (choice !== "write" || blocked) return;
             fresh(source);
             if (!readyForDevice() || hasPending()) throw new Error("The display changed. Read it again.");
             await mutation("/api/write", {...payload, connector, confirm: true, timeout_seconds: durationSeconds()}, source);
@@ -568,6 +707,7 @@
             api.batch = Object.freeze({review: reviewGroup});
             document.body.append(panel);
             panel.addEventListener("close", clearObservations);
+            document.addEventListener("keydown", undoWithKey);
             byId("mod-write-btn").addEventListener("click", () => run(start));
             statusButton.addEventListener("click", () => {
                 if (recent.length) open();

@@ -191,10 +191,15 @@ def test_stale_prepared_result_and_same_selector_reselection_cannot_deliver(disp
     assert not screen.bodies("/api/write")
 
 
-def test_old_response_cannot_replace_later_successful_upload(display_page):
+@pytest.mark.parametrize("status", [200, 400])
+def test_old_response_cannot_replace_later_successful_upload(display_page, status):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
     screen.delay.add("/api/modify")
+    if status == 400:
+        screen.failures["/api/modify"] = (400, {
+            "error": "Previous edit rejected.", "committed": False, "applied_before_error": ["set_model_code"],
+        })
     page.locator("#mod-model-code").fill("123")
     with page.expect_request("**/api/modify"):
         page.locator("#mod-apply-btn").click()
@@ -203,9 +208,14 @@ def test_old_response_cannot_replace_later_successful_upload(display_page):
         await EDIDWIZ.workspace.loadFile(file);
     }""", list(compact()))
     assert len(screen.held) == 1
-    with page.expect_response("**/api/modify"):
+    message = page.locator("#status-text").text_content()
+    with page.expect_response("**/api/modify") as response:
         screen.release()
+    assert response.value.status == status
+    response.value.finished()
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == compact().hex()
+    assert page.locator("#status-text").text_content() == message
+    assert not page.locator("#warning-text").text_content()
     assert page.locator("#modal-root").is_hidden()
     assert page.locator("#mod-gamma").input_value() == ""
     assert page.locator("#mod-range-limits").is_hidden()
@@ -213,6 +223,33 @@ def test_old_response_cannot_replace_later_successful_upload(display_page):
     assert not page.locator("#displayid-timing-list input").count()
     assert page.locator("#hex-viewer [data-offset]").count() == 128
     assert not page.evaluate("EDIDWIZ.workspace.readyForDevice()")
+
+
+@pytest.mark.parametrize(("action", "path"), [
+    ("preparePlan", "/api/modify"), ("prepareDefaults", "/api/import"),
+    ("prepare", "/api/diff"), ("exportFile", "/api/export"),
+])
+def test_rejected_file_review_expires_on_source_change(display_page, action, path):
+    screen, page = display_page, display_page.page
+    read_in_fields(screen)
+    if path == "/api/diff":
+        apply_field(page, "gamma", "2.3")  # Request the comparison against the original.
+    screen.delay.add(path)
+    screen.failures[path] = (400, {"error": "Previous file rejected."})
+    with page.expect_request("**" + path):
+        page.evaluate("""action => {
+            const w = EDIDWIZ.workspace;
+            const review = action === "preparePlan" || action === "prepareDefaults"
+                ? w[action](new File(["{}"], "invalid.json")) : w[action]();
+            window.lateReview = review.then(() => "accepted", error => error.name);
+        }""", action)
+        if action == "exportFile":
+            page.locator("#export-download").click()
+    page.evaluate("name => EDIDWIZ.workspace.loadConnector(name)", ALT)
+    screen.release()
+    assert page.evaluate("window.lateReview") == "StaleReview"
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().origin.connector") == ALT
+    assert not screen.bodies("/api/write")
 
 
 def test_changed_fields_while_waiting_do_not_open_a_stale_review(display_page):
@@ -327,6 +364,65 @@ def test_history_revalidates_without_replacing_reset_source_or_trusting_storage(
     page.locator("#modal-footer").get_by_text("Reset").click()
     page.locator("#mod-reset-btn:disabled").wait_for(state="attached")
     assert page.locator("#mod-gamma").input_value() == "2.2"
+
+
+@pytest.mark.parametrize("replacement", ["invalid", "overlap", "connector", "failed-read"])
+def test_failed_offline_replacement_keeps_reset_profile_history(display_page, replacement):
+    from tests.test_cru_model_file import _offline_profile
+
+    _, candidate, wire, _ = _offline_profile()
+    page = display_page.page
+    expert(display_page)
+    picker = page.locator("#file-input")
+    picker.set_input_files({"name": "panel.json", "mimeType": "application/json", "buffer": wire})
+    page.locator("#model-profile-source").wait_for()
+    show_fields(display_page)
+    apply_field(page, "gamma", "2.3")
+    edited = page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex")
+    page.locator("#mod-reset-btn").click()
+    page.locator("#modal-footer").get_by_text("Reset", exact=True).click()
+    page.locator("#mod-reset-btn:disabled").wait_for(state="attached")
+    previous = page.evaluate("EDIDWIZ.workspace.snapshot()")
+
+    if replacement != "invalid":
+        display_page.delay.add("/api/parse")
+        with page.expect_request("**/api/parse"):
+            picker.set_input_files({
+                "name": "pending.bin", "mimeType": "application/octet-stream",
+                "buffer": b"invalid" if replacement == "overlap" else DISPLAY,
+            })
+        assert page.evaluate("EDIDWIZ.workspace.snapshot()") is None
+        assert len(display_page.held) == 1
+        display_page.delay.remove("/api/parse")
+
+    if replacement == "connector":
+        page.locator("#connector-select").select_option(ALT)
+        reason = "selected connector changed"
+    elif replacement == "failed-read":
+        display_page.failures["/api/read/" + PORT] = (400, {"error": "Disconnected"})
+        page.locator("#read-btn").click()
+        reason = "Disconnected"
+    else:
+        picker.set_input_files({"name": "invalid.json", "mimeType": "application/json", "buffer": b"{}"})
+        reason = "model profile"
+    page.locator("#warning-text", has_text=reason).wait_for()
+    if replacement != "invalid":
+        with page.expect_response("**/api/parse") as response:
+            display_page.release()
+        response.value.finished()
+        assert reason.casefold() in page.locator("#warning-text").text_content().casefold()
+
+    restored = page.evaluate("EDIDWIZ.workspace.snapshot()")
+    assert restored["key"] == previous["key"] and restored["origin"] == previous["origin"]
+    assert restored["data"]["edid_hex"] == candidate.hex()
+    assert "panel.json" in page.locator("#workspace-source").inner_text()
+    assert page.locator("#model-profile-source").is_visible()
+    page.locator("#history-btn").click()
+    page.locator("#history-drawer[open]").get_by_text("Review and restore").click()
+    page.locator("#diff-apply-btn").click()
+    page.wait_for_function("hex => EDIDWIZ.workspace.snapshot()?.data.edid_hex === hex", arg=edited)
+    assert not page.evaluate("EDIDWIZ.workspace.readyForDevice()")
+    assert not display_page.bodies("/api/write")
 
 
 def test_standard_timing_highlights_follow_physical_slots_across_holes(display_page):
@@ -716,9 +812,14 @@ def _check_default_export_preview(display_page, encoding):
     fmt.select_option("csv" if encoding != "csv" else "txt")
     assert panel.is_visible() and not first.is_checked()
     first.check()
-    for absent in ("bin", "hex", "inf"):
+    for absent in ("bin", "hex"):
         fmt.select_option(absent)
         assert panel.is_hidden()
+    fmt.select_option("inf")
+    assert panel.is_visible()
+    first.check()
+    assert "Block 1 will be omitted." in panel.get_by_role("status").inner_text()
+    assert "128 zero bytes" not in panel.get_by_role("status").inner_text()
     fmt.select_option(encoding)
     assert not first.is_checked()
     last.check()
@@ -860,6 +961,54 @@ def test_live_trial_only_writes_on_explicit_start_and_decides_by_id(display_page
     assert screen.bodies("/api/trial") == [{"trial_id": "sandbox-trial", "decision": decision}]
     assert page.locator("#trial-dialog [data-decision=keep]").is_hidden()
     assert not page.evaluate("EDIDWIZ.workspace.readyForDevice()")
+
+
+def test_f8_undo_uses_only_the_current_pending_trial_after_closing_the_dialog(display_page):
+    screen, page = display_page, display_page.page
+    review_trial(screen)
+    assert "F8" in page.locator("#modal-body").inner_text()
+    page.keyboard.press("F8")
+    assert not screen.bodies("/api/write") and not screen.bodies("/api/trial")
+    page.locator("#start-display-trial").click()
+    panel = page.locator("#trial-dialog[open]")
+    panel.locator('[data-decision=undo][aria-keyshortcuts="F8"]').wait_for()
+    assert "F8" in panel.locator("[role=status]").inner_text()
+    page.keyboard.press("Shift+F8")
+    page.evaluate('document.dispatchEvent(new KeyboardEvent("keydown", {key: "F8"}))')
+    assert not screen.bodies("/api/trial")
+    page.keyboard.press("Escape")
+    panel.wait_for(state="hidden")
+    page.keyboard.press("F8")
+    panel.locator("[role=status]", has_text="restored").wait_for()
+    assert not panel.locator("[aria-keyshortcuts=F8]").count()
+    page.keyboard.press("F8")
+    assert screen.bodies("/api/trial") == [{"trial_id": "sandbox-trial", "decision": "undo", "shortcut": "F8"}]
+    assert not screen.bodies("/api/trial/recovery")
+
+
+def test_f8_never_guesses_between_trials_or_changes_kept_history(display_page):
+    screen, page = display_page, display_page.page
+    review_trial(screen)
+    page.locator("#start-display-trial").click()
+    panel = page.locator("#trial-dialog[open]")
+    pending = panel.locator("[data-decision=undo]:enabled")
+    pending.wait_for()
+    first = screen.trials[0]
+    other = dict(first, connector=ALT, trial_id="other-trial")
+    screen.trials.append(other)
+    page.reload()
+    pending.nth(1).wait_for()
+    assert not panel.locator("[aria-keyshortcuts=F8]").count()
+    page.keyboard.press("F8")
+    assert not screen.bodies("/api/trial")
+    first.update(state="kept", pending_confirmation=False, seconds_remaining=0)
+    other.update(apply_verified=False)
+    panel.locator('[data-decision=undo][aria-keyshortcuts="F8"]').wait_for()
+    page.keyboard.press("F8")
+    panel.locator("[role=status]", has_text="restored").wait_for()
+    page.keyboard.press("F8")
+    assert screen.bodies("/api/trial") == [{"trial_id": "other-trial", "decision": "undo", "shortcut": "F8"}]
+    assert first["state"] == "kept" and not screen.bodies("/api/trial/recovery")
 
 
 def test_reload_recovers_pending_trial_and_waits_for_actual_outcome(display_page):

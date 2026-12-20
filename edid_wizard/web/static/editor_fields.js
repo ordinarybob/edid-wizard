@@ -143,19 +143,58 @@
         digital_bit_depth: "Color depth", preferred_timing_native: "First timing is native",
         model_year: "Model year", native_color_depth: "Native panel depth", gamma_unspecified: "Omit gamma",
         all_modes: "All TV resolutions", rgb_444_depth: "RGB / 4:4:4 depth", video_optimized: "1000/1001 rate",
-        dsc_1p2: "DSC 1.2", speaker_mask: "Speaker bit mask", display_position: "Display position",
+        dsc_1p2: "DSC 1.2a", speaker_mask: "Speaker bit mask", display_position: "Display position",
+        dc_30bit: "30-bit deep color (10 bpc)",
+        dc_36bit: "36-bit deep color (12 bpc)",
+        dc_48bit: "48-bit deep color (16 bpc)",
+        dc_y444: "Deep color for YCbCr 4:4:4",
+        supports_ai: "Supports ACP/ISRC",
+        dual_link_dvi: "Supports dual-link DVI",
+        rr_capable: "SCDC read requests",
+        color_content_bpc: "Content bit-depth indication",
+        scramble_low_rates: "Scrambling at or below 340 Mcsc",
+        osd_disparity: "3D OSD disparity",
+        uhd_vic: "UHD VIC",
+        dc_420_30bit: "4:2:0 deep color (10 bpc)",
+        dc_420_36bit: "4:2:0 deep color (12 bpc)",
+        dc_420_48bit: "4:2:0 deep color (16 bpc)",
+        fapa: "FAPA start location",
+        fapa_end_extended: "Extended FAPA end",
+        negative_mvrr: "Negative M VRR",
+        fva: "Fast Vactive (FVA)",
+        allm: "Auto low-latency mode (ALLM)",
+        dsc_native_420: "DSC native 4:2:0",
+        dsc_all_bpp: "DSC all bpp",
+        dsc_10bpc: "DSC 10 bpc",
+        dsc_12bpc: "DSC 12 bpc",
+        dsc_16bpc: "DSC 16 bpc",
+        qms_tfr_min: "QMS TFR minimum",
+        qms_tfr_max: "QMS TFR maximum",
+        m_delta: "M delta",
+        scdc_present: "SCDC present",
+        clear_reserved_bits: "Clear reserved speaker bits 20–23 (CRU)",
+        range_only: "Keep VRR feature flags when clearing the range (CRU)",
+        keep_dsc_fields: "Keep DSC format and transport fields when disabling DSC (CRU)",
+        cru_defaults: "Use CRU defaults", cru_packing: "Pack optional HDMI Forum fields for CRU",
+        tv_byte: "TV resolution byte (0–255)", chunk_code: "DSC chunk code (1–63 or blank)",
+        other_channels: "Channels (1–32)", other_extension: "Extension number (0–31)",
+        other_flags: "Flags (0–255)", extension_flags: "Extension flags (0–7)",
+        allow_assigned: "Use CRU encoding for this assigned extension",
         maximum_dm: "Room axis maxima (dm)", horizontal_total: "Horizontal total", vertical_total: "Vertical total",
         speaker_id: "Speaker ID", x_max: "X maximum", y_max: "Y maximum", z_max: "Z maximum",
         descriptor_size: "Descriptor size (bytes)", channels: "Maximum channels", native: "Native resolution",
         pixel_clock_khz: "Pixel clock (kHz)", vics: "Video codes", native_vics: "Native video codes",
         allow_unassigned: "Allow unassigned codes in offline draft",
+        allow_repeats: "Allow repeated codes (CRU)",
+        add_missing_tv: "Add missing TV resolutions", speaker_layout: "Add speaker allocation",
         wide: "Use two-byte standard timing codes",
         address: "Physical address (A.B.C.D)", dmt_codes: "DMT resolutions", timing_type: "Timing type",
     };
     const labelOf = key => labels[key] || pretty(key);
     const dscToggleHelp = "Turning off DSC 1.2 clears its format flags, DSC FRL rate, slice count and chunk size. "
         + "QMS and the main link rate stay unchanged unless edited separately. "
-        + "For checked export with DSC on, both FRL rates and the slice count must be nonzero.";
+        + "For checked export with DSC on, both FRL rates and the slice count must be nonzero. "
+        + "To edit support independently, choose Keep DSC fields. Retaining fields with DSC off may require an offline draft.";
     const dscRateHelp = "With DSC on, both FRL rates must be nonzero. DSC FRL cannot exceed the main link rate. "
         + "Turn off DSC 1.2 before choosing No FRL.";
     const explain = {
@@ -170,13 +209,18 @@
         set_hdr10_plus: "These are encoded luminance indices. Use the values specified by the display manufacturer.",
         set_dolby_vision: "For a new or replacement record, enter the complete payload starting with 46 D0 00. " +
             "Versions 0 and 2 use PQ codes. Version 1 stores luminance directly.",
-        set_standard_timings: "Rows are stored in order. Width must be divisible by 8. The base block has eight slots.",
+        set_standard_timings: "Choose a size or enter a width and height. Width uses 8-pixel steps. Height must match a listed aspect ratio.",
         set_cvt_timings: "Enter an even number of active lines. Standard rates are 50, 60, 75 or 85 Hz. " +
             "Leave them blank for 60 Hz reduced blanking alone.",
         set_display_range_limits: "The range describes the display. Changing a limit does not remove a resolution.",
-        set_vrr_range: window.TOOLTIPS.vrr_max.description + " " + window.TOOLTIPS.vrr_max.impact,
+        set_vrr_range: window.TOOLTIPS.vrr_max.description + " " + window.TOOLTIPS.vrr_max.impact
+            + " Choose Keep VRR feature flags to clear only the two numbers.",
+        add_hdmi_support: "CRU defaults set a 340 MHz TMDS clock. Otherwise the clock is unspecified.",
+        add_hdmi_forum: "CRU defaults set a 600 MHz TMDS character rate and enable SCDC. Otherwise both are unset.",
         set_vrr_goal: "Set both rates to 0 to disable variable refresh. " + window.TOOLTIPS.vrr_min.impact,
-        set_dsc_max_chunk_bytes: "Enter 1 to 64 KiB. Zero resets an existing code to 1 KiB with DSC enabled and leaves a missing field absent.",
+        set_dsc_max_chunk_bytes: "In Size (KiB) mode, enter 1 to 64 KiB. Zero resets an existing code " +
+            "and leaves a missing field absent. In Chunk code (CRU) mode, a blank adds a missing byte " +
+            "to a populated DSC group. Code 0 means 1 KiB with DSC enabled.",
         set_dsc_1p2: dscToggleHelp,
         set_hdmi_forum_features: dscToggleHelp,
         set_hdmi_latency: "Select Unknown latency to clear a time, or No to mark it unsupported. " +
@@ -188,8 +232,8 @@
         set_y420_capability_map: "Positions count regular TV resolutions across all sections. An empty list with All enabled selects every position.",
         set_y420_video_modes: "Use decimal VICs 1–127 or 193–219. Mark native codes 1–64 in the separate list. "
             + "Codes 0, 128 and 220–255 require an offline draft.",
-        set_hdmi_vics: "Choose up to seven different resolutions or edit the full list of decimal codes. "
-            + "Codes 1–4 need matching CTA modes. Codes 0 and 5–255 require an offline draft.",
+        set_hdmi_vics: "Choose up to seven resolutions or edit the full list of decimal codes. "
+            + "Codes 1–4 need matching CTA modes. Repeats and codes 0 or 5–255 require an offline draft.",
         set_hdmi_tmds_clock: "Use 0–340 MHz in 5 MHz steps. For an offline draft, allow unassigned codes up to 1275 MHz.",
         set_max_tmds_character_rate: "Use 0 or 345–600 MHz in 5 MHz steps. For an offline draft, allow unassigned codes up to 1275 MHz.",
         set_video_preferences: "Use VICs or references 129–144 for DTDs, 145–160 for Type VII/X, 161–175 for format rates, or 254 for Type VIII.",
@@ -221,6 +265,7 @@
         code, name: code + " · Other · unassigned code · offline draft only",
     }));
     const videoSlot = op => op === "add_video_mode" || op === "set_video_mode";
+    const legacyHdmi = op => op.startsWith("set_hdmi_") && op !== "set_hdmi_forum_features";
     const canBeNative = vic => vic >= 1 && vic <= 64;
     function videoParams(params) {
         if (params.vic != null && !canBeNative(params.vic)) params.native = false;
@@ -275,6 +320,9 @@
         if (name === "format_code") return (schema.choices || Object.keys(catalog.formats)).map(k => [k,k+" · "+catalog.formats[k]]);
         if (op === "set_hdmi_audio" && name === "max_streams")
             return [[1,"Single stream"],[2,"2 streams"],[3,"3 streams"],[4,"4 streams"]];
+        if (name === "speaker_layout")
+            return Object.keys(catalog.speaker_layouts).filter(key => key !== "stereo")
+                .map(key => [key, key.replace("legacy-", "Legacy ")]);
         if (op === "set_hdmi_audio" && name === "layout")
             return [[1,"10.2 channels"],[2,"22.2 channels"],[3,"30.2 channels"]];
         if (op === "set_speaker_locations" && name === "speaker_id")
@@ -335,6 +383,84 @@
         });
         return {el: group, read: () => controls.filter(c => c.input.checked).map(c => c.value)};
     }
+    // CRU 1.5.3 StandardResolutionClass. The EDID revision determines which
+    // ratios can actually be encoded. Only width, aspect and Hz go on the wire.
+    const standardPresets = [
+        [640,"4:3"], [720,"5:4"], [800,"4:3"], [1024,"4:3"], [1152,"4:3"],
+        [1280,"16:9"], [1280,"16:10"], [1280,"4:3"], [1280,"5:4"], [1440,"16:10"],
+        [1600,"16:9"], [1600,"4:3"], [1680,"16:10"], [1792,"4:3"], [1800,"5:4"],
+        [1856,"4:3"], [1920,"16:9"], [1920,"16:10"], [1920,"4:3"], [2048,"4:3"],
+    ];
+    function standardSize(mode, width, height, aspect, rate, allowEmpty = false) {
+        const lines = (w, ratio) => {
+            const [a,b] = ratio.split(":").map(Number);
+            return Math.floor(w*b/a);
+        };
+        let ratios, original, custom, typed;
+        const sync = () => {
+            const w = Number(width.value);
+            if (typed) {
+                const h = /^\d+$/.test(height.value.trim()) ? Number(height.value) : NaN;
+                aspect.value = ratios.find(r => w > 0 && lines(w,r) === h) || "";
+            } else {
+                height.value = w > 0 && aspect.value ? String(lines(w,aspect.value)) : "";
+            }
+            const ok = aspect.value && (height.value || (allowEmpty && !width.value));
+            height.setCustomValidity(ok ? "" : "Height must match the width at " + ratios.join(", ") + ".");
+            if (ok) height.removeAttribute("aria-invalid");
+            const key = w + "/" + aspect.value;
+            mode.value = (allowEmpty && !width.value && !height.value && !rate.value) ? "" :
+                Array.from(mode.options).some(o => o.value === key) ? key : "other";
+            if (mode.value === "other" && (width.value || height.value))
+                custom = [width.value,height.value,aspect.value,typed];
+        };
+        width.addEventListener("input", () => {
+            if (!width.value) {
+                typed = false;
+                if (!aspect.value) aspect.value = original;
+            }
+            sync();
+        });
+        aspect.addEventListener("input", () => { typed = false; sync(); });
+        height.addEventListener("input", () => { typed = true; sync(); });
+        mode.addEventListener("input", () => {
+            typed = false;
+            if (!mode.value) {
+                width.value = rate.value = height.value = "";
+                aspect.value = original;
+            } else if (mode.value === "other") {
+                [width.value,height.value,aspect.value,typed] = custom || ["","",ratios[0],false];
+                if (!rate.value) rate.value = "60";
+            } else {
+                [width.value,aspect.value] = mode.value.split("/");
+                if (!rate.value) rate.value = "60";
+            }
+            sync();
+        });
+        return () => {
+            ratios = Array.from(aspect.options, o => o.value).filter(Boolean);
+            original = aspect.value;
+            custom = null;
+            typed = false;
+            mode.disabled = height.disabled = false;
+            mode.replaceChildren();
+            if (allowEmpty) mode.append(option("", "Unused"));
+            for (const [w,r] of standardPresets) {
+                if (ratios.includes(r)) mode.append(option(w+"/"+r, w+" × "+lines(w,r)+" ("+r+")"));
+            }
+            mode.append(option("other","Other"));
+            sync();
+        };
+    }
+
+    function standardSlots(base, target) {
+        if (target === "base") return 8;
+        const preferred = base.edid_revision >= 3 || (parseInt(base.raw.slice(48,50),16) & 2);
+        const records = base.edid_revision < 2 ? 0 : base.descriptors.filter((d,i) =>
+            d.tag === 0xfa || ((i || !preferred) && /^000000(?:00|10)0{28}$/.test(d.raw))).length;
+        return (target === "combined" ? 8 : 0) + 6*records;
+    }
+
     function hdmiAudioRow(fields, row) {
         const [format, , , flags] = fields;
         const sizes = [[1, "16 bits"], [2, "20 bits"], [4, "24 bits"]];
@@ -355,6 +481,7 @@
         const {catalog, operation, doc} = ctx;
         const cvtRates = operation === "set_cvt_timings" && name === "rates";
         const label = cvtRates ? "Standard rates (Hz)" :
+            name === "cru_packing" && legacyHdmi(operation) ? "Pack optional HDMI fields for CRU" :
             operation === "set_cvt_timings" && name === "reduced_blanking" ? "60 Hz reduced blanking" :
             operation === "set_cta_type10" && name === "video_optimized" ? labels.alternate_rate :
             operation === "set_colorimetry" && name === "allow_unassigned" ?
@@ -365,7 +492,8 @@
         if (operation === "set_hdmi_audio" && name === "sample_rates_khz")
             return checkGroup(label, catalog.sample_rates.map(rate => [rate, rate+" kHz"]), initial || []);
         if (name === "timings" && operation === "set_established_timings") {
-            return checkGroup(label, catalog.established.map(t => [t, t.replace("@", " · ") + " Hz"]), initial || []);
+            const modes = ctx.fixed?.cru_mask ? catalog.cru_established : catalog.established;
+            return checkGroup(label, modes.map(t => [t, t.replace("@", " · ") + " Hz"]), initial || []);
         }
         if (name === "dmt_codes") {
             return checkGroup(label, catalog.established_iii.map(code => {
@@ -392,8 +520,14 @@
             const group = node("fieldset", {class: "ew-list"}, node("legend", {}, label));
             const wrap = node("div", {class: "ew-list-rows"});
             const fields = new Map();
+            const rowBytes = ctx.ext?.tag === 16 && name === "timings" &&
+                ({set_standard_timings:2, set_cvt_timings:3})[operation];
+            const standard = operation === "set_standard_timings" && name === "timings";
+            const slots = standard && !rowBytes ? standardSlots(doc.base, ctx.fixed?.target ?? "base") : null;
+            const capacity = rowBytes || standard ? node("p", {class:"ew-hint", role:"status"}) : null;
             let changed = false;
             function add(row) {
+                if (standard && row == null) row = [640,"4:3",60];
                 const keys = schema.keys;
                 const keyTypes = schema.item.type === "tuple" ? schema.item.items :
                     keys.map(key => schema.item.fields[key]);
@@ -402,6 +536,22 @@
                     return generator(key, {...keyTypes[i], required:true}, ctx, item);
                 });
                 const line = node("div", {class:"ew-data-row"}, ...readouts.map(f => f.el));
+                if (standard) {
+                    const [width, aspect, rate] = readouts;
+                    const mode = node("select", {"data-field":"standard_mode"});
+                    const height = node("input", {type:"text", inputMode:"numeric", "data-field":"standard_height"});
+                    const picker = labelled("Resolution size",mode);
+                    picker.classList.add("ew-wide");
+                    line.prepend(picker);
+                    width.el.after(labelled("Height (lines)",height));
+                    const reset = standardSize(mode,width.control,height,aspect.control,rate.control);
+                    reset();
+                    const readAspect = aspect.read;
+                    aspect.read = () => {
+                        if (!height.validity.valid) invalid(height,height.validationMessage);
+                        return readAspect();
+                    };
+                }
                 if (operation === "set_hdmi_audio") hdmiAudioRow(readouts, row);
                 const move = forward => {
                     const other = forward ? line.nextElementSibling : line.previousElementSibling;
@@ -423,9 +573,20 @@
                     return schema.item.type === "tuple" ? values : Object.fromEntries(keys.map((k,i) => [k,values[i]]));
                 });
                 wrap.append(line);
-                update();
             }
             function update() {
+                if (slots !== null) {
+                    const left = Math.max(0, slots - wrap.childElementCount);
+                    more.disabled = !left;
+                    capacity.textContent = left + (left === 1 ? " row" : " rows") + " available";
+                } else if (rowBytes) {
+                    // The other two VTB lists keep their space while this one changes.
+                    const free = ctx.ext.free + ((initial?.length ?? 0) - wrap.childElementCount) * rowBytes;
+                    const slots = Math.floor(free / rowBytes);
+                    more.disabled = slots <= 0;
+                    capacity.textContent = free + (free === 1 ? " byte" : " bytes") + " free · " +
+                        slots + (slots === 1 ? " row" : " rows") + " available";
+                }
                 Array.from(wrap.children).forEach((row,i) => {
                     const buttons = row.querySelectorAll(".ew-inline button");
                     buttons[0].disabled = i === 0;
@@ -437,11 +598,13 @@
             }
             for (const row of initial || []) add(row);
             const more = button("+ Add row", () => {
-                add(null); changed = true;
+                add(null); changed = true; update();
                 wrap.lastElementChild.querySelector("input,select").focus();
                 wrap.dispatchEvent(new Event("change", {bubbles:true}));
             });
             group.append(wrap, more);
+            if (capacity) group.append(capacity);
+            update();
             return {el:group, read: () => !required && !changed && !wrap.children.length ?
                 undefined : Array.from(wrap.children, r => fields.get(r)())};
         }
@@ -485,6 +648,8 @@
         const read = () => {
             const str = control.value;
             if (operation === "set_localized_strings") return str === originalInput ? undefined : str;
+            if (str && (operation === "set_monitor_name" && name === "name" ||
+                        operation === "set_monitor_serial" && name === "serial")) return str;
             if (!str.trim() && kind !== "list") {
                 if (required && schema.nullable) return null;
                 if (required && kind === "hex" && name === "flags_hex") return "";
@@ -509,7 +674,64 @@
         return {el, read, control};
     }
 
-    function hdmiVicRows(catalog, field) {
+    // Only the selected representation contributes to the operation. Codes are
+    // translated into ordinary video and chunk edits so validation stays shared.
+    function videoByteFields(ctx, parts, current) {
+        const mode = choices([["vic","VIC and Native"],["byte","Decimal byte (CRU)"]], "vic");
+        const original = current.vic == null ? "" : current.vic + (current.native ? 128 : 0);
+        const raw = generator("tv_byte", {type:"int",required:true}, ctx, original);
+        const notice = hint("Choose a defined VIC before normal export or device use.");
+        const select = parts.vic.control;
+        const nativeByte = value => value >= 129 && value <= 192;
+        mode.dataset.field = "tv_input";
+        parts.vic.el.before(labelled("TV resolution input", mode), raw.el);
+        parts.native.el.after(notice);
+        const update = () => {
+            const byByte = mode.value === "byte";
+            raw.el.hidden = !byByte;
+            parts.vic.el.hidden = byByte;
+            const vic = byByte ? (raw.control.value.trim() ? Number(raw.control.value) : null) :
+                select.value === "" ? current.vic : Number(select.value);
+            parts.native.el.hidden = byByte || (vic != null && !canBeNative(vic));
+            if (!byByte && parts.native.el.hidden) parts.native.control.value = "";
+            notice.hidden = !unassignedVics.includes(vic);
+        };
+        mode.addEventListener("change", update);
+        raw.control.addEventListener("input", update);
+        select.addEventListener("change", update);
+        update();
+        return () => {
+            if (raw.el.hidden) return {};
+            const value = raw.read();
+            if (value < 0 || value > 255) invalid(raw.control, "Enter a TV byte from 0 to 255.");
+            const native = nativeByte(value);
+            return {vic:native ? value - 128 : value, native};
+        };
+    }
+
+    function chunkCodeFields(ctx, parts, current) {
+        const mode = choices([["kib","Size (KiB)"],["code","Chunk code (CRU)"]], "kib");
+        const raw = generator("chunk_code", {type:"int"}, ctx, current.chunk_kb > 1 ? current.chunk_kb - 1 : "");
+        raw.el.append(node("small", {}, "Code 1 means 2 KiB. Blank writes zero for a populated DSC group " +
+            "(1 KiB with DSC on). CRU packing removes empty trailing groups."));
+        mode.dataset.field = "chunk_input";
+        parts.chunk_kb.el.before(labelled("DSC chunk input", mode), raw.el);
+        const update = () => {
+            raw.el.hidden = mode.value !== "code";
+            parts.chunk_kb.el.hidden = !raw.el.hidden;
+        };
+        mode.addEventListener("change", update);
+        update();
+        return () => {
+            if (raw.el.hidden) return {};
+            const value = raw.read();
+            if (value == null) return {chunk_kb:0,cru_packing:true};
+            if (value < 1 || value > 63) invalid(raw.control, "Enter a DSC chunk code from 1 to 63 or leave it blank.");
+            return {chunk_kb:value + 1,cru_packing:true};
+        };
+    }
+
+    function hdmiVicRows(catalog, field, repeats) {
         // The existing decimal field owns the list and the reviewed operation.
         const input = field.control;
         input.placeholder = "1, 2, 3";
@@ -546,7 +768,8 @@
                 select.setAttribute("aria-label", add ? "Add HDMI resolution" : "HDMI resolution " + (index + 1));
                 select.value = add ? "" : String(values[index]);
                 for (const code of values) {
-                    if (code !== values[index]) select.querySelector('option[value="' + code + '"]').disabled = true;
+                    if (repeats.value !== "true" && code !== values[index])
+                        select.querySelector('option[value="' + code + '"]').disabled = true;
                 }
                 select.addEventListener("change", () => {
                     if (select.value === "") return;
@@ -581,6 +804,7 @@
             group.append(add);
         }
         input.addEventListener("input", render);
+        repeats.addEventListener("change", render);
         render();
     }
 
@@ -626,7 +850,8 @@
         const controls = node("div", {class:"ew-inline ew-wide"});
         const change = positions => {
             for (const [name, part] of Object.entries(parts)) {
-                if (name !== "record_index") part.control.value = positions ? String(positions.includes(name)) : "";
+                if (name === "record_index" || (positions && name === "clear_reserved_bits")) continue;
+                part.control.value = positions ? String(positions.includes(name)) : "";
             }
             controls.dispatchEvent(new Event("change", {bubbles:true}));
         };
@@ -643,9 +868,13 @@
     }
 
     function otherAudioForm(ctx) {
-        const {payload, offset} = ctx.otherAudio;
+        const {payload, offset, assigned} = ctx.otherAudio;
+        const mode = choices([["bytes","Three decimal bytes"],["other","Other (0)"],["extension","Extension"]],
+            assigned ? "extension" : "bytes");
+        mode.dataset.field = "other_audio_input";
         const el = node("div", {class:"ew-fields", oninput:clearGroupError},
-            hint("Enter three decimal bytes from 0 to 255. New or changed unsupported formats are for offline drafts only."));
+            hint("New or changed unsupported formats are for offline drafts only. Use the named controls for codec settings."),
+            labelled("Audio input", mode));
         const parts = [0,1,2].map(i => {
             const start = offset + i * 2;
             const initial = start < payload.length ? parseInt(payload.slice(start,start+2),16) : undefined;
@@ -653,15 +882,61 @@
             el.append(part.el);
             return part;
         });
+        // CRU AudioFormatClass uses the high bits of bytes 1 and 2 to carry
+        // channel bits 3 and 4 for both Other (0) and Extension descriptors.
+        const [first, second, third] = offset === payload.length ? [7, 127, 0] : parts.map(part => part.read());
+        const extended = ((first >> 3) & 15) === 15;
+        const number = (name, value) => generator(name, {type:"int",required:true}, ctx, value);
+        const channels = number("other_channels", 1 + ((first & 7) | ((first & 128) >> 4) | ((second & 128) >> 3)));
+        const extension = number("other_extension", extended ? third >> 3 : 0);
+        const flags = number("other_flags", extended ? 0 : third);
+        const extFlags = number("extension_flags", extended ? third & 7 : 0);
+        const rates = ctx.catalog.sample_rates.map((rate, bit) => [1 << bit, rate + " kHz"]);
+        const selected = rates.filter(([bit]) => bit & second).map(([bit]) => bit);
+        const samples = checkGroup("Sample rates", rates, selected);
+        const allow = generator("allow_assigned", {type:"bool"}, ctx);
+        const warning = node("small");
+        allow.el.append(warning);
+        el.append(extension.el, allow.el, channels.el, samples.el, flags.el, extFlags.el);
+        const update = () => {
+            for (const part of parts) part.el.hidden = mode.value !== "bytes";
+            channels.el.hidden = samples.el.hidden = mode.value === "bytes";
+            extension.el.hidden = extFlags.el.hidden = mode.value !== "extension";
+            flags.el.hidden = mode.value !== "other";
+            const name = audioName(ctx.catalog, 15, Number(extension.control.value));
+            allow.control.value = "";
+            allow.el.hidden = mode.value !== "extension" || !name;
+            warning.textContent = name ? name + " uses codec-specific fields. CRU's channel and flag bits can have " +
+                "different meanings here. Check the decoded bytes and correct any errors before use." : "";
+        };
+        mode.addEventListener("change", update);
+        extension.control.addEventListener("input", update);
+        update();
+        const bounded = (part, low, high) => {
+            const value = part.read();
+            if (value < low || value > high) invalid(part.control, "Enter a decimal value from "+low+" to "+high+".");
+            return value;
+        };
+        const encode = () => {
+            if (mode.value === "bytes") return parts.map(part => bounded(part, 0, 255));
+            const ext = mode.value === "extension";
+            const count = bounded(channels, 1, 32) - 1;
+            const mask = samples.read().reduce((value, bit) => value | bit, 0);
+            return [
+                (ext ? 120 : 0) | (count & 7) | ((count & 8) << 4),
+                mask | ((count & 16) << 3),
+                ext ? (bounded(extension, 0, 31) << 3) | bounded(extFlags, 0, 7) : bounded(flags, 0, 255),
+            ];
+        };
         return {el, read:() => {
-            const bytes = parts.map(part => {
-                const value = part.read();
-                if (value < 0 || value > 255) invalid(part.control,"Enter a decimal byte from 0 to 255.");
-                return value;
-            });
+            const bytes = encode();
             const code = (bytes[0] >> 3) & 15;
             const name = audioName(ctx.catalog, code, bytes[2] >> 3);
-            if (name) invalid(parts[code === 15 ? 2 : 0].control,"Use the audio format controls for "+name+".");
+            const target = mode.value === "extension" ? extension : parts[code === 15 ? 2 : 0];
+            if (name && (mode.value !== "extension" || allow.el.hidden || !allow.read())) {
+                invalid(target.control, "Use the audio format controls for "+name+"." +
+                    (mode.value === "extension" ? " For raw fields, select CRU encoding explicitly." : ""));
+            }
             const sad = bytes.map(value => value.toString(16).padStart(2,"0")).join("");
             const data = payload.slice(0,offset) + sad + payload.slice(offset+6);
             if (data.length > 62) throw new Error("This audio list is full.");
@@ -708,12 +983,26 @@
             note = node("small");
             el.append(node("div", {class:"ew-inline ew-wide"}, defaults, note));
         }
-        el.append(parts.channels.el, parts.level.el, parts.sample_rates_khz.el, parts.bit_depths.el,
+        const layout = parts.speaker_layout;
+        const hasSpeakers = ctx.doc.extensions.some(ext => ext.records.some(row =>
+            (ext.tag === 2 && row.tag === 4) || row.children.some(item => item.tag === 4)));
+        layout.control.options[0].text = "Do not add a layout";
+        layout.el.append(node("small", {}, "Adds four bytes to this collection. Check the speaker positions " +
+            "on the receiver before use."));
+        el.append(parts.channels.el, layout.el, parts.level.el, parts.sample_rates_khz.el, parts.bit_depths.el,
             parts.max_bitrate_kbps.el, parts.format_flags.el, parts.profile.el, flags);
         if (parts.position) el.append(parts.position.el);
         const update = () => {
             const code = Number(format.control.value || current.format_code);
             const ext = code === 15 ? Number(extension.control.value || current.format_code_extension) : null;
+            const channels = Number(parts.channels.control.value || current.channels);
+            const preset = channels === 6 ? "5.1" : channels === 8 ? "7.1" : null;
+            layout.el.hidden = hasSpeakers || !preset || (code !== 1 && ext !== 13);
+            for (const item of layout.control.options) {
+                item.disabled = !!item.value && item.value !== preset && item.value !== "legacy-" + preset;
+                item.hidden = item.disabled;
+            }
+            if (layout.el.hidden || layout.control.selectedOptions[0]?.disabled) layout.control.value = "";
             if (code === lastCode && ext === lastExt) return;
             if (defaults) {
                 rateMask = code === 15 ? cruExtensionRates[ext] : code >= 1 && code <= 14 ? 127 : 0;
@@ -751,6 +1040,7 @@
         };
         format.control.addEventListener("change", update);
         extension.control.addEventListener("change", update);
+        parts.channels.control.addEventListener("input", update);
         update();
         parts.codec_flags = {el:flags, read:() => {
             const values = options.map(([key,part]) => [key,part.read()]).filter(([,value]) => value !== undefined);
@@ -789,11 +1079,35 @@
         }};
     }
 
+    function ctaListSpace(ext, collection, kind) {
+        // CTA payloads stop at 31 bytes. A new list also needs its tag/length
+        // byte and, for a 4:2:0-only list, the extended tag. Embedded records
+        // draw from the free bytes of their containing DisplayID section.
+        const rows = collection == null ? ext.records : ext.records[collection].children;
+        const restricted = kind === "y420", audio = kind === "audio";
+        const lists = rows.filter(r => restricted ? r.tag === 7 && r.payload.startsWith("0e") :
+            r.tag === (audio ? 1 : 2));
+        const free = ext.tag === 2 && ext.decoded?.revision !== 3 ? 0 : ext.free;
+        const stride = audio ? 3 : 1;
+        const newBytes = stride + (restricted ? 2 : 1);
+        const create = free >= newBytes;
+        const fits = row => free >= stride && row.payload.length / 2 + stride <= 31;
+        // Automatic appends only to the last matching list or a new one.
+        const automatic = create || (lists.length > 0 && fits(lists.at(-1)));
+        return {fits, create, automatic, newBytes, available:create || lists.some(fits)};
+    }
+
     function listDestination(ctx) {
         const {operation, fixed = {}, ext, collection} = ctx;
         const did = operation === "add_displayid_timing" ||
             (operation === "program_timing" && fixed.target === "displayid");
         const audio = operation === "add_audio_format";
+        if (did && fixed.create && ext?.decoded?.version_major === 1) {
+            const control = choices([["new","Revision 0"],["cru-type-i","Revision 1 (CRU 1.5.3)"]], "new");
+            control.dataset.field = "list_target";
+            return {el:labelled("Type I list revision", control), control,
+                read:() => control.value === "cru-type-i" ? {cru_type_i:true} : {}};
+        }
         if (!ext || fixed.y420_only || (!did && !audio && operation !== "add_video_mode") ||
             ["create","record_index","index","position","replace_index"].some(key => Object.hasOwn(fixed,key))) {
             return null;
@@ -802,28 +1116,185 @@
         const type7 = did && ext.decoded.version_major === 2;
         const tag = did ? (type7 ? 34 : 3) : (audio ? 1 : 2);
         const stride = did ? 20 : (audio ? 3 : 1);
+        const space = did ? null : ctaListSpace(ext, collection, audio ? "audio" : "video");
         const control = choices([["","Automatic"],["new","New list"]], "");
         control.dataset.field = "list_target";
+        if (did && !type7) control.append(option("cru-type-i", "New list (CRU Type I revision 1)"));
         for (const r of records) {
             if (r.tag !== tag || did && !(type7 ? [0,1,2,9,10] : [0,1]).includes(r.revision)) continue;
             const count = r.payload.length / (2 * stride);
             if (!Number.isInteger(count)) continue;
-            const full = !did && (count + 1) * stride > 31;
+            const full = space && !space.fits(r);
             const name = "Record " + (r.index + 1) + " · " + count + (count === 1 ? " entry" : " entries");
             const item = option(r.index, name + (full ? " · full" : ""));
             item.disabled = full;
             control.append(item);
+        }
+        if (space) {
+            control.options[1].disabled = !space.create;
+            if (!space.automatic) {
+                control.options[0].disabled = true;
+                control.options[0].text = "Choose a list with space";
+                control.selectedIndex = 0;
+            }
         }
         return {el:labelled("Destination list", control), control, read:() => {
             if (control.selectedIndex < 0 || control.selectedOptions[0].disabled) {
                 invalid(control,"Select a destination list.");
             }
             if (control.value === "new") return {create:true};
+            if (control.value === "cru-type-i") return {create:true,cru_type_i:true};
             return control.value ? {record_index:Number(control.value)} : {};
         }};
     }
 
+    function cruTileForm(ctx) {
+        const base = ctx.doc.base;
+        const modern = ctx.ext.decoded.version_major === 2;
+        const first = base.detailed_timings[0] || shell.workspace.originalDocument()?.base.detailed_timings[0];
+        const creating = ctx.fixed.create;
+        // CRU uses the three PNP characters as bytes even in the 2.x vendor field.
+        const pnp = base.manufacturer_id;
+        const letters = /^[A-Z]{3}$/.test(pnp);
+        const maker = !modern && letters ? pnp : Array.from(pnp,c=>c.charCodeAt(0).toString(16)).join("").toUpperCase();
+        const t = creating ? {
+            columns:1, rows:1, column:0, row:0, tile_width:first?.h_active ?? 1024,
+            tile_height:first?.v_active ?? 768, manufacturer:maker,
+            product_code:base.model_code, serial_number:base.serial_number,
+            single_enclosure:true, single_tile_behavior:1, partial_tile_behavior:1,
+            pixel_multiplier:0, top_bezel:0, bottom_bezel:0, left_bezel:0, right_bezel:0,
+        } : ctx.current;
+        const el = node("div",{class:"ew-fields"});
+        const parts = {};
+        const field = (name, label, input, read) => {
+            el.append(labelled(label,input));
+            input.dataset.field = name;
+            parts[name] = () => read(input);
+        };
+        const integer = (name,label,value,low,high) => {
+            const input = node("input",{type:"text",inputMode:"numeric",value:value ?? ""});
+            field(name,label,input,control=>{
+                if (name === "serial_number" && !control.value.trim()) return 0;
+                const n = numeric(control,true,label);
+                if (n < low || n > high) invalid(control,label+" must be "+low+"–"+high+".");
+                return n;
+            });
+        };
+        el.append(hint("A blank serial writes zero. Values that fail display checks can be saved only as an offline draft."));
+        if (creating && !first)
+            el.append(hint("No detailed timing in the base EDID. Check CRU’s default size of 1024 × 768 before saving."));
+        if (creating && !letters)
+            el.append(hint("Invalid base manufacturer ID. The vendor field shows its three decoded bytes in hex."));
+        field("manufacturer",modern ? "Vendor ID (6 hex digits)" : "Vendor ID (3 letters or 6 hex digits)",
+            node("input",{type:"text",value:t.manufacturer.replaceAll("-","")}), input=>{
+                const id = input.value.trim().toUpperCase();
+                if (!/^[0-9A-F]{6}$/.test(id) && (modern || !/^[A-Z]{3}$/.test(id))) {
+                    invalid(input,modern ? "Use six hexadecimal digits." : "Use three letters or six hexadecimal digits.");
+                }
+                return id;
+            });
+        const product = t.product_code.toString(16).toUpperCase().padStart(4,"0");
+        field("product_code","Product ID (4 hex digits)",node("input",{type:"text",value:product}),input=>{
+            if (!/^[0-9a-f]{4}$/i.test(input.value.trim())) invalid(input,"Use four hexadecimal digits.");
+            return parseInt(input.value.trim(),16);
+        });
+        integer("serial_number","ID serial number",t.serial_number || "",1,4294967295);
+        field("single_enclosure","Physical enclosures",
+            choices([[true,"Single"],[false,"Multiple"]],t.single_enclosure),input=>input.value==="true");
+        const atPosition = [[1,"Display at tile location"],[0,"Other"]];
+        const single = t.single_tile_behavior, multiple = t.partial_tile_behavior;
+        field("single_tile_behavior","Single-tile behavior",
+            choices([atPosition[0],[2,"Scale to fit display"],[3,"Clone to other tiles"],atPosition[1]],single>3?0:single),
+            input=>Number(input.value));
+        field("partial_tile_behavior","Multiple-tile behavior",choices(atPosition,multiple>1?0:multiple),
+            input=>Number(input.value));
+        if (single>3 || multiple>1) el.append(hint("CRU resets unknown behavior codes to Other on save."));
+        el.append(hint("Columns and rows start at 1. The upper-left tile is column 1, row 1."));
+        integer("columns","Columns",t.columns,1,64);
+        integer("rows","Rows",t.rows,1,64);
+        integer("column","Tile column",t.column+1,1,64);
+        integer("row","Tile row",t.row+1,1,64);
+        integer("tile_width","Tile width (pixels)",t.tile_width,1,65536);
+        integer("tile_height","Tile height (pixels)",t.tile_height,1,65536);
+        el.append(hint("Bezel width in pixels equals the value times the multiplier divided by 10."+
+            (modern ? " A single enclosure requires a pixel multiplier for checked export." : "")));
+        integer("pixel_multiplier","Pixel multiplier",t.pixel_multiplier,0,255);
+        for (const edge of ["top","bottom","left","right"]) {
+            const key = edge+"_bezel";
+            integer(key,labelOf(key),t[key],0,255);
+        }
+        return {el,read:()=>{
+            const values = {...ctx.fixed,cru_layout:true};
+            for (const [key,read] of Object.entries(parts)) values[key] = read();
+            return values;
+        }};
+    }
+
+    function tileForm(ctx) {
+        const selected = ctx.fixed.reviewed_tile;
+        const reserved = ctx.ext.records.some(r=>(!selected || r.index===ctx.fixed.record_index) &&
+            (r.tag===0x28 || r.tag===0x12) && (parseInt(r.payload.slice(0,2),16)&0x20));
+        // Native edits preserve legacy capability bits. DisplayID 2.x requires bit 5 clear.
+        const repair = !ctx.fixed.create && (selected || !ctx.ext.decoded.tiled_topology ||
+            (reserved && ctx.ext.decoded.version_major===2));
+        const mode = choices([["native","DisplayID fields"],["cru","CRU 1.5.3 fields"]],repair?"cru":"native");
+        mode.dataset.field = "tile_layout";
+        mode.disabled = Boolean(selected);
+        const el = node("div",{},labelled("Tile editor",mode));
+        const confirm = ctx.confirmTileLoss && node("input",{type:"checkbox",id:"confirm-tile-loss"});
+        const forms = {};
+        const show = () => {
+            const form = forms[mode.value] ??= mode.value === "cru" ?
+                cruTileForm(ctx) : genericForm({...ctx,omit:[...(ctx.omit || []),"cru_layout"]});
+            el.replaceChildren(el.firstElementChild);
+            if (selected) el.append(hint(ctx.reviewNote));
+            if (confirm) el.append(node("label",{class:"ew-inline"},confirm,"Replace the tile header and discard any trailing bytes"));
+            if (reserved && mode.value==="cru") el.append(hint("Saving clears reserved tile capability bit 5."));
+            el.append(form.el);
+        };
+        mode.addEventListener("change",show);
+        show();
+        return {el,read:()=>{
+            if (confirm && !confirm.checked) invalid(confirm,"Confirm the tile bytes that will be replaced or discarded.");
+            return forms[mode.value].read();
+        }};
+    }
+
+    function deviceIdForm(base) {
+        const id = node("input", {type:"text", autocomplete:"off", spellcheck:false,
+            value:base.manufacturer_id+base.model_code.toString(16).toUpperCase().padStart(4,"0")});
+        id.dataset.field = "cru_device_id";
+        const allow = node("input",{type:"checkbox"});
+        allow.dataset.field = "allow_nonletters";
+        const confirm = node("label",{class:"ew-inline ew-wide"},allow,
+            "Allow reserved manufacturer codes for this offline draft");
+        const el = node("div",{class:"ew-fields"},labelled("Device ID",id),
+            hint("Enter three manufacturer letters and four hexadecimal digits, such as DEL40A8. " +
+                "The numeric serial stays unchanged."),confirm);
+        const value = () => id.value.trim().replace(/[a-z]/g,c=>c.toUpperCase());
+        const update = () => {
+            allow.checked = false;
+            confirm.hidden = !/^[@-_]{3}[0-9A-F]{4}$/.test(value()) || /^[A-Z]{3}/.test(value());
+        };
+        id.addEventListener("input",update);
+        update();
+        return {el, read:() => {
+            const manufacturer_id = value();
+            if (!/^[@-_]{3}[0-9A-F]{4}$/.test(manufacturer_id))
+                invalid(id,"Enter three PNP characters followed by four hexadecimal digits.");
+            const params = {manufacturer_id, cru_device_id:true};
+            if (!/^[A-Z]{3}/.test(manufacturer_id)) {
+                if (!allow.checked) invalid(allow,"Confirm reserved manufacturer codes for an offline draft.");
+                params.allow_nonletters = true;
+            }
+            return params;
+        }, reviewNote:params => "Device ID " + params.manufacturer_id + ". " +
+            (params.allow_nonletters ? "Reserved manufacturer codes require an offline draft." :
+                "A changed device ID prevents applying this file to the original display.")};
+    }
+
     function genericForm(ctx) {
+        if (ctx.cruDevice) return deviceIdForm(ctx.doc.base);
         if (ctx.otherAudio) return otherAudioForm(ctx);
         if (ctx.operation === "set_displayid_brightness") return brightnessForm(ctx);
         const {operation, doc, catalog, fixed = {}, initial = {}, current = {}} = ctx;
@@ -840,14 +1311,21 @@
                 "Enter three uppercase letters for the manufacturer."));
             el.append(hint("The serial number must be positive. Each bezel width in pixels equals its value times the pixel multiplier divided by 10."));
         }
-        const extensions = operation === "copy_extensions";
+        const replace = operation === "replace_extensions";
+        const extensions = operation === "copy_extensions" || replace;
         if (operation === "copy_resolutions" || operation === "resolve_defaults" || extensions) {
-            const file = node("input", {type:"file", accept:extensions ? ".inf,.dat" : ".bin,.dat,.txt,.csv,.inf,.hex,.edid,.exe"});
+            const accept = operation === "copy_resolutions" ? document.getElementById("file-input").accept :
+                extensions ? ".inf,.dat" : ".bin,.dat,.txt,.csv,.inf,.hex,.edid,.exe";
+            const file = node("input", {type:"file", accept});
             if (operation === "resolve_defaults" || extensions) {
                 const field = labelled(extensions ? "Extension-only INF or DAT file" : "CRU override file", file);
                 field.classList.add("ew-wide");
-                el.append(hint(extensions ?
-                    "Choose a file with complete extension blocks and no base block. Each block must match the "
+                el.append(hint(replace ?
+                    "Replace every extension override. Use an indexed INF or DAT without a base block. " +
+                    (ctx.modelProfile ? "Supply every block. A profile cannot fill gaps. " : "Gaps use the original display. ") +
+                    "The last supplied block or HDMI count sets the length. " +
+                    "This can remove trailing blocks and earlier extension edits. The working base stays in place." :
+                    extensions ? "Choose a file with complete extension blocks and no base block. Each block must match the "
                     + "position, type and revision in the original. Check compatibility before using these settings." :
                     "Use a CRU override from this display. Missing or blank extension blocks come from "
                     + "the same positions in the loaded original. The override supplies the base and all other blocks."),field);
@@ -858,15 +1336,37 @@
             }
             const match = choices([[false,"Keep both when present"],[true,"Match fields in source file"]],false);
             match.dataset.field = "match_descriptors";
+            const mask = node("input",{type:"checkbox",id:"copy-cru-mask"});
+            const defaults = ctx.modelProfile ? null : node("input",{type:"checkbox",id:"copy-resolve-defaults"});
+            let previous = match.value, restored = [], profileNote;
+            mask.addEventListener("change", () => {
+                if (mask.checked) previous = match.value;
+                match.value = mask.checked ? "true" : previous;
+                match.disabled = mask.checked;
+            });
             el.append(labelled(labelOf("source"),file), labelled("Name and serial text",match),
-                hint("Text always comes from this display. Matching omits a field if the source leaves it out."));
-            return {el, read:async () => {
-                const data = new FormData();
+                hint("Text always comes from this display. Matching omits a field if the source leaves it out."),
+                node("label",{class:"ew-inline"},mask,"Match CRU 1.5.3"),
+                hint("Match source fields, pack range, name and serial after timings, and keep CRU’s 11 established modes. This clears manufacturer timing bits."));
+            if (defaults) el.append(
+                node("label",{class:"ew-inline"},defaults,"Resolve original extensions first"),
+                hint("For a partial override, open the matching original before copying. " +
+                    "Use Open file to load a complete EDID with its own identity."));
+            else el.append(hint("Open an independent original EDID to resolve default blocks."));
+            return {el, get restored(){return restored;}, get profileNote(){return profileNote;}, read:async () => {
                 if (!file.files.length) invalid(file,"Select an EDID file to import.");
-                data.set("file",file.files[0]);
-                const matchDescriptors = match.value === "true";
-                const result = await shell.workspace.request("/api/import", {method:"POST",body:data});
-                return {source:result.edid_hex, match_descriptors:matchDescriptors};
+                const params = {match_descriptors:match.value === "true"};
+                if (mask.checked) params.cru_mask = true;
+                restored = [];
+                profileNote = null;
+                if (defaults?.checked) {
+                    const review = await shell.workspace.prepareDefaults(file.files[0]);
+                    restored = review.data.restored_blocks;
+                    return {source:review.data.edid_hex,restored_blocks:restored,...params};
+                }
+                const result = await shell.workspace.readDocumentFile(file.files[0]);
+                profileNote = result.profileNote;
+                return {source:result.edid_hex,...params};
             }};
         }
         let optional = false;
@@ -877,7 +1377,9 @@
                 ctx.required?.includes(name) ? {...specField,required:true} : specField;
             if (Object.hasOwn(fixed,name) || name === "extension_index") continue;
             if (name === "allow_unassigned" && videoSlot(operation)) continue;
+            if (name === "cru_packing" && operation === "set_dsc_max_chunk_bytes") continue;
             if (name === "y420_only" && operation.endsWith("_video_mode")) continue;
+            if (name === "cru_type_i" || name === "allow_partial_base") continue;
             if (destination && (name === "create" || name === "record_index")) continue;
             if (name === "codec_flags" || name === "layout" && operation === "set_speaker_allocation") continue;
             if (operation === "set_colorimetry" && /^md[123]$/.test(name) && !current[name]) continue;
@@ -885,6 +1387,8 @@
                 current.md1 && current.md2 && current.md3) continue;
             if (name === "h_blanking" && spec.params.h_blank || name === "v_blanking" && spec.params.v_blank) continue;
             if (name === "manual" || name === "polarity" && operation === "add_resolution_preset") continue;
+            if (operation === "set_manufacturer_id" && name !== "manufacturer_id") continue;
+            if (operation === "set_established_timings" && name === "cru_mask") continue;
             if (ctx.omit?.includes(name)) continue;
             if (operation === "set_base_features" && !doc.base.features?.video_input?.is_digital &&
                 ["digital_interface","digital_bit_depth","dfp_compatible"].includes(name)) continue;
@@ -901,6 +1405,10 @@
             if (!field.required) optional = true;
             const start = initial[name] ?? (field.required ? current[name] : undefined);
             const part = generator(name, field, ctx, start);
+            if (name === "cru_packing") part.el.append(node("small", {}, legacyHdmi(operation) ?
+                "Recover space from empty trailing HDMI fields. Latency pairs and unknown bytes stay intact." :
+                "Complete the DSC group so CRU reads it. A missing chunk becomes 1 KiB with DSC on. " +
+                "Empty trailing groups are removed."));
             if (operation === "set_hdmi_latency" && name.endsWith("_supported"))
                 part.control.append(option("unknown", "Unknown latency"));
             const value = current[name] ?? field.default;
@@ -915,7 +1423,24 @@
             el.append(part.el);
             parts[name] = part;
         }
-        if (operation === "set_hdmi_vics") hdmiVicRows(catalog, parts.vics);
+        if (operation === "set_hdmi_vics") {
+            hdmiVicRows(catalog, parts.vics, parts.allow_repeats.control);
+            parts.add_missing_tv.el.append(node("small", {}, "Append the matching TV codes in HDMI list order. " +
+                "Existing TV modes stay in place. Check support on the display before use."));
+        } else if (parts.allow_repeats) parts.allow_repeats.el.append(node("small", {},
+            "New repeats within one list require an offline draft. A VIC cannot be in both an ordinary " +
+            "and a 4:2:0-only list."));
+        if (operation === "set_hdmi_tmds_clock" || operation === "set_max_tmds_character_rate") {
+            const clock = parts.clock_mhz || parts.rate_mhz;
+            const preset = parts.clock_mhz ? 340 : 600;
+            const fill = value => {
+                clock.control.value = String(value);
+                clock.control.dispatchEvent(new Event("input", {bubbles:true}));
+            };
+            clock.el.after(node("div", {class:"ew-inline"},
+                button("CRU default ("+preset+" MHz)", () => fill(preset)),
+                button("Clear maximum", () => fill(0))));
+        }
         if (operation === "set_dolby_vision") {
             const payload = parts.payload.control;
             const flags = [parts.global_dimming, parts.yuv422_12bit].map(({control}) => {
@@ -946,19 +1471,8 @@
             payload.addEventListener("input", update);
             update();
         }
-        if (videoSlot(operation)) {
-            const select = parts.vic.control;
-            const notice = hint("Choose a defined VIC before normal export or device use.");
-            el.append(notice);
-            const update = () => {
-                const vic = select.value === "" ? current.vic : Number(select.value);
-                parts.native.el.hidden = vic != null && !canBeNative(vic);
-                if (parts.native.el.hidden) parts.native.control.value = "";
-                notice.hidden = !unassignedVics.includes(vic);
-            };
-            select.addEventListener("change", update);
-            update();
-        }
+        const readCode = videoSlot(operation) ? videoByteFields(ctx, parts, current) :
+            operation === "set_dsc_max_chunk_bytes" ? chunkCodeFields(ctx, parts, current) : null;
         const nativeX = operation === "set_displayid_formula" && fixed.timing_type === 10;
         if (nativeX || operation === "set_cta_type10") {
             const select = parts.method.control;
@@ -983,9 +1497,38 @@
         }
         if (["set_cta_type8","set_displayid_codes"].includes(operation)) timingCodes(ctx,parts);
         if (operation === "set_speaker_allocation") speakerPresets(ctx, parts);
+        if (operation === "set_video_capability" && fixed.record_index == null) {
+            parts.ce_overunderscan.el.before(button("Use CRU video capability defaults", () => {
+                for (const name of ["ce_overunderscan","it_overunderscan","pt_overunderscan"])
+                    parts[name].control.value = "0";
+                parts.qs.control.value = parts.qy.control.value = "true";
+                el.dispatchEvent(new Event("change", {bubbles:true}));
+            }));
+        }
+        let clearHdr;
+        if (operation === "set_hdr_static" && current.canClearLuminance) {
+            clearHdr = node("input", {type:"checkbox"});
+            parts.max_luminance_cd_m2.el.before(node("label", {class:"ew-toggle"},
+                clearHdr, "Clear optional luminance fields"));
+            clearHdr.addEventListener("change", () => {
+                for (const name of ["max_luminance_cd_m2","max_frame_avg_luminance_cd_m2",
+                    "min_luminance_cd_m2","luminance_codes"]) parts[name].el.hidden = clearHdr.checked;
+            });
+        }
         if (operation === "set_colorimetry" && parts.allow_unassigned) {
             const allow = parts.allow_unassigned;
             const absent = ["md1","md2","md3"].filter(name => !current[name]);
+            if (fixed.record_index == null) {
+                parts.xvycc601.el.before(button("Use CRU colorimetry defaults", () => {
+                    allow.control.value = "";
+                    allow.control.dispatchEvent(new Event("change"));
+                    for (const [name, part] of Object.entries(parts)) {
+                        if (name === "record_index" || name === "allow_unassigned") continue;
+                        part.control.value = String(["xvycc601","xvycc709","md0"].includes(name));
+                    }
+                    el.dispatchEvent(new Event("change", {bubbles:true}));
+                }));
+            }
             allow.control.addEventListener("change", () => {
                 const fields = [];
                 for (const name of absent) {
@@ -1014,7 +1557,7 @@
                 "in the chosen list or across lists for Automatic."));
             destination.control.addEventListener("change", () => {
                 slot.control.value = "";
-                slot.el.hidden = destination.control.value === "new";
+                slot.el.hidden = ["new","cru-type-i"].includes(destination.control.value);
             });
         }
         if (operation === "set_localized_strings") el.append(hint("Clear a field to remove its text."));
@@ -1022,7 +1565,7 @@
             "Use a language code such as ENG or FRA. Leave language and country blank for a neutral entry."));
         else if (optional) el.append(hint("Only filled fields are sent. An asterisk marks a required value."));
         return {el, read:() => {
-            const params = {...fixed, ...destination?.read()};
+            const params = {...fixed, ...destination?.read(), ...readCode?.()};
             for (const [name,part] of Object.entries(parts)) {
                 if (part.el.hidden) {
                     if (name === "channels" && operation === "add_audio_format") params.channels = null;
@@ -1035,17 +1578,38 @@
                 const value = part.read();
                 if (value !== undefined) params[name] = value;
             }
+            if (operation === "set_standard_timings" && !params.timings?.length) delete params.allow_partial_base;
+            if (clearHdr?.checked) params.luminance_codes = [];
             return videoSlot(operation) ? videoParams(params) : params;
         }};
+    }
+
+    function cruPolarity(timing) {
+        // DetailedResolutionClass::Read takes DTD byte 17 bits 1 and 2 as polarity
+        // even for analog or composite sync. Write always emits digital separate sync.
+        if (timing?.sync_type == null || timing.sync_type === 3) return timing;
+        return {...timing, h_sync_positive:timing.h_sync_positive ?? !timing.sync_on_green,
+            v_sync_positive:timing.serrated};
     }
 
     function timingForm(ctx) {
         const {fixed, catalog, timing: destination, copiedTiming, ext} = ctx;
         // Copy the signal. The selected slot determines clock precision and metadata.
-        const t = copiedTiming ?? destination;
+        const cru = ctx.pasteFlags === "cru";
+        const t = cru ? cruPolarity(copiedTiming) : copiedTiming ?? destination;
         const did = fixed.target === "displayid";
         const replace = fixed.replace_index != null;
         const type7 = did && (replace ? destination.timing_type === 7 : ext?.decoded?.version_major === 2);
+        const sameType = (t?.timing_type ?? 0) === (did ? type7 ? 7 : 1 : 0);
+        if (cru && t.interlaced && !sameType) {
+            const height = t.frame_v_active ?? t.v_active;
+            const sync = t.frame_v_sync_width ?? t.v_sync_width;
+            const blank = t.frame_v_blanking ?? t.v_blank;
+            if (height % 2 || sync % 2 || blank % 2 !== 1)
+                throw new Error("CRU requires even active lines and sync width and odd vertical blanking to change interlaced formats.");
+            if (!did && t.v_front_porch < 2)
+                throw new Error("This interlaced front porch would be zero lines per field in an EDID descriptor.");
+        }
         const manual = ["manual", "manual-vtotal"];
         const method = choices(Object.entries(catalog.timing_methods), t ? "manual" : "automatic-pc");
         method.dataset.field="method";
@@ -1081,8 +1645,12 @@
         const clockModeLabel = labelled("After calculating vertical total", clockMode);
         const reduced = node("input", {type:"checkbox"});
         const optimized = node("label",{class:"ew-toggle"}, reduced, "Use 1000/1001 video rate");
-        const polarityDefault = replace && destination.h_sync_positive != null && destination.v_sync_positive != null
-            ? "Keep existing sync polarity" : "Default (+H / −V)";
+        const convertDestination = cru && replace && destination.sync_type != null && destination.sync_type !== 3;
+        const initialSync = convertDestination ? cruPolarity(destination) : t?.cru_start ? t : null;
+        const polarityDefault = t?.cru_start ? "Use starting sync polarity" :
+            convertDestination ? "Use original CRU sync bits" :
+            replace && destination.h_sync_positive != null && destination.v_sync_positive != null
+                ? "Keep existing sync polarity" : "Default (+H / −V)";
         const exactSync = choices([["",polarityDefault],["++","+H / +V"],["+-","+H / −V"],["-+","−H / +V"],["--","−H / −V"]],"");
         const exactLabel = labelled("Sync polarity",exactSync);
         // DisplayID stores full frames. CRU rounds an odd interlaced front
@@ -1107,55 +1675,76 @@
                 polarity == null ? "" : polarity ? "+" : "-");
             sign.dataset.field=axis+"_sync_positive";
             const unit = choices([["total","Total"],["blanking","Blanking"],["back_porch","Back porch"]],
-                ctx.constraints?.[i] ?? "back_porch");
+                ctx.constraints?.units[i] ?? "back_porch");
             unit.dataset.field=axis+"_constraint";
             const amount = input(axis+"_"+unit.value, unit.selectedOptions[0].text,
                 t ? blank + axisOffset(unit.value, Number(count.control.value), front, sync) : null);
-            timingUnit(unit, amount.control, count.control, f.control, s.control, () => {
+            const labelUnit = () => {
                 amount.el.querySelector("span").textContent = unit.selectedOptions[0].text;
                 amount.control.setAttribute("aria-label",unit.selectedOptions[0].text);
                 amount.control.dataset.field = axis+"_"+unit.value;
-            });
+            };
             const unitLabel = labelled("Specify",unit);
             const el = node("fieldset",{class:"ew-axis"},
                 node("legend",{},i ? "Vertical · lines" : "Horizontal · pixels"),
                 f.el,s.el,labelled("Sync polarity",sign),unitLabel,amount.el);
-            return {el, axis, front:f.control, sync:s.control, sign, style:unit, size:amount.control, update:solve => {
-                amount.el.hidden = unitLabel.hidden = Boolean(i && solve);
-            }, read:(params,solve) => {
-                params[axis+"_front_porch"] = f.read();
-                params[axis+"_sync_width"] = s.read();
-                if (!sign.value) invalid(sign,"Choose the " + (i ? "vertical" : "horizontal") + " sync polarity.");
-                params[axis+"_sync_positive"] = sign.value === "+";
-                if (!(i && solve)) params[axis+"_"+unit.value] = amount.read();
-            }};
+            return {el, axis, front:f.control, sync:s.control, sign, style:unit, size:amount.control, labelUnit,
+                update:solve => {
+                    amount.el.hidden = unitLabel.hidden = Boolean(i && solve);
+                },
+                read:(params,solve) => {
+                    params[axis+"_front_porch"] = f.read();
+                    params[axis+"_sync_width"] = s.read();
+                    if (!sign.value) invalid(sign,"Choose the " + (i ? "vertical" : "horizontal") + " sync polarity.");
+                    params[axis+"_sync_positive"] = sign.value === "+";
+                    if (!(i && solve)) params[axis+"_"+unit.value] = amount.read();
+                },
+            };
         });
+        const linked = node("input",{type:"checkbox",checked:ctx.constraints?.linked ?? false});
+        linked.dataset.field = "link_constraints";
+        const linkLabel = node("label",{class:"ew-toggle"},linked,"Link axis constraints");
+        timingUnits(axes,w.control,h.control,linked,method);
+        const fieldLines = node("input",{type:"checkbox"});
+        fieldLines.dataset.field = "field_lines";
+        const fieldLabel = node("label",{class:"ew-toggle"},fieldLines,"Lines per field");
         const geometry = node("div",{class:"ew-axes"},...axes.map(x=>x.el));
         const fields = node("div",{class:"ew-fields"},labelled("Calculation",method),labelled("Scan",scan),
-            w.el,h.el,ratesLabel,...Object.values(rates).map(v => v.el),clockModeLabel,exactLabel,optimized,geometry);
+            w.el,h.el,fieldLabel,ratesLabel,...Object.values(rates).map(v => v.el),clockModeLabel,exactLabel,optimized,linkLabel,geometry);
         const list = did ? listDestination(ctx) : null;
         if (list) fields.prepend(list.el);
         const extras = {};
         const revision = destination?.revision & 7;
-        const identifiers = did ? ["preferred","ycbcr420"] : ["h_image_size_mm","v_image_size_mm"];
+        const identifiers = did ? ["preferred","ycbcr420"] : cru ? [] : ["h_image_size_mm","v_image_size_mm"];
         for (const name of identifiers) {
             if (did && name === "ycbcr420" && (!type7 || replace && revision<2)) continue;
             if (did && name === "preferred" && replace && revision>=2) continue;
             const copyPreference = ctx.pasteFlags && name === "preferred" &&
-                copiedTiming.timing_type != null && (copiedTiming.revision & 7) < 2;
+                (copiedTiming.timing_type == null ? cru : (copiedTiming.revision & 7) < 2);
             const part = generator(name, catalog.operations.program_timing.params[name],ctx,
-                copyPreference ? copiedTiming.preferred : destination?.[name]);
+                copyPreference ? Boolean(copiedTiming.preferred) : destination?.[name]);
             if (did && !replace) part.control.options[0].text = "Default · No";
             if (!did && !replace) part.control.placeholder = "From this display";
             fields.append(part.el);
             extras[name] = part;
         }
         if (copiedTiming) {
-            fields.prepend(hint(ctx.pasteFlags ?
+            fields.prepend(hint(cru ?
+                (t.cru_start ? "CRU 1.5.3 starts with borders and stereo cleared. " :
+                    "CRU 1.5.3 paste. Stereo transfers between matching timing types. Mono clears stereo. ") +
+                (did ? "Picture aspect becomes 1:1. Preference is separate from the destination’s 4:2:0 flag." :
+                    "Image size in mm becomes one quarter of the active pixels and lines per field, rounded down.") :
+                ctx.pasteFlags ?
                 "A dialog paste uses the copied signal and compatible borders, stereo, picture aspect and preference. Check the destination’s image size and color flags." :
                 replace ?
                 "Review the copied timing and sync polarity. The selected slot keeps its display settings and references." :
                 "This creates a new timing from the copied geometry. Check sync and image size. Source flags, borders, stereo and optional bytes are not copied."));
+            if (t.cru_start) fields.prepend(hint(
+                "CRU starting timing · " + (t.startLabel ?? "Base EDID") +
+                ". Review the calculated signal. This is not evidence of display support."));
+            if (convertDestination || t !== copiedTiming) fields.prepend(hint(
+                "CRU converts composite sync to digital separate sync. Check both polarities before applying. " +
+                "Use Edit raw fields to keep composite sync."));
             if (alignFront) fields.prepend(hint(
                 "Paste rounded the vertical front porch from "+t.v_front_porch+" to "+(t.v_front_porch-1)+
                 " lines per frame to fit whole lines per field. The vertical total stays the same."));
@@ -1175,27 +1764,38 @@
             }
             ratesLabel.hidden = !direct;
             clockModeLabel.hidden = !solve;
-            geometry.hidden = !manual.includes(method.value);
+            geometry.hidden = linkLabel.hidden = !manual.includes(method.value);
+            fieldLabel.hidden = did || scan.value !== "i" || geometry.hidden;
+            const title = fieldLines.checked ? "Field height (lines)" : "Height (lines)";
+            h.el.querySelector("span").textContent = title;
+            h.control.setAttribute("aria-label",title);
+            axes[1].el.querySelector("legend").textContent = fieldLines.checked ? "Vertical · lines per field" : "Vertical · lines";
             optimized.hidden = method.value !== "cvt-rb2";
             exactLabel.hidden = !["exact","exact-reduced"].includes(method.value);
             axes.forEach(part => part.update(solve));
             for (const [key, column] of Object.entries(rates))
                 column.el.hidden = key !== source && !(solve && key === "pixel_clock_khz");
-            info.textContent = (scan.value === "i" ? "Enter full-frame vertical counts and the field rate. " : "") +
-                (scan.value === "i" && !did && manual.includes(method.value) ?
+            info.textContent = (fieldLines.checked ?
+                "Enter lines per field and the field rate. Review shows full frames including one extra blanking line. " :
+                scan.value === "i" ? "Enter full-frame vertical counts and the field rate. " : "") +
+                (!fieldLabel.hidden && !fieldLines.checked ?
                     "Use even vertical front porch and sync counts, and an odd vertical total. " : "") +
                 (solve ? "The pixel clock and vertical rate determine the vertical total. " : "") +
                 "Clock steps are " + (type7 ? "1" : "10") +
                 " kHz. Review the encoded timing before accepting.";
         };
+        const lineUnits = timingLineUnits(fieldLines,h.control,axes[1],method,update);
+        if (ctx.constraints?.fieldLines && !did && scan.value === "i" && !lineUnits.set(true))
+            throw new Error("This timing cannot be expressed as whole lines per field.");
         list?.control.addEventListener("change",update);
         update();
-        fields.append(info);
+        const probe = timingProbe();
+        fields.append(info,probe.el);
         const scanNotice = node("p", {class:"ew-wide workspace-warning", role:"status", hidden:true});
         h.el.after(scanNotice);
         const transition = timingTransition({
             method, driver:rateSource, clockMode, width:w.control, height:h.control, scan, axes, update,
-            scanNotice, target:() => fixed.target,
+            scanNotice, lineUnits, probe, target:() => fixed.target,
             rates:Object.fromEntries(Object.entries(rates).map(([key, field])=>[key, field.control])),
             initial:copiedTiming ? {
                 ...t, pixel_clock_khz:clock, edit_refresh_hz:editRate,
@@ -1203,9 +1803,9 @@
             } : t,
             dependencies:[reduced, exactSync],
         });
-        const lockTiming = flag => { method.disabled = rateSource.disabled = scan.disabled = flag; };
-        const timingConstraints = () => axes.map(axis => axis.style.value);
-        return {el:fields, transition, lockTiming, rateSource, timingConstraints, read:() => {
+        const lockTiming = flag => { method.disabled = rateSource.disabled = scan.disabled = probe.trigger.disabled = flag; };
+        const timingConstraints = () => ({linked:linked.checked, fieldLines:fieldLines.checked, units:axes.map(a => a.style.value)});
+        return {el:fields, transition, probe, lockTiming, rateSource, timingConstraints, read:() => {
             const params = {...fixed,...list?.read(),method:method.value,
                 width:w.read(),height:h.read(),interlaced:scan.value==="i"};
             const solve = method.value === "manual-vtotal";
@@ -1214,6 +1814,7 @@
             if (manual.includes(method.value)) {
                 params.manual = {};
                 axes.forEach(axis => axis.read(params.manual,solve));
+                lineUnits.collect(params);
                 if (source !== "refresh_hz") params.manual[source] = rates[source].read();
                 if (solve) {
                     params.manual.pixel_clock_khz = rates.pixel_clock_khz.read();
@@ -1221,6 +1822,8 @@
                 }
             }
             if (!exactLabel.hidden && exactSync.value) params.polarity = [...exactSync.value].map(v=>v==="+");
+            else if (!exactLabel.hidden && initialSync)
+                params.polarity = [initialSync.h_sync_positive, initialSync.v_sync_positive];
             if (!optimized.hidden && reduced.checked) params.video_optimized = true;
             if (ctx.pasteFlags) {
                 // Both DisplayID families share the stereo encoding. Base EDID
@@ -1228,10 +1831,19 @@
                 const fromDid = t.timing_type != null;
                 const sourceStereo = t.stereo_mode ?? t.stereo;
                 const name = did ? "stereo" : "stereo_mode";
-                if (fromDid && did && params.width === t.h_active && params.height === t.v_active)
-                    params.aspect_code = t.aspect_code;
-                if (fromDid === did) params[name] = sourceStereo;
-                else if (fromDid ? sourceStereo === 0 : sourceStereo < 2) params[name] = 0;
+                const mono = fromDid ? sourceStereo === 0 : sourceStereo < 2;
+                if (cru) {
+                    // DetailedResolutionClass::Paste and its descriptor writer.
+                    if (mono) params[name] = 0;
+                    else if (sameType) params[name] = sourceStereo;
+                    if (did) params.aspect_code = 0;
+                    else params.cru_image_size = true;
+                } else {
+                    if (fromDid && did && params.width === t.h_active && params.height === t.v_active)
+                        params.aspect_code = t.aspect_code;
+                    if (fromDid === did) params[name] = sourceStereo;
+                    else if (mono) params[name] = 0;
+                }
                 if (!did) {
                     params.h_border = t.h_border ?? 0;
                     params.v_border = t.v_border ?? 0;
@@ -1253,24 +1865,105 @@
         return unit === "total" ? active : unit === "back_porch" ? -front - sync : 0;
     }
 
-    function timingUnit(style, size, count, front, sync, label) {
-        let previous = style.value;
-        style.addEventListener("change", () => {
-            if (size.value.trim() || size.validity.badInput) {
-                const read = el => /^\d+$/.test(el.value.trim()) ? Number(el.value) : NaN;
-                const offset = unit => axisOffset(unit, read(count), read(front), read(sync));
-                const value = read(size) - offset(previous) + offset(style.value);
-                if (!Number.isSafeInteger(value) || value < 0) {
-                    style.value = previous;
-                    size.setCustomValidity("Complete the dimensions and porches before changing this unit.");
-                    size.reportValidity();
-                    size.setCustomValidity("");
-                    return;
+    // CRU stores two fields per frame with one implicit extra blanking line.
+    // Only the displayed units change. Reviews and saved plans use frame counts.
+    function timingLineUnits(toggle, height, vertical, method, update) {
+        const controls = [height, vertical.front, vertical.sync, vertical.size];
+        let active = false;
+        const expand = (value, control) => 2 * value + (control === vertical.size ? 1 : 0);
+        function set(enabled, mode = method.value, fromFrames = false) {
+            if (fromFrames) active = toggle.checked = false;
+            if (enabled === active) return true;
+            const changes = [];
+            for (const el of controls) {
+                if (el === vertical.size && mode === "manual-vtotal") {
+                    changes.push([el, ""]);
+                    continue;
                 }
-                size.value = String(value);
+                const text = el.value.trim();
+                if (!text && !el.validity.badInput) continue;
+                const n = /^\d+$/.test(text) ? Number(text) : NaN;
+                const lines = enabled ? (n - (el === vertical.size ? 1 : 0)) / 2 : expand(n, el);
+                if (!Number.isSafeInteger(n) || !Number.isSafeInteger(lines) || lines < 0) {
+                    toggle.checked = active;
+                    el.setCustomValidity(enabled ?
+                        "Use even height, front porch and sync width, and odd back porch, blanking or total." :
+                        "Enter a whole, nonnegative line count.");
+                    el.reportValidity();
+                    el.setCustomValidity("");
+                    return false;
+                }
+                changes.push([el, lines]);
             }
-            previous = style.value;
-            label();
+            for (const [el, value] of changes) el.value = value;
+            active = toggle.checked = enabled;
+            return true;
+        }
+        toggle.addEventListener("change", () => { set(toggle.checked); update(); });
+        return {
+            set,
+            frameValue(el) {
+                return active && controls.includes(el) && el.value.trim() ? String(expand(Number(el.value), el)) : el.value;
+            },
+            refill(mode, allowed) { set(active && allowed, mode, true); },
+            collect(params) {
+                if (!active) return;
+                const m = params.manual;
+                if (!params.interlaced || params.target === "displayid" || !m)
+                    throw new Error("Field counts require an interlaced EDID descriptor.");
+                const frame = (value, el) => {
+                    const lines = expand(value, el);
+                    if (value < 0 || !Number.isSafeInteger(lines)) invalid(el, "Enter a whole, nonnegative line count.");
+                    return lines;
+                };
+                params.height = frame(params.height, height);
+                m.v_front_porch = frame(m.v_front_porch, vertical.front);
+                m.v_sync_width = frame(m.v_sync_width, vertical.sync);
+                const key = "v_" + vertical.style.value;
+                if (key in m) m[key] = frame(m[key], vertical.size);
+            },
+        };
+    }
+
+    // CRU shares one back porch / blanking / total choice across both axes.
+    // Convert both amounts before changing either so a partial edit cannot lose geometry.
+    function timingUnits(axes, width, height, linked, method) {
+        const previous = new Map(axes.map(a => [a, a.style.value]));
+        const read = el => /^\d+$/.test(el.value.trim()) ? Number(el.value) : NaN;
+        function convert(source) {
+            const next = source.style.value;
+            const changes = [];
+            for (const a of linked.checked ? axes : [source]) {
+                const unit = previous.get(a);
+                if (unit === next) continue;
+                const {size, front, sync} = a;
+                const vertical = a.axis === "v";
+                let value = "";
+                // QFT solves the vertical total and refills it on return to Manual.
+                if (!(vertical && method.value === "manual-vtotal") && (size.value.trim() || size.validity.badInput)) {
+                    const offset = key => axisOffset(key, read(vertical ? height : width), read(front), read(sync));
+                    value = read(size) - offset(unit) + offset(next);
+                    if (!Number.isSafeInteger(value) || value < 0) {
+                        source.style.value = previous.get(source);
+                        size.setCustomValidity("Complete the dimensions and porches before changing this unit.");
+                        size.reportValidity();
+                        size.setCustomValidity("");
+                        return false;
+                    }
+                }
+                changes.push([a, value]);
+            }
+            for (const [a, value] of changes) {
+                a.size.value = String(value);
+                a.style.value = next;
+                previous.set(a, next);
+                a.labelUnit();
+            }
+            return true;
+        }
+        for (const a of axes) a.style.addEventListener("change", () => convert(a));
+        linked.addEventListener("change", () => {
+            if (linked.checked && !convert(axes[0])) linked.checked = false;
         });
     }
 
@@ -1283,13 +1976,78 @@
         return list?.[params.replace_index ?? params.index ?? params.position ?? list.length-1];
     }
 
-    async function calculateTiming(operation) {
-        const {data} = await shell.workspace.prepare([operation]);
-        const index = operation.extension ?? operation.params.extension_index;
-        const t = encodedTiming(data.document, index, operation.params);
-        if (!t || !data.review.can_draft)
-            throw new Error(data.review.draft_errors?.join(" ") || "Correct the timing before changing inputs.");
-        return t;
+    // Show the same signal before and after packing. CRU's actual frequencies
+    // truncate to three decimals. The pixel clock remains exact in kHz.
+    function timingReadout(t) {
+        const axis = (active, front, sync, blank) => [active,front,sync,blank-front-sync,blank,active+blank];
+        const h = axis(t.h_active,t.h_front_porch,t.h_sync_width,t.h_blanking ?? t.h_blank);
+        const v = axis(t.frame_v_active ?? t.v_active,t.frame_v_front_porch ?? t.v_front_porch,
+            t.frame_v_sync_width ?? t.v_sync_width,t.frame_v_blanking ?? t.v_blanking ?? t.v_blank);
+        const fields = t.interlaced && t.timing_type == null &&
+            v[0] % 2 === 0 && v[1] % 2 === 0 && v[2] % 2 === 0 && v[4] % 2 === 1;
+        const clock = t.pixel_clock_khz;
+        const rate = (scale, total) => total > 0 ? (Math.floor(clock * scale / total) / 1000).toFixed(3) : "—";
+        const pixels = h[5]*v[5];
+        const vertical = (factor, label) => {
+            const cru = rate(1e6*factor,pixels);
+            const display = cru + " Hz" + label;
+            if (pixels <= 0) return display;
+            const actual = Number((clock*1000*factor/pixels).toFixed(5));
+            return actual === Number(cru) ? display : display + " (CRU) · " + actual + " Hz" + label + " calculated";
+        };
+        const scan = t.interlaced ? "i · " + vertical(2," field rate") + " · " + vertical(1," frame rate") :
+            "p · " + vertical(1,"");
+        const header = ["Parameter","Horizontal (pixels)","Vertical (lines per frame)"];
+        if (fields) header.push("Lines per field");
+        const rows = ["Active","Front porch","Sync width","Back porch","Blanking","Total"].map((label,i) =>
+            node("tr",{},node("th",{scope:"row"},label),node("td",{},h[i]),node("td",{},v[i]),
+                fields ? node("td",{},Math.floor(v[i]/2)) : null));
+        const polarity = (name, sign) => sign == null ? "" : " · " + (sign ? "+" : "−") + name;
+        return node("div",{class:"ew-signal"},
+            node("strong",{},h[0]+" × "+v[0]+scan),
+            node("p",{},clock+" kHz pixel clock ("+(clock/1000).toFixed(3)+" MHz) · "+
+                rate(1000,h[5])+" kHz horizontal"),
+            node("p",{},h[5]+" × "+v[5]+" total"+polarity("H",t.h_sync_positive)+polarity("V",t.v_sync_positive)),
+            node("table",{"aria-label":"Timing geometry"},
+                node("thead",{},node("tr",{},...header.map(label=>node("th",{scope:"col"},label)))),
+                node("tbody",{},...rows)),
+            fields ? hint("A frame includes two fields and one extra blanking line.") : null);
+    }
+
+    function timingProbe() {
+        const trigger = node("button",{type:"button",class:"ew-button"},"Calculate timing");
+        const output = node("div",{hidden:true,role:"region","aria-label":"Calculated timing","aria-live":"polite"});
+        const el = node("div",{class:"ew-wide ew-calculation"},trigger,output);
+        let revision = 0;
+        function clear() {
+            revision++;
+            output.hidden = true;
+            output.replaceChildren();
+        }
+        return {el,trigger,clear,async calculate(operation, check, baseline) {
+            clear();
+            const ticket = revision;
+            const timing = await calculateTiming(operation, baseline);
+            return () => {
+                check();
+                if (revision !== ticket || !el.isConnected) throw new Error("The timing changed. Calculate it again.");
+                output.replaceChildren(timingReadout(timing),
+                    hint("Calculation only. Review changes checks whether the timing fits the chosen slot."));
+                output.hidden = false;
+                el.scrollIntoView({block:"nearest"});
+            };
+        }};
+    }
+
+    // Keep intermediate calculations independent of source slot capacity. Only
+    // Review changes packs the destination and produces a commit-ready review.
+    async function calculateTiming(operation, baseline) {
+        const {timing} = await shell.workspace.request("/api/timing-preview", {
+            method:"POST", body:JSON.stringify({edid_hex:baseline, operation}),
+        });
+        if (!Number.isSafeInteger(timing?.pixel_clock_khz) || !Number.isFinite(timing.refresh_rate))
+            throw new Error("The timing calculation returned an incomplete signal.");
+        return timing;
     }
 
     // CRU DetailedResolutionClass::UpdateInterlaced treats odd or very wide
@@ -1338,7 +2096,7 @@
 
     // Read the previous calculation before switching its inputs. The caller
     // checks that the form and document still match before accepting a result.
-    function timingTransition({method, driver, clockMode, width, height, scan, scanNotice, target, rates, axes, update,
+    function timingTransition({method, driver, clockMode, width, height, scan, scanNotice, target, rates, axes, lineUnits, probe, update,
                                initial = null, dependencies = []}) {
         const readScan = () => scan.type === "checkbox" ? scan.checked : scan.value === "i";
         const setScan = value => {
@@ -1381,15 +2139,16 @@
         const vertical = axes[1];
         const swapped = [vertical.front, vertical.sync, vertical.size, ...frequencies];
         const offset = unit => axisOffset(unit, Number(height.value), vertical.front.value, vertical.sync.value);
-        const capture = () => ({current, signal:current, height:height.value, rate:rates.refresh_hz.value,
-            unit:vertical.style.value, values:swapped.map(el=>el.value)});
+        const capture = () => ({current, signal:current, height:lineUnits.frameValue(height), rate:rates.refresh_hz.value,
+            unit:vertical.style.value, values:swapped.map(lineUnits.frameValue)});
 
         const transition = event => {
+            if (event.target === probe.trigger) return probe.calculate;
             const switching = event.target === scan;
             if (!switching && event.target !== method && event.target !== driver) return;
             const next = method.value, selected = driver.value, requested = readScan();
             if (next === mode && selected === source && requested === interlaced) return;
-            const lines = Number(height.value);
+            const lines = Number(lineUnits.frameValue(height));
             const nextHeight = alternate?.height ? Number(alternate.height) :
                 switching && requested ? interlacedHeight(target(), Number(width.value), lines) : lines;
             if (switching && requested && nextHeight % 2 === 1) {
@@ -1405,7 +2164,8 @@
             const previous = switching && capture();
             const nextRate = rate => alternate?.rate ? Number(alternate.rate) :
                 requested && rate < 45 ? rate * 2 : rate;
-            const finish = () => {
+            const finish = (filled = false) => {
+                if (filled) lineUnits.refill(next, requested && toManual);
                 if (switching) {
                     previous.activeRate = rates.refresh_hz.value;
                     const result = Number(height.value);
@@ -1434,7 +2194,7 @@
                     vertical.size.value = blank + offset(vertical.style.value);
                 }
                 current = alternate.current;
-                return finish();
+                return finish(true);
             }
             // Incomplete new rows have no signal to convert yet.
             const required = [width, height, rates[direct ? source : "refresh_hz"]];
@@ -1444,6 +2204,12 @@
                 if (!solve || a.axis === "h") required.push(a.size);
             }
             if (!needsSignal || (!started && required.some(el=>!el.value && !el.validity.badInput))) {
+                if ((!requested || !toManual) && !lineUnits.set(false, mode)) {
+                    setScan(interlaced);
+                    method.value = mode;
+                    driver.value = source;
+                    return;
+                }
                 if (!direct || next !== "manual") current = null;
                 if (switching && !check1080 && nextHeight !== lines && Number.isSafeInteger(nextHeight))
                     height.value = nextHeight;
@@ -1456,9 +2222,9 @@
             setScan(interlaced);
             method.value = mode;
             driver.value = source;
-            return async (operation, check) => {
+            return async (operation, check, baseline) => {
                 if (switching) {
-                    const before = current || await calculateTiming(operation);
+                    const before = current || await calculateTiming(operation, baseline);
                     check();
                     if (direct && current && source !== "pixel_clock_khz") {
                         delete operation.params.manual.pixel_clock_khz;
@@ -1470,7 +2236,7 @@
                         operation.params.refresh_hz = nextRate(operation.params.refresh_hz);
                     scanParameters(operation.params, before, requested, nextHeight, alternate?.signal);
                 }
-                const t = await calculateTiming(operation);
+                const t = await calculateTiming(operation, baseline);
                 return () => {
                     const ht = t.h_active + (t.h_blanking ?? t.h_blank);
                     const vt = t.frame_v_total ?? (t.v_active + t.v_blank);
@@ -1497,7 +2263,7 @@
                     }
                     current = t;
                     started = true;
-                    finish();
+                    finish(true);
                 };
             };
         };
@@ -1526,8 +2292,9 @@
 
     shell.editorFields = Object.freeze({node,button,choices,option,hint,labelled,title,pretty,labelOf,pictureAspects,audioName,
         audioRateMask: extension => cruExtensionRates[extension] ?? 127,
-        otherVideoModes, videoParams,
-        timingUnit, timingTransition, encodedTiming,
-        listDestination,
-        form:ctx=>ctx.plan ? planForm() : ctx.operation === "program_timing" ? timingForm(ctx) : genericForm(ctx)});
+        otherVideoModes, videoParams, standardSize,
+        timingUnits, timingLineUnits, timingTransition, timingProbe, timingReadout, calculateTiming, encodedTiming,
+        listDestination, ctaListSpace,
+        form:ctx=>ctx.plan ? planForm() : ctx.operation === "program_timing" ? timingForm(ctx) :
+            ctx.operation === "set_displayid_tiled_topology" ? tileForm(ctx) : genericForm(ctx)});
 })();

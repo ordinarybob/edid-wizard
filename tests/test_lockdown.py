@@ -27,7 +27,7 @@ from tests.persist_lab import DISPLAY, PORT, display_variant
 def isolated_display(monkeypatch):
     monkeypatch.setattr(system, "require_root", lambda operation: None)
     monkeypatch.setattr(system, "read_edid_from_drm", lambda connector: DISPLAY)
-    monkeypatch.setattr(system, "_locked", lambda *a: pytest.fail("attempted a real display write"))
+    monkeypatch.setattr(system, "_locked", lambda *a, **kw: pytest.fail("attempted a real display write"))
 
 
 def _make_write_args(tmp_path, connector="card1-HDMI-A-1"):
@@ -306,7 +306,7 @@ class TestCmdWriteGraceCommitConfirm:
         )
         target.read.return_value = None
         target.current.return_value = DISPLAY
-        monkeypatch.setattr(system, "_locked", lambda *_: nullcontext(target))
+        monkeypatch.setattr(system, "_locked", lambda *a, **kw: nullcontext(target))
         monkeypatch.setattr("sys.stdin", Mock(isatty=lambda: True))
         return target
 
@@ -332,8 +332,9 @@ class TestCmdWriteGraceCommitConfirm:
             if reason == "interrupt":
                 prompt.side_effect = KeyboardInterrupt()
             assert cli.main(["write", PORT, args.input, "--confirm", "--grace", "5"]) != 0
+        # A single display must be restored immediately, with no pending group replay.
         endpoint.restore.assert_called_once_with(
-            endpoint.prepare.return_value, failed_write=None, rollback=True, require_active=True,
+            endpoint.prepare.return_value, failed_write=None, rollback=True, require_active=True, restage=None,
         )
 
     def test_grace_restore_failure_surfaces_exact_backup(self, tmp_path, endpoint, capsys):

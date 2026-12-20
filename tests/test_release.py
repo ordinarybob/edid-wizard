@@ -198,7 +198,13 @@ def test_published_commands_and_local_links():
 
     parser = build_parser()
     verbs = set()
-    reviewed = {"write", "write-group", "persist", "persist-group", "unpersist-group"}
+    reviewed = {
+        "write", "write-group", "persist", "persist-group", "unpersist-group",
+        "persist-model", "unpersist-model", "reset-all", "clear-override", "reprobe",
+    }
+    recovery_groups = set()
+    scan_groups = set()
+    profiles = set()
     confirmations = set()
     installations = set()
     guides = (
@@ -241,9 +247,18 @@ def test_published_commands_and_local_links():
                 else:
                     assert previews.get(parsed.command) == options, (file, line)
                     confirmations.add(parsed.command)
+                    if parsed.command == "reprobe":
+                        assert parsed.connector == "$port"
+                        scan_groups.add(tuple(parsed.additional_connectors))
+                    if parsed.command == "clear-override":
+                        assert parsed.rescan != parsed.disconnected and parsed.connector == "$port"
+                        recovery_groups.add((parsed.rescan, tuple(parsed.additional_connectors)))
                     if parsed.command == "persist":
                         assert prior in (None, "$previous"), (file, line)
                         installations.add((file, parsed.method, prior))
+            if parsed.command in {"persist-model", "unpersist-model"} and parsed.profile:
+                assert parsed.original is None and parsed.profile == ["$HOME/model.json"]
+                profiles.add(parsed.command)
             if parsed.command in {"verify", "confirm", "unpersist"}:
                 assert parsed.installation_id == "$id"
             if parsed.command == "unpersist-group":
@@ -258,6 +273,9 @@ def test_published_commands_and_local_links():
         "unpersist", "unpersist-group", "restore-override",
     } <= verbs
     assert confirmations == reviewed
+    assert recovery_groups == {(True, ()), (True, ("$other",)), (False, ())}
+    assert scan_groups == {(), ("$other",)}
+    assert "export-model" in verbs and profiles == {"persist-model", "unpersist-model"}
     assert {
         ("INSTALL.md", "udev", "$previous"),
         ("QUICKSTART.md", "firmware", None),

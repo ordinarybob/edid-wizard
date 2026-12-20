@@ -14,8 +14,9 @@ from ._io import pending_group, regular_file, service_enabled
 from ._kernel import running_firmware_mapping, running_kernel_support
 from ._paths import FIRMWARE_DIR, GRACE_STATE_DIR, OVERRIDE_DIR, RULES_DIR, SERVICE_DIR, Paths
 from ._reload import service_reload_id
-from ._state import boot_id, check_unmanaged_firmware, digest, read_installation, writer_conflict
+from ._state import Installation, boot_id, check_unmanaged_firmware, digest, read_installation, writer_conflict
 from .firmware import _check_search_order, check_firmware_selector, get_firmware_kernel_param
+from .grace import _verify_marker
 from .oneshot import confirmed_oneshot, witnessed
 
 
@@ -35,10 +36,21 @@ def _compute_state_label(
     return "persisted_pending_reboot"
 
 
+def _status_baseline(record: Installation, issues: list[str]) -> tuple[bytes | None, bool | None]:
+    try:
+        return record.baseline(), True
+    except PersistError as error:
+        if isinstance(error.__cause__, PermissionError):
+            issues.append("Cannot verify the backup. Run persist-status as administrator.")
+            return None, None
+        issues.append(str(error))
+        return None, False
+
+
 def get_persistence_status(
     connector: str, *, firmware_dir: str = FIRMWARE_DIR, edid_dir: str = OVERRIDE_DIR,
     service_dir: str = SERVICE_DIR, rules_dir: str = RULES_DIR, loaded_hex: str | None = None,
-    state_dir: str = GRACE_STATE_DIR,
+    state_dir: str = GRACE_STATE_DIR, include_pre_install: bool = False,
 ) -> dict[str, Any]:
     """An active label requires both an owned configuration and matching observed bytes."""
     from . import (
@@ -117,14 +129,19 @@ def get_persistence_status(
         present(p) for p in roots.trial_files(connector)
     ):
         issues.append("One-shot files have no matching installation. Check the saved state before retrying.")
-    enabled = False
-    if has_unit:
+
+    def check_service(unit: Path, *, trial: bool = False) -> bool:
         try:
-            enabled = service_enabled(service.name)
-        except (OSError, subprocess.SubprocessError) as exc:
-            issues.append(f"Cannot check systemd activation: {exc}")
-        if not enabled:
-            issues.append("Systemd service is not enabled")
+            if present(unit) and service_enabled(unit.name, strict=True):
+                return True
+        except (OSError, ValueError, PersistError, subprocess.SubprocessError) as exc:
+            action = "verify trial recovery" if trial else "check systemd activation"
+            issues.append(f"Cannot {action}: {exc}")
+            return False
+        issues.append("Trial recovery is not enabled" if trial else "Systemd service is not enabled")
+        return False
+
+    enabled = has_unit and check_service(service)
 
     try:
         effective = read_edid_from_drm(connector).hex() if system.connector_connected(connector) else None
@@ -221,43 +238,26 @@ def get_persistence_status(
     pending = False
     trial_boot: str | None = None
     active = bool(persisted and effective == persisted)
+    recovery_unit = None
     if record and record.grace:
         pending = True
-        unit = roots.grace_files(connector)[-1]
+        recovery_unit = roots.grace_files(connector)[-1]
         try:
-            from .grace import _verify_marker
             trial_boot = _verify_marker(record)
             if trial_boot is None:
                 active = False
             elif trial_boot != boot_id():
                 active = False
                 issues.append("The trial boot has passed. Automatic recovery has not completed.")
-            if not present(unit) or not service_enabled(unit.name):
-                issues.append("Trial recovery is not enabled")
+            check_service(recovery_unit, trial=True)
         except (OSError, ValueError, PersistError, subprocess.SubprocessError) as exc:
             issues.append(f"Cannot verify trial recovery: {exc}")
-    if record and record.oneshot:
-        pending = record.activation != "confirmed"
-        try:
-            if not confirmed_oneshot(record) and not witnessed(record, boot_id()):
-                issues.append("No complete one-shot application for this boot")
-        except (OSError, ValueError, PersistError) as exc:
-            issues.append(f"Cannot verify one-shot evidence: {exc}")
     if record and record.rehearsal:
         active = False
     elif record:
         # Read the recovery archive after service checks. A group replacement
         # also depends on its predecessor's archive throughout the trial.
-        try:
-            baseline = record.baseline()
-        except PersistError as error:
-            if isinstance(error.__cause__, PermissionError):
-                issues.append("Cannot verify the backup. Run persist-status as administrator.")
-            else:
-                backup_verified = False
-                issues.append(str(error))
-        else:
-            backup_verified = True
+        baseline, backup_verified = _status_baseline(record, issues)
     if record and persisted and not record.rehearsal:
         try:
             installed = bytes.fromhex(persisted)
@@ -284,6 +284,13 @@ def get_persistence_status(
             if observed.issue and observed.issue not in issues:
                 issues.append(observed.issue)
         active = active and bool(current) and runtime is not False and running_support is True
+    # A live display read can outlast a change to systemd activation.
+    # Finish manager queries before rechecking the journals, archive and owner.
+    if record and not record.rehearsal and not issues:
+        if recovery_unit is not None:
+            check_service(recovery_unit, trial=True)
+        if record.method == "systemd":
+            enabled = check_service(service)
     # Service and firmware checks can race an installation or removal. Read
     # the journal independently so damaged group state cannot hide a valid owner.
     try:
@@ -313,17 +320,39 @@ def get_persistence_status(
             transaction_pending = True
             issues.append(f"Operation in progress or interrupted. Recovery record: {roots.journal(connector)}")
 
+    # A DRM or kernel lookup can outlive the current archive or the previous
+    # generation required for recovery. Recheck before offering the original.
+    if record and not record.rehearsal and not issues:
+        baseline, backup_verified = _status_baseline(record, issues)
+    if record and record.oneshot:
+        pending = record.activation != "confirmed"
+        try:
+            if not confirmed_oneshot(record) and (record.activation != "applied" or not witnessed(record, boot_id())):
+                issues.append("No complete one-shot application for this boot")
+        except (OSError, ValueError, PersistError) as exc:
+            issues.append(f"Cannot verify one-shot evidence: {exc}")
     if record and not issues:
         try:
             if read_installation(connector, state_dir) != record:
                 backup_verified = None
                 issues.append("The installation changed during the status check. Refresh its status.")
             else:
-                record.check_files()
+                if record.grace:
+                    reviewed_boot, trial_boot = trial_boot, None
+                    trial_boot = _verify_marker(record)
+                    if trial_boot != reviewed_boot:
+                        issues.append("The trial boot changed during the status check. Refresh its status.")
+                if record.rehearsal:
+                    record.check_files()
+                else:
+                    # A competing writer or firmware mapping can appear during display and service checks.
+                    record.check_live_writer()
         except (OSError, ValueError, PersistError) as exc:
             issues.append(f"Cannot recheck the installation: {exc}")
 
     valid = bool(record and not issues and not record.rehearsal)
+    # Never offer a backup from an incomplete, changing or unconfirmed installation.
+    pre_install = baseline if valid and not pending and not transaction_pending and not reload_id else None
     if owner_unreadable and issues == [restricted]:
         label = "access_limited"
     elif issues:
@@ -345,6 +374,8 @@ def get_persistence_status(
         "trial_boot_id": trial_boot,
         "apply_verified": active and valid,
         "backup_verified": backup_verified,
+        "pre_install_sha256": digest(pre_install) if pre_install is not None else None,
+        **({"pre_install_hex": pre_install.hex()} if include_pre_install and pre_install is not None else {}),
         "backup_path": str(record.backup) if record and not record.rehearsal else None,
         "issues": issues,
         "firmware_edid": has_fw,

@@ -163,8 +163,8 @@ def test_force_change_after_baseline_scan_blocks_replacement_and_unsafe_replay(l
     live.active.write_bytes(device.previous)
     detect = system._Endpoint.detect
 
-    def force_after_scan(target, expected):
-        detect(target, expected)
+    def force_after_scan(target, expected, **kwargs):
+        detect(target, expected, **kwargs)
         if expected is None:
             live.force.write_bytes(b"on\n")
 
@@ -191,7 +191,7 @@ def test_immediate_echo_still_probes_each_changed_live_payload_once(immediate, p
         assert immediate.active.read_bytes() == device.node().read_bytes() == device.candidate
     assert immediate.active.read_bytes() == initial
     assert device.node().read_bytes() == (initial if prior else b"")
-    notices = [DP, DP] if prior else [DP]
+    notices = [DP, DP]
     commands = [device.candidate, initial if prior else b"reset"]
     assert immediate.notices == notices and device.commands == commands
 
@@ -200,6 +200,137 @@ def test_immediate_echo_still_probes_each_changed_live_payload_once(immediate, p
     system.restore_override(saved, confirm=True, activate=True, **device.options)
     assert immediate.notices == notices + ([DP] if prior else [])
     assert device.commands == commands
+
+
+@pytest.mark.parametrize("undo", ["manual", "resumed"])
+def test_immediate_native_undo_scans_once_and_repeated_restore_is_idle(immediate, undo):
+    device = immediate.device
+    saved = system.load_override_snapshot(device.apply(activate=True).backup_path)
+    if undo == "manual":
+        system.restore_override(saved, confirm=True, **device.options)
+    else:
+        with system.direct_trial(saved, **device.options):
+            pass
+    system.restore_override(saved, confirm=True, **device.options)
+    assert immediate.notices == [DP, DP] and device.commands == [device.candidate, b"reset"]
+    assert immediate.active.read_bytes() == device.original and not device.node().read_bytes()
+
+
+def test_native_reset_requires_the_exact_review_even_if_original_edid_returns(immediate, monkeypatch):
+    device = immediate.device
+    saved = device.apply(activate=True)
+    reviewed = system.review_restore_override(saved, **device.options)
+    current = system._Endpoint.current
+    reads = 0
+
+    def changed(target):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            immediate.active.write_bytes(device.original)
+        return current(target)
+
+    monkeypatch.setattr(system._Endpoint, "current", changed)
+    with pytest.raises(ValueError, match="reviewed DRM property changed"):
+        system.restore_override(saved, confirm=True, reviewed=reviewed, **device.options)
+    assert device.commands == [device.candidate] and immediate.notices == [DP]
+    assert immediate.active.read_bytes() == device.original and device.node().read_bytes() == device.candidate
+
+
+def test_native_reset_rechecks_connection_after_force_read(immediate, monkeypatch):
+    device = immediate.device
+    check_force = system._Endpoint.check_force
+
+    def disconnect(target):
+        check_force(target)
+        if device.commands == [device.candidate, b"reset"]:
+            immediate.status.write_bytes(b"disconnected\n")
+
+    monkeypatch.setattr(system._Endpoint, "check_force", disconnect)
+    with (
+        pytest.raises(system.OverrideRollbackError, match="not connected"),
+        system.write_trial(DP, device.candidate, confirm=True, activate=True, **device.options),
+    ):
+        pass
+    assert immediate.notices == [DP] and not device.node().read_bytes()
+
+
+def test_unchanged_native_mode_does_not_trigger_an_undo_scan(immediate):
+    device = immediate.device
+    with system.write_trial(DP, device.original, confirm=True, activate=True, **device.options):
+        pass
+    assert immediate.notices == [DP] and device.commands == [device.original, b"reset"]
+
+
+@pytest.mark.parametrize(("action", "error"), [("denied", PermissionError), ("short", OSError),
+                                              ("interrupt", KeyboardInterrupt)])
+def test_immediate_undo_preserves_the_original_scan_failure(immediate, action, error):
+    device = immediate.device
+    immediate.actions.append(action)
+    with pytest.raises(error):
+        device.apply(activate=True)
+    assert immediate.notices == ([DP, DP] if action == "interrupt" else [DP])
+    assert device.commands == [device.candidate, b"reset"]
+    assert immediate.active.read_bytes() == device.original and not device.node().read_bytes()
+
+
+@pytest.mark.parametrize("change", ["display", "status", "disconnected", "force", "override"])
+def test_immediate_native_undo_rechecks_the_display_before_detect(immediate, monkeypatch, change):
+    device = immediate.device
+    program = system._write_once
+
+    def drift(fd, data):
+        program(fd, data)
+        if data != b"reset":
+            return
+        if change == "display":
+            immediate.active.write_bytes(_change(device.original, index=12))
+        elif change == "status":
+            immediate.status.rename(immediate.status.with_name("previous"))
+            immediate.status.write_bytes(b"connected\n")
+        elif change == "disconnected":
+            immediate.status.write_bytes(b"disconnected\n")
+        elif change == "force":
+            immediate.force.write_bytes(b"on\n")
+        else:
+            device.node().write_bytes(device.previous)
+
+    monkeypatch.setattr(system, "_write_once", drift)
+    with (
+        pytest.raises(system.OverrideRollbackError, match=DP),
+        system.write_trial(DP, device.candidate, confirm=True, activate=True, **device.options),
+    ):
+        pass
+    assert immediate.notices == [DP] and device.commands == [device.candidate, b"reset"]
+    assert device.node().read_bytes() == (device.previous if change == "override" else b"")
+
+
+def test_group_undo_continues_after_a_failed_mirrored_native_scan(live, monkeypatch):
+    device = live.device
+    hdmi = device.drm / HDMI / "edid"
+    hdmi.write_bytes(device.previous)
+    device.node(HDMI).write_bytes(device.previous)
+
+    def echo(fd, data):
+        name = DP if os.path.samestat(os.fstat(fd), device.node(DP).stat()) else HDMI
+        device.program(fd, data)
+        (device.drm / name / "edid").write_bytes(device.node(name).read_bytes() or device.original)
+
+    monkeypatch.setattr(system, "_write_once", echo)
+    edits = [
+        system.DisplayEdit(HDMI, device.previous, device.candidate),
+        system.DisplayEdit(DP, device.original, device.candidate),
+    ]
+    with (
+        pytest.raises(system.OverrideRollbackError, match="kernel") as error,
+        system.write_group_trial(edits, confirm=True, **device.options),
+    ):
+        live.actions.append("denied")
+    assert live.notices == [HDMI, DP, DP, HDMI]
+    assert device.commands == [device.candidate, device.candidate, b"reset", device.previous]
+    assert error.value.restored_connectors == {HDMI}
+    assert device.node(HDMI).read_bytes() == hdmi.read_bytes() == device.previous
+    assert not device.node().read_bytes() and live.active.read_bytes() == device.original
 
 
 def test_every_live_request_scans_without_resending_equal_bytes(immediate):
@@ -448,8 +579,8 @@ def test_immediate_echo_cannot_mask_a_post_detect_change(immediate, monkeypatch,
     device = immediate.device
     detect = system._Endpoint.detect
 
-    def changed(target, expected):
-        detect(target, expected)
+    def changed(target, expected, **kwargs):
+        detect(target, expected, **kwargs)
         (immediate.active if drift == "property" else device.node()).write_bytes(device.previous)
 
     monkeypatch.setattr(system._Endpoint, "detect", changed)
@@ -464,6 +595,105 @@ def test_immediate_echo_cannot_mask_a_post_detect_change(immediate, monkeypatch,
     else:
         assert device.commands == [device.candidate, b"reset"]
         assert immediate.active.read_bytes() == device.original and not device.node().read_bytes()
+
+
+def _publish_during_force_read(live, monkeypatch, command, value):
+    read = system._read_file
+    before = []
+
+    def publish(path, limit):
+        data = read(path, limit)
+        if path == live.force and live.device.commands[-1:] == [command]:
+            monkeypatch.setattr(system, "_read_file", read)
+            before.append(live.active.read_bytes())
+            live.active.write_bytes(value)
+        return data
+
+    monkeypatch.setattr(system, "_read_file", publish)
+    return before
+
+
+@pytest.mark.parametrize("driver", ["live", "immediate"])
+def test_activation_cannot_mask_a_display_swap_during_force_read(request, monkeypatch, driver):
+    port = request.getfixturevalue(driver)
+    device = port.device
+    foreign = _change(device.original, index=12)
+    before = _publish_during_force_read(port, monkeypatch, device.candidate, foreign)
+    if driver == "immediate":
+        with pytest.raises(ValueError, match="DRM property changed"):
+            device.apply(activate=True)
+        assert before == [device.candidate] and port.active.read_bytes() == device.original
+    else:
+        with pytest.raises(system.OverrideRollbackError, match=DP) as error:
+            device.apply(activate=True)
+        assert before == [device.original] and port.active.read_bytes() == foreign
+        saved, = error.value.snapshots
+        assert system.load_override_snapshot(saved.backup_path) == saved
+    assert not port.notices and not device.node().read_bytes()
+    assert device.commands == [device.candidate, b"reset"]
+
+
+def test_activation_allows_a_late_candidate_echo_before_detection(live, monkeypatch):
+    device = live.device
+    before = _publish_during_force_read(live, monkeypatch, device.candidate, device.candidate)
+    live.actions.append("ignore")
+    device.apply(activate=True)
+    assert before == [device.original] and live.active.read_bytes() == device.candidate
+    assert live.notices == [DP] and device.commands == [device.candidate]
+
+
+@pytest.mark.parametrize("change", ["property", "status"])
+def test_reprobe_review_rechecks_the_display_after_reading_force(live, monkeypatch, change):
+    device = live.device
+    device.node().write_bytes(device.candidate)
+    read = system._read_file
+
+    def changed(path, limit):
+        value = read(path, limit)
+        if path == live.force:
+            if change == "property":
+                live.active.write_bytes(device.candidate)
+            else:
+                live.status.rename(live.status.with_name("old-status"))
+                live.status.write_bytes(b"connected\n")
+        return value
+
+    monkeypatch.setattr(system, "_read_file", changed)
+    field = "property" if change == "property" else "status endpoint"
+    with pytest.raises(ValueError, match=f"DRM {field} changed while reviewing {DP}"):
+        system.review_reprobe(DP, **device.options)
+    assert not live.notices and not device.commands and not device.backup.exists()
+    assert device.node().read_bytes() == device.candidate
+    assert live.active.read_bytes() == (device.candidate if change == "property" else device.original)
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_empty_reprobe_retries_after_timeout_without_overwriting_a_new_owner(live, monkeypatch, claimed):
+    device = live.device
+    live.active.write_bytes(b"")
+    live.actions.extend(["ignore", "ignore"])
+    review = system.review_reprobe(DP, **device.options)
+    with pytest.raises(OSError, match=f"No EDID returned after the mode scan on {DP}"):
+        system.reprobe_empty(DP, reviewed=review, confirm=True, **device.options)
+    assert live.notices == [DP] and not live.active.read_bytes() and not device.node().read_bytes()
+
+    def publish(_delay):
+        if claimed:
+            device.node().write_bytes(device.previous)
+        live.active.write_bytes(device.previous if claimed else device.original)
+
+    monkeypatch.setattr(system, "_REPROBE_TIMEOUT", 1.0)
+    monkeypatch.setattr(system.time, "sleep", publish)
+    retry = system.review_reprobe(DP, **device.options)
+    if claimed:
+        with pytest.raises(ValueError, match="override changed during the mode scan"):
+            system.reprobe_empty(DP, reviewed=retry, confirm=True, **device.options)
+        assert live.active.read_bytes() == device.node().read_bytes() == device.previous
+    else:
+        result = system.reprobe_empty(DP, reviewed=retry, confirm=True, **device.options)
+        assert result.connected and result.original == device.original and result.override is None
+        assert not device.node().read_bytes()
+    assert live.notices == [DP, DP] and not device.commands and not device.backup.exists()
 
 
 def test_activation_waits_for_delayed_property(live, monkeypatch):
@@ -502,7 +732,7 @@ def test_interrupt_between_override_send_and_probe(live, monkeypatch, prior):
         device.node().write_bytes(initial)
         live.active.write_bytes(initial)
 
-    def interrupt(_endpoint, expected):
+    def interrupt(_endpoint, expected, **kwargs):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(system._Endpoint, "detect", interrupt)
@@ -878,8 +1108,8 @@ def test_group_undo_rechecks_all_members_after_the_last_reprobe(live, monkeypatc
     ]
     detect = system._Endpoint.detect
 
-    def shared_gpu(target, expected):
-        detect(target, expected)
+    def shared_gpu(target, expected, **kwargs):
+        detect(target, expected, **kwargs)
         if target.connector == DP:
             assert active.read_bytes() == device.original
             active.write_bytes(device.previous)
@@ -921,6 +1151,25 @@ def _empty_after_clear(live, monkeypatch, on_empty=None, **apply_options):
     return snapshot
 
 
+@pytest.mark.parametrize(("initial", "change"), [
+    ("prior", "foreign"), ("empty", "foreign"), ("prior", "native"), ("empty", "native"), ("prior", "empty"),
+])
+def test_native_undo_rechecks_the_property_during_force_read(live, monkeypatch, initial, change):
+    device = live.device
+    saved = _empty_after_clear(live, monkeypatch) if initial == "empty" else device.apply(activate=True)
+    value = {"foreign": _change(device.original, index=12), "native": device.original, "empty": b""}[change]
+    before = _publish_during_force_read(live, monkeypatch, b"reset", value)
+    if change == "foreign":
+        with pytest.raises(ValueError, match="DRM property changed"):
+            system.restore_override(saved, confirm=True, **device.options)
+        assert live.active.read_bytes() == value and live.notices == [DP]
+    else:
+        system.restore_override(saved, confirm=True, **device.options)
+        assert live.active.read_bytes() == device.original and live.notices == [DP, DP]
+    assert before == [b"" if initial == "empty" else device.candidate]
+    assert device.commands == [device.candidate, b"reset"] and not device.node().read_bytes()
+
+
 @pytest.mark.parametrize("ready", ["reread", "detect", "poll"])
 def test_reset_waits_for_the_exact_native_property_without_rewriting(live, monkeypatch, ready):
     device = live.device
@@ -936,14 +1185,15 @@ def test_reset_waits_for_the_exact_native_property_without_rewriting(live, monke
     system.restore_override(snapshot, confirm=True, activate=True, **device.options)
     assert live.active.read_bytes() == device.original and not device.node().read_bytes()
     assert device.commands == [device.candidate, b"reset"]
-    assert live.notices == ([DP] if ready == "reread" else [DP, DP])
+    assert live.notices == [DP, DP]
 
 
-@pytest.mark.parametrize("change", ["display", "malformed", "disconnect", "override", "force"])
+@pytest.mark.parametrize("change", ["display", "candidate", "malformed", "disconnect", "override", "force"])
 def test_empty_reset_rechecks_display_and_ownership_before_detect(live, monkeypatch, change):
     device = live.device
     path, value = {
         "display": (live.active, device.previous),
+        "candidate": (live.active, device.candidate),
         "malformed": (live.active, b"short"),
         "disconnect": (live.status, b"disconnected\n"),
         "override": (device.node(), device.previous),

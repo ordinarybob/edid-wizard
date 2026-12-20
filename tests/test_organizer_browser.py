@@ -584,7 +584,8 @@ def test_other_audio_keeps_neighboring_formats_and_blocks_device_use(display_pag
         group = page.locator("#organizer .ew-record").filter(has_text="CTA collection").last
         group.locator("summary").first.click()
     page.get_by_text("Show 3 audio formats", exact=True).click()
-    assert control(page, "set_audio_format").count() == 2
+    assert control(page, "set_audio_format").count() == 3
+    assert page.get_by_role("button", name="Choose codec…").count() == 1
     control(page, "set_audio_format").last.click()
     assert dialog(page).locator("[data-field=format_code_extension]").is_visible()
     assert dialog(page).locator("[data-field=format_flags]").is_visible()
@@ -1633,6 +1634,41 @@ def test_displayid_record_shortcut_pins_review_and_cancel_to_the_selected_list(d
     lists.last.click()
     assert selector.input_value() == "2"
     assert rows.count() == 1 and "149.000 MHz" in rows.first.inner_text()
+    assert not display_page.bodies("/api/write") and not display_page.errors
+
+
+@pytest.mark.parametrize("shortcut", [True, False])
+def test_cru_type_i_list_revision_and_available_slots(display_page, shortcut):
+    original = add_extension(clean(), "displayid-1").raw[:128] + _section(
+        _record(3, _timing(14850)), version=0x12, product=0,
+    )
+    page = start(display_page, original)
+    if shortcut:
+        view(page, "extensions")
+        page.get_by_label("DisplayID controls…", exact=True).select_option(label="New Type I resolution list")
+        selector = dialog(page).get_by_label("Type I list revision", exact=True)
+        assert selector.input_value() == "new"
+    else:
+        page.get_by_label("Resolution block", exact=True).select_option("1")
+        timing_list = page.get_by_label("DisplayID timing list", exact=True)
+        timing_list.select_option("0")
+        assert "4 timing slots in this list" in page.locator("#organizer").inner_text()
+        timing_list.select_option(label="All detailed resolutions")
+        control(page, "add_displayid_timing").click()
+        raw = dialog(page)
+        raw.get_by_label("Destination list", exact=True).select_option("cru-type-i")
+        assert raw.locator("[data-field=index]").is_hidden()
+        dismiss(page)
+        control(page, "program_timing").first.click()
+        selector = dialog(page).get_by_label("Destination list", exact=True)
+    selector.select_option("cru-type-i")
+    _fill_list_timing(page)
+    params = dict(target="displayid", create=True, cru_type_i=True, method="cvt-rb2",
+                  width=1920, height=1080, refresh_hz=60)
+    expected = edit_document(original, [{"type": "program_timing", "extension": 1, "params": params}]).raw
+    assert [r.revision for r in parse_edid(expected).displayid.data_blocks] == [0, 1]
+    assert hashlib.sha256(expected).hexdigest() in review(page)
+    assert current(page) == original
     assert not display_page.bodies("/api/write") and not display_page.errors
 
 

@@ -479,6 +479,7 @@ def test_local_status_uses_owned_payload_and_actual_rule(lab, method, once):
     else:
         record.primary[2].chmod(0o755)  # Match the installed udev helper.
     if once:
+        record.activation = "applied"  # Mirror publication after the successful one-shot readback.
         for path in lab.roots.trial_files(PORT)[1:3]:
             path.write_bytes(oneshot.witness(record, lab.boot))
     with _io.Transaction(lab.roots, PORT, [*record.files, record.backup], method).protect() as tx:

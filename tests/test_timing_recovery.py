@@ -204,6 +204,7 @@ def test_preset_to_manual_uses_the_target_and_previews_the_measured_rate(display
         expert.set_field(page, "h_total", 2240)
         summary = expert.review(page)
         assert "151.050 MHz" in summary and "59.940 Hz" in summary
+    assert "59.940 Hz (CRU)" in summary and "59.94048 Hz calculated" in summary
     expected = set_detailed_timing(parse_edid(original), 0, target="cta", h_blanking=320, pixel_clock_khz=151050)
     assert hashlib.sha256(expected.raw).hexdigest() in summary
     assert display_page.bodies("/api/modify")[-1]["modifications"][0]["params"]["refresh_hz"] == 59.94

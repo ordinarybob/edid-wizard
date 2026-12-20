@@ -2,7 +2,7 @@
 
 ## Blank screen after installation
 
-1. If a temporary countdown is running, let it expire. Leave the terminal or local server running so it can attempt recovery. Do not confirm a blank or unstable picture.
+1. If one temporary browser trial is running and the editor tab has focus, press **F8** to request undo. Otherwise let the countdown expire. Leave the terminal or local server running so it can attempt recovery. Do not confirm a blank or unstable picture.
 2. Reach the installed system from a working display, text console or existing remote session. For firmware, use the boot menu’s **Recovery without EDID** or **Recovery … (no EDID override)** entry when available. The recovery entry omits the EDID mapping. The saved installation still exists.
 3. For a `persist --grace` trial, the first boot after installation that reaches the recovery service records the test boot. If the trial remains unconfirmed on a later boot, the service tries to restore the previous installation or remove the trial if none existed. If the saved EDID fails current checks, the trial can remain installed. If recovery fails or the service never runs, use step 4. Firmware already loaded can remain active until another reboot.
 4. Check the current record before removal. Run these commands from the affected installation, substituting its full connector name and root-owned executable. Verify the installation ID against the one saved at install time.
@@ -52,7 +52,7 @@ sudo "$ew" restore-override "$snapshot" --review-sha256 "$review" --confirm
 sudo "$ew" override-status "$port"
 ```
 
-If there was no previous override, undo clears the trial override and leaves the driver to supply the EDID. If the native EDID has already returned, no mode scan is needed.
+If there was no previous override, undo clears the trial override and leaves the driver to supply the EDID. When undo clears a changed, active trial, it requests a mode scan even if the original EDID returns immediately. Repeating the undo after both the native EDID and empty slot have been restored needs no further scan.
 
 **Linux 6.1 with Bochs.** On this virtual display, the connector could still report `connected` with an empty EDID after the override was cleared. Even after a mode scan, the original EDID did not reliably return until reboot. If that happens, keep the snapshot pair, check for startup overrides and reboot from a working console or remote session. Verify the original bytes, active mode and picture before testing again.
 
@@ -66,9 +66,65 @@ Before installing a tested change, keep the exported candidate and run `cmp "$HO
 
 If restoration fails, keep the backup pair offline and check `override-status`. If it shows no override, reconnect and read the display again. You may still be able to clear an old override that the app can no longer reapply. Only clear an override you recognize and intend to discard.
 
-To discard a temporary override deliberately, first check that the same display is connected and the DRM property is readable. If it is unavailable, reconnect and check again. Once readable, `sudo "$ew" clear-override "$port" --confirm` saves another snapshot and clears the debugfs override. Reconnect to refresh the active property. A configured boot service or firmware override can still load again. Remove the installation separately if needed.
+### Bypass a live override and rescan
+
+If the temporary override caused a blank screen, use a working output, console or remote session. Confirm the connector and override hash from the trial. In the same browser session use **Trial history → Review bypass → Bypass and rescan**. To restore the state that preceded the trial, choose **Review restore → Restore previous settings** instead.
+
+From a terminal, preview the bypass and read the output before continuing.
+
+```bash
+sudo "$ew" clear-override "$port" --rescan --dry-run
+```
+
+Check both reported hashes and the backup destination. Use the review digest printed by this exact preview.
+
+```bash
+read -r -p "Bypass review SHA-256 " review
+sudo "$ew" clear-override "$port" --rescan --review-sha256 "$review" --confirm
+sudo "$ew" override-status "$port"
+```
+
+This saves both readbacks, clears the live slot and requests one mode scan. The app leaves the graphics stack and startup configuration running. A configured service or firmware override can return on a later event or boot. The app never puts the suspected override back automatically.
+
+Keep the new backup. A valid snapshot can be reviewed later using `restore-override`. If either readback is missing or malformed, the app preserves the available bytes in an offline-only `.recovery.json` capture. **Recovery unverified** means you still need to check the connector, EDID and picture. A changed display, unreadable original or cached copy of the bad override can prevent verification even after the slot was cleared.
+
+To recover several displays together, supply 2 to 16 distinct connector names in the order you want them rescanned. Set `port` and `other` to the full connector names from `edid-wizard list`. Each selected connector must have an override. Leave other screens out of this command.
+
+```bash
+sudo "$ew" clear-override "$port" "$other" --rescan --dry-run
+```
+
+Check each display, override and backup destination. Keep the same order and use the group’s review digest.
+
+```bash
+read -r -p "Group bypass review SHA-256 " review
+sudo "$ew" clear-override "$port" "$other" --rescan --review-sha256 "$review" --confirm
+```
+
+The command verifies all backups before clearing the first slot. It checks each display again before its scan and verifies recovered displays after the last scan. Check each reported result and each picture. A failure on one display never reapplies a suspect override on another.
+
+For a single readable display, omit `--rescan` from both single-display commands to clear only the slot. To refresh an already empty slot, use `sudo "$ew" reprobe "$port" --dry-run`. Verify that it reports an empty slot, then replace `--dry-run` with `--review-sha256 DIGEST --confirm`. A nonempty slot would start a timed trial of its existing override.
 
 For a plain EDID backup, `edid-wizard restore backup.bin -o recovered.bin --confirm` writes a new file. It makes no device or boot changes. Persistence backups are installation records, distinct from both a plain EDID and a live snapshot.
+
+## Clear an override on an unplugged port
+
+A temporary override can remain in a port’s slot after the display is unplugged. If you need to clear it before connecting another display, use the full DRM connector name from `edid-wizard list`. Set `ew` to your [administrator CLI](INSTALL.md#administrator-installation) and `port` to that connector.
+
+```bash
+sudo "$ew" clear-override "$port" --disconnected --dry-run
+```
+
+Check the port, override hash and backup directory. The command requires a single unforced port reporting **disconnected**. An unknown status or a cached EDID cannot establish that. Keep the port unplugged during the operation.
+
+```bash
+read -r -p "Disconnected port review SHA-256 " review
+sudo "$ew" clear-override "$port" --disconnected --review-sha256 "$review" --confirm
+```
+
+This saves the staged bytes in a private `.recovery.json` file and verifies them before clearing the slot. The file contains no display baseline and cannot be used with `restore-override`. The command makes no mode scan and never reapplies the saved bytes. A changed port, connection or override requires a new review. If recovery is unverified, check the current slot with `override-status` before taking another action.
+
+Startup settings can reapply the override on a later event. Check [saved installations](QUICKSTART.md#remove-all-saved-installations) separately. After connecting a display, read it again and check the picture.
 
 ## Undo a group trial
 
@@ -80,9 +136,9 @@ If the group record remains, keep `transaction-group.json` private and in place.
 
 **Temporary group trials** use the override snapshots.
 
-During the countdown choose **Undo all**, or let the timer expire. Keep the terminal or browser server running. If you closed the dialog, open **Display trial active** or **Trial history** in the same session. Reloading clears tab drafts, but the server still owns the timer.
+During the countdown choose **Undo all** or let the timer expire. If this is the only running browser trial, pressing **F8** with the editor tab in focus requests undo for the whole group. Keep the terminal or browser server running. If you closed the dialog, open **Display trial active** or **Trial history** in the same session. Reloading clears tab drafts, but the server still owns the timer.
 
-If you kept a group or recovery failed, check **each connector**. The browser lists the backup and recovery command under its connector. The terminal prints each pair during the trial and identifies failed restores in the error. Some displays may already have recovered.
+If you kept a group or recovery failed, check **each connector**. The browser lists the backup and recovery command under its connector. **Review restore** and **Review bypass** act on one display at a time. Check the result on that screen before continuing. The terminal prints each pair during the trial and identifies failed restores in the error. The browser marks verified displays as restored. Only unresolved displays retain recovery controls.
 
 1. Match the connector to its exact snapshot from this trial. Use the [temporary override procedure](#undo-a-temporary-override) once per display that still needs restoration. Substitute its connector for `port` and its own backup for `snapshot`.
 2. Compare the restored property with `sudo cmp "$snapshot" "/sys/class/drm/$port/edid"`. The snapshot belongs to the administrator. Check the picture and `sudo "$ew" override-status "$port"`. A pre-existing staged override can legitimately differ from the active property.
@@ -100,11 +156,14 @@ Use the variables and expected binary from the [verification procedure](QUICKSTA
 
 | Evidence | What to check |
 | --- | --- |
+| `override-status "$port" --json` reports `connected` and `active` as `null` | Linux could not determine the connection state. Check the cable and port, then identify and read the display again. A reported override digest describes the staged bytes only. |
+| A temporary override is unavailable | Access to the driver’s override slot can be restricted. Check **Display sources** for the separate DRM and installation results. Check the slot with the administrator CLI before assuming that it is empty. |
+| A pre-install copy is unavailable | In `persist-status --json`, check the installation ID, `pre_install_sha256`, `backup_verified`, pending work and `issues`. Resolve outstanding recovery steps and refresh **Installations**. |
 | `recommended_method` | A method passed the initial checks for this connector. If the value is empty, read `recommendation_error` and `issues`. A first installation needs a current EDID and no unresolved issues. Use `installed_method` to identify an existing installation, even after unplugging the display. Check each entry under `connectors`. |
 | `activation` is `enabled` or `rules_loaded` | The service or rule is configured. Check whether it ran and whether the original display was connected. |
 | `backup_verified` is false or unknown | A missing or altered archive prevents verification. When access is restricted, run `persist-status` with the trusted administrator CLI. Keep the original archive with its installation record. Another generation’s backup can contain different recovery files even if the EDID matches. |
 | The EDID file matches but `apply_verified` is false | Check `issues`, the connection and the trial boot. For systemd and udev, run `sudo "$ew" override-status "$port"`. Read any validation error even if both hashes match. An older EDID can fail current checks, and a cached property can outlast an override. If access is restricted, check `persist-status` with administrator privileges. |
-| `activation` is `image_verified` | The generated image was verified during install. Check the running kernel, the boot entry actually selected and the active bytes separately. |
+| `activation` is `image_verified` | The generated image was verified during install. Check `firmware_kernel_releases` and `firmware_image_verified` in status. Use the [firmware dry run](QUICKSTART.md#preview-a-firmware-trial-in-the-terminal) to see selected kernel and image paths. Check the running kernel, boot entry and active bytes separately. |
 | `firmware_kernel_arg_next_boot` differs from `firmware_kernel_arg_current_boot` | The next boot configuration and running kernel command line differ. Check the chosen kernel and entry. |
 | Removal cannot verify the original boot mapping | Check whether the default kernel or boot entry changed. Restore the intended default and retry from the installation that owns the files. Keep its recovery entry and image intact. |
 | `firmware_image_verified` or `firmware_kernel_supported` unknown | Inspect the selected releases and the evidence in `issues`. A missing compressor, unsupported image format or missing kernel configuration can prevent verification. |
@@ -130,15 +189,25 @@ An unconfirmed [one-shot udev trial](QUICKSTART.md#try-udev-on-this-boot) applie
 
 For this boot only, run `verify` and reboot without running `confirm`. The installation record remains. Match its ID and remove it before trying again. To keep the rule for future boots, [confirm it separately](QUICKSTART.md#verify-and-keep) while the live override still verifies on the installation boot.
 
+A confirmed one-shot can be [replaced by a regular udev rule](INSTALL.md#updating-an-existing-udev-rule). Confirmation requires the original installation and application evidence for that boot, with no pending claim. If the evidence changes, preserve the record, markers and backups. Do not copy a marker from another trial.
+
 ## The previous installation cannot be verified
 
 If a boot trial reports a damaged backup or changed permissions, keep the current installation ID, the status report and both backups. Check the saved connector and the names of the bootloader and image builder used for the original installation. A different backend cannot safely stand in for the original one.
 
 For a device-event installation, the saved helper must be readable and executable by its owner. Group or other users must not have write access. If a managed file’s permissions changed, automatic recovery can stop to preserve that change. Compare the reported path with a trusted copy before restoring its settings. Do not guess a permission mode or edit the archived record.
 
-If another service or rule would also write to the connector, recovery can stop before restoring the previous installation. Preserve the trial record and both backups. Have an administrator identify which configuration owns the connector and resolve the conflict before retrying recovery.
+If another service or rule would also write to the connector, recovery can stop before restoring the previous installation. Preserve the trial record and both backups. Identify which configuration owns the connector and resolve the conflict before retrying recovery.
+
+For a systemd or udev replacement, check the boot command line in `/proc/cmdline` and the running value in `/sys/module/drm/parameters/edid_firmware` when present. The [kernel’s firmware selection](https://docs.kernel.org/admin-guide/kernel-parameters.html) can apply to this port directly or through a shared default. It can change after the trial starts. If recovery reports a conflict, leave the recovery service and records intact. Once the separate setting has been resolved, the service can retry on a later boot. Do not remove mappings needed by other displays.
 
 Check `persist-status` again before continuing. [Removing the current installation](QUICKSTART.md#remove-an-installation) discards the pending replacement and leaves the saved copies available. Removal does not reinstall the previous generation. Check the active override separately.
+
+## Reset all is blocked or incomplete
+
+A [reset preview](QUICKSTART.md#remove-all-saved-installations) with a blocked entry cannot authorize removal. Check the named connector with `sudo "$ew" persist-status "$port" --json`. Review ownership, permissions, trial evidence, backup files and any recovery record. Keep the original files in place. A service or rule with an EDID Wizard name can survive the loss of its installation record. The reset reports that path and leaves it untouched. A binary file alone cannot establish ownership. Resolve a missing record, competing rule or interrupted operation before repeating the preview.
+
+A failed removal can leave other removals in effect, including those processed after the failure. Check the outcome for every connector. A removed configuration stays removed. For a failed removal, check its current installation ID, service state and [recovery record](#a-service-reload-failed-during-rollback). If a firmware rebuild failed, verify the boot mapping and image before restarting. A newly discovered installation needs its own review. Repeat the dry run for the remaining set and use the new digest only after checking every entry.
 
 ## A service reload failed during rollback
 
@@ -203,6 +272,41 @@ Use `read --raw` for diagnosis. It preserves invalid checksums and unresolved re
 If a message says another base EDID occupies an extension slot, check the block number. In a [documented DisplayPort read failure](https://linux.googlesource.com/linux/kernel/git/torvalds/linux/+/06bb2e5c71e9983519929a8482bea89da6d80ad8), block 2 repeated block 0 and every checksum passed. A file assembled from more than one display can look similar. Read the same connector again and compare the blocks with a known complete capture from that input. A missing extension cannot be recovered by changing a checksum or deleting the duplicate.
 
 Before editing, reconnect the display, check the input settings and any active overrides, then take a normal read. Linux must report a connected port for a normal read. Both read modes reject empty data, partial 128-byte blocks and files over 32,768 bytes. Saving a capture grants no approval to write or install it.
+
+## Recover a file with damaged checksums
+
+Keep the raw capture. In **Recover file**, open a copy and check each block number, byte offset and proposed checksum. For checksum damage, **Download offline draft** is available only if correcting the outer checksums produces a complete file that passes the draft checks. This leaves your open edit and the display untouched.
+
+```bash
+edid-wizard inspect "$HOME/display-capture.bin" --recovery --json
+edid-wizard modify "$HOME/display-capture.bin" --repair-checksums --draft -o recovered-draft.bin --dry-run
+```
+
+Check `can_repair`, the input hash and the proposed changes. Replace `--dry-run` with `--confirm` to write a new binary. Only the final byte of each affected 128-byte block changes. A valid checksum cannot show which data byte was damaged. Compare with a fresh read before reusing any values. If an override deliberately omits blocks, [resolve its defaults](STANDARDS.md#resolving-cru-default-extensions) against the correct original.
+
+## Recover a matching copy or missing final checksum
+
+Choose **Recover file** and check the input hash, the proposed result and the number of matching copies. The tool can extract a single EDID from repeated identical monitor INF documents or matching declared EDIDs in complete CRU slots. It reads the slots as data only. For a binary containing two matching base blocks, the first may declare zero or one extension. The second must be a valid self-contained base. The draft contains that second base alone.
+
+If the final extension has 127 bytes and the rest of the binary is complete, review the proposed final checksum. An absent checksum cannot tell you whether an earlier byte went missing instead. Keep the original and compare the draft with a fresh display read.
+
+```bash
+edid-wizard inspect "$HOME/display-capture.bin" --recovery --json
+edid-wizard modify "$HOME/display-capture.bin" --recover-copy --draft -o extracted-draft.bin --dry-run
+```
+
+Use **Download offline draft** or replace `--dry-run` with `--confirm` to save a separate binary. Conflicting copies, incomplete slots and missing data beyond the single checksum are refused. This recovery never supplies an original display read or a delivery approval.
+
+## Recover an oversized speaker allocation
+
+Use **Recover file** for a CTA speaker allocation longer than three bytes, including one embedded in DisplayID. This option requires valid original checksums. The review shows the exact bytes that would be discarded and the mask of the reserved bits that would be cleared. Expand each affected block to compare the original and proposed bytes.
+
+```bash
+edid-wizard inspect "$HOME/display-capture.bin" --recovery
+edid-wizard modify "$HOME/display-capture.bin" --repair-speakers --draft -o speakers-draft.bin --dry-run
+```
+
+CRU 1.5.3 keeps the low 20 speaker bits. The repair repacks the affected blocks and updates their checksums. If every change is intended, use **Download offline draft** or replace `--dry-run` with `--confirm`. Keep the original capture. Neither short allocations nor damaged checksums qualify for this repair. The recovered file cannot establish what the display supports.
 
 ## Editing or sign-in is blocked
 

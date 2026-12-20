@@ -54,6 +54,25 @@ def matching_slots(slots: Sequence[bytes], tag: int, *, multiple: bool = False) 
     return matches
 
 
+def pack_cru_properties(base: bytes, slots: Sequence[bytes], *, range_flag: bool) -> bytearray:
+    """Pack without dropping a descriptor or changing the order of detailed timings."""
+    if len(slots) > 4 or any(len(row) != 18 for row in slots):
+        raise ValueError("Up to four complete base descriptors are required")
+    properties = [i for tag in (0xFD, 0xFC, 0xFF) for i in matching_slots(slots, tag)]
+    timings = [row for row in slots if is_timing(row)]
+    other = [row for i, row in enumerate(slots)
+             if i not in properties and not is_timing(row) and not is_padding(row)]
+    # Preserve additional timing and opaque descriptors that CRU might otherwise drop.
+    packed = timings + other + [slots[i] for i in properties]
+    result = bytearray(base)
+    result[54:126] = b"".join(packed) + DUMMY * (4 - len(packed))
+    if range_flag:
+        # CRU PropertiesClass::WriteRangeLimits ties bit 0 to a fitted EDID 1.4 range.
+        included = any(not is_timing(row) and row[3] == 0xFD for row in packed)
+        result[24] = (result[24] & 0xFE) | int(result[19] == 4 and included)
+    return result
+
+
 def replace_descriptors(edid: EdidData, tag: int, records: list[bytes], *, multiple: bool = False) -> EdidData:
     """Retain existing slots, using only empty/dummy records for growth."""
     slots = base_slots(edid.base.raw)
@@ -99,13 +118,12 @@ def write_vtb(edid: EdidData, index: int, section: int, records: Sequence[bytes]
     return replace_extension(edid, index, checksum_block(payload.ljust(128, b"\0")))
 
 
-
-def validate_vtb_links(edid: EdidData) -> None:
+def validate_vtb_links(edid: EdidData, *, allow_partial_base: bool = False) -> None:
     """VTB-EXT A §§1.1 and 2.6 require a modern base and priority for its eight slots."""
     for ext in edid.extensions:
         if ext.tag != 0x10:
             continue
         if edid.base.edid_revision < 3:
             raise ValueError("VTB-EXT requires EDID 1.3 or newer")
-        if ext.raw[4] and len(edid.base.standard_timings) < 8:
+        if ext.raw[4] and len(edid.base.standard_timings) < 8 and not allow_partial_base:
             raise ValueError("Fill all eight base standard timings or clear the VTB list first")

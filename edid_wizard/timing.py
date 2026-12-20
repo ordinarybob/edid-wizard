@@ -22,9 +22,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 from .modes import CTA_MODES, DMT_MODES, VideoMode
+
+if TYPE_CHECKING:
+    from .parser.models import DetailedTiming
 
 __all__ = [
     "PRESET_METHODS",
@@ -368,13 +371,23 @@ def _from_mode(mode: VideoMode) -> TimingParams:
     )
 
 
+# DetailedResolutionClass::Native, in millihertz. These are the requested
+# rates for new rows, distinct from the measured rates of the stored modes.
+_CRU_NATIVE_MILLIHZ = {
+    (1920, 1080, False): 60000, (1920, 1080, True): 60000, (1600, 900, False): 60000,
+    (1366, 768, False): 59789, (1360, 768, False): 60015, (1280, 720, False): 60000,
+    (1440, 576, True): 50000, (1440, 480, True): 59940, (720, 576, False): 50000,
+    (720, 480, False): 59940, (640, 480, False): 60000,
+}
+
+
 def _automatic(
     width: int, height: int, hz: Fraction, method: str, interlaced: bool, step: int, *, dtd: bool,
 ) -> TimingParams:
     family, profile = method.split("-", 1)
     # Native retains the normal-rate geometry even at a different scan rate.
-    pal = (width, height, interlaced) in ((720, 576, False), (1440, 576, True))
-    base_rate = Fraction(50 if pal else 60) if family == "native" else hz
+    normal = _CRU_NATIVE_MILLIHZ.get((width, height, interlaced), 60000)
+    base_rate = Fraction(normal, 1000) if family == "native" else hz
     candidates = (
         m for m in _PROFILES[profile]
         if (m.width, m.height, m.interlaced) == (width, height, interlaced)
@@ -386,6 +399,29 @@ def _automatic(
     fallback = "cvt" if profile == "crt" else "cvt-rb"
     generated = _standard(width, height, base_rate, fallback, interlaced, step)
     return _at_rate(generated, hz, step) if family == "native" else generated
+
+
+def _cru_starting_signal(source: DetailedTiming | None, digital: bool) -> TimingParams:
+    """CRU 1.5.3 CalculateNative starts in EDID precision, even for DisplayID."""
+    if source is None:
+        return _automatic(1024, 768, Fraction(60), "automatic-crt", False, 10, dtd=True)
+    width, height, scan = source.h_active, source.frame_v_active, source.interlaced
+    _integer("h_active", width)
+    _integer("v_active", height)
+    normal = _CRU_NATIVE_MILLIHZ.get((width, height, scan))
+    if normal is not None:
+        return _automatic(width, height, Fraction(normal, 1000), "automatic-pc", scan, 10, dtd=True)
+    if not digital and source.h_sync_width > 48:
+        signal = _standard(width, height, Fraction(60), "cvt", scan, 10)
+    else:
+        back = source.h_blanking - source.h_front_porch - source.h_sync_width
+        pc = source.h_front_porch <= 48 or source.h_sync_width <= 32 or back <= 80
+        profile = "automatic-pc" if pc else "automatic-hdtv"
+        signal = _automatic(width, height, Fraction(60), profile, scan, 10, dtd=True)
+    # Only the fallback path rounds down to a quarter MHz.
+    result = replace(signal, pixel_clock_khz=signal.pixel_clock_khz // 250 * 250)
+    _validate(result)
+    return result
 
 
 def _exact(
@@ -462,7 +498,7 @@ MANUAL_FIELD_TYPES = {
 
 def _manual(
     width: int, height: int, hz: Fraction | None, data: Mapping[str, object] | None,
-    interlaced: bool, step: int, *, solve_total: bool,
+    interlaced: bool, step: int, *, solve_total: bool, max_clock: int,
 ) -> TimingParams:
     if not isinstance(data, Mapping) or data.keys() - MANUAL_FIELD_TYPES.keys():
         raise ValueError("Expected a mapping of supported manual timing fields")
@@ -482,7 +518,7 @@ def _manual(
     if not solve_total and sum(sources) != 1:
         raise ValueError("Provide exactly one of refresh_hz, pixel_clock_khz and h_rate_khz")
     if "pixel_clock_khz" in data:
-        clock = _integer("pixel_clock_khz", data["pixel_clock_khz"], (1 << 24) * step)
+        clock = _integer("pixel_clock_khz", data["pixel_clock_khz"], max_clock)
         if clock % step:
             raise ValueError(f"pixel_clock_khz must be a multiple of {step}")
     elif "h_rate_khz" in data:
@@ -518,6 +554,19 @@ def calculate_timing(
     to True to trim the clock to the requested rate after solving the total.
     Use full-frame units.
     """
+    return _calculate_signal(
+        h_active, v_active, refresh_hz, method=method, interlaced=interlaced, manual=manual,
+        video_optimized=video_optimized, clock_step_khz=clock_step_khz, dtd=dtd, polarity=polarity,
+        clipboard=False,
+    )
+
+
+def _calculate_signal(
+    h_active: int, v_active: int, refresh_hz: _Rate | None, *, method: str, interlaced: bool,
+    manual: Mapping[str, object] | None, video_optimized: bool, clock_step_khz: int,
+    dtd: bool, polarity: tuple[bool, bool] | None, clipboard: bool,
+) -> TimingParams:
+    """A clipboard calculation uses the source precision but needs no slot in the source list."""
     if not isinstance(method, str) or method not in TIMING_METHODS:
         raise ValueError(f"Unknown timing method {method!r}. Valid methods include {', '.join(TIMING_METHODS)}")
     _integer("h_active", h_active)
@@ -537,8 +586,14 @@ def calculate_timing(
         raise ValueError("An H/V polarity pair is supported by Exact and Exact reduced")
     step = 10 if _boolean("dtd", dtd) else clock_step_khz
     hz = _rate("refresh_hz", refresh_hz) if refresh_hz is not None else None
+    # CRU DetailedResolutionClass::IsSupportedActualPClock uses the Type I
+    # range even for a Type VII calculation, retaining the finer clock tick.
+    limit_step = 10 if clipboard else step
     if method in ("manual", "manual-vtotal"):
-        timing = _manual(h_active, v_active, hz, manual, interlaced, step, solve_total=method == "manual-vtotal")
+        timing = _manual(
+            h_active, v_active, hz, manual, interlaced, step,
+            solve_total=method == "manual-vtotal", max_clock=(1 << 24) * limit_step,
+        )
     elif hz is None:
         raise ValueError("refresh_hz is required for a timing preset")
     elif method.startswith(("automatic-", "native-")):
@@ -551,10 +606,10 @@ def calculate_timing(
         timing = _formula(h_active, v_active, hz, method, interlaced, video_optimized=video_optimized)
         if step > 1:
             timing = replace(timing, pixel_clock_khz=(timing.pixel_clock_khz + step // 2) // step * step)
-    if dtd:
+    if dtd and not clipboard:
         timing.as_dtd()
     else:
-        _validate(timing, step)
+        _validate(timing, limit_step)
     return timing
 
 

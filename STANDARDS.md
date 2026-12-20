@@ -28,6 +28,27 @@ Each physical EDID block is 128 bytes. The base block has four 18-byte slots sha
 
 When setting the base manufacturer code to `CID`, include all three manufacturer ID bytes in the first CTA Product Information Data Block (PIDB) or supply a DisplayID 2.x Product Identification record. An embedded CTA record counts. The product name is optional.
 
+For [Linux model matching](INSTALL.md#apply-an-override-by-display-model), all reported CID company IDs must agree.
+With company ID `12-34-56`, the model selector is `CID1234-12-34-56`. The seven-character CRU device ID stays
+`CID1234` and the monitor INF uses `MONITOR\CID1234`. EDID Wizard derives the selector from the original EDID
+in a profile. The `edid-wizard-model-v1` file format is unchanged.
+
+### Enter a CRU device ID
+
+In **Expert → Resolutions → Display properties → Device ID…**, enter the three-letter manufacturer followed by four hexadecimal digits, for example `DEL40A8`. Review both parts of the ID together. The numeric and text serials stay separate. In a `set_manufacturer_id` plan set `manufacturer_id` to the seven characters and `cru_device_id` to `true`. The ordinary three-letter control still requires uppercase letters. A CRU device ID with reserved manufacturer codes requires explicit permission (`allow_nonletters` in a plan) and stays offline.
+
+### Choose which properties to include
+
+In **Expert → Resolutions**, select **Base EDID** and open **Display properties → Include properties…**. Edit the frequency limits, monitor name and text serial independently. A name or text serial holds 1–13 printable ASCII characters. The numeric serial is a separate field.
+
+Each included property needs one of four descriptor slots. Detailed timings come first, followed by other occupied descriptors. Remaining slots go to frequency limits, then the name, then the text serial. The preview names any requested values that cannot fit. Resolve duplicates under **Four descriptor slots** before using this form.
+
+Unchecked or omitted values stay with this document in the browser tab. Reopen **Include properties…** to use them. **History → Review and restore** brings back a reviewed selection. **Reset** in the form restores the values at opening. Resetting the browser copy returns to the original EDID. Files and device changes carry only the properties in the EDID.
+
+The default preserves required properties and the range formula. **Use CRU 1.5.3 property rules** rebuilds a fitted range from the five limits. This replaces any secondary GTF or CVT formula and requires a maximum clock in exact 10 MHz steps. If the descriptor is omitted, its original formula stays available in the tab. The option sets continuous frequency in EDID 1.4 only when a range fits and clears default GTF on older revisions. Review both the descriptor and the flag. Enabling it cannot establish display support. Removing a required EDID 1.3 name or range this way creates an offline draft. Restore both before checked export or activation.
+
+In a plan, use `set_property_inclusion`. List the requested keys in `include`. Supply `name`, `text_serial` and `limits` for new values. The five limits are minimum and maximum vertical Hz, minimum and maximum horizontal kHz and the maximum pixel clock in MHz. List any overflow keys in `omit` in priority order. The operation refuses a mismatch. Set `cru_inclusion` to `true` for CRU’s range encoding and frequency flag behavior. A plan contains no browser history.
+
 ### Choose a destination for a new entry
 
 Under **Extensions**, select the CTA section or expand a CTA collection inside DisplayID. To change an existing record, use its own **Edit** control. When room or speaker-location data appears more than once, select the individual record. A single decoded record also opens with its current values from **CTA controls…**. Use **CTA controls…** to add a video mode or audio format. In **Destination list**, choose **Automatic**, **New list**, or a record with space. Opening the list first pins the new entry to that record. In **Fields**, the same chooser targets the first physical CTA extension.
@@ -63,9 +84,22 @@ The editor converts Type I to Type VII in place. It preserves the timing order, 
 
 For an edit plan, use `edit_list` with `group` set to `extension`, the physical `block` and `action` set to `to-displayid-2` or `to-displayid-1`. A generic display upgrade also needs `native_pixels` as `[width, height]`, `confirmed_native_rgbw` as the eight exact base EDID CIE 1931 xy values in red, green, blue, white order, and `panel_features` as the scan code 0–7 plus 128 when speakers are **Not integrated**. For example, 128 means left to right, top to bottom, without integrated speakers.
 
-If you upgraded an unchanged original section, use **Reset block** before editing that section further. Reset checks that repeating the conversion from the original would reproduce the current bytes. For a new or previously edited section, use **History → Review and restore** in this tab to restore a saved copy of the whole document from before conversion.
+**Reset block** restores the section from the opened document, discarding later edits to that block. To recover an edited section as it was just before conversion, use **History → Review and restore** in this tab. History restores a saved copy of the whole document.
 
 If you plan to use the file on Windows too, check the [descriptor selection rules](standards/displayid/README.md). Windows 11 may ignore a converted section that lacks identification, display parameters or the required native timing. Conversion preserves existing information and cannot supply missing panel data.
+
+### Swap or replace an extension
+
+In **Expert → Extensions**, select a data block and choose **Swap with…**. Pick any other data block, including one several positions away. Only these two blocks exchange positions. The editor updates maps and linked references. The CTA with the HDMI extension count override must stay first. Some native and preferred modes can refer only to the first Type VIII or video format block. If a swap would change that target, edit the reference first.
+
+**Replace with empty…** discards the entire selected payload, including its modes, capabilities and settings. Choose CTA, VTB or a DisplayID generation, review what will be lost and check the resulting order. A dependent record elsewhere can prevent replacement. To recover earlier edits, use **History → Review and restore** on the saved document.
+
+Two options preserve the list that CRU 1.5.3 shares between the old and new types.
+
+- **Keep detailed timings in VTB** or **Keep detailed timings in CTA** preserves every detailed timing in order. Review the discarded CTA records, descriptors and header settings or VTB standard timings and CVT codes. If the original block contains only detailed timings, use [Convert](#convert-a-timing-only-extension).
+- **Keep raw records in DisplayID** switches the section version and retains every record byte. Timing tags and clock units stay unchanged. Records from the wrong generation require an offline draft until repaired. For a supported timing conversion, use **Convert to DisplayID**.
+
+In an `edit_list` plan, use `group` of `extension` and the physical `block`. For `exchange`, supply the second physical block in `index`. Choose `replace-cta`, `replace-vtb`, `replace-displayid-1` or `replace-displayid-2` for an empty replacement. Set `keep_shared` to `true` to retain the corresponding list. After a type change, **Reset block** restores all 128 original bytes, including the display’s own HDMI address and panel data. The matching `reset` plan uses `restore_local` set to `true` and requires the opened document as `source`. The editor checks that surviving links still reach their targets.
 
 ### Convert a timing-only extension
 
@@ -83,15 +117,31 @@ Check the exact CTA video identification code (VIC) when a mode needs 4:2:0 over
 
 In an edit plan, use `add_video_mode`, `set_video_mode`, `move_video_mode` or `remove_video_mode` with `y420_only` set to `true` for a 4:2:0-only list. Set `record_index` to the data block's zero-based position and `index` to its local row where applicable. A removal also checks `vic` against the selected row. Set `position` to insert or `new_index` to move. To edit the complete list in one operation, use `set_y420_video_modes`. To start another list, use **CTA controls… → 4:2:0-only TV resolutions** or set `create` to `true` with at least one VIC and no `record_index`. Use **Edit** on the record header to replace the whole list. Inside **Show N resolutions**, each **Edit** changes one entry.
 
-A 4:2:0-only list holds 1–30 entries. Resolve reserved or duplicate codes, shared 4:2:0 map entries and HDMI references before converting. The editor checks that a reverse conversion would recover the starting bytes. In a plan, use `edit_list` with `group` set to `video`, `action` set to `to-y420` or `to-video`, the physical `block` and zero-based record `index`. For a collection inside DisplayID, include its `collection_index`.
+A 4:2:0-only list holds 1–30 entries. For an offline draft, confirm **Allow repeated codes (CRU)** for repeats within this list and **Allow unassigned codes in offline draft** for reserved bytes. Plans use `allow_repeats` and `allow_unassigned` independently. Both directions preserve each byte, including different native flags on repeated codes. A code shared with another list still prevents conversion. The editor checks the 4:2:0 map and HDMI links and verifies that a reverse conversion would recover the starting bytes. In a plan, use `edit_list` with `group` set to `video`, `action` set to `to-y420` or `to-video`, the physical `block` and zero-based record `index`. For a collection inside DisplayID, include its `collection_index`.
+
+### Choose established modes
+
+In the base **Established** list, **Edit CRU presets…**, **All CRU presets** and **None (CRU)** write all three bytes. The full set is `2F CF 00` and the empty set is `00 00 00`. **Reset CRU presets** filters the original to the same 11 choices. **Restore all 3 bytes** restores the original bytes, including the manufacturer bits. Ordinary **Edit**, **All EDID modes**, **None** and **Reset list** preserve the manufacturer bits. In a plan select `set_established_timings` with `cru_mask` set to `true` to use the CRU mask.
+
+### Work with standard resolutions
+
+In **Resolutions** or **Fields**, select a standard size or choose **Other** and enter the dimensions. Width is encoded in eight-pixel steps. With a custom height, check that the editor found a supported aspect ratio. The equivalent height uses whole lines. EDID 1.3 and 1.4 support all 20 CRU presets. Earlier revisions encode 1:1 in place of 16:10.
+
+For the base EDID, **Combined standard → Edit together** puts the eight standard positions and the additional six-entry groups in one list. Move rows across group boundaries without moving other descriptors. A change in length fills the base first, then uses existing timing groups and free descriptor slots. An occupied slot or a required first detailed timing reduces capacity. When standard timings remain in a VTB, keep the eight base positions filled.
 
 ### Restore or clear a list
 
-Use the list controls in **Resolutions** and **Extensions** to restore an individual entry or a whole list from the original document. A saved extension keeps its original block number through moves and block-map changes. New extensions have no saved source. Use **Reset list** for records that refer to other modes so their references are reviewed together. When other timings have moved, the editor reconnects saved preferences and 4:2:0 capability maps to the surviving modes. A whole CTA reset also updates the shared native timing count and retains Basic Audio when another collection needs it. After a cross-format paste, **Reset block** restores the original CTA revision 3, VTB or DisplayID block at the selected extension’s current position. The editor updates the block map and keeps other edits. If exact restoration would redirect a timing reference or discard protected display data, resolve the conflict first or review a reset of the entire extension list. A sublist reset requires the original block type and revision. Check the comparison for changes to preferences, native flags and references. Clearing a dependent list can require removing its references first.
+Use the list controls in **Resolutions** and **Extensions** to restore an individual entry or a whole list from the original document. A saved extension keeps its original block number through moves and block-map changes. New extensions have no saved source. Use **Reset list** for records that refer to other modes so their references are reviewed together. When other timings have moved, the editor reconnects saved preferences and 4:2:0 capability maps to the surviving modes. A whole CTA reset also updates the shared native timing count and retains Basic Audio when another collection needs it. After a cross-format paste, **Reset block** restores the original CTA revision 1–3, VTB or DisplayID block at the selected extension’s current position. The editor updates the block map and keeps other edits. If exact restoration would redirect a timing reference or discard protected display data, resolve the conflict first or review a reset of the entire extension list. A sublist reset requires the original block type and revision. Check the comparison for changes to preferences, native flags and references. Clearing a dependent list can require removing its references first.
+
+For a base EDID with a required preferred timing, **Keep first only** preserves that timing. Use **Delete all as offline draft**, or **Remove as offline draft** for the sole entry, to clear it while preparing a replacement. In a plan, choose `edit_list` with group `detailed`, action `clear` and `allow_empty_base` set to `true`. Resolve dependent references and restore the required timing before checked export or activation.
 
 In **Resolutions → All detailed resolutions**, **List… → Delete all** and **Reset list** affect every Type I or VII timing list in the selected DisplayID section. To work on one list, select it under **DisplayID timing list**. Open **List…** on that record and choose **Delete all** or **Reset from original record**. A reset requires a compatible original at the same position with different contents. After deletion the view returns to **All detailed resolutions**.
 
 For an independent TV or audio list in a physical CTA section, open **Record…** and check the original record number before restoring. **Reinsert original list…** can recover a removed list. For a video list with shared references or an embedded CTA collection, select the parent CTA or DisplayID block in **Extensions** and choose **List… → Reset list** in that block. Check the other records before applying, since this restores all data blocks in the section.
+
+In a VTB, the three lists share 122 bytes. A detailed timing uses 18 bytes, a CVT code uses three and a standard timing uses two. The displayed capacities are alternatives. A reset restores only the chosen list and keeps the other two intact. If the original list no longer fits, free space in the same VTB first. To remove CVT codes deliberately, choose **CVT codes → List… → Delete all** and review the loss of those modes.
+
+[VTB-EXT section 2.6](https://glenwing.github.io/docs/VESA-EEDID-VTB-EXT-A.pdf#page=16) requires all eight base standard positions to be filled before a checked file can use VTB standard timings. To work on the VTB first, choose **Standard → List… → Edit as offline draft…** or **Reset as offline draft**. In a plan, set `allow_partial_base` to `true` on `set_standard_timings` for a VTB or on `edit_list` for its standard timing reset. Fill the base or clear the VTB list before checked export. An unchanged invalid list from the original remains ineligible.
 
 To restore a removed base descriptor, select **Base EDID** in **Resolutions**. Under **Display properties**, choose **Restore original monitor name**, **Restore original text serial** or **Restore original frequency limits**. The option appears only when the descriptor is missing, the original has one usable descriptor of that kind and a free slot is available outside the preferred timing.
 
@@ -159,23 +209,57 @@ For HDMI audio, a legacy HDMI vendor record also counts when it appears inside D
 
 For CTA LPCM 3D, use **Add audio format** with format 15 and extension 13 (1–32 channels). On HDMI, include **Room configuration** even for two channels. Above two channels, both regular LPCM and LPCM 3D require speaker positions in the first Speaker Allocation Data Block. A later block cannot supply missing positions.
 
-Speaker presets replace bits 0–19 and preserve bits 20–23. For example, applying `legacy-7.1` to `FF FF AF` yields `4F 00 A0`.
+When no Speaker Allocation Data Block exists, **Add speaker allocation** lets you add it in the same review as six or eight channels of LPCM. Choose the actual layout of the receiver. The new record needs four bytes in the selected collection. In an `add_audio_format` or `set_audio_format` plan, set `speaker_layout` to `5.1` or `legacy-5.1` for six channels, or `7.1` or `legacy-7.1` for eight. Use **Speaker setup** separately to edit existing positions or define another layout.
+
+In **Speaker setup**, **Stereo**, **Legacy 5.1** and **Legacy 7.1** select CRU’s speaker positions. Presets keep bits 20–23 by default. With `FF FF AF`, **Legacy 7.1** produces `4F 00 A0`. Choose **Clear reserved speaker bits 20–23 (CRU) → Yes** for `4F 00 00`. In a `set_speaker_allocation` plan, use `layout` set to `legacy-7.1` and `clear_reserved_bits` set to `true`. **Reset speaker choices** discards both selections.
 
 In **Room configuration**, you can keep or clear reserved speaker mask bits 19–23 already present in the record. You cannot add new ones. In **Speaker locations**, moving an unchanged row keeps its original bits. If a row has a reserved speaker ID, choose a defined ID before changing or duplicating it. ID 31 requires coordinates. If two inactive rows look identical but have different reserved bits, deleting just one can be ambiguous. Use **Record… → Edit raw bytes** to select the intended bytes and verify the change.
 
 The room speaker mask and the active speaker locations can describe different layouts. For 3D LPCM, provide enough channels for the larger layout. A display might advertise nine active locations and a 9.1.6 mask, requiring 16 channels. The [audio evidence](standards/audio/README.md) identifies the layout and the edition used to interpret it.
 
+### Video capability and HDR metadata
+
+On a new **Video capability** record, **Use CRU video capability defaults** switches on both quantization flags and leaves all three scan choices at zero. Review the flags against the display. Existing records keep their values when reopened.
+
+For **Static HDR metadata**, changing only the flags keeps all optional luminance bytes. Select **Clear optional luminance fields** to remove those bytes. A zero code occupies space and has a different representation from an absent field.
+
 ### Manual codes in CRU files
 
-CRU displays the encoded DSC chunk value. With DSC enabled, enter 1 KiB for code 0 and 6 KiB for code 5.
+For a compressed HDMI link, open **HDMI Forum → Edit… → Maximum DSC chunk**. Set **DSC chunk input** to **Chunk code (CRU)** and enter 1–63. Code 5 means 6 KiB. A blank code clears the six-bit value. This input uses CRU packing. If a DSC flag, rate or slice selector is set, the editor completes the three-byte group so CRU 1.5.3 reads it. With DSC on, a stored zero means 1 KiB. To leave a missing byte absent, use **Size (KiB)** and enter `0`.
 
-In **Expert → Extensions**, expand a CTA video list and choose **Add TV resolution** or **Edit**. To start a separate list, choose **CTA controls… → Add video mode** and set **Destination list** to **New list**. In the **VIC** menu, choose an unassigned code to keep an offline draft. You can also set `allow_unassigned` to `true` in `add_video_mode`, `set_video_mode` or `set_y420_video_modes`. The unassigned values are 0, 128 and 220–255 in this CTA edition. To write byte 129, select VIC 1 and set **Native resolution** to **Yes**. Bytes 129–192 are native encodings of VICs 1–64. They cannot be used as independent codes. Replace or remove any unassigned values before using normal export.
+To use the same packing in **HDMI Forum features**, **VRR range** or the DSC dialogs, select **Pack optional HDMI Forum fields for CRU → Yes**. In a plan set `cru_packing` to `true`. This also reclaims space from empty trailing groups. Unknown trailing bytes stay in place. Verify that a newly completed DSC group describes the correct capacity before exporting.
 
-In **Expert → Extensions**, open the HDMI record and choose **Edit… → HDMI resolutions**. Use **Add HDMI resolution** to add a code, change it in its row, move it with the arrows or choose **Remove**. You can also edit **Video codes** as a comma-separated list. The record holds at most seven distinct codes if space permits. HDMI codes 1, 2, 3 and 4 require CTA modes 95, 94, 93 and 98 respectively. Unassigned codes require **Allow unassigned codes in offline draft** for each edit.
+In **Expert → Extensions**, expand a CTA video list and choose **Add TV resolution** or **Edit**. For a separate list, choose **CTA controls… → Add video mode → Destination list → New list**. Set **TV resolution input** to **Decimal byte (CRU)** and enter 0–255. Bytes 129–192 encode native VICs 1–64. For example, `129` selects VIC 1 with **Native resolution** set to **Yes**, and `193` selects VIC 193.
 
-In **Expert → Extensions**, expand the audio list in the intended CTA block, including one inside DisplayID. Choose **Add other format…** or **Edit other format…** for an unsupported descriptor. Enter its three bytes in decimal (0–255), without the block header. Review the hexadecimal bytes and choose **Keep as offline draft**. Use the regular audio controls for named codecs such as DRA (extension 7). You can keep an unsupported descriptor unchanged, move it or remove it. Adding, changing or duplicating one blocks checked export and device use.
+Codes 0, 128 and 220–255 require an offline draft. In `add_video_mode`, `set_video_mode` or `set_y420_video_modes` plans, set `allow_unassigned` to `true` for these codes. Replace or remove them before checked export.
 
-To edit a complete record, choose **Record… → Edit raw bytes**. A complete CTA record includes its header. For example, `41ff` describes one video byte with an unassigned code. Keep manual values in an explicit offline draft. An unknown video code blocks activation. New uses of the reserved colorimetry bits MD1 through MD3 also block activation. Use **Room configuration** for speaker positions deprecated in the older speaker allocation block.
+To repeat a TV resolution, select **Allow repeated codes (CRU) → Yes** or set `allow_repeats` to `true` in the plan. Each occurrence keeps its own position in the list. Use the individual rows for repeated 4:2:0-only codes with different native flags. A code cannot appear in both the ordinary and 4:2:0-only lists. Adding repeats within one list requires an offline draft. Checked export can preserve inherited repeats or remove them.
+
+In **Expert → Extensions**, open the HDMI record and choose **Edit… → HDMI resolutions**. Use **Add HDMI resolution** to add a code, change it in its row, move it with the arrows or choose **Remove**. You can also edit **Video codes** as a comma-separated list. The record holds at most seven codes if space permits. HDMI codes 1, 2, 3 and 4 require CTA modes 95, 94, 93 and 98 respectively. Unassigned codes require **Allow unassigned codes in offline draft** for each edit. For repeated HDMI codes, separately choose **Allow repeated codes (CRU) → Yes** or set `allow_repeats` to `true` in `set_hdmi_vics`. Both cases require an offline draft.
+
+Choose **Add missing TV resolutions → Yes** to append the regular TV modes required by the HDMI list in the same review. A `set_hdmi_vics` plan can set `add_missing_tv` to `true`. The editor checks all collections first and adds each missing mode once, in HDMI list order. Existing modes stay in place. A 4:2:0-only conflict or insufficient space stops the edit. Review the resulting TV list and the display’s link limits before using it.
+
+To reclaim space in the legacy HDMI record, select **Pack optional HDMI fields for CRU → Yes** when editing its address, clock, deep color, content types, latency, resolutions or 3D layout. A plan can set `cru_packing` to `true`. This drops empty trailing fields, including an empty final video header. It keeps the physical address, any remaining latency pairs, image size, 3D information, reserved bits and unknown trailing bytes.
+
+Use **HDMI resolutions… → Delete all** or **Reset list** to change just the HDMI codes and keep the current physical address. If the original list contains duplicate or unassigned codes, **Reset as offline draft** restores those codes separately. This needs one identifiable HDMI record in the original and current block. If the original and current DisplayID sections each have just one embedded CTA collection, Reset can follow that collection after other records move. For multiple collections the position must still match. A reset requires every assigned code’s matching CTA mode.
+
+After removing duplicate or unassigned HDMI codes from an imported file, you can export the corrected file if it passes the other checks. A display test or installation still requires a valid original display read.
+
+To enter an unsupported audio descriptor, expand its CTA list and choose **Add other format…** or **Edit other format…**. To start a list, choose **CTA controls… → New list with other audio format**. This also works inside DisplayID. Choose **Audio input** and enter the values in decimal.
+
+| Input | Values |
+|---|---|
+| Three decimal bytes | Three values from 0–255 without a block header |
+| Other (0) | 1–32 channels, sample rates and flags 0–255 |
+| Extension | Extension number 0–31, 1–32 channels, sample rates and flags 0–7 |
+
+For example, extension 31 with 28 channels, 48 kHz alone and flags 5 gives `FB 84 FD`. The editor labels this count **28 ch (CRU)**. It describes the generic CRU fields and does not establish a decoder limit. Use **Choose codec…** to replace an unsupported entry in its current position. Enter the channel count for the chosen codec if it has one. You can keep, move or remove an inherited unsupported descriptor. Adding, changing or duplicating one blocks checked export and device use. Review the bytes and choose **Keep as offline draft**.
+
+For assigned extensions such as DRA (7), **Edit** uses the codec’s fields. For CRU’s generic layout, select **Edit CRU fields… → Extension** or choose **Extension** while adding another format. Set **Use CRU encoding for this assigned extension → Yes**. Each change of number clears that choice. The channel bits can encode a level or be reserved for that codec. Check the decoded result. The same export and device checks apply to both editors.
+
+For a new **Colorimetry** record, **Use CRU colorimetry defaults** selects xvYCC601, xvYCC709 and MD0 (`E3 05 03 01`). It clears pending choices, including permission to set reserved bits. Existing MD1–MD3 bits can be kept or cleared. To set one, choose **Allow reserved metadata bits in offline draft → Yes** and select the bit. Clear new reserved bits before checked export or device use.
+
+To edit a complete record, choose **Record… → Edit raw bytes**. Include the CTA header. For example, `41ff` describes one video byte with an unassigned code. Keep it in an offline draft.
 
 ## Ordered edit plans
 
@@ -188,7 +272,7 @@ A plan is a UTF-8 JSON array. In the browser, open **Expert → Resolutions → 
 
 ### Choose a DisplayID detailed timing list
 
-In **Expert → Extensions**, use **Resolutions** on the Type I or Type VII record you want. The **DisplayID timing list** selector switches between individual records and the combined view. **+ Add** inserts into the selected list. To start a separate list, choose **DisplayID controls** and the new resolution list option. The first timing and its three-byte record header are added together. Check the encoded timing and review the changes before applying.
+In **Expert → Extensions**, use **Resolutions** on the Type I or Type VII record you want. The **DisplayID timing list** selector switches between individual records and the combined view. **+ Add** inserts into the selected list. To start a separate list, choose **DisplayID controls** and the new resolution list option. The first timing and its three-byte record header are added together. A new Type I list can use **Type I list revision → Revision 1 (CRU 1.5.3)**. For this layout in a plan, set `create` and `cru_type_i` to `true` on `program_timing` or `add_displayid_timing`. An existing record keeps its revision. Check the encoded timing and review the changes before applying.
 
 For a plan, use `"target": "displayid"` with `program_timing`. Both `program_timing` and `add_displayid_timing` accept `"create": true` for a new list or `"record_index": 0` for the first physical record when it is a detailed timing list. These options are mutually exclusive. Within a selected list, timing positions start at zero. Omitting both options keeps the combined timing order across the section.
 
@@ -236,21 +320,43 @@ A refresh cap can lower the HDMI VRR maximum further than the requested ceiling.
 - The four methods ending in `-standard` preserve the entered width and target the requested refresh, following [CRU’s timing options](https://www.monitortests.com/forum/Thread-Custom-Resolution-Utility-CRU). For the rounding rules in [VESA CVT 1.2](https://glenwing.github.io/docs/VESA-CVT-1.2.pdf) and [GTF 1.1](https://glenwing.github.io/docs/VESA-GTF-1.1.pdf), choose `cvt`, `cvt-rb`, `cvt-rb2` or `gtf`. Check the resulting width as well as the rate.
 - Native DisplayID Type X with `cvt-rb2` accepts `min_vblank_us` of 460 or 300. The shorter interval requires interface support. CTA Type X RB2 uses 460 µs. For either RB2 or RB3 with an alternate minimum, activation requires a matching signal in the original display data. The editor reports when calculated blanking falls short of the request.
 - DisplayID Type X can specify CVT reduced blanking version 3. With standard blanking intervals, 1920 × 1080 at 60 Hz requires 133.367 MHz. The extra 350 parts per million and rounding up to the next kHz put the delivered rate slightly above 60 Hz. An exact 60 Hz limit excludes this timing. See the [timing examples](standards/timing/README.md).
-- Pixel clocks are in kHz in plans and **Fields**. Base and CTA detailed descriptors use 10 kHz increments up to 655,350 kHz. DisplayID Type I also uses 10 kHz increments, up to 167,772,160 kHz. Type VII uses 1 kHz increments up to 16,777,216 kHz. These are encoding limits. Check the display’s actual limits and the resulting rate after the timing generator rounds a request.
+- Pixel clocks are in kHz in plans and **Fields**. Base, CTA and VTB detailed descriptors use 10 kHz increments up to 655,350 kHz. DisplayID Type I also uses 10 kHz increments, up to 167,772,160 kHz. Type VII uses 1 kHz increments up to 16,777,216 kHz. These are encoding limits. Check the display’s actual limits and the resulting rate after the timing generator rounds a request.
 - In **Expert → Fields**, DisplayID SDR brightness is separate from the panel’s native luminance and CTA HDR values. A field marked **unspecified** supplies no evidence for a new claim. Check the [SDR brightness example](standards/displayid/README.md#native-luminance-and-sdr-brightness) before changing a range.
 - Stereo declarations are specific to a signal. Native DisplayID stereo timings need a matching generation of the stereo interface record. A display range alone cannot authorize a new stereo format for activation. See [stereo and tiled displays](standards/displayid/README.md#stereo-and-tiled-displays).
-- In **Expert → Extensions**, **DisplayID product** and **Tiled display layout** accept decimal product codes or `0x` followed by one to four hexadecimal digits. For CRU’s hexadecimal `1234`, enter `0x1234` or `4660`. In JSON plans, use `"product_code": 4660` with an integer value.
-- In **Tiled display layout**, column and row start at zero. Subtract one from each CRU location, keeping the grid size unchanged. For example, the right tile in a 2 × 1 grid is column 1, row 0. Use a pixel multiplier of 1–255 for nonzero bezels. DisplayID 2.x also requires it for a single enclosure even when all bezels are zero.
+- **DisplayID product** and the standard **DisplayID fields** in **Tiled display layout** accept decimal product codes or `0x` followed by one to four hexadecimal digits. For CRU’s hexadecimal `1234`, enter `0x1234` or `4660`. See [CRU tile entry](#cru-tile-entry) for the four-digit format and one-based locations.
 - Removing a tile record or reordering DisplayID sections can change [which tile Linux sees](standards/linux/README.md#which-tile-linux-sees). If the newly selected tile has a different layout or identifier, the editor blocks activation. You can still export a valid file. An identical fallback or removal with no tile left does not trigger this check.
 - For an interlaced preset, specify full-frame dimensions and the field rate. Review both field and frame information. A strict refresh limit uses actual signal rates and their applicable alternates. For example, 60.32 Hz exceeds a 60 Hz cap even if a menu rounds it to 60. Linux can also generate a slightly faster alternate. The alternate for VICs 6 and 7 is about 60.002 Hz, so an exact 60 Hz limit removes those entries.
 - The legacy HDMI TMDS clock uses 5 MHz steps through 340 MHz. Zero leaves the clock unspecified. Deep Color and dual-link DVI require an explicit legacy clock. The Forum maximum character rate covers rates above 340 MHz, in 5 MHz steps through 600 MHz. Zero leaves the legacy limit in effect. A Forum limit of 600 MHz cannot by itself authorize 297 MHz if the legacy limit is 225 MHz. Higher TMDS rates require SCDC.
+- When adding an HDMI or HDMI Forum record, **Use CRU defaults → Yes** sets 340 MHz for HDMI or 600 MHz with SCDC for HDMI Forum. In `add_hdmi_support` and `add_hdmi_forum` plans, use `cru_defaults` set to `true`. Both clocks are unspecified by default. For an existing record, **CRU default** fills only the clock or rate. **Clear maximum** enters zero. Review the SCDC setting separately.
 - To reproduce a nonstandard HDMI clock offline, open **Expert → Extensions** and choose **Edit…** on the HDMI or HDMI Forum record. Choose **HDMI TMDS clock** or **Max TMDS character rate**. Set **Allow unassigned codes in offline draft** to **Yes** to enter any byte value as 0–1275 MHz in 5 MHz steps. In a plan, set `allow_unassigned` to `true` on `set_hdmi_tmds_clock` or `set_max_tmds_character_rate` and save with `--draft`. The choice resets when you reopen the dialog. Checked export and display tests still enforce the original limits.
 - The FRL and DSC FRL fields use codes 0–9. Zero disables the corresponding link mode. Codes 1–6 indicate 9, 18, 24, 32, 40 and 48 Gbit/s. [HDMI 2.2](https://www.hdmi.org/spec/hdmi2) adds 64, 80 and 96 Gbit/s. [Linux DRM](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/%2B/141b164bbe186423e295b139e40e8e2d11cf1341/drivers/gpu/drm/drm_edid.c#6170) maps codes 7, 8 and 9 in both fields to four lanes at 16, 20 and 24 Gbit/s each. Keep each at or below the original value and DSC FRL at or below FRL. The GPU, driver, cable and display must all support the actual link.
 - When enabling HDMI DSC 1.2, choose nonzero values for both FRL rates and a slice selector from 1 to 7. Use selector 3 or higher for a display with DSC and either 8K50A or 8K60A. The [8K check](standards/hdmi/README.md) distinguishes these 10-bit 4:2:0 formats from modes with a different aspect ratio. Checked export and activation reject new inconsistencies, including DSC settings left enabled after compression is turned off. An unrelated edit can retain an inherited issue.
-- To turn off compression, open the HDMI Forum record, choose **Edit… → Display stream compression 1.2** and set **Enabled** to **No**. This clears the DSC format flags, DSC FRL rate, slice selector and chunk code. The main FRL rate and Quick Media Switching (QMS) flags stay unchanged. The same applies to `--dsc off` and **HDMI Forum features → DSC 1.2 → No**. In **Expert → Fields**, unchecking **DSC 1.2** disables the three DSC transport controls and excludes their pending edits from preview. Recheck it before applying to restore those edits.
+- To turn off compression, open the HDMI Forum record, choose **Edit… → Display stream compression 1.2** and set **Enabled** to **No**. By default this clears the DSC format flags, DSC FRL rate, slice selector and chunk code. The main FRL rate and Quick Media Switching (QMS) flags stay unchanged. The same applies to `--dsc off` and **HDMI Forum features → DSC 1.2 → No**. In **Expert → Fields**, unchecking **DSC 1.2** disables the three DSC transport controls and excludes their pending edits from preview. Recheck it before applying to restore those edits.
+- To change DSC support independently in either HDMI Forum dialog, select **Keep DSC format and transport fields when disabling DSC (CRU) → Yes**. In `set_dsc_1p2` or `set_hdmi_forum_features` plans, use `keep_dsc_fields` set to `true`. If disabling support leaves active DSC fields, keep the result as an offline draft until you clear those fields or restore support.
 - DSC slice selections use catalog codes. `set_dsc_max_chunk_bytes` takes `chunk_kb` from 1 through 64 KiB for the total compressed line. The six-bit code stores the size minus one. An input of 0 resets the code without adding a missing field. For a stored code of 0, **Fields** shows 0 KiB with DSC off and 1 KiB when you enable it. The code itself stays unchanged. A missing byte stays blank. The toggle preserves a size you entered manually.
-- HDMI VRR uses a 1–48 Hz minimum and an explicit 100–1023 Hz maximum, or a zero maximum that follows the video modes. Setting both fields to zero disables the range and clears Cinema VRR, Negative MVRR, Quick Media Switching (QMS) and both QMS target frame rate flags. M Delta and Fast Vactive stay unchanged. AMD FreeSync uses a separate encoding.
+- HDMI VRR uses a 1–48 Hz minimum and an explicit 100–1023 Hz maximum, or a zero maximum that follows the video modes. By default two zeros clear the range, Cinema VRR, Negative MVRR, Quick Media Switching (QMS) and both QMS target frame rate flags. M Delta and Fast Vactive stay unchanged. AMD FreeSync uses a separate encoding.
+- To clear just the two limits, open **Edit… → VRR range**, enter `0` in both fields and select **Keep VRR feature flags when clearing the range (CRU) → Yes**. In a `set_vrr_range` plan, use `range_only` set to `true`. Check **HDMI Forum features** before export. Retained features may still allow variable refresh or require an offline draft.
 - In **Quick fix → Adjust HDR** and **Expert → Fields**, a minimum luminance in cd/m² must be positive and at most 1% of the encoded peak. Entering 50 cd/m² for the peak stores code 1, about 51.095 cd/m². A minimum of 0.51 fits. A minimum of 0.511 exceeds the limit. This applies whether you edit the two values together or separately.
+
+### CRU tile entry
+
+In **Expert → Extensions**, open the DisplayID section and choose **DisplayID controls… → Tiled display layout**. The **Tile editor** menu switches between two ways to enter a revision 0 record. Review the selected form before saving.
+
+| Field | DisplayID fields | CRU 1.5.3 fields |
+|---|---|---|
+| Right tile of a 2 × 1 grid | Column 1, row 0 | Column 2, row 1 |
+| Vendor ID in DisplayID 1.x | Three uppercase letters such as `ABC` | Three letters or six hexadecimal digits such as `414243` |
+| Vendor ID in DisplayID 2.x | `AA-BB-CC` | `AABBCC` |
+| Product ID for decimal 4660 | `4660` or `0x1234` | `1234` |
+| Serial number | 1–4294967295 | Same range or blank to encode zero |
+
+In CRU mode a new record defaults to **Single** under **Physical enclosures** and **Display at tile location** for both behaviors. Single-tile behavior also offers scaling and cloning. CRU mode converts unknown behavior codes to **Other** on save. For a plan, set `cru_layout` to `true` in `set_displayid_tiled_topology`. Use one-based locations, integer `product_code` values such as `4660` and `serial_number` set to `0` for blank.
+
+Each grid dimension is 1–64 tiles. Enter the size of one tile, 1–65536 pixels per axis. Each bezel value and the pixel multiplier range from 0 to 255. Multiply the value by the multiplier and divide by ten for pixels. For example, a value of 4 and a multiplier of 5 mean 2 pixels.
+
+Keep a blank serial, a legacy vendor ID that does not decode to three uppercase letters or a position outside the grid as an offline draft. For checked export, supply a positive multiplier for nonzero bezels and for every DisplayID 2.x single enclosure, even with zero bezels. A valid file can still fail activation if the tile Linux sees has changed.
+
+For a repeated tile, choose **Edit** on its own row. Other records keep their bytes. CRU reads the first 22 payload bytes of a tile from the matching DisplayID generation. If the header changes or extra bytes would be lost, compare the displayed header and trailing bytes, then select **Replace the tile header and discard any trailing bytes**. Choose **Review changes** and **Keep as offline draft**. Repeated tiles and conversions from unsupported headers or oversized records stay offline. A shorter payload cannot supply all fields. For a repair plan, include the zero-based `record_index` and the full original record as hexadecimal `reviewed_tile`, including its three-byte header and any trailing bytes.
 
 ### SDR brightness in DisplayID
 
@@ -273,13 +379,42 @@ This example adds the brightness range from [DisplayID 2.1a, page 146](standards
 
 Values are in cd/m² and must be exactly representable in half precision. For an existing record, use its zero-based `record_index` when the section contains more than one. Omit unchanged fields. For example, `"clear_max_boost_sdr_luminance": true` clears only boost. A value and its clear flag cannot be supplied together.
 
+### Copy a detailed resolution
+
+In **Expert → Resolutions**, use **More… → Copy** for a saved row. For edits still in a dialog, choose **Copy timing**, wait for the copied resolution and clock to appear, then choose **Cancel**. The timing stays in this tab. Copying leaves the document unchanged and needs no free source slot. For example, a 4,096-pixel-wide calculation can be copied out of the base editor for review in DisplayID even though the base descriptor cannot store it.
+
+Under **+ Add** or **Insert above**, choose **CRU starting timing** to fill the manual controls without copying an existing timing. CRU calculates a new signal from the first base timing’s size and scan. When the edited list is empty this uses the original first base timing, or 1024 × 768 if both lists are empty. The reference sizes have fixed starting rates. Other sizes use a 60 Hz calculation selected by the input type and horizontal porches, with the clock rounded down to a quarter MHz. This initial calculation uses EDID clock precision even if the destination is DisplayID. Check the resulting signal before applying. **Reset** restores the opening fields.
+
+Select the receiving **Resolution block** and, if applicable, the **DisplayID timing list**.
+
+| Action | What to check |
+| --- | --- |
+| **Paste** beside the list | Appends a copy. A saved row with a matching layout in the current document can transfer byte for byte. Other transfers open a manual calculation. A list with extra descriptor bytes requires a matching layout. |
+| **More… → Paste here** | Replaces a separate-sync or DisplayID timing, even in a full list. The receiver keeps its stereo and display settings. A changed DisplayID pixel grid gets a new inferred picture aspect. For a composite-sync destination use **Edit → Paste as CRU 1.5.3** and review the conversion to digital separate sync. |
+| **Edit** or **+ Add** → **Paste timing** | Transfers the signal and compatible metadata. Type I and VII can share stereo and, at unchanged dimensions, the copied picture aspect. Check the receiver’s image size and color flags. |
+| **Edit** or **+ Add** → **Paste as CRU 1.5.3** | Uses CRU’s metadata rules below. Inspect the size, aspect and sync polarities under **Review changes** before accepting. |
+
+For **Paste as CRU 1.5.3**, a nonzero stereo mode transfers only within the same timing type. Across EDID, Type I and Type VII, a nonzero source leaves the receiving stereo mode in place. Mono clears it. EDID takes the source borders, or zero from DisplayID. CRU derives the image size in millimetres by dividing the active width and the lines per field by four and rounding down. A 1920 × 1080 interlaced timing gives 480 × 135 mm. These values can differ from the physical screen size. In a `program_timing` plan, set `"cru_image_size": true` for the same calculation on the encoded EDID timing. Omit both explicit image dimensions.
+
+CRU writes a DisplayID picture aspect of 1:1. In records with a preference flag, EDID clears the preference and a compatible DisplayID timing supplies its own. Type VII revision 2 uses that bit for 4:2:0. The editor keeps the receiver’s setting when the bit has a different meaning.
+
+When changing timing types, CRU requires even interlaced active lines and sync width and odd vertical blanking. Pasting into EDID rounds an odd vertical front porch down to an even frame count while keeping the total. The editor refuses a result of zero lines per field.
+
+To preserve composite sync, use **More… → Edit raw fields**. To convert an existing composite signal, choose **More… → Edit as CRU 1.5.3**. You can edit this calculation and use **Copy timing** before applying it. **Paste as CRU 1.5.3** also allows a composite source or destination. In the guided calculator, select **Convert composite sync to digital separate sync and use CRU 1.5.3 image size** for the specific slot. In a `program_timing` plan, set `cru_image_size` to `true` for that conversion. CRU interprets bits 1 and 2 of the last descriptor byte as horizontal and vertical polarity, then writes digital separate sync. This can change the kind of signal the display needs to accept. Check both polarities and the image size in the review.
+
 ### Manual timing and vertical total
 
 With `"method": "manual"`, supply each axis’s front porch, sync width, polarity and one of total, blanking or back porch inside `manual`. Use horizontal pixels and full-frame vertical lines. For an interlaced EDID descriptor, use even vertical active, front porch and sync counts and an odd vertical total. Provide one frequency source, either `refresh_hz` alongside `method`, or `h_rate_khz` or `pixel_clock_khz` inside `manual`.
 
-In either browser calculator, **Specify** starts at **Back porch** for both axes. This keeps the porches fixed when you edit the active width or height. Select **Total** to keep the line or frame length fixed, or **Blanking** to hold the blanking interval. You can choose each axis independently. Saved plans use the constraints they supply.
+Use **Calculate timing** in either calculator to check the signal before making a change. It shows clock, horizontal and vertical rates, active counts, porches, sync widths and polarities, blanking and totals. CRU truncates rates to three decimal places. When the vertical rate differs at higher precision, the editor also shows the calculated value to five decimal places. Both values come from the same clock and totals. An edit clears the previous calculation. A result can exceed a slot’s capacity. **Review changes** shows the signal decoded from the proposed bytes and checks the destination.
 
-**Calculate from** chooses which frequency to hold when you edit the geometry. The dialog starts with the vertical rate. Opening a timing or changing the frequency source alone preserves the exact clock. **Paste timing** rounds the copied clock up to the receiving format’s precision. Both **Paste timing** and **Reset** keep your frequency source and geometry choices. Reset restores the original timing values.
+In either browser calculator, select **Lines per field** to enter interlaced base EDID, CTA or VTB timings as in CRU. This works in **Manual** and **Vertical total calculator (QFT)**. A 1080i timing with 1,125 lines per frame shows a height of 540 and a total of 562. Each pair of fields adds one blanking line, so the full-frame total is 2 × 562 + 1. Switching units preserves the signal. If any count cannot convert exactly, the fields stay unchanged. DisplayID, reviews and saved plans use full frames.
+
+In either browser calculator, **Specify** starts at **Back porch** for both axes. This keeps the porches fixed when you edit the active width or height. Select **Total** to keep the line or frame length fixed, or **Blanking** to hold the blanking interval.
+
+Enable **Link axis constraints** to use one choice for both axes as in CRU. Linking starts with the horizontal choice. Changing either selector converts both amounts while preserving the timing. If either conversion fails, complete the active dimensions and porches first. Clear the checkbox to use independent choices. In QFT the calculator still solves the vertical total. Saved plans use the constraints supplied for each axis.
+
+**Calculate from** chooses which frequency to hold when you edit the geometry. The dialog starts with the vertical rate. Opening a timing or changing the frequency source alone preserves the exact clock. Both dialog paste actions round the copied clock up to the receiving format’s precision. For example, 148,501 kHz in Type VII becomes 148,510 kHz in Type I. Pasting and **Reset** retain the frequency source, axis choices and link setting. **Reset** restores the values from when the dialog opened.
 
 In Quick fix, select a destination and placement before switching a completed preset to Manual. Moving the timing to another position within the same format preserves its exact clock.
 
@@ -308,19 +443,30 @@ Run `edid-wizard modify fixtures/lg-g4-oled.bin --plan examples/vertical-total.j
 
 | Format | Read | Write |
 | --- | --- | --- |
-| `bin` | Open a complete binary EDID (`.bin` or `.edid`). For a partial CRU BIN, use [Resolve defaults](#resolving-cru-default-extensions). | Complete binary EDID only |
-| `dat` | Phoenix or EEdit byte tables. Use **Resolve defaults** for gaps between whole blocks, or **Copy extensions** for indexed extensions without a base. | Complete addressed table by default. Optionally leave selected extensions to CRU. |
-| `txt`, `hex`, `csv` | Supported hexadecimal byte encodings | Spaced rows, contiguous hex or one CSV row per block. Only TXT and CSV allow optional CRU default extensions. |
-| `inf` | Monitor `EDID_OVERRIDE` data | Monitor override text, without signing or installation |
+| `bin` | Open a complete binary EDID (`.bin` or `.edid`). For a partial CRU BIN, choose [Resolve defaults](#resolving-cru-default-extensions) or **CRU file copy…**. | Complete binary EDID. Use `cru-bin` to retain unresolved slots in a partial copy or template. |
+| `dat` | Phoenix or EEdit byte tables. Use **Resolve defaults** to fill gaps or **CRU file copy…** to keep them. Without a base use **Copy extensions** or **CRU indexed file copy…**. | Complete addressed table by default. Optionally leave selected extensions to CRU. |
+| `txt`, `hex`, `csv` | Supported hexadecimal byte encodings | Spaced rows, contiguous hex or one CSV row per block. Of these three formats, TXT and CSV allow CRU default extensions. |
+| `inf` | Monitor `EDID_OVERRIDE` data | Monitor override text, optionally omitting unchanged extensions. No signing or installation. |
 | `exe` | Recognized CRU installer EDID slot, up to eight blocks | No |
+| [Model profile](INSTALL.md#share-a-model-change-in-one-file) (`.json`) | Automatic detection in offline Open, inspect, diff, edit and resolution copy. Reads the complete edited EDID. | `export-model` saves the original, edited EDID and default positions. |
+
+A model profile is specific to EDID Wizard. Review its hashes and listed default positions. File copies use the saved bytes from the source display. Only an explicit `persist-model --profile` installation review substitutes each recipient’s own blocks. To test on a display, start from a fresh read of that display.
 
 **Open file** opens an independent offline document. To compare a complete file with the display you just read, use [Review file for display](QUICKSTART.md#make-a-change) on the unedited browser copy. The comparison includes the base identity and every extension. A changed identity can prevent activation. For a selective transfer, use **Copy from file** or **Copy extensions** instead. When an indexed import changes timing references in retained extensions, the review lists those extensions separately from the imported ones.
 
-An import never executes the source file. Input files are bounded to 4 MiB. A complete EDID has up to 256 physical blocks including the base. Use `--input-format` when automatic detection is ambiguous. Choose `--output-format` explicitly when converting files. A filename suffix alone does not change the encoding.
+An import never executes the source file. For a CRU installer, **Open file** reads one complete EDID from the 1,024-byte data slot. **CRU file copy…** also accepts a partial slot. If an unused part of the template occupies a declared extension, the reader checks the exact CRU 1.5.3 suffix before treating it as missing. This check covers the unused data only. It cannot authenticate a program.
+
+Input files are bounded to 4 MiB. A complete EDID has up to 256 physical blocks including the base. Use `--input-format` when automatic detection is ambiguous. Choose `--output-format` explicitly when converting files. A filename suffix alone does not change the encoding.
+
+For a full comparison in the terminal, use `--import-complete` on its own. The imported file supplies every block and all identity fields. Review the differences against the original before saving.
+
+```bash
+edid-wizard modify original.bin --import-complete complete.dat -o reviewed.bin --dry-run
+```
 
 A text or CSV byte table can begin with the hexadecimal column numbers `00` through `0F` in order. Remove other unrecognized headings first.
 
-Supply one complete display at a time. CRU 1.5.3 has eight physical slots, including the base. Keep files within that limit for use in CRU. Ordinary import requires every declared block starting at zero. It rejects mixed displays, missing slots and invalid checksums. Inspecting a partial BIN does not fill missing blocks.
+Supply one complete display at a time. CRU 1.5.3 has eight physical slots, including the base. Keep files within that limit for use in CRU. Ordinary import requires every declared block starting at zero. It rejects mixed displays, missing slots and invalid checksums. Inspecting a partial BIN does not fill missing blocks. For checksum damage, see [Recover a file with damaged checksums](TROUBLESHOOTING.md#recover-a-file-with-damaged-checksums).
 
 Block maps list physical extension types. [EDID 1.3](https://glenwing.github.io/docs/VESA-EEDID-A1.pdf#page=7) uses a map at block 1 for multiple conventional extensions and a second at block 128 when needed. [EDID 1.4](https://glenwing.github.io/docs/VESA-EEDID-A2.pdf#page=16) makes maps optional and can store data at block 128 even with a first map. Mapped documents end by block 254. The HDMI Forum count override uses the first three data bytes in a CTA extension at block 1 and keeps the base extension count at one. It is available with two or more data extensions. Removing the last additional extension also removes the override. The legacy HDMI record belongs in the first CTA extension, which may follow a block map. The HDMI Forum record follows it immediately. The SCDB form requires physical block 1.
 
@@ -338,6 +484,8 @@ A partial CRU BIN or a [Windows INF override](https://learn.microsoft.com/en-us/
 2. Choose **Expert → Resolutions → Resolve defaults** and select the **CRU override file**. The override must contain base block 0. Its manufacturer, product code, numeric serial and manufacture date bytes must match the original.
 3. Check **Restored from the original** and the full diff. Each listed extension comes from the same physical position in the original. For example, if the override declares three extensions and supplies only blocks 0 and 2, the editor copies blocks 1 and 3. Applying the result changes only the browser copy.
 
+An exact file copy with block 1 omitted can store the full extension count in its base. If the original’s first CTA block supplies the same HDMI Forum count, **Resolve defaults** restores that block and sets the base count back to one with a new checksum. It refuses conflicting counts or a damaged base. The partial file stays untouched.
+
 For a 16-column DAT, the eight rows of each supplied block must be consecutive, with ascending hexadecimal byte offsets. **Resolve defaults** accepts gaps only between complete 128-byte blocks after a complete base. For example, after the base row at `0070`, the next row can start at `0100` to supply block 2 and restore block 1 from the original. Declared trailing blocks can also come from the original. Ten-column DAT input must be contiguous. A table without a base belongs in [Copy extensions](#copying-one-or-more-indexed-extensions).
 
 For the CLI, replace both input names with your own files. Preview first, then use `--confirm` in place of `--dry-run` to save a new file.
@@ -350,7 +498,7 @@ Use this action on its own. For an addressed DAT with a base block, replace `ove
 
 ### Export a CRU file with default extensions
 
-Ordinary DAT, TXT and CSV exports include every block. Leave the optional boxes unchecked for a self-contained file. To omit selected extensions, start with the complete original from the same display and input. Change the desired settings. In **Review export**, choose **Phoenix (.dat)**, **Text (.txt)** or **CSV (.csv)** under **File format**. Under **Use original extensions in CRU**, select the positions to omit. CRU leaves these positions to the Windows driver. Check the list again after moving a block. Changing the file format clears the selection.
+Ordinary BIN, DAT, TXT, CSV and INF exports include every block. Leave the optional boxes unchecked for a self-contained file. To omit selected extensions, start with the complete original from the same display and input. Keep the manufacturer, product code, numeric serial and manufacture date unchanged. The complete edit must pass file checks. In **Review export**, leave **Save an offline draft** unchecked and choose **CRU partial binary (.bin)**, **Phoenix (.dat)**, **Text (.txt)**, **CSV (.csv)** or **Monitor INF (.inf)** under **File format**. Under **Use original extensions in CRU**, select the positions to omit. CRU leaves these positions to the Windows driver. Check the list again after moving a block. Changing the file format clears the selection.
 
 For example, on a three-extension original, this change to the base gamma leaves blocks 1 and 3 to CRU.
 
@@ -361,17 +509,41 @@ edid-wizard modify original.bin --gamma 2.3 --output-format dat \
 
 With those choices the DAT includes the edited base, a blank 128-byte position for block 1 and the original block 2. It ends before block 3. CRU 1.5.3 addresses seven physical extensions, counting any block map. You can select only eligible blocks unchanged at their current original positions. An HDMI Forum extension count above one requires the first CTA block to stay explicit. The editor checks cross-block references and verifies that [resolving the file](#resolving-cru-default-extensions) against the original reproduces every reviewed byte and exactly the selected positions.
 
-Use `--json` to compare `default_extensions`, the complete binary’s `sha256` and the partial text file’s `output_sha256`. Replace `--dry-run` with `--confirm` after review. Use `txt` or `csv` in place of `dat` and change the output name for the other text formats. The same positions stay blank or are omitted. BIN, HEX and INF export always require every block. Linux cannot activate a partial file. `resolved_can_activate` describes the complete candidate against that original. Read the connected display again before use. Keep both the original and the complete binary because CRU can normalize fields and a different monitor or input may supply different data.
+Use `--json` to compare `default_extensions`, the complete binary’s `sha256` and the partial file’s `output_sha256`. Replace `--dry-run` with `--confirm` after review. Use `txt` or `csv` in place of `dat` and change the output name for the other text formats. The same positions stay blank or are omitted. With `--output-format inf`, each selected block’s `EDID_OVERRIDE` row is omitted entirely, even when higher-numbered blocks follow. For a partial binary use `--output-format cru-bin --default-extension N`. Choose at least one eligible extension. The output uses zero blocks for interior defaults and stops at the last supplied block. Ordinary `bin` and `hex` require every block. Linux cannot activate a partial file. `resolved_can_activate` describes the complete candidate against that original. Read the connected display again before use. Keep both the original and the complete binary because CRU can normalize fields and a different monitor or input may supply different data.
+
+### Prepare a template for missing extensions
+
+In **Expert → Export**, select **Save an offline CRU template**. Choose the template format. A template is incomplete. Keep the complete document and the original separately.
+
+- To let the matching original supply an existing position, select **Omit current block**. The file leaves out edits to that block. All later positions stay in place. You can do this with all seven slots occupied.
+- To reserve additional positions, choose a range under **New default blocks**. Leave it at **None** to keep the current count.
+- Review the positions marked blank or omitted. The complete document in the tab stays unchanged.
+
+For example, on an EDID 1.4 file with two independent CTA extensions, this previews a file with the first omitted. The second extension stays in slot 2.
+
+```bash
+edid-wizard modify two-extensions.bin --cru-template --draft --default-extension 1 \
+  --output-format cru-bin -o template.bin --dry-run
+```
+
+For a source with one extension, this command reserves slot 2.
+
+```bash
+edid-wizard modify one-extension.bin --cru-template --draft --default-extension 2 \
+  --output-format cru-bin -o template.bin --dry-run
+```
+
+Check the slot numbers, format and output hash before replacing `--dry-run` with `--confirm`. To add more slots, repeat `--default-extension` without gaps, through at most slot 7. For EDID 1.3 with multiple extensions, [slot 1 must be a block map](https://glenwing.github.io/docs/VESA-EEDID-A1.pdf#page=7). Resolve a missing map from the matching original. Keep the first CTA explicit when it carries an HDMI extension count above one. With no new slots, an explicit map can stay in the file. The restored block types must match the map. When adding slots to a mapped file, omit the map so the matching original can supply it. References in retained data must have known targets. Include the referenced timings or omit the dependent records together. [Resolve the template](#resolving-cru-default-extensions) with a matching complete original that supplies every omitted slot. Verify the reconstructed EDID before using it.
 
 ### Copying between displays
 
 To copy one detailed timing, choose **Copy** from that row’s menu and **Paste** in the destination block. The clipboard stays in this tab. A different display or wire format opens a manual review with the copied geometry. For example, a Type VII clock of 148,501 kHz becomes 148,510 kHz in Type I. Confirm the resulting rate and sync settings before applying.
 
-In the resolution calculator, **Copy timing** takes the encoded result of the values in the open dialog. You can then cancel without changing the document. In another timing dialog, **Paste timing** fills the manual fields, with compatible stereo, border and preference settings. DisplayID Type I and VII also share the picture aspect when you keep the copied width and height. Use **Edit raw fields** for composite sync. The selected display keeps its own image dimensions, including when you append a timing from another display. Check any color flags at the destination. **Reset** returns to the values at dialog open.
+In the resolution calculator, **Copy timing** takes the current calculation even when it cannot fit the source descriptor. You can then cancel without changing the document. In another dialog, **Paste timing** keeps the receiving display’s image size and transfers compatible timing flags. **Paste as CRU 1.5.3** can recalculate the size and convert composite sync. Check the [timing transfer rules](#copy-a-detailed-resolution) before applying. **Reset** restores the original timing and keeps your choice of frequency source and axis constraints.
 
-To replace an existing detailed timing, choose **More… → Paste here** on the destination row. This copies the signal geometry and keeps the destination’s stereo setting. For DisplayID Type I and VII, the destination keeps its picture aspect unless the active width or height changes. In that case the editor derives the aspect from the new dimensions. Neither paste writes to the display.
+To replace a separate-sync or DisplayID timing, choose **More… → Paste here** on the destination row. This copies the signal geometry and keeps the destination’s stereo setting. For DisplayID Type I and VII, the destination keeps its picture aspect unless the active width or height changes. In that case the editor derives the aspect from the new dimensions. Neither paste writes to the display.
 
-To copy between open displays, choose **Expert → Resolutions → Copy resolution set**. Switch to the destination draft or open another file in the same tab. Choose **Paste resolution set** and review the full diff before applying. The clipboard holds the source as it was when you copied it. It uses the source’s choice of name and serial fields while keeping the destination’s text, product identity and HDMI physical address. Use **Clear copied set** or reload to empty this clipboard. To undo a paste that was your first edit, use **Reset**. If you had already applied other edits, open **History** and choose **Review and restore** on the entry immediately before the paste.
+To copy between open displays, choose **Expert → Resolutions → Copy resolution set**. Switch to the destination draft or open another file in the same tab. Choose **Paste resolution set** and review the full diff before applying. The clipboard holds the source as it was when you copied it. In **CRU 1.5.3 timings**, the clipboard remembers checked properties that did not fit in the source, including their five range limits. If you free a slot before copying, the review shows which values fit. Only the recipient’s own name and serial can be restored. These omitted choices travel within the tab and are absent from exported files. It uses the source’s choice of name and serial fields while keeping the destination’s text, product identity and HDMI physical address. Use **Clear copied set** to discard this copy. Confirming **Cancel all** or reloading the page clears all copies in this tab. To undo a paste that was your first edit, use **Reset**. If you had already applied other edits, open **History** and choose **Review and restore** on the entry immediately before the paste.
 
 In **Expert → Resolutions → Copy from file**, the default keeps the local name and serial text when present. **Match fields in source file** omits either field when the source omits it. Both choices use only the destination’s text. The CLI applies the copy before other modifier flags. Add `--match-descriptors` to match the source’s field choices.
 
@@ -379,29 +551,94 @@ In **Expert → Resolutions → Copy from file**, the default keeps the local na
 edid-wizard modify local.bin --copy-resolutions other.dat -o copied.bin --dry-run
 ```
 
-For a single block, choose **Expert → Extensions → Copy** on a CTA revision 3, VTB or DisplayID section. Open the destination and choose **Paste here** to replace a physical block or **Paste as new** to append it. Review before accepting. The copy stays in this tab until you clear it or reload. **Duplicate** works in the current document.
+For CRU 1.5.3 behavior, select **Match CRU 1.5.3** in **Copy from file**, or select **CRU 1.5.3 timings** before **Paste resolution set**. This matches the source’s text field choices, packs range, name and serial after detailed timings, and filters the three established timing bytes with `2F CF 00`. This keeps only CRU’s 11 established modes and clears manufacturer timing bits. As in CRU, the first detailed timing is marked preferred. On EDID 1.4 this declares a native format. Check that it matches your display. In a `copy_resolutions` plan set `cru_mask` to `true`.
+
+CRU mode copies the five base frequency limits in the destination’s format. It replaces custom GTF or CVT parameters with the standard EDID 1.3 or 1.4 range fields. It stops if a limit would need rounding or exceed the destination’s range. The frequency flag in byte 24 is set only when an EDID 1.4 range descriptor fits. Review any change to that flag, especially on an older EDID. Leave CRU mode off to keep a compatible source formula.
+
+To reproduce CRU’s selective file import before display normalization, use `--cru-file-layout` with EDID 1.3 or 1.4 files of up to eight blocks each. The working display must be complete. The source must include its base and may leave extension slots unresolved. This keeps the destination’s base identity and native flag. When the source requests a name or serial that was left out of the current document, the browser can use the text retained in that tab. It copies the source’s timing sizes, manufacturer timing bits and supplied extensions, which can include a different HDMI physical address or panel identifiers. This operation produces an offline draft only. Use it separately from other edits and `--cru-mask`.
+
+```bash
+edid-wizard modify original.bin --copy-resolutions source.bin --cru-file-layout --draft -o cru-draft.bin --dry-run
+```
+
+Review the changes, then replace `--dry-run` with `--confirm` to write a new file.
+
+To use an unsaved source, choose **Copy resolution set** on that document. Switch to the destination in the same tab, then choose **CRU clipboard file copy…**. This uses the bytes that were in the source EDID when you copied it. Later edits, the paste filter and property choices that did not fit in those bytes do not change the source. To include checked properties that did not fit, use **Paste resolution set** and review the destination slots.
+
+In **Expert → Resolutions → CRU file copy…**, select the source file after applying or resetting pending fields. The destination is the working EDID, including edits already applied in this tab. Compare the SHA-256 hashes. For a complete file, expand **See every changed byte**. For a partial file, check the declared count, copied blocks and default positions. **Download offline draft** saves `edid-cru-copy-draft.bin` separately. Your open document and display settings stay unchanged.
+
+To copy from a partial file with a base while leaving the missing blocks unresolved, use the same **CRU file copy…** action. The source may come from another display. An omitted middle block keeps its physical position. The last supplied block ends the binary even if the base declares more. For an extension-only DAT or INF use [CRU indexed file copy](#keep-exact-indexed-blocks-in-an-offline-file).
+
+```bash
+edid-wizard modify original.bin --copy-resolutions partial.inf --cru-file-layout --draft --output-format cru-bin -o partial-copy.bin --dry-run --json
+```
+
+Verify `copied_blocks`, `default_extensions`, `declared_count` and `output_sha256` before replacing `--dry-run` with `--confirm`. Resolve the saved file against the recipient’s original and review the complete result before use. Ordinary `bin` output requires every block.
+
+To restore the defaults before copying, load the matching unedited original, choose **Copy from file** and select **Resolve original extensions first**. Check which blocks were restored before applying. This step fills missing blocks before transferring the timings, then keeps those positions and their exact bytes. It stops if a block differs from the original or a reference would point to a different timing. You can use it with or without **Match CRU 1.5.3**. For a complete import of the override’s base and supplied extensions, use [Resolve defaults](#resolving-cru-default-extensions) instead.
+
+```bash
+edid-wizard modify original.bin --copy-resolutions partial.inf --resolve-copy-defaults --cru-mask -o copied.bin --dry-run
+```
+
+For a single block, choose **Expert → Extensions → Copy** on a CTA revision 1–3, VTB version 1 or supported DisplayID section. Open the destination and choose **Paste here** to replace a physical block or **Paste as new** to append it. Review before accepting. Choose **Clear copy** to discard only this extension copy. **Duplicate** works in the current document.
+
+Select **Require all 128 bytes to match** to insist on an exact copy of the selected extension. If local identity, a shared header, a count or a reference would change those bytes, the paste stops. The other blocks may still need updated references, counts or a map. In a plan, set `require_exact` to `true`.
+
+To keep a donor’s complete extension, even when its HDMI address or display identifiers differ, choose **Copy to offline file…** from the copied block. Select **Add as new block** or the block to replace. Review the bytes before downloading the separate binary. The working EDID stays unchanged. This action copies all 128 bytes or stops when a header, count, block map or timing reference cannot be preserved. Review the donor’s hardware details before using the file elsewhere.
 
 In a plan, use `copy_extension` with the complete source EDID as hexadecimal in `params.source`, its physical block number in `params.source_index` and the replacement block in `params.index`. Omit `index` to append. The `copy_resolutions` operation takes the same complete source and an optional `match_descriptors` boolean. Both operations retain known local identity and HDMI physical address fields. A transfer stops if the destination lacks space or a reference would point to a different timing. For linked modes, copy the resolution lists together.
 
-Resolution sets, single extensions and indexed transfers preserve the destination’s recognized [Microsoft display usage records](standards/vendor/README.md#framing-and-identifiers) in physical and embedded CTA collections. The editor recognizes versions 1–3 of this vendor-specific data block (VSDB) with a 21-byte payload. Its usage flags and 16-byte identifier stay together. If the destination has none, the copy omits the incoming records. If it has records and the transfer cannot preserve their count, the copy stops. Other lengths and versions remain opaque, so inspect them before sharing a file.
+Normal resolution, extension and indexed transfers preserve the destination’s recognized [Microsoft display usage records](standards/vendor/README.md#framing-and-identifiers) in physical and embedded CTA collections. The editor recognizes versions 1–3 of this vendor-specific data block (VSDB) with a 21-byte payload. Its usage flags and 16-byte identifier stay together. If the destination has none, the copy omits the incoming records. If it has records and the transfer cannot preserve their count, the copy stops. Other lengths and versions remain opaque, so inspect them before sharing a file.
+
+**Copy to offline file…**, **CRU file copy…**, **CRU clipboard file copy…** and **CRU indexed file copy…** keep supplied extensions intact. This includes any usage flags and 16-byte identifier. Check these records before sharing an offline draft.
 
 ### Copying one or more indexed extensions
 
 Open the complete destination and start with its original bytes. In **Expert → Resolutions → Copy extensions**, select a file containing extension blocks only. Use one or more indexed `EDID_OVERRIDE` rows in the same INF section, or a 16-column DAT table with ascending physical offsets. Block 1 begins at `0080`. Each DAT block requires eight consecutive rows. Gaps between whole blocks leave the corresponding destination extensions in place.
 
-Use this CLI option by itself. Add `--json` to obtain the sorted `copied_blocks`. Review the new bytes, then replace `--dry-run` with `--confirm` to save them to a new file.
+Use this CLI option by itself. With `--json`, `copied_blocks` lists the supplied block numbers in order.
+Check `relinked_blocks` for retained blocks whose timing references changed to keep pointing to the same timings.
+An empty list means no retained block needed an update. Review the new bytes, then replace `--dry-run` with
+`--confirm` to save them to a new file.
 
 ```bash
 edid-wizard modify local.bin --copy-extensions extensions.dat -o copied.bin --dry-run
 ```
 
-Every supplied block needs an existing destination with the same physical index, type and version. Supported types are CTA revision 3, VTB version 1 and supported DisplayID sections. Check the donor independently because a partial file cannot establish display identity. The editor keeps local identity and HDMI addressing, checks linked references and reviews the set together. For files containing block 0, use a complete import or **Resolve defaults** as appropriate.
+Every supplied block needs an existing destination with the same physical index, type and version. Supported types are CTA revisions 1–3, VTB version 1 and supported DisplayID sections. Legacy CEA revisions 1 and 2 keep their reserved bytes before the detailed timings. Check the donor independently because a partial file cannot establish display identity. The editor keeps local identity and HDMI addressing, checks linked references and reviews the set together. For files containing block 0, use a complete import or **Resolve defaults** as appropriate.
+
+### Replacing the extension list
+
+Use **Expert → Resolutions → Replace overrides** for an extension-only INF or addressed DAT that defines a new list. This replaces the entire extension set, including earlier edits to those blocks. The browser keeps compatible base edits, such as a gamma change, and updates the count and checksum. Restore the original display identity, manufacture date, EDID version, analog or digital input type and physical dimensions first if they changed. The last supplied index sets the count unless physical block 1 carries an HDMI Forum count override. A count that excludes a supplied block is rejected. Missing positions and whole zero-filled DAT blocks take their bytes from the same positions in the original. Supply each new position explicitly if the original has no such block. For EDID 1.3 with multiple conventional extensions, block 1 must be the matching block map.
+
+```bash
+edid-wizard modify original.bin --replace-extensions extensions.dat -o replaced.bin --dry-run --json
+```
+
+Compare `previous_count` and `replacement_count`. Check `copied_blocks` and `restored_blocks` when present. For example, an override supplying only block 2 on a three-extension original without a count override restores block 1, supplies block 2 and drops block 3. To keep block 3, use **Copy extensions** for a compatible replacement in place. Check the source independently, then inspect the complete result and local hardware fields before saving. In the CLI, use this option on its own and replace `--dry-run` with `--confirm` to save the reviewed file. To undo the first edit in the browser, choose **Reset**. If you made earlier edits, use **History → Review and restore** on the entry just before replacement.
+
+### Keep exact indexed blocks in an offline file
+
+Use **Expert → Resolutions → CRU indexed file copy…** with an addressed DAT or an INF that supplies extensions without a base. The result keeps the working base except for the extension count and checksum. It copies each supplied block to its physical position, including HDMI addresses and display identifiers. Check the copied and default positions before choosing **Download offline draft**. The document in the tab stays open and unchanged.
+
+If the input supplies only positions 1 and 3, the file has a blank block at 2, even if the open document has a second extension. The last input position sets the count unless the supplied first CTA carries an HDMI Forum count. A whole zero DAT block counts as a default. An INF must omit its row. The limit is seven extension positions, including any block map.
+
+```bash
+edid-wizard modify working.bin --replace-extensions rows.inf --cru-file-layout --draft \
+  --output-format cru-bin -o indexed-draft.bin --dry-run --json
+```
+
+Check `copied_blocks`, `default_extensions`, `declared_count` and `output_sha256`. Replace `--dry-run` with `--confirm` to write a new file. Use `bin` only for complete output. For incomplete files choose `cru-bin`, `dat`, `txt`, `csv` or `inf` and [resolve every default](#resolving-cru-default-extensions) with the matching original. The result still needs independent review against the display.
 
 ### Copying an extension-only INF
 
-Use **Expert → Extensions → Copy from INF** on an existing block. Select an INF with exactly one binary `EDID_OVERRIDE` row for that physical block and no base block. The row cannot establish which display it came from. Check the source and review the diff before applying. The transfer keeps local identity and HDMI addressing. It requires the same block type and version, either CTA revision 3, VTB version 1 or supported DisplayID. If a timing reference depends on a missing source block, use a complete source EDID.
+Use **Expert → Extensions → Copy from INF** on an existing block. Select an INF with exactly one binary `EDID_OVERRIDE` row for that physical block and no base block. The row cannot establish which display it came from. Check the source and review the diff before applying. The transfer keeps local identity and HDMI addressing. It requires the same block type and version, either CTA revision 1–3, VTB version 1 or supported DisplayID. If a timing reference depends on a missing source block, use a complete source EDID.
 
-In the CLI, supply the physical block number after the filename. Use this option on its own. After review, replace `--dry-run` with `--confirm` to save a new file.
+In the CLI, supply the physical block number after the filename. Use this option on its own. For a single INF row,
+`--json` reports the requested block number in `copied_blocks`. Check `relinked_blocks` for other blocks whose timing
+references changed. For example, copying block 1 can update timing references in blocks 2 and 3. After review,
+replace `--dry-run` with `--confirm` to save a new file.
 
 ```bash
 edid-wizard modify local.bin --copy-inf-extension override.inf 1 -o copied.bin --dry-run

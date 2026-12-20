@@ -118,6 +118,7 @@ from .grace import (
     run_grace_revert,
 )
 from .oneshot import confirm_oneshot, is_oneshot_install_pending
+from .reset import preflight_reset_all, reset_all
 from .status import _compute_state_label, get_persistence_status
 from .systemd import (
     _SYSTEMD_SERVICE_TEMPLATE,
@@ -220,6 +221,8 @@ __all__ = [
     "preflight_group",
     "preflight_removal",
     "remove_group",
+    "preflight_reset_all",
+    "reset_all",
     "install_systemd_override",
     "remove_systemd_override",
     # udev

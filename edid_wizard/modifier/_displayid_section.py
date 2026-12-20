@@ -52,7 +52,7 @@ def _find_displayid_block_index(edid: EdidData) -> int:
 
 
 class _Section:
-    def __init__(self, edid: EdidData) -> None:
+    def __init__(self, edid: EdidData, *, reviewed_tile: tuple[int, bytes] | None = None) -> None:
         self.index = _find_displayid_block_index(edid)
         self.edid = edid
         self.raw = edid.extension(self.index).raw
@@ -60,6 +60,17 @@ class _Section:
             raise ValueError(issue)
         self.v2 = self.raw[1] >> 4 == 2
         self.records = list(displayid_records(self.raw))
+        if reviewed_tile is not None:
+            # Match the whole original row, including the exact bytes the dialog says will be discarded.
+            row, wire = reviewed_tile
+            _integer("record_index", row, 0, len(self.records) - 1)
+            tile = self.records[row]
+            if tile.tag != (0x28 if self.v2 else 0x12) or len(tile.payload) < 22:
+                raise ValueError("Select a native tile with at least 22 payload bytes")
+            if not isinstance(wire, bytes) or tile.wire != wire:
+                raise ValueError("The reviewed tile does not match this record")
+            # CRU reads the first 22 bytes and always writes the revision 0 layout.
+            self.records[row] = replace(tile, revision=0, payload=tile.payload[:22])
         for record in self.records:
             validate_displayid_record(record)
 

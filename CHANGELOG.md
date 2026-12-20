@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.3.0
+
+### Choosing a display and reviewing changes
+
+- **Identify displays** lists the monitor name and full connector in both editors. **Display sources** compares the current Linux EDID with a temporary override, the saved file, its recorded digest and the pre-installation backup. When a display is unplugged, you can open either verified saved copy offline.
+- Mark installations for removal and undo marks before applying a change. Review removals and startup edits together. **Cancel all** discards the tab’s edits, history and marks after confirmation. It leaves running trials and installed files alone.
+- Temporary trials check the previous override on every selected connector before writing. A changed display or override invalidates the review. Trial history tracks recovery separately for each connector. With the editor focused, press **F8** to undo the only pending trial, including a group trial.
+
+### Editing and transferring EDIDs
+
+- **Include properties** remembers the edited name, text serial and range limits when you leave them out of the EDID. Check the preview to see which descriptors fit. Both modes place range limits before name and serial. The optional CRU 1.5.3 rules rebuild the range from five limits and set the EDID 1.4 frequency flag according to whether the range fits.
+- Edit the seven-character device ID in one step. Choose CRU’s exact established timing mask, or restore the original three bytes. Pick a standard resolution by size or dimensions and move it between the base list and the additional six-entry groups.
+- Copy timing calculations before saving them, including when the source list is full. Both calculators support linked axis constraints. For interlaced detailed timings, you can enter line counts per field. **Paste as CRU 1.5.3** uses the destination clock precision and CRU's rules for physical image size and timing flags.
+- Exchange any two eligible extension slots. Replace a populated section after reviewing what will be removed, or require an exact 128-byte transfer. VTB capacity and resets account for existing CVT codes. Standard timings can be prepared in a VTB draft before the eight base slots are filled. A required first timing can be removed from a reviewed offline draft. Restore it before checked output.
+- Enter raw or repeated TV and HDMI codes, Other and Extension audio formats, legacy speaker masks and CRU colorimetry presets. You can review missing TV modes with their HDMI codes and choose a new speaker allocation while editing multichannel LPCM. HDMI controls include CRU clock defaults, compact packing, independent VRR and DSC fields and the raw DSC chunk code.
+- **Tiled display layout** now offers CRU-style identifiers, positions starting at one, behavior choices, grid dimensions and bezel settings. Reopen a malformed tile for repair or select a repeated tile by position. Choose CRU’s Type I revision when starting a new DisplayID list. In DisplayID 1.x, editing only a product identifier keeps the existing layout flags. Choose CRU fields explicitly to normalize unsupported values.
+- Use the optional CRU mask when transferring resolution sets from a file or another document. Indexed DAT and INF transfers can merge with the existing list or replace it, resolving missing blocks from the matching original. Partial BIN and INF exports can omit unchanged extensions. An offline CRU template can omit existing blocks, including edited ones, or reserve new default positions. A normal BIN always includes every block.
+- `--copy-inf-extension` reports any retained blocks whose timing references changed. In JSON, check `copied_blocks` and `relinked_blocks` separately. Restoring a default cannot turn a DisplayID continuation into the primary section.
+- Use **CRU file copy** to reproduce CRU’s selective import in a separate offline draft. The source can include a base and selected extensions. Check the unresolved slots and fields copied from the source, including HDMI addresses, before downloading. **Copy to offline file** can also transfer a single complete extension, including its HDMI address. The open document stays unchanged.
+- **CRU indexed file copy…** copies the exact DAT or INF extension rows onto the working base. Missing rows stay unresolved until you choose a matching original. **CRU clipboard file copy…** uses the frozen bytes of a copied resolution set. Both save a separate offline draft.
+- **Recover file** can repair block checksums, supply a missing final extension checksum, trim an oversized speaker allocation or extract one copy from two matching binary base blocks, repeated identical monitor INF documents or matching complete CRU installer slots. Review the changes and save a separate offline file. A recovered file carries no approval for a display. Drafts with unsupported codes, invalid topology or inconsistent capabilities remain ineligible for activation.
+
+### Linux installation and recovery
+
+- `reprobe` scans one to sixteen named connectors in a reviewed operation. Empty slots stay empty. Staged overrides share one supervised trial. A reviewed `clear-override --rescan` saves the old bytes and requests a scan without reapplying a possibly bad override. A group bypass verifies all backups before the first reset.
+- `persist-model` and `unpersist-model` review installations by original manufacturer and model. Each recipient keeps its own identifying data and must pass its own checks. Use `--default-extension` to preserve selected blocks from each panel’s original. `export-model` saves both inputs and the default positions in one data file for a fresh review on the receiving system. Reopen the file offline to inspect, edit or copy its resolutions.
+- Linux model matching, default restoration and recovery compare the company identifier when the device uses `CID`. The model label includes the company, for example `CID1234-12-34-56`. The CRU device ID and monitor INF still use seven characters.
+- A confirmed udev one-shot can be replaced after verifying the existing installation ID, dispatcher and recovery records. A consumed or unresolved trial still requires recovery first. Replacing an active firmware override by model checks the running mapping before publication and after rebuilding the image. If the mapping disappears, the replacement stops. Check `persist-status` and any reported recovery record before rebooting.
+- Startup status rechecks service enablement after reading the display. If the systemd writer is disabled during the last display check, confirmation stops and attempts to restore the trial. Check `persist-status` before retrying.
+- Systemd and udev check for conflicting firmware settings during replacement, activation and confirmation. You can still remove the managed installation and clear a disconnected udev slot.
+- `clear-override CONNECTOR --disconnected --dry-run` reviews a temporary override on a positively disconnected port. Confirmation saves the old bytes for offline inspection and clears the slot without a scan. The original display must be connected to restore a normal snapshot.
+- `reset-all --dry-run` inventories managed installations across methods, including disconnected displays. Confirmation requires the same reviewed plan. It reports each result separately and retains backups. Incomplete ownership or recovery data blocks removal. Only displays involved in an interrupted group operation are directed to its recovery record.
+
 ## 0.2.1
 
 ### Review and delivery

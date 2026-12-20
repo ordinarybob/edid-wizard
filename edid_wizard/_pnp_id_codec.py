@@ -17,19 +17,19 @@ _LETTER_OFFSET = 0x40  # ord('A') - 1; letters use 1..26 range
 _PNP_ID_LENGTH = 3
 
 
-def encode_pnp_id(letters: str) -> bytes:
-    """Encode a 3-letter (A-Z) PNP manufacturer ID into 2 bytes.
-
-    Raises:
-        ValueError: if *letters* is not exactly 3 characters or contains
-            anything other than uppercase A-Z.
-    """
+def encode_pnp_id(letters: str, *, allow_nonletters: bool = False) -> bytes:
+    """Encode three uppercase PNP letters or, for a CRU draft, their raw five-bit codes."""
+    if type(allow_nonletters) is not bool:
+        raise ValueError("allow_nonletters must be a boolean")
     if len(letters) != _PNP_ID_LENGTH:
         raise ValueError(
             f"PNP ID must be exactly {_PNP_ID_LENGTH} characters, "
             f"got {len(letters)} ({letters!r})"
         )
-    if not all("A" <= c <= "Z" for c in letters):
+    if allow_nonletters:
+        if not all("@" <= c <= "_" for c in letters):
+            raise ValueError("CRU manufacturer codes must be in the ASCII range @ through _")
+    elif not all("A" <= c <= "Z" for c in letters):
         raise ValueError(
             f"PNP ID must contain only uppercase A-Z letters, got {letters!r}"
         )

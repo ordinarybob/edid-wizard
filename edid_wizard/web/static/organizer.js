@@ -2,7 +2,7 @@
 (() => {
     "use strict";
     const {workspace: ws, editorFields: fields, baseDescriptorConflict, isForumRecord, unsupportedVendor,
-        limitRestrictions} = window.EDIDWIZ;
+        limitRestrictions, opaqueAudioLabel} = window.EDIDWIZ;
     const {node, button, choices, hint, title, labelOf, labelled} = fields;
     const root = document.getElementById("organizer");
     const center = document.getElementById("center-panel");
@@ -13,6 +13,11 @@
     // persist EDID data or use the operating-system clipboard.
     let extensionCopy = null;
     let resolutionCopy = null;
+    window.EDIDWIZ.hasOrganizerCopies = () => Boolean(state.clipboard || extensionCopy || resolutionCopy);
+    function copiesChanged() {
+        document.dispatchEvent(new Event("edid-copy-change"));
+        draw();
+    }
     let catalog, doc, active = null, renderId = 0;
     const inline = (...children) => node("div", {class:"ew-inline"}, ...children);
     const badge = text => node("span",{class:"ew-badge"},text);
@@ -31,7 +36,8 @@
     const labelOfTiming = t => t.h_active+" × "+(t.frame_v_active ?? t.v_active)+(t.interlaced?"i":"p")+
         " · "+t.refresh_rate.toFixed(3)+" Hz";
     const mhz = t => (t.pixel_clock_khz/1000).toFixed(3)+" MHz";
-    const canPasteTiming = t => state.clipboard && (t?.sync_type == null || t.sync_type===3);
+    const separateSync = t => t?.sync_type == null || t.sync_type===3;
+    const canPasteTiming = t => state.clipboard && separateSync(t);
     function timings(e,recordIndex=null) {
         const list=e ? e.decoded?.timings || e.decoded?.detailed_timings || [] : doc.base.detailed_timings;
         return recordIndex==null ? list : list.filter(t=>t.record_index===recordIndex);
@@ -113,14 +119,9 @@
         if (!detailedTimings.includes(ctx.operation)) return null;
         const t = encodedTiming(ctx,params,candidate);
         if (!t) return null;
-        const ht = t.h_active+(t.h_blank ?? t.h_blanking);
-        const vt = t.frame_v_total ?? t.v_active+t.v_blank;
         const selected = ctx.ext?.tag===112 && (params.create || params.record_index!=null);
         const location = nameOf(ctx.ext)+(selected?" · Record "+(t.record_index+1):"");
-        const summary = section("Encoded resolution",badge(location),
-            row(labelOfTiming(t),mhz(t)+" · "+(t.pixel_clock_khz/ht).toFixed(3)+" kHz · "+ht+" × "+vt+" total"),
-            hint("Front porch and sync width in pixels and lines. Horizontal " + t.h_front_porch+" / "+t.h_sync_width+
-                " · Vertical "+(t.frame_v_front_porch ?? t.v_front_porch)+" / "+(t.frame_v_sync_width ?? t.v_sync_width)+"."));
+        const summary = section("Encoded resolution",badge(location),fields.timingReadout(t));
         if (ctx.copiedTiming && ctx.copiedTiming.pixel_clock_khz!==t.pixel_clock_khz) {
             summary.append(hint("Copied clock "+ctx.copiedTiming.pixel_clock_khz+" kHz · Encoded clock "+t.pixel_clock_khz+" kHz"));
         }
@@ -135,6 +136,17 @@
                 "Picture aspect "+(fields.pictureAspects[t.aspect_code] ?? "unspecified")+" · ";
             summary.append(hint(borders+aspect+"Stereo code "+(t.stereo_mode ?? t.stereo)+
                 (t.preferred ? " · Preferred" : "")+(t.ycbcr420 ? " · 4:2:0" : "")));
+            if (ctx.pasteFlags === "cru") {
+                if (!separateSync(ctx.timing) || !separateSync(ctx.copiedTiming))
+                    summary.append(hint("CRU conversion replaces composite sync with digital separate sync."));
+                const metadata = t.timing_type == null ?
+                    "Image size "+t.h_image_size_mm+" × "+t.v_image_size_mm+" mm" :
+                    (t.revision & 7) >= 2 ? "4:2:0 "+(t.ycbcr420 ? "on" : "off") :
+                    "Preferred "+(t.preferred ? "on" : "off");
+                const action = copied.cru_start ? "CRU starting timing" : "CRU 1.5.3 paste";
+                summary.append(hint(action+" · "+metadata+" · Sync "+
+                    (t.h_sync_positive ? "+H" : "−H")+" / "+(t.v_sync_positive ? "+V" : "−V")));
+            }
         }
         return summary;
     }
@@ -205,11 +217,12 @@
             return;
         }
         const snapshot = ws.snapshot();
-        const ctx = {operation,catalog,doc,fixed:{},...options};
+        const ctx = {operation,catalog,doc,fixed:{},...options,modelProfile:snapshot.origin.model_profile};
         if (snapshot.data.document!==doc || (ctx.ext && doc.extensions[ctx.ext.index-1]!==ctx.ext)) {
             ws.notify("The document changed. Select this action again.","warning"); return;
         }
         const defaults=operation==="resolve_defaults", copy=operation==="copy_extensions";
+        const replace=operation==="replace_extensions";
         if ((defaults || copy) && ws.hasEdits()) {
             ws.notify("Use the unedited original. Save your edits before resetting.","warning");
             return;
@@ -218,7 +231,8 @@
         try {
             form = options.direct ? {el:hint(options.prompt || "Review the resulting changes."), read:()=>ctx.fixed} :
                 ctx.infExtension ? infExtensionForm(snapshot,ctx.ext.index) :
-                ctx.panelPoints ? displayidPanelForm(ctx) : fields.form(ctx);
+                ctx.panelPoints ? displayidPanelForm(ctx) :
+                ctx.operation==="set_property_inclusion" ? propertyInclusionForm(ctx) : fields.form(ctx);
         } catch (error) { ws.notify(error.message,"error"); return; }
         const origin = document.activeElement;
         const dialog = node("dialog",{class:"ew-dialog","aria-labelledby":"ew-title"});
@@ -239,7 +253,8 @@
                 check(version);
                 const rateDriver=form.rateSource?.value;
                 const constraints=form.timingConstraints?.();
-                const fresh=fields.form({...ctx,copiedTiming,pasteFlags,rateDriver,constraints});
+                const fresh=ctx.operation==="set_property_inclusion" ? propertyInclusionForm(ctx) :
+                    fields.form({...ctx,copiedTiming,pasteFlags,rateDriver,constraints});
                 const listTarget='select[data-field="list_target"]';
                 const target=pasteFlags && fresh.el.querySelector(listTarget);
                 if (target) {
@@ -253,12 +268,19 @@
                 error.hidden=true;
                 body.scrollTop=0;
                 bindForm();
+                if (clipboardTools) updateClipboard();
             } catch (e) { fail(e); }
         }
-        const reset = button("Reset",()=>refill(options.copiedTiming,false));
+        const reset = button("Reset",()=>refill(options.copiedTiming,options.pasteFlags ?? false));
         reset.title=form.rateSource ? "Restore the original timing and keep your frequency source and geometry choices." :
             "Restore the values from when this dialog opened.";
-        let clipboardTools, copyTiming, pasteTiming;
+        let clipboardTools, copyTiming, pasteTiming, pasteCru, starter;
+        function updateClipboard() {
+            copyTiming.disabled=busy || (!separateSync(ctx.timing) && ctx.pasteFlags !== "cru");
+            pasteTiming.disabled=busy || !canPasteTiming(ctx.timing);
+            pasteCru.disabled=busy || !state.clipboard;
+            if (starter) starter.disabled=busy;
+        }
         const clipStatus=node("span",{role:"status"});
         if (operation==="program_timing" && !options.direct) {
             copyTiming=button("Copy timing",async()=>{
@@ -267,27 +289,52 @@
                 error.hidden=true;
                 setBusy(true);
                 try {
-                    const params=form.read();
-                    const result=await ws.prepare([operationFor(ctx,params)]);
                     check(ticket);
-                    const timing=encodedTiming(ctx,params,result.data.document);
-                    if (!timing || !result.data.review.can_draft)
-                        throw new Error("Review the timing and correct any errors before copying.");
+                    const timing=await fields.calculateTiming(operationFor(ctx,form.read()),snapshot.data.edid_hex);
+                    check(ticket);
                     // An uncommitted calculation never names a slot for a verbatim copy.
                     state.clipboard={timing,label:displayName()+" · "+nameOf(ctx.ext)};
                     clipStatus.textContent="Copied "+labelOfTiming(timing)+" · "+mhz(timing);
-                    draw();
+                    copiesChanged();
                 } catch (e) { fail(e); }
                 finally { setBusy(false); }
             });
             pasteTiming=button("Paste timing",()=>{
                 if (canPasteTiming(ctx.timing)) refill(state.clipboard.timing,true);
             });
-            clipboardTools=tools(copyTiming,pasteTiming,clipStatus);
+            pasteCru=button("Paste as CRU 1.5.3",()=>{
+                if (state.clipboard) refill(state.clipboard.timing,"cru");
+            });
+            pasteCru.title="Use CRU’s image size, aspect, stereo and preference rules. Review before applying.";
+            clipboardTools=tools(copyTiming,pasteTiming,pasteCru,clipStatus);
+            if (ctx.fixed.replace_index == null) {
+                starter=button("CRU starting timing",async()=>{
+                    if (busy || preview) return;
+                    const ticket=version;
+                    error.hidden=true;
+                    setBusy(true);
+                    let timing;
+                    try {
+                        check(ticket);
+                        const present=ctx.doc.base.detailed_timings.length;
+                        const original=!present && ws.originalDocument()?.base.detailed_timings.length;
+                        const signal=await fields.calculateTiming({
+                            type:"cru_starting_timing",params:{target:ctx.fixed.target},
+                        },original ? snapshot.original_hex : snapshot.data.edid_hex);
+                        check(ticket);
+                        timing={...signal,startLabel:present ? "First base timing" :
+                            original ? "First timing from the original base" : "No base timing, using 1024 × 768"};
+                    } catch (e) { fail(e); return; }
+                    finally { setBusy(false); }
+                    refill(timing,"cru");
+                });
+                starter.title="Fill the manual fields using CRU’s initial resolution for this display.";
+                clipboardTools.prepend(starter);
+            }
             body.prepend(clipboardTools);
-            pasteTiming.disabled=!canPasteTiming(ctx.timing);
-            if (ctx.timing?.sync_type != null && ctx.timing.sync_type!==3)
-                clipboardTools.append(hint("Use Edit raw fields to preserve composite sync."));
+            updateClipboard();
+            if (!separateSync(ctx.timing) || !separateSync(state.clipboard?.timing))
+                clipboardTools.append(hint("Use Edit raw fields to preserve composite sync. CRU uses separate sync."));
         }
         const back = button("Back",()=>{
             if (busy) return;
@@ -309,15 +356,40 @@
                 const params=await form.read();
                 check(ticket);
                 const outcome=ctx.plan ? await ws.preparePlan(params) : defaults ? await ws.prepareDefaults(params) :
-                    copy ? await ws.prepareExtensions(params) : await ws.prepare([operationFor(ctx,params)]);
+                    replace ? await ws.prepareReplacement(params) :
+                    copy ? await ws.prepareExtensions(params) : await ws.prepare([operationFor(ctx,params)],ctx.pastedChoices);
                 check(ticket);
                 const data=outcome.data;
                 const unchanged=!outcome.changed;
                 const indexed=copy || ctx.infExtension;
-                if (!data.diff || (unchanged && !defaults && !indexed)) throw new Error("This edit leaves the EDID unchanged.");
+                if (!data.diff || (unchanged && !defaults && !indexed && !replace))
+                    throw new Error("This edit leaves the EDID unchanged.");
                 const summary=timingReview(ctx,params,data.document);
                 review.replaceChildren();
+                if (ctx.reviewNote) review.append(information(ctx.reviewNote));
+                if (form.profileNote) review.append(information(form.profileNote));
+                if (form.reviewNote) review.append(information(form.reviewNote(params)));
                 if (summary) review.append(summary);
+                if (operation==="copy_resolutions" && params.cru_mask)
+                    review.append(information("CRU 1.5.3 matches name and serial inclusion and limits established " +
+                        "timings to 11 modes. Manufacturer timing bits are cleared. Range, name and serial follow the timings. " +
+                        "The destination uses the five frequency limits without custom GTF or CVT parameters. " +
+                        "The frequency flag follows the fitted EDID 1.4 range. In EDID 1.4, CRU marks the first detailed timing as native."));
+                if (ctx.pastedChoices && params.cru_mask) {
+                    const labels={range:"frequency limits",name:"monitor name",serial:"text serial"};
+                    const held=Object.keys(labels).filter(key=>data.excludedProperties[key]?.include);
+                    if (held.length) review.append(information("Checked for later inclusion · "+
+                        held.map(key=>labels[key]).join(", ")+". Use Include properties to review them when a slot is free."));
+                }
+                if (form.restored?.length) review.append(information(
+                    "Source extensions filled from the original before copying · "+form.restored.join(", ")));
+                if (replace) {
+                    review.append(node("h3",{},"Replace extension overrides"),
+                        information("Extension count · "+doc.extensions.length+" → "+data.document.extensions.length),
+                        information("Supplied blocks · "+(data.copied_blocks.join(", ") || "None")),
+                        information("Original blocks restored · "+(data.restored_blocks.join(", ") || "None")),
+                        information(extensionNotice));
+                }
                 if (indexed) {
                     const blocks=copy ? data.copied_blocks : [ctx.ext.index];
                     const linked=copy ? data.relinked_blocks : ws.checkedRelinks(snapshot.data,data.edid_hex,blocks);
@@ -338,7 +410,8 @@
                 }
                 let notice=outcome.resetNotice || "Apply updates the browser copy only. You can return to the original using Reset.";
                 if (unchanged) {
-                    notice=ctx.infExtension ? "The selected extension matches the current browser copy." :
+                    notice=replace ? "This replacement matches the current browser copy." :
+                        ctx.infExtension ? "The selected extension matches the current browser copy." :
                         copy ? "The selected extensions match the loaded original." :
                             "The completed override matches the loaded original.";
                 }
@@ -385,14 +458,14 @@
             form.lockTiming?.(flag);
             if (clipboardTools) {
                 clipboardTools.hidden=Boolean(preview);
-                copyTiming.disabled=flag;
-                pasteTiming.disabled=flag || !canPasteTiming(ctx.timing);
+                updateClipboard();
             }
             cancel.disabled=flag && Boolean(preview);
             dialog.setAttribute("aria-busy",String(flag));
         }
         function changed(event) {
             version++;
+            form.probe?.clear();
             event.target.removeAttribute("aria-invalid");
             if (preview) {
                 preview=null;
@@ -411,7 +484,7 @@
             setBusy(true);
             try {
                 check(ticket);
-                const fill = await calculate(operationFor(ctx,form.read()), () => check(ticket));
+                const fill = await calculate(operationFor(ctx,form.read()), () => check(ticket), snapshot.data.edid_hex);
                 check(ticket);
                 fill();
             } catch (e) { fail(e); }
@@ -422,6 +495,7 @@
             form.el.addEventListener("input",changed);
             form.el.addEventListener("change",changed);
             if (form.transition) form.el.addEventListener("change",changeTiming);
+            form.probe?.trigger.addEventListener("click",changeTiming);
             const focus = form.el.querySelector("input:not([disabled]), select, textarea");
             (focus || cancel).focus();
         }
@@ -434,7 +508,9 @@
         back.hidden=accept.hidden=true;
         body.append(review);
         foot.append(cancel);
-        if (detailedTimings.includes(operation) && !options.direct) foot.append(reset);
+        if (!options.direct && (detailedTimings.includes(operation) ||
+                ["set_property_inclusion","set_standard_timings","set_cvt_timings"].includes(operation)))
+            foot.append(reset);
         foot.append(back,next,accept);
         dialog.append(header,body,error,foot);
         document.body.append(dialog);
@@ -450,11 +526,20 @@
     function capacity(e) {
         if (!e) return doc.free_descriptors+" of 4 descriptor slots free";
         if (e.error) return "Needs repair";
-        if (e.free!=null) return e.free+(e.free===1?" byte free":" bytes free");
+        if (e.free!=null) {
+            const free=e.free+(e.free===1?" byte free":" bytes free");
+            const slots=(size,label)=>Math.floor(e.free/size)+" "+label;
+            if (e.tag===16) return free+" · Room for "+slots(18,"detailed")+", "+slots(2,"standard")+
+                " or "+slots(3,"CVT")+" (shared space)";
+            if (e.tag===2) return free+" · "+slots(18,"detailed timing slots")+
+                (e.decoded?.revision===3?" shared with data blocks":"");
+            return free;
+        }
         return e.checksum_valid ? "Checksum valid" : "Invalid checksum";
     }
 
-    const transferableBlock = e => e && !e.error && targets[e.tag] && (e.tag!==2 || e.decoded?.revision===3);
+    const transferableBlock = e => e && !e.error && !e.version_issue && targets[e.tag] &&
+        (e.tag!==2 || [1,2,3].includes(e.decoded?.revision));
     function savedExtension(ext,whole=false) {
         // Maps, insertions and moves can change a block's physical index.
         // New blocks have no original, even when the type and slot match.
@@ -465,7 +550,15 @@
         if (saved?.index!==index || saved.error) return null;
         return whole || saved.raw.slice(0,4)===ext.raw.slice(0,4) ? saved : null;
     }
-    function resetList(group,label,ext=null,index=null,after=null) {
+    const cruEstablishedNote="CRU replaces all three established timing bytes. This clears the six other "+
+        "EDID modes and all seven manufacturer bits. Use Restore all 3 bytes to recover the original.";
+    const partialVtbBase=(group,ext)=>group==="standard" && ext?.tag===16 &&
+        doc.base.edid_revision>=3 && doc.base.standard_timings.length<8;
+    const draftVtbEdit=(group,ext)=>partialVtbBase(group,ext) && (ext.decoded.standard_timings.length || ext.free>=2);
+    const draftVtbReset=(group,ext,saved)=>partialVtbBase(group,ext) && saved?.decoded?.standard_timings?.length>0 &&
+        ws.originalDocument()?.base.standard_timings.length===8;
+    const vtbDraftNote="Fill all eight base slots or clear the VTB standard list before checked export or use on a display.";
+    function resetList(group,label,ext=null,index=null,after=null,collection=null) {
         const snapshot=ws.snapshot();
         const saved=savedExtension(ext,group==="extension");
         if (!snapshot || snapshot.data.document!==doc || (ext && !saved)) {
@@ -474,33 +567,78 @@
         }
         const params={group,action:"reset",source:snapshot.original_hex,block:ext?.index??0};
         if (saved && saved.index!==ext.index) params.source_block=saved.index;
+        if (group==="extension" && (saved.raw.slice(0,4)!==ext.raw.slice(0,4) ||
+            ext.tag===2 && ext.decoded.revision<3)) params.restore_local=true;
         if (index!=null) params.index=index;
+        if (collection!=null) params.collection_index=collection;
         const heading=group==="extension" ? "Reset from original block "+saved.index+
             (saved.name===ext.name ? "" : " · "+saved.name) :
             saved ? "Restore "+label+" from original block "+saved.index : "Restore original "+label;
-        direct("edit_list",params,{ext,heading,after,subtitle:"From the display or file opened in this tab"});
+        if (draftVtbReset(group,ext,saved)) params.allow_partial_base=true;
+        const reviewNote=params.allow_partial_base ? vtbDraftNote : params.restore_local ?
+            "Restore all 128 bytes from the opened display or file, including its original hardware details. "+
+            "This discards subsequent edits to the selected block." : group==="hdmi" ?
+            "The original list includes unassigned or duplicate HDMI codes. Restore only those resolutions "+
+            "as an offline draft, keeping the current physical address and other HDMI settings." :
+            group==="established-cru" ? cruEstablishedNote : group==="established-bytes" ?
+            "Restore all 17 EDID modes and the original seven manufacturer bits. Other changes stay in place." : null;
+        direct("edit_list",params,{ext,heading,after,reviewNote,subtitle:"From the display or file opened in this tab"});
+    }
+    const needsBaseTiming=()=>doc.base.edid_revision>=3 || (parseInt(doc.base.raw.slice(48,50),16)&2);
+    function clearBaseDraft() {
+        direct("edit_list",{group:"detailed",action:"clear",block:0,allow_empty_base:true},{
+            heading:"Delete all base detailed resolutions",
+            reviewNote:"This removes the required preferred timing and updates references to deleted resolutions. "+
+                "Restore a first timing before checked export or use on a display.",
+        });
     }
     function listMenu(group,label,ext=null) {
         const entries=[];
         if (group==="established") {
-            // The eleven timings exposed by CRU 1.5.3. Other EDID modes
-            // and manufacturer bits are handled by the regular list editor.
-            const preset=["640x480@60","640x480@72","640x480@75","800x600@56","800x600@60",
-                "800x600@72","800x600@75","1024x768@60","1024x768@70","1024x768@75","1280x1024@75"];
-            entries.push(["All CRU presets",()=>direct("set_established_timings",{timings:preset},
-                {heading:"Use CRU’s established resolutions"})],
+            entries.push(["Edit CRU presets…",()=>open("set_established_timings",{
+                heading:"Choose CRU presets for all 3 bytes",fixed:{cru_mask:true},
+                initial:{timings:doc.base.established_timings},reviewNote:cruEstablishedNote,
+            })],
+                ["All CRU presets",()=>direct("set_established_timings",{timings:catalog.cru_established,cru_mask:true},
+                    {heading:"Set all 3 bytes to 2F CF 00",reviewNote:cruEstablishedNote})],
+                ["None (CRU)",()=>direct("edit_list",{group:"established-cru",action:"clear"},
+                    {heading:"Clear all 3 established timing bytes",reviewNote:cruEstablishedNote})],
+                ["Reset CRU presets",()=>resetList("established-cru","CRU presets across all 3 bytes")],
+                ["Restore all 3 bytes",()=>resetList("established-bytes","established timing bytes")],
                 ["All EDID modes",()=>direct("set_established_timings",{timings:catalog.established},
                     {heading:"Select all established resolutions"})]);
         }
-        const preferred=group==="detailed" && !ext && (doc.base.edid_revision>=3 || (parseInt(doc.base.raw.slice(48,50),16)&2));
+        const preferred=group==="detailed" && !ext && needsBaseTiming();
         if (!preferred || doc.base.detailed_timings.length>1) {
             const action=preferred?"keep-first":"clear";
             const text=preferred?"Keep first only":group==="established"?"None":"Delete all";
             entries.push([text,()=>direct("edit_list",{group,action,block:ext?.index??0},
                 {ext,heading:preferred?"Keep the first detailed resolution":"Clear "+label})]);
         }
-        if (!ext || savedExtension(ext)) entries.push(["Reset list",()=>resetList(group,label,ext)]);
-        return listActions(label,entries);
+        if (preferred && doc.base.detailed_timings.length)
+            entries.push(["Delete all as offline draft",clearBaseDraft]);
+        if (draftVtbEdit(group,ext))
+            entries.push(["Edit as offline draft…",()=>open("set_standard_timings",{
+                ext,fixed:{target:"vtb",allow_partial_base:true},initial:{timings:ext.decoded.standard_timings},
+                heading:"Standard resolutions · Offline draft",reviewNote:vtbDraftNote,
+            })]);
+        const saved=savedExtension(ext);
+        if (!ext || saved) entries.push([draftVtbReset(group,ext,saved) ? "Reset as offline draft" : "Reset list",
+            ()=>resetList(group,label,ext)]);
+        const menu=listActions(label,entries);
+        if (ext?.tag===16 && saved && menu) {
+            const [offset,size]={detailed:[2,18],cvt:[3,3],standard:[4,2]}[group];
+            const count=e=>parseInt(e.raw.slice(2*offset,2*offset+2),16);
+            const needed=(count(saved)-count(ext))*size-ext.free;
+            const needsBase=partialVtbBase(group,ext) && count(saved)>0 && !draftVtbReset(group,ext,saved);
+            if (needed>0 || needsBase) {
+                const reset=menu.options[menu.options.length-1];
+                reset.disabled=true;
+                reset.textContent+=needed>0 ? " · Needs "+needed+" more "+(needed===1?"byte":"bytes") :
+                    " · Fill all eight base slots first";
+            }
+        }
+        return menu;
     }
     function listActions(label,entries) {
         if (!entries.length) return null;
@@ -520,12 +658,25 @@
         return hdmi?.three_d_present!==false || hdmi.issues.length>0 ||
             (hdmi.video_present && ext.decoded.parse_warnings.length>0);
     }
+    const ctaRecords = ext => ext.tag===2 ? ext.decoded?.records : ext.decoded?.nested_cta_records;
     // A reference in another CTA collection can still name this list.
     function videoReferences(d) {
-        return d?.extensions.some(ext=>{
-            const rows=ext.tag===2 ? ext.decoded?.records : ext.decoded?.nested_cta_records;
-            return rows?.some(r=>linkedCta(ext,r,r.decoded) || r.decoded?.hdmi_vics?.length);
-        });
+        return d?.extensions.some(ext=>ctaRecords(ext)?.some(r=>
+            linkedCta(ext,r,r.decoded) || r.decoded?.hdmi_vics?.length));
+    }
+    // Equal reference bytes can name different timings after a move. The reset
+    // operation resolves the original targets and checks the new positions.
+    function linkTargets(d) {
+        // Reset matches equal targets in their own physical block first.
+        const detailed=d.base.detailed_timings.map(t=>[0,t]), video=[];
+        for (const ext of d.extensions) {
+            if (ext.tag===2) detailed.push(...timings(ext).map(t=>[ext.index,t]));
+            for (const r of ctaRecords(ext) ?? []) {
+                if (r.tag===2 || r.tag===6 || r.tag===7 && [34,35,42].includes(wireTag(r)))
+                    video.push([ext.index,r.tag,r.payload]);
+            }
+        }
+        return JSON.stringify([detailed,video]);
     }
     function listKind(r) {
         if (r.tag===1) return "Audio";
@@ -552,9 +703,11 @@
             if (kind!=="Audio" && ext.records.some(r=>listKind(r)===(kind==="TV"?"4:2:0 only":"TV") &&
                     ext.decoded.records[r.index]?.decoded?.some(v=>items.some(item=>item.vic===v.vic)))) continue;
             const one=record && prior.length===1 && current.length===1 && saved.index===record.index;
-            const names=items.slice(0,3).map(item=>kind==="Audio" ?
-                (catalog.audio_extensions[item.format_code_extension] || catalog.formats[item.format_code] || "Format "+item.format_code)+
-                (item.max_channels?" "+item.max_channels+" ch":"") : "VIC "+item.vic+(item.native?" native":""));
+            const names=items.slice(0,3).map(item=>{
+                if (kind!=="Audio") return "VIC "+item.vic+(item.native?" native":"");
+                return opaqueAudioLabel(item) || fields.audioName(catalog,item.format_code,item.format_code_extension)+
+                    (item.max_channels?" "+item.max_channels+" ch":"");
+            });
             if (items.length>3) names.push("+"+(items.length-3));
             const source="block "+parent.index+", record "+(saved.index+1)+" · "+kind+" · "+names.join(", ");
             const label=one ? "Reset from original record "+(saved.index+1) :
@@ -603,6 +756,10 @@
         const add=actionButton("+ Add","program_timing",{...place,fixed:{target,...scope}},"ew-button ew-primary");
         const raw=did?"add_displayid_timing":"add_detailed_timing";
         const rawAdd=actionButton("Add raw",raw,{...place,fixed:did?scope:{target},hideCreate:true,hideRecord:true});
+        if (ext?.free!=null && !did && ext.free<18) {
+            add.disabled=rawAdd.disabled=true;
+            add.title=rawAdd.title="Free at least 18 bytes in this extension to add a detailed timing.";
+        }
         const extended=record && (record.revision&0x70);
         const key=record && recordKey(ext,record);
         const menu=record ? listActions(heading,[
@@ -611,7 +768,14 @@
             ...resetRecord(ext,record,null,key,place.after),
         ]) : listMenu("detailed",heading,ext);
         const actions=inline(extended?null:add,extended?null:rawAdd,menu);
-        const block=section(heading,actions,hint(capacity(ext)));
+        let available=capacity(ext);
+        if (did && ext.free!=null) {
+            const stride=20+(((record?.revision ?? 0)>>4)&7);
+            const slots=Math.max(0,Math.floor((ext.free-(record ? 0 : 3))/stride));
+            available+=" · "+slots+" timing slot"+(slots===1?"":"s")+
+                (record ? " in this list" : " in a new list");
+        }
+        const block=section(heading,actions,hint(available));
         if (extended) block.append(hint("This record has extra bytes per timing. Add new timings in a separate list."));
         const canResetTiming=(t,index)=>{
             const old=prior?.[index];
@@ -665,6 +829,9 @@
                 chooseAction("More…",[
                     ["Edit raw fields",()=>open(did?"set_displayid_timing":"set_detailed_timing",
                         {...place,fixed,current:t,hideRecord:true})],
+                    ...(separateSync(t) ? [] : [["Edit as CRU 1.5.3",()=>open("program_timing",{
+                        ...edit,copiedTiming:t,pasteFlags:"cru",heading:"Convert composite sync · "+title,
+                    })]]),
                     ...(extended ? [] : [["Insert above",()=>open("program_timing",
                         {...place,fixed:{target,position:index,...scope}})]]),
                     ...(canPaste ? [["Paste here",()=>open("program_timing",{...edit,copiedTiming:clip.timing,
@@ -674,10 +841,11 @@
                     ["Copy",()=>{
                         state.clipboard={timing:t,label:displayName()+" · "+nameOf(ext),
                             source:{block:ext?.index,index:record?timings(ext).indexOf(t):index,target}};
-                        draw(); ws.notify("Copied "+title+" in this browser.");
+                        copiesChanged(); ws.notify("Copied "+title+" in this browser.");
                     }],
-                    ["Remove",()=>direct(did?"remove_displayid_timing":"remove_detailed_timing",fixed,{...place,
-                        heading:"Remove "+title})],
+                    !ext && list.length===1 && needsBaseTiming() ? ["Remove as offline draft",clearBaseDraft] :
+                        ["Remove",()=>direct(did?"remove_displayid_timing":"remove_detailed_timing",fixed,{...place,
+                            heading:"Remove "+title})],
                 ]));
             const flags = [mhz(t)];
             if (!ext && index===0) flags.push("First detailed timing");
@@ -708,8 +876,17 @@
         }).join(" · ");
         const group=operation==="set_cvt_timings"?"cvt":operation==="set_established_timings_iii"?"established-iii":
             operation==="set_established_timings"?"established":fixed.target==="additional"?"additional":"standard";
-        return row(label+" ("+values.length+")",summary || "Empty",inline(actionButton("Edit",operation,
-            {fixed,ext,initial:{[name]:values},heading:label}),listMenu(group,label,ext)));
+        if (group==="standard" && ext?.tag===16 && doc.base.edid_revision<3)
+            return row(label+" ("+values.length+")",summary,hint("VTB standard timings require EDID 1.3 or newer."));
+        const edit=actionButton("Edit",operation,{fixed,ext,initial:{[name]:values},heading:label});
+        let reason="";
+        if (ext?.tag===16) {
+            const size=group==="standard"?2:3;
+            if (!values.length && ext.free<size) reason="Free at least "+size+" bytes in this VTB first.";
+            else if (partialVtbBase(group,ext)) reason="Fill all eight base standard timing slots first.";
+            if (reason) edit.disabled=true;
+        }
+        return row(label+" ("+values.length+")",summary || reason || "Empty",inline(edit,listMenu(group,label,ext)));
     }
 
     function identifiers(e) {
@@ -718,8 +895,20 @@
         const panel=section(label,null);
         if (!e) panel.append(listRow("Established",b.established_timings,"set_established_timings"));
         panel.append(listRow("Standard",b.standard_timings,"set_standard_timings",{target:e?"vtb":"base"},e));
-        if (!e && b.edid_revision >= 2)
+        if (draftVtbEdit("standard",e))
+            panel.append(hint("To work before all eight base slots are filled, choose Standard → List… → Edit as offline draft."));
+        if (!e && b.edid_revision >= 2) {
             panel.append(listRow("Additional standard",b.additional_standard_timings,"set_standard_timings",{target:"additional"}));
+            const timings=[...b.standard_timings,...b.additional_standard_timings];
+            const together=actionButton("Edit together","set_standard_timings",{
+                fixed:{target:"combined"},initial:{timings},heading:"All standard resolutions",
+                reviewNote:"Reordering keeps each occupied slot. Changing the number of rows fills the eight base slots "+
+                    "first, then the additional descriptors in groups of six.",
+            });
+            panel.append(row("Combined standard ("+timings.length+")",
+                "Move resolutions between the base and additional lists.",
+                inline(together,listMenu("combined","Combined standard"))));
+        }
         if (!e && b.edid_revision >= 4) {
             const entry=listRow("Established III",b.established_timings_iii,"set_established_timings_iii");
             const warning=baseDescriptorConflict(b,0xf7);
@@ -744,17 +933,124 @@
                 color_type:(parseInt(b.raw.slice(48,50),16)>>3)&3},
             set_chromaticity:b.chromaticity,
             set_manufacturer_id:b,set_model_code:b,set_serial_number:{serial:b.serial_number},
-            set_monitor_name:{name:b.monitor_name},set_monitor_serial:{serial:b.monitor_serial},
+            set_monitor_name:{name:doc.property_text.name},set_monitor_serial:{serial:doc.property_text.text_serial},
             set_display_text:{text:descriptor?.text},set_display_range_limits:b.display_range_limits,
         };
         return {current:values[name] || {},fixed:propertyTags[name]?{create:!descriptor}:{}};
     }
+    function propertyInclusionForm(ctx) {
+        const b=ctx.doc.base;
+        const saved=ctx.excludedProperties;
+        const labels={range:"frequency limits",name:"monitor name",serial:"text serial"};
+        const order=Object.keys(labels);
+        const state={};
+        let capacity=ctx.doc.free_descriptors;
+        const el=node("div",{class:"ew-fields"},hint("Detailed timings and other descriptors keep their space. "+
+            "Remaining slots go to frequency limits, then the monitor name, then the text serial."));
+        const status=node("p",{class:"ew-note ew-wide",role:"status"});
+        const cru=node("input",{type:"checkbox"});
+        const locked=[];
+        el.append(node("label",{class:"ew-toggle ew-wide"},cru,"Use CRU 1.5.3 property rules"),status);
+        function include(key,operation,content) {
+            const active=b.descriptors.some(d=>d.tag===propertyTags[operation]);
+            if (active) capacity++;
+            const required=ctx.requiredProperties[operation];
+            const box=node("input",{type:"checkbox",checked:Boolean(required || active || saved[key]?.include),
+                disabled:Boolean(required)});
+            state[key]=box;
+            const group=node("fieldset",{},node("legend",{},node("label",{class:"ew-toggle"},box,"Include "+labels[key])));
+            if (required) {
+                const reason=hint(required);
+                locked.push({box,reason});
+                group.append(reason);
+            }
+            group.append(content);
+            return group;
+        }
+        const rates=node("div",{class:"ew-fields"});
+        el.append(include("range","set_display_range_limits",rates));
+        const limitKeys=["min_v_rate_hz","max_v_rate_hz","min_h_rate_khz","max_h_rate_khz","max_pixel_clock_mhz"];
+        const limitLabels=["Minimum vertical rate (Hz)","Maximum vertical rate (Hz)","Minimum horizontal rate (kHz)",
+            "Maximum horizontal rate (kHz)","Maximum pixel clock (MHz)"];
+        const limits=limitKeys.map((key,i)=>{
+            const input=node("input",{type:"number",step:i===4?"0.25":"1",value:
+                b.display_range_limits?.[key] ?? saved.range?.value[i] ?? "","data-field":key});
+            const field=labelled(limitLabels[i],input);
+            if (i===4) field.classList.add("ew-wide");
+            rates.append(field);
+            return input;
+        });
+        const name=node("input",{type:"text",maxLength:13,value:ctx.doc.property_text.name ?? saved.name?.value ?? "",
+            "data-field":"name"});
+        const serial=node("input",{type:"text",maxLength:13,
+            value:ctx.doc.property_text.text_serial ?? saved.serial?.value ?? "",
+            "data-field":"text_serial"});
+        el.append(node("div",{},include("name","set_monitor_name",labelled("Monitor name",name))),
+            node("div",{},include("serial","set_monitor_serial",labelled("Text serial",serial))),
+            hint("Use 1–13 printable ASCII characters for each text field. "+
+                "Unchecked values stay in this tab for this document. The EDID leaves them out."));
+        const selected=()=>order.filter(key=>state[key].checked);
+        const describe=keys=>keys.map(key=>labels[key]).join(", ");
+        function placement() {
+            const chosen=selected(), omitted=chosen.slice(capacity), placed=chosen.slice(0,capacity);
+            let notice="";
+            if (cru.checked) {
+                notice=b.edid_revision===4 ? " Continuous frequency "+(placed.includes("range")?"on.":"off.") :
+                    " Default GTF off.";
+                if (placed.includes("range"))
+                    notice+=" CRU writes the five limits without custom GTF or CVT data. Use a 10 MHz clock step.";
+                if (b.edid_revision===3 && (!placed.includes("name") || !placed.includes("range")))
+                    notice+=" EDID 1.3 needs both a monitor name and frequency limits. New omissions require an offline draft.";
+            }
+            return capacity+" descriptor "+(capacity===1?"slot":"slots")+" available. "+
+                "Included in the EDID · "+(describe(placed) || "none")+
+                (omitted.length?". No room for "+describe(omitted)+". Those values stay in this tab.":".")+notice;
+        }
+        const update=()=>{
+            for (const {box,reason} of locked) {
+                box.disabled=!cru.checked;
+                if (box.disabled) box.checked=true;
+                reason.hidden=cru.checked;
+            }
+            status.textContent=placement();
+        };
+        el.addEventListener("change",update);
+        update();
+        return {el,reviewNote:placement,read:()=>{
+            const include=selected();
+            const params={include,omit:include.slice(capacity)};
+            if (cru.checked) params.cru_inclusion=true;
+            if (name.value) params.name=name.value;
+            if (serial.value) params.text_serial=serial.value;
+            if (state.range.checked || limits.some(input=>input.value!=="" || input.validity.badInput)) {
+                if (limits.some(input=>input.value==="" || !input.validity.valid))
+                    throw new Error("Enter all four whole-number frequency limits and the pixel clock.");
+                const values=limits.map(input=>input.valueAsNumber);
+                // Keep an untouched fitted range verbatim. Exclusion still needs its values for this tab.
+                if (cru.checked || !state.range.checked ||
+                    values.some((value,i)=>value!==b.display_range_limits?.[limitKeys[i]])) {
+                    params.limits=values;
+                    if (saved.range?.template) params.range_template=saved.range.template;
+                }
+            }
+            if (state.name.checked && !params.name) throw new Error("Enter a monitor name to include.");
+            if (state.serial.checked && !params.text_serial) throw new Error("Enter a text serial to include.");
+            return params;
+        }};
+    }
+
     function descriptors() {
         const b=doc.base;
         const options=["set_base_features","set_chromaticity","set_manufacturer_id","set_model_code","set_serial_number",
             ...Object.keys(propertyTags)];
         const menu=operationMenu("Edit properties…",options,baseOptions);
-        const panel=section("Display properties",inline(menu,
+        const required={};
+        const excluded=ws.snapshot()?.data.excludedProperties || {};
+        const inclusion=actionButton("Include properties…","set_property_inclusion",{
+            heading:"Include display properties",requiredProperties:required,excludedProperties:excluded});
+        const device=actionButton("Device ID…","set_manufacturer_id",{
+            cruDevice:true,heading:"CRU device ID"});
+        const panel=section("Display properties",inline(menu,inclusion,device,
             button("Reset product ID",()=>resetList("identity","manufacturer and product ID"))));
         const repeated=new Set();
         for (const [name,tag] of Object.entries(propertyTags)) {
@@ -769,7 +1065,12 @@
             edit.disabled=repeated.has(name);
             return edit;
         }
-        const required={};
+        inclusion.disabled=["set_monitor_name","set_monitor_serial","set_display_range_limits"].some(n=>repeated.has(n));
+        if (inclusion.disabled) inclusion.title="Resolve repeated properties under Four descriptor slots first.";
+        const names={name:"monitor name",serial:"text serial",range:"frequency limits"};
+        const held=Object.keys(excluded).map(key=>names[key]);
+        if (held.length) panel.append(hint("Saved outside the EDID in this tab · "+held.join(", ")+
+            ". Use Include properties to review these values."));
         if (b.edid_revision===3) {
             required.set_monitor_name="EDID 1.3 requires a monitor name.";
             required.set_display_range_limits="EDID 1.3 requires frequency limits.";
@@ -805,7 +1106,7 @@
         }
         panel.append(summarize("Four descriptor slots",table));
         const original=ws.originalDocument()?.base;
-        const preferred=b.edid_revision>=3 || (parseInt(b.raw.slice(48,50),16)&2);
+        const preferred=needsBaseTiming();
         const free=b.descriptors.some((d,i)=>(i || !preferred) && /^000000(?:00|10)0{28}$/.test(d.raw));
         if (free && original?.edid_revision===b.edid_revision) {
             const names={252:"monitor name",255:"text serial",253:"frequency limits"};
@@ -849,35 +1150,81 @@
                 ws.notify("Apply or reset pending edits before copying resolutions.", "warning");
                 return;
             }
-            resolutionCopy = {source:snapshot.data.edid_hex, label:displayName()};
-            draw();
+            const held = snapshot.data.excludedProperties;
+            const pastedChoices = {
+                name:Boolean(held?.name?.include), serial:Boolean(held?.serial?.include),
+                range:held?.range?.include ? held.range.value : null,
+            };
+            resolutionCopy = {source:snapshot.data.edid_hex, label:displayName(), pastedChoices};
+            copiesChanged();
             ws.notify("Copied the resolution set from " + resolutionCopy.label + ". Open another display or file to paste.");
         });
         copy.id = "copy-resolution-set";
-        const controls = [copy];
+        const working = doc;
+        const copyTarget = () => {
+            const target = ws.snapshot();
+            if (target?.data.document !== working || ws.hasPending()) {
+                ws.notify("Apply or reset pending edits before making a CRU file copy.", "warning");
+                return null;
+            }
+            return target;
+        };
+        const fileControl = indexed => {
+            const accept = indexed ? ".dat,.inf" : document.getElementById("file-input").accept;
+            const file = node("input", {type:"file",hidden:true,accept});
+            let target;
+            const control = button(indexed ? "CRU indexed file copy…" : "CRU file copy…", () => {
+                target = copyTarget();
+                if (target) file.click();
+            });
+            if (indexed) control.id = "cru-indexed-file-copy";
+            control.title = indexed ? "Copy only indexed extensions from a DAT or INF to a separate offline file" :
+                "Review and download a separate offline copy using CRU’s file layout";
+            file.addEventListener("change", () => {
+                const donor = file.files[0];
+                file.value = "";
+                if (donor && target) ws.reviewCruFile(target, donor, {indexed});
+            });
+            return [control, file];
+        };
+        const controls = [copy, ...fileControl(false), ...fileControl(true)];
         const clip = resolutionCopy;
         if (clip) {
+            const filter = choices([["all","All established timings"],["cru","CRU 1.5.3 timings"]],"all");
+            filter.setAttribute("aria-label","Pasted established timings");
             const paste = button("Paste resolution set", () => direct("copy_resolutions",
-                {source:clip.source, match_descriptors:true}, {
-                    heading:"Paste resolutions from " + clip.label,
+                {source:clip.source, match_descriptors:true, ...(filter.value==="cru" ? {cru_mask:true} : {})}, {
+                    heading:"Paste resolutions from " + clip.label, pastedChoices:clip.pastedChoices,
                     subtitle:displayName() + " keeps its identity and HDMI address.",
                     prompt:"Review all timings, ranges and extensions. The destination keeps its own name and serial " +
-                        "text when the copied display includes those fields. Missing fields will be omitted.",
+                        "text when the copied display includes those fields. Omitted values stay in this tab.",
                 }));
             paste.id = "paste-resolution-set";
             const clear = button("Clear copied set", () => {
                 resolutionCopy = null;
-                draw();
+                copiesChanged();
                 ws.notify("Cleared the copied resolution set.");
             });
             clear.id = "clear-resolution-set";
-            controls.push(paste, clear);
+            const toFile = button("CRU clipboard file copy…", () => {
+                const target = copyTarget();
+                if (!target || clip !== resolutionCopy) return;
+                ws.reviewCruFile(target, null, {clipboard:{
+                    source:clip.source, label:clip.label, current:() => clip === resolutionCopy,
+                }});
+            });
+            toFile.id = "cru-clipboard-file-copy";
+            toFile.title = "Download a separate offline file using CRU’s file layout and the copied EDID bytes";
+            controls.push(filter, paste, toFile, clear);
         }
         const restrictions=limitRestrictions(doc);
         const limits=Object.keys(restrictions).filter(name=>!restrictions[name]);
         root.append(tools(selector,rows.length?lists:null,actionButton("Copy from file","copy_resolutions"), ...controls,
             button("Copy extensions",()=>open("copy_extensions",{heading:"Copy extensions from a file",subtitle:displayName()})),
-            button("Resolve defaults",()=>open("resolve_defaults",{heading:"Resolve CRU defaults",subtitle:displayName()})),
+            button("Replace overrides",()=>open("replace_extensions",{
+                heading:"Replace extension overrides",subtitle:displayName()})),
+            ws.snapshot()?.origin.model_profile ? null :
+                button("Resolve defaults",()=>open("resolve_defaults",{heading:"Resolve CRU defaults",subtitle:displayName()})),
             limits.length ? operationMenu("Limit…",limits) : null,
             button("Open plan",()=>open("plan",{plan:true,heading:"Review an edit plan"}))));
         if (restrictions.cap_refresh) root.append(hint(restrictions.cap_refresh));
@@ -978,7 +1325,10 @@
             break;
         case "set_infoframes": initial.descriptors=d.descriptors; break;
         case "set_display_device": initial.additional_primaries=d.additional_primaries; break;
-        case "set_hdr_static": current.metadata_type1=d.static_metadata_type1; break;
+        case "set_hdr_static":
+            current.metadata_type1=d.static_metadata_type1;
+            current.canClearLuminance=record.payload.length>6 && record.payload.length<=12;
+            break;
         case "set_hdr_dynamic": initial.entries=d.entries; break;
         case "set_room_configuration": initial=d; break;
         case "set_speaker_locations":
@@ -993,15 +1343,15 @@
         const group=collection==null ? {} : {collection_index:collection};
         return {index:ext.index,...group,position:r.index};
     }
-    function otherAudioButton(r,{ext,collection},index) {
+    function otherAudioButton(r,{ext,collection},index,known=null) {
         const offset=index*6;
         const add=offset===r.payload.length;
-        const label=add ? "Add other format" : "Edit other format";
+        const label=add ? "Add other format" : known ? "Edit CRU fields" : "Edit other format";
         const group=collection==null ? "" : " · CTA in record "+(collection+1);
         const control=actionButton(label+"…","edit_record",{
             ext, fixed:{...recordKey(ext,r,collection),action:"replace"},
             heading:label+group+" · Audio record "+(r.index+1)+" · Entry "+(index+1),
-            otherAudio:{payload:r.payload,offset}
+            otherAudio:{payload:r.payload,offset,assigned:known?.format_code===15}
         });
         if (add && index===10) {
             control.disabled=true;
@@ -1020,13 +1370,22 @@
         if (extra) {
             const add=actionButton(addLabel,extra,{...context,hideCreate:true,omit:["index"]});
             pane.append(add);
-            if ((video || audio) && items.length>=(audio ? 10 : restricted ? 30 : 31)) {
-                add.disabled=true;
-                const route=restricted ? title("set_y420_video_modes") : title(extra)+" → Destination list → New list";
-                pane.append(hint("This list is full. Start another with CTA controls… → "+route+"."));
+            if (video || audio) {
+                const kind=audio?"audio":restricted?"y420":"video";
+                const space=fields.ctaListSpace(context.ext,context.collection,kind);
+                add.disabled=!space.fits(r);
+                if (audio) {
+                    const other=otherAudioButton(r,context,items.length);
+                    other.disabled=add.disabled;
+                    pane.append(other);
+                }
+                if (add.disabled) {
+                    const route=restricted ? title("set_y420_video_modes") : title(extra)+" → Destination list → New list";
+                    pane.append(hint(space.create ? "This list is full. Start another with CTA controls… → "+route+"." :
+                        "No room for another entry here. Free space or choose a different list."));
+                }
             }
         }
-        if (audio) pane.append(otherAudioButton(r,context,items.length));
         items.forEach((item,index)=>{
             const fixed={...context.fixed,index};
             const ctx={...context,fixed};
@@ -1044,7 +1403,7 @@
                     caption=[item.max_channels ? item.max_channels+" channels" : null,item.sample_rates_khz.join(", ")+" kHz",
                         item.bit_depths?.length ? item.bit_depths.join("/")+" bit":null].filter(Boolean).join(" · ");
                 } else {
-                    label=extension==null ? "Other · format 0" : "Other · extension "+extension;
+                    label=opaqueAudioLabel(item);
                     caption="Hex bytes "+r.payload.slice(index*6,index*6+6).match(/../g).join(" ");
                     other=otherAudioButton(r,context,index);
                 }
@@ -1054,8 +1413,15 @@
                     item.alternate_rate ? "Also advertises 1000/1001" : null,
                     item.min_vblank_us != null ? item.min_vblank_us+" µs requested" : null].filter(Boolean).join(" · ");
             }
-            if (other) controls.append(other);
-            else if (video || audio) controls.append(actionButton("Edit","set_"+type,ctaOptions("set_"+type,ctx,item)));
+            if (audio) {
+                const options=ctaOptions("set_audio_format",ctx,item);
+                if (other) {
+                    options.required=["format_code","format_code_extension","channels"];
+                    controls.append(other,actionButton("Choose codec…","set_audio_format",options));
+                } else {
+                    controls.append(actionButton("Edit","set_audio_format",options),otherAudioButton(r,context,index,item));
+                }
+            } else if (video) controls.append(actionButton("Edit","set_video_mode",ctaOptions("set_video_mode",ctx,item)));
             else if (wireTag(r)===42) controls.append(actionButton("Edit","set_cta_type10",ctaOptions("set_cta_type10",ctx,item)));
             controls.append(...reorder(index,items.length,label,destination=>direct("move_"+type,
                 {...fixed,[video||audio?"new_index":"destination"]:destination},context)));
@@ -1092,6 +1458,7 @@
         // These shortcuts update an existing record. Repeated blocks must be
         // edited from their own rows so the target and its initial values agree.
         const existing={
+            set_video_capability:[],set_hdr_static:[],
             set_colorimetry:[],set_room_configuration:[],set_speaker_locations:[],
             set_freesync_range:[],set_dolby_audio:[],set_dolby_vision:[],set_hdmi_audio:[],set_infoframes:[],set_hdr_dynamic:[],
             set_video_formats:[],set_video_preferences:[],set_y420_capability_map:[],
@@ -1119,6 +1486,12 @@
             return opts;
         };
         const entries=ops.map(op=>[title(op),()=>open(op,openOptions(op))]);
+        if (cta && ops.includes("add_audio_format")) {
+            const label="New list with other audio format";
+            entries.push([label,()=>open("edit_record",{
+                ...rawOptions,heading:label,otherAudio:{payload:"",offset:0}
+            })]);
+        }
         if (!cta) {
             const label="New Type "+(ext.decoded.version_major===2?"VII":"I")+" resolution list";
             entries.push([label,()=>open("program_timing",{
@@ -1137,6 +1510,33 @@
         }
         const menu=chooseAction(cta?"CTA controls…":"DisplayID controls…",entries);
         const panel=tools(menu,raw);
+        if (cta) {
+            const video=fields.ctaListSpace(ext,collection,"video");
+            const audio=fields.ctaListSpace(ext,collection,"audio");
+            const minimum={
+                add_video_mode:video.available ? 0 : video.newBytes,
+                add_audio_format:audio.available ? 0 : audio.newBytes,
+                set_y420_video_modes:fields.ctaListSpace(ext,collection,"y420").newBytes,
+                set_speaker_allocation:rows.some(r=>r.tag===4) ? 0 : 4,
+                add_hdmi_support:6,add_hdmi_forum:8,set_freesync_range:9,
+                set_video_capability:3,set_hdr_static:4,set_colorimetry:4,
+            };
+            // Minimum wire sizes for new CRU blocks only. Existing settings
+            // remain editable even when this section has no free bytes.
+            ops.forEach((op,i)=>{
+                if (!existing[op]?.length && minimum[op]>ext.free) menu.options[i+1].disabled=true;
+            });
+            if (ops.includes("add_audio_format")) menu.options[ops.length+1].disabled=!audio.create;
+            raw.disabled=ext.free<1;
+        }
+        const tileIndex=ops.indexOf("set_displayid_tiled_topology");
+        if (tileIndex!==-1) {
+            const reason=tileIssue(ext);
+            if (reason) {
+                menu.options[tileIndex+1].disabled=true;
+                panel.append(hint(reason));
+            }
+        }
         const saved=ext.tag===2 && savedExtension(ext);
         const restore=saved ? originalLists(ext,saved) : [];
         if (restore.length) panel.append(chooseAction("Reinsert original list…",restore));
@@ -1144,24 +1544,31 @@
     }
     function hdmiList(ext,r,collection,current) {
         const saved=savedExtension(ext);
-        // A move can put an unrelated record at the old position. Count even
-        // malformed HDMI records and never borrow a list from another collection.
+        // A sibling edit can shift the sole CTA collection. With multiple
+        // collections, retain the physical selection in both documents.
+        const soleCollection=block=>block.records.filter(row=>row.tag===0x81).length===1;
         const uniqueHdmi=block=>{
             const records=collection==null ? block?.decoded?.records : block?.decoded?.nested_cta_records;
             const matches=records?.filter(row=>row.tag===3 && row.payload.startsWith("030c00"));
-            if (matches?.length===1 && (collection==null || matches[0].record_index===collection))
-                return matches[0].decoded?.hdmi_vics;
+            if (matches?.length!==1) return;
+            if (collection!=null) {
+                const owner=matches[0].record_index;
+                if (block.records[owner]?.revision!==0) return;
+                if (owner!==collection && (block!==saved || !soleCollection(saved) || !soleCollection(ext))) return;
+            }
+            return matches[0].decoded?.hdmi_vics;
         };
         const old=uniqueHdmi(saved);
         const update=(vics,heading)=>direct("set_hdmi_vics",{record_index:r.index,vics},{ext,collection,heading});
         const items=[];
         if (current?.length) items.push(["Delete all",()=>update([],"Clear HDMI resolutions")]);
-        // Automatic reset must not opt in to opaque codes or replay duplicates.
-        // Data blocks → Reset list restores the original bytes with their references.
-        const restorable=Array.isArray(old) && Array.isArray(current) && uniqueHdmi(ext)===current &&
-            new Set(old).size===old.length && old.every(vic=>Number.isInteger(vic) && vic>=1 && vic<=4);
-        if (restorable) items.push(["Reset list",()=>update(old,
-            "Restore HDMI resolutions from original block "+saved.index)]);
+        if (Array.isArray(old) && Array.isArray(current) && uniqueHdmi(ext)===current) {
+            const assigned=new Set(old).size===old.length && old.every(vic=>Number.isInteger(vic) && vic>=1 && vic<=4);
+            if (assigned) items.push(["Reset list",()=>update(old,
+                "Restore HDMI resolutions from original block "+saved.index)]);
+            else if (old.join()!==current.join()) items.push(["Reset as offline draft",()=>
+                resetList("hdmi","HDMI resolutions",ext,null,null,collection)]);
+        }
         if (!items.length) return null;
         return chooseAction("HDMI resolutions…",items);
     }
@@ -1186,9 +1593,20 @@
             const label=r.tag===2 ? "Convert to 4:2:0 only" : "Convert to regular TV resolutions";
             const fixed={group:"video",action:r.tag===2?"to-y420":"to-video",block:ext.index,index:r.index};
             if (collection!=null) fixed.collection_index=collection;
-            actions.append(actionButton(label,"edit_list",{ext,direct:true,fixed,
+            // The decoded VIC already folds native bytes 129–192 into codes 1–64.
+            const vics=list ? d.map(item=>item.vic) : [];
+            const consent=[];
+            if (vics.some(vic=>!Object.hasOwn(catalog.cta_modes,vic))) consent.push("allow_unassigned");
+            if (new Set(vics).size!==vics.length) consent.push("allow_repeats");
+            const convert=actionButton(label,"edit_list",{ext,direct:!consent.length,fixed,
+                omit:Object.keys(catalog.operations.edit_list.params).filter(name=>!consent.includes(name)),
                 heading:label+" (record "+(r.index+1)+")",
-                prompt:"Convert the whole list, keeping its resolution codes, order and native flags."}));
+                prompt:"Convert the whole list, keeping its resolution codes, order and native flags."});
+            if (r.tag===2 && (r.payload.length>60 || ext.free<1)) {
+                convert.disabled=true;
+                convert.title="A 4:2:0-only list holds 30 entries and needs one extra byte.";
+            }
+            actions.append(convert);
         }
         if (ops.includes("set_hdmi_vics")) {
             const menu=hdmiList(ext,r,collection,d?.hdmi_vics);
@@ -1291,13 +1709,57 @@
         }
         return summarize(label+" ("+items.length+")",list);
     }
+    const tileRows=ext=>ext.records.filter(r=>r.tag===0x12 || r.tag===0x28);
+    function tileIssue(ext,selected=null) {
+        const tiles=tileRows(ext);
+        if (!tiles.length) return ext.free<25 ? "A tiled display layout needs 25 free bytes." : "";
+        if (!selected && tiles.length>1) return "Choose Edit on the repeated tiled display record you want to change.";
+        const tile=selected || tiles[0];
+        if (tile.tag!==(ext.decoded.version_major===2 ? 0x28 : 0x12))
+            return "The tile tag belongs to a different DisplayID version. Use Record… to repair it.";
+        if (!tile.tile_fields) return "Unsupported tile header or size. Use Record… to inspect the raw bytes.";
+        return "";
+    }
+    function tileSummary({columns,rows,column,row}) {
+        const grid=columns+" × "+rows;
+        const position="column "+(column+1)+", row "+(row+1);
+        if (column>=columns || row>=rows) return grid+" ("+position+" outside grid)";
+        if (columns===1 && rows===1) return grid;
+        if (rows===1 && columns<=3)
+            return grid+" ("+(column===0 ? "left" : column===columns-1 ? "right" : "center")+")";
+        if (columns===1 && rows<=3)
+            return grid+" ("+(row===0 ? "top" : row===rows-1 ? "bottom" : "middle")+")";
+        return grid+" ("+position+")";
+    }
     function displayOptions(ext,name,r=null) {
+        if (name==="set_displayid_tiled_topology") {
+            if (tileIssue(ext,r)) return null;
+            const tiles=tileRows(ext);
+            const tile=r || tiles[0];
+            const opts={ext,current:tile?.tile_fields || {},fixed:{create:!tile},omit:["record_index","reviewed_tile"]};
+            if (!tile || (tiles.length===1 && !tile.revision && tile.size===25)) return opts;
+            opts.fixed.record_index=tile.index;
+            opts.fixed.reviewed_tile=tile.wire;
+            opts.heading="Edit tiled display record "+(tile.index+1);
+            const details=["CRU 1.5.3 fields · Record "+(tile.index+1)+" at byte "+tile.offset+"."];
+            if (tiles.length>1) details.push("Other tile records stay unchanged. Repeated tiles require an offline draft.");
+            if (tile.revision || tile.size>25) {
+                const tail=tile.payload.slice(44).toUpperCase();
+                details.push("Only the first 22 payload bytes are interpreted. The header changes from "+
+                    tile.wire.slice(0,6).toUpperCase()+" to "+tile.wire.slice(0,2).toUpperCase()+"0016.");
+                if (tail) details.push("Discard trailing bytes "+tail+".");
+                details.push("This conversion requires an offline draft.");
+                opts.confirmTileLoss=true;
+            }
+            opts.reviewNote=details.join(" ");
+            return opts;
+        }
         // A foreign tag may be visible to Linux, but this writer selects the native tag.
         if (r && (r.tag>=0x20)!==(ext.decoded.version_major===2)) return null;
         if (["set_displayid_range","set_displayid_interface"].includes(name)) return displayControl(ext,name,r);
         const d=ext.decoded;
         const values={set_displayid_product_type:d,set_displayid_product_identity:d.product_identity,
-            set_displayid_parameters:d.display_params,set_displayid_tiled_topology:d.tiled_topology};
+            set_displayid_parameters:d.display_params};
         if (name==="set_displayid_codes") {
             if (!r) return {ext,initial:{family:"dmt"},fixed:{create:true},appendCodes:true,
                 omit:["occurrence",d.version_major===2?"bitmap":"wide"]};
@@ -1314,8 +1776,9 @@
     }
     function didRecord(ext,r) {
         const controls=wireActions(ext,r,ext.records.length,null);
+        const layout=r.tile_fields ? tileSummary(r.tile_fields)+" · " : "";
         const frame=node("div",{class:"ew-record"},
-            row((r.index+1)+" · "+r.name,r.size+" bytes · Offset "+r.offset,controls));
+            row((r.index+1)+" · "+r.name,layout+r.size+" bytes · Offset "+r.offset,controls));
         if (r.tag===129) {
             const label="CTA collection ("+r.children.length+")";
             if (r.revision || ext.version_issue) {
@@ -1404,6 +1867,10 @@
 
     function extensions() {
         const list=dataSections(doc);
+        const opened=ws.originalDocument();
+        const changedTargets=videoLinks && opened && opened!==doc && linkTargets(opened)!==linkTargets(doc);
+        const canReset=(ext,saved)=>saved.raw!==ext.raw ||
+            changedTargets && ctaRecords(ext)?.some(r=>linkedCta(ext,r,r.decoded));
         const selected=getExt() || list[0] || doc.extensions[0];
         const hasMap=doc.extensions.some(e=>e.tag===240);
         const managed=doc.extension_override!=null;
@@ -1437,13 +1904,41 @@
         });
         const panel=section("Extension blocks",inline(choose,add,listMenu("extensions","Extension blocks")));
         const clip=extensionCopy;
-        const paste=(index,position)=>actionButton(index===undefined?"Paste as new":"Paste here","copy_extension",{
-            direct:true, fixed:{source:clip.source,source_index:clip.index,...(index===undefined?{}:{index})},
-            heading:index===undefined?"Insert the copied block":"Replace block "+index,
-            subtitle:clip.label, after:index===undefined?inserted:at(position),
-        });
-        if (clip) panel.append(row("Copied "+clip.label,"Available in this tab until cleared or reloaded.",
-            inline(paste(undefined,list.length),button("Clear copy",()=>{extensionCopy=null;draw();}))));
+        const paste=(index,position)=>{
+            const add=index===undefined;
+            const control=button(add?"Paste as new":"Paste here",()=>{
+                const params={source:clip.source,source_index:clip.index};
+                if (!add) params.index=index;
+                if (clip.exact) params.require_exact=true;
+                direct("copy_extension",params,{heading:add?"Insert the copied block":"Replace block "+index,
+                    subtitle:clip.label,after:add?inserted:at(position),
+                    reviewNote:clip.exact?"All 128 bytes of the copied extension match the source.":
+                        "Paste keeps local display details and may adjust the block to preserve links and counts."});
+            });
+            control.dataset.operation="copy_extension";
+            return control;
+        };
+        if (clip) {
+            const exact=node("input",{type:"checkbox",checked:Boolean(clip.exact),
+                onchange:event=>{clip.exact=event.target.checked;}});
+            const target=doc;
+            const toFile=index=>{
+                const snapshot=ws.snapshot();
+                if (snapshot?.data.document!==target || ws.hasPending() || clip!==extensionCopy) {
+                    ws.notify("Finish pending edits and select the copied block again.","warning"); return;
+                }
+                ws.reviewCruBlock(snapshot,{source:clip.source,sourceIndex:clip.index,index,label:clip.label,
+                    current:()=>clip===extensionCopy});
+            };
+            const offline=chooseAction("Copy to offline file…",[
+                ["Add as new block",()=>toFile()],
+                ...list.filter(transferableBlock).map(ext=>["Replace "+nameOf(ext),()=>toFile(ext.index)]),
+            ]);
+            offline.title="Copy all 128 bytes, including any HDMI address, to a separate BIN without editing this tab";
+            panel.append(row("Copied "+clip.label,"Available in this tab until cleared or reloaded.",
+                inline(node("label",{},exact," Require all 128 bytes to match"),
+                    paste(undefined,list.length),offline,button("Clear copy",()=>{extensionCopy=null;copiesChanged();}))));
+        }
         if (!doc.extensions.length) panel.append(hint("No extensions. Add one to store more resolutions or capabilities."));
         for (const ext of doc.extensions) {
             const index=ext.index;
@@ -1465,12 +1960,12 @@
                             ws.notify("Finish pending edits before copying this block.","warning"); return;
                         }
                         extensionCopy={source:snapshot.data.edid_hex,index,label:nameOf(ext)+" from "+displayName()};
-                        draw();
+                        copiesChanged();
                         ws.notify("Copied "+nameOf(ext)+". Open another display or file to paste it.");
                     }));
                     if (clip) actions.append(paste(index,ordinal));
                     const original=savedExtension(ext,true);
-                    if (transferableBlock(original) && original.raw!==ext.raw) actions.append(button("Reset block",()=>
+                    if (transferableBlock(original) && canReset(ext,original)) actions.append(button("Reset block",()=>
                         resetList("extension",ext.name,ext,null,at(ordinal))));
                 }
                 actions.append(actionButton("Remove","remove_extension",
@@ -1497,10 +1992,47 @@
         if (e.decoded && !e.version_issue && targets[e.tag])
             actions.append(button("Resolutions",()=>changeView("timings",e.index)));
         if (e.header) actions.append(actionButton("Header","set_cta_header",{ext:e,current:e.header}));
-        if (e.decoded && !e.version_issue && transferableBlock(e))
+        if (e.decoded && transferableBlock(e))
             actions.append(actionButton("Copy from INF","copy_extension",
                 {ext:e,infExtension:true,heading:"Copy from INF"}));
-        if ((e.tag===2 || e.tag===16) && transferableBlock(e)) {
+        if (list.includes(e) && list.length>1) {
+            const others=list.filter(other=>other!==e);
+            actions.append(chooseAction("Swap with…",others.map(other=>[nameOf(other),()=>
+                direct("edit_list",{group:"extension",action:"exchange",block:e.index,index:other.index},
+                    {ext:e,heading:"Swap blocks "+e.index+" and "+other.index,after:at(list.indexOf(other)),
+                        reviewNote:"Swap these two blocks and update their links. Other blocks keep their positions."})])));
+        }
+        if (transferableBlock(e)) {
+            const types=Array.from(choose.options).filter(o=>o.value!=="localized");
+            actions.append(chooseAction("Replace with empty…",types.map(o=>[o.text,()=>
+                direct("edit_list",{group:"extension",action:"replace-"+o.value,block:e.index},
+                    {ext:e,heading:"Replace block "+e.index+" with empty "+o.text,after:at(list.indexOf(e)),
+                        reviewNote:"This discards every timing, data block and setting in the selected extension. "+
+                            "Use History to review and restore the previous document."})])));
+            const keep=(kind,heading,reviewNote)=>actions.append(actionButton(heading,"edit_list",{
+                ext:e,direct:true,heading,reviewNote,after:at(list.indexOf(e)),
+                fixed:{group:"extension",action:"replace-"+kind,block:e.index,keep_shared:true},
+            }));
+            if (e.tag===112 && e.records.length) {
+                const kind=e.decoded.version_major===1?"displayid-2":"displayid-1";
+                const version=types.find(o=>o.value===kind).text;
+                keep(kind,"Keep raw records in "+version,
+                    "Change the DisplayID version as in CRU 1.5.3. Keep every record byte, including timing units "+
+                    "and tags. This replaces the section header. Incompatible tags require an offline draft.");
+            } else if (e.tag===2 || e.tag===16) {
+                const count=timings(e).length;
+                const extra=e.free+18*count<(e.tag===2?123:122) ||
+                    e.tag===2 && (e.decoded.revision!==3 || e.raw.slice(6,8)!=="00");
+                if (count && extra) {
+                    const kind=e.tag===2?"vtb":"cta";
+                    keep(kind,"Keep detailed timings in "+kind.toUpperCase(),
+                        "Keep all "+count+" detailed "+(count===1?"timing":"timings")+" in order. "+
+                        (e.tag===2?"Discard the CTA records, other descriptors and header settings in this block.":
+                            "Discard the standard timings and CVT codes in this block."));
+                }
+            }
+        }
+        if ((e.tag===16 || e.tag===2 && e.decoded?.revision===3) && transferableBlock(e)) {
             const target=e.tag===2?"vtb":"cta";
             const label="Convert to "+target.toUpperCase();
             actions.append(actionButton(label,"edit_list",{ext:e,direct:true,
@@ -1518,7 +2050,9 @@
                 d.timings.every(t=>!t.stereo && !t.interlaced && t.aspect_code<=8 &&
                     (upgrade ? t.pixel_clock_khz<=16777216 : t.pixel_clock_khz%10===0));
             const points=panel && panelPoints(doc.base.chromaticity);
-            if (supported && d.timings.some(t=>t.h_active+t.h_blank>65535 || t.v_active+t.v_blank>65535)) {
+            if (supported && d.nested_cta_records.some(child=>child.error)) {
+                actions.append(information("Before converting, repair the unreadable record in the CTA collection."));
+            } else if (supported && d.timings.some(t=>t.h_active+t.h_blank>65535 || t.v_active+t.v_blank>65535)) {
                 actions.append(information("Before converting, use Resolutions to reduce each horizontal and "+
                     "vertical total to 65,535 or less."));
             } else if (supported && panel && !points) {
@@ -1541,7 +2075,7 @@
         else if (e.tag===112 || e.tag===2 && e.decoded?.revision===3) {
             actions.append(listMenu("records","Data blocks",e));
             const saved=savedExtension(e);
-            if (saved && saved.raw!==e.raw && ((e.tag===2 && videoLinks) || e.records.some(r=>linkedRecord(e,r)) ||
+            if (saved && canReset(e,saved) && ((e.tag===2 && videoLinks) || e.records.some(r=>linkedRecord(e,r)) ||
                 saved.records.some(r=>linkedRecord(saved,r)))) records.append(hint(
                 "Use Reset list above to restore the data blocks together and check their links to other modes."));
             records.append(addRecords(e));
@@ -1656,6 +2190,10 @@
             root.replaceChildren(information("Could not open the resolution editor. "+error.message),button("Retry", refresh));
         }
     }
+    document.addEventListener("edid-workspace-cancelled",()=>{
+        state.clipboard=null;
+        extensionCopy=resolutionCopy=null;
+    });
     document.addEventListener("edid-workspace-change",refresh);
     if (document.readyState==="loading") document.addEventListener("DOMContentLoaded",refresh,{once:true});
     else refresh();

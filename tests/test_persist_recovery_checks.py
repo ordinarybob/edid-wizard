@@ -9,7 +9,7 @@ import pytest
 
 from edid_wizard import persist, system
 from edid_wizard._errors import ConfirmGateError, PersistenceRollbackError, PersistError
-from edid_wizard.persist import _manage, apply
+from edid_wizard.persist import _manage, _state, apply
 
 from .persist_lab import DISPLAY, PORT, Lab, display_variant
 
@@ -95,6 +95,303 @@ def test_oneshot_rechecks_boot_and_override_after_rules_reload(lab, change, erro
         install(lab, oneshot=True)
     assert state(lab) == (before, enabled, visible, NEXT if change == "new_owner" else None)
     assert not lab.writes and not lab.restores
+
+
+@pytest.mark.parametrize("operation", ["one-shot", "confirm-grace"])
+def test_final_display_read_cannot_commit_a_competing_writer(lab, monkeypatch, operation):
+    roots = lab.roots
+    rule = roots.primary(PORT, "udev")[1]
+    rule.parent.mkdir(exist_ok=True)
+    if operation == "confirm-grace":
+        trial = install(lab, grace=True)
+        assert lab.reboot(trial) == "record-test-boot"
+        assert apply.apply_installed(PORT, trial.installation_id, state_dir=roots.state)
+    before = state(lab)
+    observe = system.override_status
+
+    def introduce_writer(port):
+        current = observe(port)
+        owner = _state.read_installation(port, roots.state)
+        if owner and owner.activation == ("applied" if operation == "one-shot" else "confirmed"):
+            rule.write_bytes(b"competing rule")
+            monkeypatch.setattr(system, "override_status", observe)
+        return current
+
+    monkeypatch.setattr(system, "override_status", introduce_writer)
+    with pytest.raises(ConfirmGateError, match="unmanaged file"):
+        if operation == "one-shot":
+            install(lab, oneshot=True)
+        else:
+            persist.confirm_grace(
+                PORT, confirm=True, state_dir=roots.state, expected_installation_id=trial.installation_id,
+            )
+    after = state(lab)
+    key = str(rule.relative_to(Path(roots.state).parent))
+    assert after[0].pop(key)[1] == b"competing rule"
+    assert after == before and not roots.journal(PORT).exists()
+    assert lab.writes == [(PORT, EDIT)] and len(lab.restores) == (1 if operation == "one-shot" else 0)
+
+
+@pytest.mark.parametrize("reenable", [False, True], ids=["disable-writer", "reenable-recovery"])
+def test_grace_confirmation_rechecks_services_after_the_final_display_read(lab, monkeypatch, reenable):
+    roots = lab.roots
+    previous = install(lab)
+    trial = install(lab, data=NEXT, grace=True)
+    assert lab.reboot(trial) == "record-test-boot"
+    assert apply.apply_installed(PORT, trial.installation_id, state_dir=roots.state)
+    assert lab.status()["apply_verified"] and previous.backup_path.is_file() and trial.backup_path.is_file()
+    writer = roots.primary(PORT, "systemd")[1]
+    recovery = roots.grace_files(PORT)[-1]
+    files, enabled, active, slot = state(lab)
+    assert enabled == {writer.name, recovery.name}
+    observe = system.override_status
+
+    def change_service(port):
+        current = observe(port)
+        if not recovery.exists():
+            assert _state.read_installation(port, roots.state).activation == "confirmed"
+            assert roots.journal(PORT).is_file() and recovery.name not in lab.services.enabled
+            if reenable:
+                lab.services.enabled.add(recovery.name)
+            else:
+                lab.services.enabled.remove(writer.name)
+            monkeypatch.setattr(system, "override_status", observe)
+        return current
+
+    monkeypatch.setattr(system, "override_status", change_service)
+    options = dict(confirm=True, state_dir=roots.state, expected_installation_id=trial.installation_id)
+    error = PersistError if reenable else ConfirmGateError
+    reason = "Activation changed before commit" if reenable else "The installed systemd override is no longer enabled"
+    with pytest.raises(error, match=reason) as caught:
+        persist.confirm_grace(PORT, **options)
+    if reenable:
+        assert recovery.name in str(caught.value)
+    assert state(lab) == (files, enabled if reenable else enabled - {writer.name}, active, slot)
+    assert not roots.journal(PORT).exists()
+    status = lab.status()
+    assert status["pending_confirmation"] and status["trial_boot_id"] == lab.boot
+    assert status["apply_verified"] is reenable
+
+    if not reenable:
+        lab.services.enabled.add(writer.name)
+    assert persist.confirm_grace(PORT, **options)
+    assert lab.services.enabled == {writer.name} and lab.writes == [(PORT, NEXT)] and not lab.restores
+
+
+@pytest.mark.parametrize("when", ["read", "commit", "repeat"])
+@pytest.mark.parametrize("change", ["exchange", "missing", "claim", "backup"])
+def test_oneshot_confirmation_holds_the_witnesses_and_backup_through_display_reads(lab, monkeypatch, when, change):
+    owner = install(lab, oneshot=True)
+    roots = lab.roots
+    keep = dict(confirm=True, expected_installation_id=owner.installation_id, state_dir=roots.state)
+    if when == "repeat":
+        assert persist.confirm_oneshot(PORT, **keep)
+    before = roots.record(PORT).read_bytes()
+    _, installed, applied, permanent, claim = roots.trial_files(PORT)
+    observe = system.override_status
+
+    def interrupt(port):
+        current = observe(port)
+        if permanent.exists() == (when != "read"):
+            monkeypatch.setattr(system, "override_status", observe)
+            if change == "exchange":
+                original = applied.rename(applied.with_suffix(".original"))
+                applied.write_bytes(original.read_bytes())
+            elif change == "missing":
+                installed.unlink()
+            elif change == "claim":
+                claim.write_bytes(applied.read_bytes())
+            else:
+                owner.backup_path.unlink()
+        return current
+
+    monkeypatch.setattr(system, "override_status", interrupt)
+    with pytest.raises(PersistenceRollbackError if when == "commit" else PersistError):
+        persist.confirm_oneshot(PORT, **keep)
+    assert roots.record(PORT).read_bytes() == before
+    assert permanent.exists() == (when == "repeat")
+    assert roots.journal(PORT).exists() == (when == "commit")
+    assert lab.writes == [(PORT, EDIT)] and not lab.restores
+
+
+def _kept_oneshot(lab):
+    prior = install(lab, oneshot=True)
+    assert persist.confirm_oneshot(
+        PORT, confirm=True, state_dir=lab.roots.state, expected_installation_id=prior.installation_id,
+    )
+    return prior
+
+
+def _replace_oneshot(lab, prior, *, grace=True):
+    return _manage.install(
+        PORT, NEXT, "udev", lab.roots, confirm=True, grace=grace, expected_original=EDIT,
+        expected_previous_installation_id=prior.installation_id,
+    )
+
+
+def test_oneshot_confirmation_rechecks_the_owner_after_reading_the_backup(lab, monkeypatch):
+    trial = install(lab, oneshot=True)
+    record = lab.roots.record(PORT)
+    owner = json.loads(record.read_bytes())
+    owner["installation_id"] = "f" * 32
+    replacement = json.dumps(owner).encode()
+    retain = _manage.Transaction.retain_backup
+
+    def change_owner(tx, connector, identifier):
+        retain(tx, connector, identifier)
+        record.write_bytes(replacement)
+
+    monkeypatch.setattr(_manage.Transaction, "retain_backup", change_owner)
+    with pytest.raises(ConfirmGateError, match="one-shot installation changed"):
+        persist.confirm_oneshot(
+            PORT, confirm=True, state_dir=lab.roots.state, expected_installation_id=trial.installation_id,
+        )
+    assert record.read_bytes() == replacement and not lab.roots.trial_files(PORT)[3].exists()
+    assert not lab.roots.journal(PORT).exists() and lab.writes == [(PORT, EDIT)] and not lab.restores
+
+
+def test_confirmed_oneshot_without_a_pinned_archive_cannot_be_replaced(lab):
+    trial = _kept_oneshot(lab)
+    record = lab.roots.record(PORT)
+    owner = json.loads(record.read_bytes())
+    del owner["artifacts"][str(trial.backup_path)]
+    record.write_bytes(json.dumps(owner).encode())
+    before = state(lab)
+    lab.services.run.reset_mock()
+    with pytest.raises(ConfirmGateError, match="no verified backup"):
+        _replace_oneshot(lab, trial)
+    assert state(lab) == before and not lab.services.run.called
+    assert lab.writes == [(PORT, EDIT)] and not lab.restores
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["removed", "replaced"])
+def test_reset_refuses_firmware_changed_during_registration_lookup(lab, monkeypatch, changed):
+    saved = lab.install("firmware", EDIT)
+    is_registered = lab.image.is_firmware_file_registered
+    before = lab.roots.record(PORT).read_bytes()
+    mapping = lab.loader.args.copy()
+
+    def change_file(path):
+        registered = is_registered(path)
+        if changed:
+            saved.path.write_bytes(NEXT)
+        else:
+            saved.path.unlink()
+        return registered
+
+    monkeypatch.setattr(lab.image, "is_firmware_file_registered", change_file)
+    plan = persist.preflight_reset_all(roots=lab.roots)
+    entry, = plan.installations
+    assert not plan.ok and plan.review_sha256 is None
+    assert entry.outcome == "blocked" and "Cannot verify the installed firmware" in entry.issue
+    assert lab.loader.args == mapping and not lab.loader.remove_calls and lab.image.regenerate_calls == 1
+    assert lab.roots.record(PORT).read_bytes() == before and saved.backup_path.is_file()
+    assert not lab.roots.journal(PORT).exists() and not lab.writes
+
+
+@pytest.mark.parametrize("dispatcher", [False, True])
+@pytest.mark.parametrize("outcome", ["ordinary", "keep", "recover"])
+def test_confirmed_oneshot_conversion_saves_and_restores_the_exact_generation(lab, monkeypatch, dispatcher, outcome):
+    monkeypatch.setattr("edid_wizard.persist._paths.uses_systemd_udev", lambda: dispatcher)
+    roots = lab.roots
+    prior = _kept_oneshot(lab)
+    saved = {p: (p.read_bytes(), p.stat().st_mode) for p in [*prior.paths, roots.trial_files(PORT)[3],
+                                                            roots.record(PORT), prior.backup_path]}
+    # A permanent writer stays valid beyond the boot that recorded the trial.
+    lab.boot = "5c3785e7-cb64-4681-acd3-7355ae783e33"
+    assert lab.status()["apply_verified"]
+    current = _replace_oneshot(lab, prior, grace=outcome != "ordinary")
+    plain = roots.primary(PORT, "udev")[1]
+    assert plain.is_file() and not prior.paths[1].exists() and all(not p.exists() for p in roots.trial_files(PORT))
+    archive = json.loads(current.backup_path.read_bytes())
+    assert bytes.fromhex(archive["original"]) == DISPLAY and archive["files"][str(plain)] is None
+    assert str(prior.backup_path) not in archive["files"]
+    for path, (content, mode) in saved.items():
+        if path != prior.backup_path:
+            assert archive["files"][str(path)] == {"data": content.hex(), "mode": mode & 0o777}
+    assert lab.writes == [(PORT, EDIT)] and lab.override == EDIT
+    with pytest.raises(ConfirmGateError, match="changed"):
+        apply.apply_installed(PORT, prior.installation_id, state_dir=roots.state)
+    if outcome != "ordinary":
+        lab.active, lab.override = DISPLAY, None
+        assert lab.reboot(current) == "record-test-boot"
+    assert apply.apply_installed(PORT, current.installation_id, state_dir=roots.state)
+    assert lab.active == NEXT and lab.status()["apply_verified"]
+    if outcome == "keep":
+        assert persist.confirm_grace(
+            PORT, confirm=True, state_dir=roots.state, expected_installation_id=current.installation_id,
+        )
+    if outcome == "recover":
+        lab.active, lab.override = DISPLAY, None
+        assert lab.reboot(current) == "reverted"
+        assert not plain.exists() and all(not p.exists() for p in roots.grace_files(PORT))
+        assert {p: (p.read_bytes(), p.stat().st_mode) for p in saved} == saved
+        assert apply.apply_installed(PORT, prior.installation_id, state_dir=roots.state)
+        assert lab.active == EDIT and lab.status()["udev_oneshot"]
+        current = prior
+    report = lab.status()
+    assert report["installation_id"] == current.installation_id and report["apply_verified"]
+    assert not report["pending_confirmation"] and not report["issues"]
+    assert _manage.remove(PORT, "udev", roots, confirm=True, expected_installation_id=current.installation_id)
+    assert not roots.record(PORT).exists() and all(not path.exists() for path in roots.trial_files(PORT))
+    assert prior.backup_path.read_bytes() == saved[prior.backup_path][0]
+    assert len(list(prior.backup_path.parent.glob("*.json"))) == 2 and not lab.restores
+
+
+@pytest.mark.parametrize("when", ["replace", "recover"])
+def test_oneshot_rule_reload_failure_restores_all_files_and_allows_retry(lab, when):
+    prior = _kept_oneshot(lab)
+    if when == "recover":
+        current = _replace_oneshot(lab, prior)
+        assert lab.reboot(current) == "record-test-boot"
+    before = state(lab)
+    lab.services.failures["udevadm", "control", "--reload-rules"] = 1
+    with pytest.raises(PersistError, match="udevadm"):
+        if when == "replace":
+            _replace_oneshot(lab, prior)
+        else:
+            lab.reboot(current)
+    assert state(lab) == before and lab.writes == [(PORT, EDIT)] and not lab.restores
+    if when == "replace":
+        assert _replace_oneshot(lab, prior).success
+    else:
+        assert lab.reboot(current) == "reverted"
+        assert lab.status()["installation_id"] == prior.installation_id
+
+
+@pytest.mark.parametrize("damage", ["rule", "marker", "claim", "witness", "foreign", "missing-backup", "unbound"])
+def test_recovery_cannot_reinstate_an_unverified_or_occupied_permanent_rule(lab, damage):
+    prior = _kept_oneshot(lab)
+    trial = _replace_oneshot(lab, prior)
+    roots = lab.roots
+    assert lab.reboot(trial) == "record-test-boot"
+    record = roots.record(PORT)
+    owner = json.loads(record.read_bytes())
+    _, installed, applied, permanent, claim = roots.trial_files(PORT)
+    if damage == "foreign":
+        prior.paths[1].write_bytes(b"another writer")
+    elif damage == "missing-backup":
+        prior.backup_path.unlink()
+    elif damage == "unbound":
+        del owner["artifacts"][str(trial.backup_path)]
+        record.write_text(json.dumps(owner))
+    else:
+        # Keep the outer digest current to exercise validation of the saved files themselves.
+        archive = json.loads(trial.backup_path.read_bytes())
+        files = archive["files"]
+        if damage == "claim":
+            files[str(claim)] = files[str(installed)]
+        else:
+            path = {"rule": prior.paths[1], "marker": permanent, "witness": applied}[damage]
+            files[str(path)]["data"] = b"changed".hex()
+        trial.backup_path.write_text(json.dumps(archive))
+        owner["artifacts"][str(trial.backup_path)] = _state.digest(trial.backup_path.read_bytes())
+        record.write_text(json.dumps(owner))
+    before = state(lab)
+    with pytest.raises(PersistError):
+        lab.reboot(trial)
+    assert state(lab) == before and lab.writes == [(PORT, EDIT)] and not lab.restores
+    assert lab.status()["installation_id"] == trial.installation_id and not lab.status()["apply_verified"]
 
 
 @pytest.mark.parametrize("failed_restore", [False, True])
@@ -251,6 +548,27 @@ def test_status_keeps_known_owner_and_blocks_interrupted_operations(lab, pair, c
     assert not report["apply_verified"] and lab.writes == [(PORT, EDIT)]
 
 
+def test_status_rechecks_competing_writers_after_the_service_query(lab):
+    owner = install(lab)
+    assert apply.apply_installed(PORT, owner.installation_id, state_dir=lab.roots.state)
+    assert lab.status()["apply_verified"]
+    rule = lab.roots.primary(PORT, "udev")[1]
+    rule.parent.mkdir(exist_ok=True)
+
+    def introduce_writer(args, **kwargs):
+        result = lab.services.dispatch(args, **kwargs)
+        if args == ["systemctl", "is-enabled", owner.paths[1].name]:
+            rule.write_bytes(b"a competing rule")
+        return result
+
+    lab.services.run.side_effect = introduce_writer
+    report = lab.status()
+    assert report["effective_hex"] == report["persisted_hex"] == EDIT.hex()
+    assert not report["apply_verified"] and report["activation"] == "incomplete"
+    assert any(str(rule) in issue for issue in report["issues"])
+    assert rule.read_bytes() == b"a competing rule" and lab.writes == [(PORT, EDIT)]
+
+
 def test_status_cannot_verify_superseded_installation_with_identical_edid(lab):
     original = install(lab)
     assert apply.apply_installed(PORT, original.installation_id, state_dir=lab.roots.state)
@@ -294,6 +612,39 @@ def test_status_cannot_verify_a_trial_if_previous_backup_disappears_during_servi
     assert report["backup_verified"] is False and not report["apply_verified"]
     assert any("prior installation backup" in issue.lower() for issue in report["issues"])
     assert owner.backup_path.exists() and lab.writes == [(PORT, NEXT)]
+
+
+@pytest.mark.parametrize("lost", ["backup", "prior-backup", "pending", "trial-boot"])
+def test_status_rechecks_recovery_evidence_after_the_last_display_read(lab, monkeypatch, lost):
+    first = install(lab)
+    owner = first
+    if lost != "backup":
+        owner = install(lab, data=NEXT, grace=True)
+        assert lab.reboot(owner) == "record-test-boot"
+    assert apply.apply_installed(PORT, owner.installation_id, state_dir=lab.roots.state)
+    before = lab.status(include_pre_install=True)
+    assert before["apply_verified"] and before["backup_verified"]
+    if lost == "backup":
+        assert before["pre_install_hex"] == DISPLAY.hex()
+    pending, _, trial, _ = lab.roots.grace_files(PORT)
+    target = {"pending": pending, "trial-boot": trial}.get(lost, first.backup_path)
+    observe = system.override_status
+
+    def interrupt(port):
+        current = observe(port)
+        monkeypatch.setattr(system, "override_status", observe)
+        target.unlink()
+        return current
+
+    monkeypatch.setattr(system, "override_status", interrupt)
+    result = lab.status(include_pre_install=True)
+    assert not target.exists() and result["activation"] == "incomplete" and not result["apply_verified"]
+    assert result["issues"] and result["pre_install_sha256"] is None and "pre_install_hex" not in result
+    if lost in ("backup", "prior-backup"):
+        assert result["backup_verified"] is False
+    else:
+        assert result["pending_confirmation"] and result["trial_boot_id"] is None
+    assert len(lab.writes) == 1 and not lab.restores
 
 
 def test_status_reports_overdue_trial_when_automatic_recovery_failed(lab):
@@ -417,7 +768,8 @@ def test_concurrent_update_during_publication_is_preserved_for_recovery(lab, mon
             return status
 
         monkeypatch.setattr(system, "override_status", competing_rule)
-        message = "Installed file changed during confirmation"
+        # The post-read writer check now detects the changed rule before publication.
+        message = "Installed file changed since this operation:"
         expected = b"# new rule\n"
     else:
         # Another installer updates the EDID while the new service is enabling.
@@ -437,6 +789,8 @@ def test_concurrent_update_during_publication_is_preserved_for_recovery(lab, mon
     journal = lab.roots.journal(PORT)
     detail = json.loads(journal.read_bytes())["failure"]
     assert str(journal) in str(failure.value) and message in detail and str(path) in detail
+    if oneshot:
+        assert f"{message} {path}" in detail
     assert path.read_bytes() == expected and not lab.roots.record(PORT).exists()
     assert not lab.services.enabled and lab.active == DISPLAY and lab.override is None
     assert len(lab.restores) == len(lab.writes) == int(oneshot)

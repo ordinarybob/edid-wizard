@@ -205,17 +205,28 @@ def displayid_chains(blocks: Iterable[bytes]) -> dict[int, list[bytes]]:
 
 def displayid_order_issue(blocks: Iterable[bytes]) -> str | None:
     """DisplayID 2.1a §2.1 imposes this order when both structures coexist."""
-    ranks = [0 if b[0] == 2 else b[1] >> 4 for b in blocks if b[0] in (2, 0x70)]
+    ranks = []
+    mapping = b""
+    for i, block in enumerate(blocks):
+        if not i and block[0] == 0xF0:
+            mapping = block
+        elif block[0] == 2 or (block[0] == 0 and i < len(mapping) and mapping[i] == 2):
+            # A map can already fix an omitted block's position as CTA.
+            ranks.append(0)
+        elif block[0] == 0x70:
+            ranks.append(block[1] >> 4)
     if 1 in ranks and 2 in ranks and ranks != sorted(ranks):
         return "Mixed DisplayID versions must follow CTA, with DisplayID 1.x before 2.x"
     return None
 
 
-def displayid_header_issue(sections: list[bytes]) -> str | None:
+def displayid_header_issue(sections: list[bytes], *, missing: int = 0) -> str | None:
     """Also read older files that count following sections in the first header."""
     if any(s[1] != sections[0][1] for s in sections[1:]):
         return "DisplayID section versions differ within a structure"
-    if sections[0][4] not in (0, len(sections) - 1) or any(s[3] or s[4] for s in sections[1:]):
+    count = sections[0][4]
+    bad_count = count and not len(sections) <= count + 1 <= len(sections) + missing
+    if bad_count or any(s[3] or s[4] for s in sections[1:]):
         return "Inconsistent DisplayID section count or continuation header"
     return None
 

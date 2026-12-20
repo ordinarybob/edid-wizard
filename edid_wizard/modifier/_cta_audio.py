@@ -31,6 +31,12 @@ from ._cta_records import (
 from ._descriptors import boolean, integer
 
 
+def _has_speaker_positions(payload: bytes) -> bool:
+    if len(payload) != 3:
+        raise ValueError("Speaker Allocation requires three bytes")
+    return bool(int.from_bytes(payload, "little") & 0x7FFFF)
+
+
 def validate_audio_links(edid: EdidData, *, draft: bool = False) -> None:
     """Check audio dependencies across an entire document after the full edit plan."""
     multichannel = False
@@ -56,9 +62,7 @@ def validate_audio_links(edid: EdidData, *, draft: bool = False) -> None:
                     if pcm and sad.max_channels is not None and sad.max_channels > 2:
                         multichannel = True
             elif r.tag == 4:
-                if len(p) != 3:
-                    raise ValueError("Speaker Allocation requires three bytes")
-                speakers |= bool(int.from_bytes(p, "little") & 0x7FFFF)
+                speakers |= _has_speaker_positions(p)
             elif r.tag == 7 and p[0] == 18:
                 for stream in parse_hdmi_audio(p[1:]).descriptors:
                     if not stream.sample_rates_khz:
@@ -101,7 +105,7 @@ def _rates(sample_rates_khz: list[float]) -> int:
 
 
 def _sad(
-    edid: EdidData, code: int, channels: int | None, rates: list[float], *,
+    code: int, channels: int | None, rates: list[float], *,
     max_bitrate_kbps: int | None, bit_depths: list[int] | None, profile: int | None,
     format_code_extension: int | None, format_flags: int | None, level: int | None,
     codec_flags: dict[str, bool] | None, previous: ShortAudioDescriptor | None = None,
@@ -167,10 +171,6 @@ def _sad(
                 if type(depth) is not int or depth not in BIT_DEPTHS:
                     raise ValueError(f"Invalid LPCM bit depth {depth}, use 16, 20 or 24")
                 info |= 1 << BIT_DEPTHS.index(depth)
-        if channels is not None and channels > 2 and not any(
-            r.tag == 4 and len(r.payload) == 3 and any(r.payload) for group in collections(edid) for r in group
-        ):
-            raise ValueError("Add a Speaker Allocation Data Block before declaring multichannel LPCM")
     elif 2 <= code <= 8:
         if max_bitrate_kbps is not None:
             if type(max_bitrate_kbps) is not int or not 0 <= max_bitrate_kbps <= 2040 or max_bitrate_kbps % 8:
@@ -198,20 +198,47 @@ def _sad(
     return data
 
 
+def _with_speaker_layout(
+    edid: EdidData, code: int, ext: int | None, channels: int | None, layout: str | None,
+) -> EdidData:
+    """Append after the audio edit so the new block cannot change its destination or record index."""
+    if (code != 1 and ext != 13) or channels is None or channels <= 2:
+        if layout is not None:
+            raise ValueError("speaker_layout requires multichannel LPCM or LPCM 3D")
+        return edid
+
+    allocations = (r.payload for group in collections(edid) for r in group if r.tag == 4)
+    if layout is None:
+        if not any(_has_speaker_positions(p) for p in allocations):
+            raise ValueError("Add a Speaker Allocation Data Block or select a matching layout for multichannel LPCM")
+        return edid
+    if next(allocations, None) is not None:
+        raise ValueError("A Speaker Allocation Data Block already exists. Edit it separately.")
+    presets = {6: ("5.1", "legacy-5.1"), 8: ("7.1", "legacy-7.1")}
+    if not isinstance(layout, str) or layout not in presets.get(channels, ()):
+        raise ValueError("speaker_layout must match six channels (5.1) or eight channels (7.1)")
+
+    from .cta import set_speaker_allocation
+
+    return set_speaker_allocation(edid, layout=layout)
+
+
 def add_audio_format(
     edid: EdidData, format_code: int, channels: int | None, sample_rates_khz: list[float], *,
     max_bitrate_kbps: int | None = None, bit_depths: list[int] | None = None,
     profile: int | None = None, format_code_extension: int | None = None,
     format_flags: int | None = None, level: int | None = None, codec_flags: dict[str, bool] | None = None,
     position: int | None = None, record_index: int | None = None, create: bool = False,
+    speaker_layout: str | None = None,
 ) -> EdidData:
-    """Insert an audio declaration. Use create to start a separate Audio Data Block."""
+    """Insert a format, optionally adding a missing LPCM speaker layout in the same collection."""
     data = _sad(
-        edid, format_code, channels, sample_rates_khz, max_bitrate_kbps=max_bitrate_kbps,
+        format_code, channels, sample_rates_khz, max_bitrate_kbps=max_bitrate_kbps,
         bit_depths=bit_depths, profile=profile, format_code_extension=format_code_extension,
         format_flags=format_flags, level=level, codec_flags=codec_flags,
     )
-    return insert_item(edid, 1, data, record_index, position, create=create)[0]
+    result, _ = insert_item(edid, 1, data, record_index, position, create=create)
+    return _with_speaker_layout(result, format_code, format_code_extension, channels, speaker_layout)
 
 
 def set_audio_format(
@@ -220,8 +247,9 @@ def set_audio_format(
     bit_depths: list[int] | None = None, profile: int | None = None,
     format_code_extension: int | None = None, format_flags: int | None = None, level: int | None = None,
     codec_flags: dict[str, bool] | None = None, record_index: int | None = None,
+    speaker_layout: str | None = None,
 ) -> EdidData:
-    """Update selected fields without losing codec-specific flags on a same-format edit."""
+    """Patch a format, preserving same-codec flags and optionally adding a missing LPCM speaker layout."""
     row, slot, raw = item_at(list_items(edid, 1, record_index), index)
     old: ShortAudioDescriptor = parse_audio_data_block(raw)[0]
     code = old.format_code if format_code is None else format_code
@@ -241,12 +269,13 @@ def set_audio_format(
         if level is None:
             level = old.level
     data = _sad(
-        edid, code, channels, old.sample_rates_khz if sample_rates_khz is None else sample_rates_khz,
+        code, channels, old.sample_rates_khz if sample_rates_khz is None else sample_rates_khz,
         max_bitrate_kbps=max_bitrate_kbps, bit_depths=bit_depths, profile=profile,
         format_code_extension=ext, format_flags=format_flags, level=level,
         codec_flags=codec_flags, previous=old if same_format else None,
     )
-    return replace_item(edid, 1, row, slot, data)
+    result = replace_item(edid, 1, row, slot, data)
+    return _with_speaker_layout(result, code, ext, channels, speaker_layout)
 
 
 def remove_audio_format(edid: EdidData, index: int, *, record_index: int | None = None) -> EdidData:

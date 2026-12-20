@@ -107,6 +107,46 @@
         }
     }
 
+    // The installation ID, not a connector name alone, defines a removal in this tab.
+    const marks = new Map();
+
+    function marked() {
+        return [...marks.keys()].sort().map(name => records.get(name));
+    }
+
+    function canMark(record) {
+        if (fetching || unavailable || !record?.installation_id || !record.backup_path ||
+            record.error || record.transaction_pending || record.service_reload_id ||
+            !owners.includes(record.connector)) return false;
+        if (!marks.size || marks.has(record.connector)) return true;
+        return record.installed_method === "systemd" && !record.group_recovery_path &&
+            marked().every(item => item.installed_method === "systemd" && !item.group_recovery_path);
+    }
+
+    function marksChanged() {
+        document.dispatchEvent(new CustomEvent("edid-removal-change"));
+        render();
+    }
+
+    function mark(connector, installationId, selected) {
+        const record = records.get(connector);
+        if (selected) {
+            if (!canMark(record) || record.installation_id !== installationId) return false;
+            marks.set(connector, installationId);
+        } else {
+            if (!marks.has(connector) || marks.get(connector) !== installationId) return false;
+            marks.delete(connector);
+        }
+        marksChanged();
+        return true;
+    }
+
+    function clearMarks() {
+        if (!marks.size) return;
+        marks.clear();
+        marksChanged();
+    }
+
     async function refresh() {
         const epoch = ++generation;
         const current = workspace().snapshot();
@@ -144,7 +184,15 @@
         records = latest;
         unavailable = problem;
         fetching = false;
-        render();
+        // A partial set would silently change what a batch action means. Drop the whole selection on drift.
+        if ([...marks].some(([name, id]) => {
+            const record = latest.get(name);
+            return !canMark(record) || record.installation_id !== id ||
+                (marks.size > 1 && (record.installed_method !== "systemd" || record.group_recovery_path));
+        })) {
+            clearMarks();
+            workspace().notify("The installations changed or could not be verified. Removal marks were cleared.", "warning");
+        } else render();
         return true;
     }
 
@@ -159,8 +207,10 @@
     }
 
     app.statusBar = Object.freeze({
-        removalInventory,
+        removalInventory, marked, canMark, mark, clearMarks,
+        isMarked: connector => marks.has(connector),
         validConnector,
+        statusFor,
         refresh,
         verified,
         owners: () => owners.slice(),

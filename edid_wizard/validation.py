@@ -47,6 +47,7 @@ from .layout import (
     displayid_header_issue,
     displayid_order_issue,
     displayid_records,
+    physical_blocks,
     requires_basic_audio,
     vtb_sections,
 )
@@ -55,7 +56,7 @@ from .parser import CtaBlock, DisplayIdBlock, DisplayInfoBlock, DisplayRangeLimi
 from .parser.cta import AMD_DRM_MAX_LENGTH, _parse_amd_vsdb, _parse_hf_vsdb, forum_selector_issues, link_conflicts
 from .parser.cta import DSC_SLICES as DSC_SLICES
 from .parser.cta import FRL_GBPS as FRL_GBPS
-from .parser.displayid import _opaque_metadata, displayid_tag_issue, validate_displayid_record
+from .parser.displayid import _opaque_metadata, cru_tile_record, displayid_tag_issue, validate_displayid_record
 from .parser.displayinfo import check_displayinfo_timing
 from .parser.localized import validate_localized
 from .parser.models import DisplayIdCtaRecord, HdmiVsdb
@@ -898,7 +899,7 @@ def _check_signal(
         raise ValueError(f"{context} exceeds the uncompressed HDMI link budget")
 
 
-def _check_references(edid: EdidData, *, draft: bool = False) -> None:
+def _check_references(edid: EdidData, *, draft: bool = False, repair_source: bool = False) -> None:
     """Resolve video indices across CTA and embedded CTA collections in EDID order."""
     records = [r for group in collections(edid) for r in group]
     video = [video_code(v) for r in records if r.tag == 2 for v in r.payload]
@@ -912,12 +913,15 @@ def _check_references(edid: EdidData, *, draft: bool = False) -> None:
         p = r.payload
         if r.tag == 3 and p[:3] == b"\x03\x0c\x00":
             stereo_claims(p, video[:16])
-            for code in hdmi_codes(p):
+            codes = hdmi_codes(p)
+            if not (draft or repair_source) and len(set(codes)) != len(codes):
+                raise ValueError("Duplicate HDMI VIC")
+            for code in codes:
                 # An opaque draft byte has no CTA alias. Check every defined
                 # VIC even in a mixed list, and never substitute CTA code 0.
                 alias = HDMI_VICS.get(code)
                 if alias is None:
-                    if not draft:
+                    if not (draft or repair_source):
                         raise ValueError(f"Unknown HDMI VIC {code}")
                 elif alias not in video:
                     raise ValueError("HDMI resolutions need matching CTA video codes")
@@ -932,14 +936,50 @@ def _check_references(edid: EdidData, *, draft: bool = False) -> None:
                     checked.add(ref)
 
 
-def validated_document(data: bytes, *, draft: bool = False, repair_source: bool = False) -> EdidData:
+def _native_tile_rows(block: bytes) -> tuple[bytes, ...]:
+    """Identify a section's tile list independently of its position and other records."""
+    return tuple(
+        r.wire for r in displayid_records(block)
+        if r.tag in (0x12, 0x28) and not displayid_tag_issue(block[1], r.tag)
+        and not _opaque_metadata(r.tag, r.revision or 0)
+    )
+
+
+def _edited_vtb_standards(edid: EdidData, original: bytes | None) -> bool:
+    """Only newly drafted standard lists may precede completion of the eight base slots."""
+    if original is None or len(edid.base.standard_timings) == 8:
+        return False
+    rows = {vtb_sections(e.raw)[2] for e in edid.extensions if e.tag == 0x10 and e.raw[4]}
+    if not rows:
+        return False
+    before = parse_edid(original)
+    # A reset can restore a formerly valid list after the base was shortened.
+    # Moving an already invalid list or changing its neighbors cannot authorize it.
+    return len(before.base.standard_timings) == 8 or all(
+        vtb_sections(e.raw)[2] not in rows for e in before.extensions if e.tag == 0x10 and e.raw[4]
+    )
+
+
+def validated_document(
+    data: bytes, *, draft: bool = False, repair_source: bool = False, draft_origin: bytes | None = None,
+) -> EdidData:
     """Check the complete document. A file repair may start with misplaced records."""
     validate_complete_edid(data)
     result = parse_edid(data)
+    _check_records(result, draft=draft, repair_source=repair_source, draft_origin=draft_origin)
+    return result
+
+
+def _check_records(
+    result: EdidData, *, draft: bool, repair_source: bool = False, draft_origin: bytes | None = None,
+    missing_sections: tuple[int, ...] = (),
+) -> None:
+    """Check the supplied records. Only an indexed file draft can have missing sections."""
     if result.base.edid_version != 1 or result.base.edid_revision > 4:
         raise ValueError("Unsupported EDID version for export or activation")
     validate_localized(result)
     headers = []
+    previous_tiles: set[tuple[bytes, ...]] | None = None
     dtds = len(result.base.detailed_timings)
     for ext in result.extensions:
         if ext.error:
@@ -972,10 +1012,25 @@ def validated_document(data: bytes, *, draft: bool = False, repair_source: bool 
                 name = _DISPLAYID_SINGLETONS.get(record.tag)
                 if name:
                     if name in seen:
-                        raise ValueError(f"Duplicate DisplayID {name} in extension {ext.index}")
+                        issue = f"Duplicate DisplayID {name} in extension {ext.index}"
+                        if not draft or draft_origin is None or record.tag not in (0x12, 0x28):
+                            raise ValueError(issue)
+                        # A new or edited tile list may be kept offline. Moving a section
+                        # or editing its other records cannot turn an inherited repeat into an edit.
+                        if previous_tiles is None:
+                            previous_tiles = {
+                                _native_tile_rows(block) for block in physical_blocks(draft_origin)[1:]
+                                if block[0] == 0x70
+                            }
+                        if _native_tile_rows(ext.raw) in previous_tiles:
+                            raise ValueError(issue)
                     seen.add(name)
                 try:
-                    validate_displayid_record(record, content=True)
+                    # A supplier tile can need normalization before CRU can write it.
+                    # Keep the 22-byte framing check and validate all delivered and live data.
+                    repair_tile = repair_source and record.tag in (0x12, 0x28) and record.revision == 0
+                    editable_tile = repair_tile or (draft and cru_tile_record(record))
+                    validate_displayid_record(record, content=not editable_tile)
                 except ValueError as exc:
                     raise ValueError(f"Extension {ext.index} at byte {record.offset}: {exc}") from exc
             for child in ext.decoded.nested_cta_records:
@@ -992,16 +1047,34 @@ def validated_document(data: bytes, *, draft: bool = False, repair_source: bool 
     blocks = [e.raw for e in result.extensions]
     if issue := displayid_order_issue(blocks):
         raise ValueError(issue)
-    for sections in displayid_chains(blocks).values():
-        if issue := displayid_header_issue(sections):
+    groups = displayid_chains(blocks)
+    ordered = 1 in groups and 2 in groups
+    # Count possible continuation slots after each first section. In a
+    # mixed file, all 1.x sections must also precede the first 2.x section.
+    chains = list(groups.values())
+    if missing_sections:
+        chains.reverse()
+    for sections in chains:
+        available = 0
+        if missing_sections:
+            first = blocks.index(sections[0]) + 1
+            available = sum(i > first for i in missing_sections)
+            needed = sections[0][4] + 1 - len(sections)
+            if ordered:
+                missing_sections = tuple(i for i in missing_sections if i < first)
+            elif 0 < needed <= available:
+                missing_sections = missing_sections[:-needed]
+        if issue := displayid_header_issue(sections, missing=available):
             raise ValueError(issue)
     from .modifier._descriptors import validate_vtb_links
     from .modifier.cta import validate_audio_links
 
-    validate_audio_links(result, draft=draft)
-    validate_vtb_links(result)
-    _check_references(result, draft=draft)
-    return result
+    # A CRU file can have an empty rate or depth mask. Allow a repaired
+    # file to be compared with it, never a checked result or live baseline.
+    validate_audio_links(result, draft=draft or repair_source)
+    partial_base = repair_source or (draft and _edited_vtb_standards(result, draft_origin))
+    validate_vtb_links(result, allow_partial_base=partial_base)
+    _check_references(result, draft=draft, repair_source=repair_source)
 
 
 def _check_edited_range(s: Signal, old: DisplayRangeLimits, new: DisplayRangeLimits) -> None:
@@ -1284,14 +1357,24 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
                         raise ValueError(f"Linux {reason} usable HDMI transport for CTA VIC {vic}")
 
 
-def validate_draft(candidate: bytes) -> None:
+def validate_draft(candidate: bytes, *, edited_from: bytes | None = None) -> None:
     """Permit an explicitly offline design, checking wire integrity and references.
 
     A draft may target a different display or describe hypothetical capabilities.
     It does not prove the display has those capabilities. Activation always uses
-    validate_candidate with an independently read original.
+    validate_candidate with an independently read original. Supply edited_from
+    only for reviewed edits. Plain captures and repairs must reject duplicate tiles.
     """
-    document = validated_document(candidate, draft=True)
+    validate_complete_edid(candidate)
+    _check_draft_document(parse_edid(candidate), edited_from=edited_from)
+
+
+def _check_draft_document(
+    document: EdidData, *, edited_from: bytes | None = None, missing_sections: tuple[int, ...] = (),
+) -> None:
+    """Check a parsed draft after the caller has verified the supplied blocks' framing."""
+    _check_records(document, draft=True, draft_origin=edited_from, missing_sections=missing_sections)
+    candidate = document.raw
     # A design may contain opaque extensions that cannot be inventoried.
     # Check concrete timing geometry independently of support for other codes.
     for offset in range(54, 126, 18):
@@ -1309,11 +1392,34 @@ def validate_draft(candidate: bytes) -> None:
                     tuple(displayid_signals(record.tag, record.revision, record.payload))
 
 
+def _tile_wires(document: EdidData, *, revision_zero: bool) -> Counter[bytes]:
+    return Counter(
+        r.wire for ext in document.extensions if ext.tag == 0x70
+        for r in displayid_records(ext.raw) if r.tag in (0x12, 0x28) and (r.revision == 0) == revision_zero
+    )
+
+
+def _legacy_bezels(document: EdidData) -> Counter[bytes]:
+    # Preserve existing 1.x bezel bytes on unrelated edits, without letting
+    # an offline entry introduce sizes with an absent pixel multiplier.
+    return Counter(
+        r.payload[8:13] for ext in document.extensions if ext.tag == 0x70
+        for r in displayid_records(ext.raw) if r.tag == 0x12 and r.revision == 0
+        and not r.payload[8] and any(r.payload[9:13])
+    )
+
+
 def _comparison(
     original: bytes, candidate: bytes, *, activation: bool = False,
 ) -> tuple[EdidData, EdidData, Inventory, Inventory]:
     before = validated_document(original, repair_source=not activation)
     after = validated_document(candidate)
+    # A future tile can be retained unchanged. A guessed conversion to revision 0 is only a draft.
+    if (_tile_wires(before, revision_zero=False) - _tile_wires(after, revision_zero=False)
+            and _tile_wires(after, revision_zero=True) - _tile_wires(before, revision_zero=True)):
+        raise ValueError("Rewriting a tile with an unknown header requires an offline draft")
+    if _legacy_bezels(after) - _legacy_bezels(before):
+        raise ValueError("Nonzero tile bezel sizes require a pixel multiplier")
     old, new = inventory(before), inventory(after)
     new.require_complete()
     _check_modes(before, after, old, new, activation=activation)

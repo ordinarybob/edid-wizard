@@ -409,6 +409,49 @@ def test_status_separates_current_next_and_missing_evidence(lab, monkeypatch):
     assert lab.status()["persisted_hex"] is None
 
 
+@pytest.mark.parametrize("service", ["writer", "recovery"])
+@pytest.mark.parametrize("change", ["disabled", "unreadable"])
+def test_status_rechecks_writer_and_trial_recovery_after_the_active_display_read(lab, monkeypatch, service, change):
+    trial = service == "recovery"
+    owner = lab.install("systemd", display_variant(), install_grace=trial)
+    if trial:
+        assert lab.reboot(owner) == "record-test-boot"
+    assert apply_installed(PORT, owner.installation_id, state_dir=lab.roots.state)
+    before = lab.status(include_pre_install=True)
+    assert before["apply_verified"] and before["systemd_service_enabled"]
+    if not trial:
+        assert before["pre_install_hex"] == DISPLAY.hex()
+    unit = lab.roots.grace_files(PORT)[-1] if trial else owner.paths[1]
+    assert unit.name in lab.services.enabled
+    observe = system.override_status
+
+    def interrupt(port):
+        current = observe(port)
+        monkeypatch.setattr(system, "override_status", observe)
+        if change == "disabled":
+            lab.services.enabled.remove(unit.name)
+        else:
+            lab.services.failures[("systemctl", "is-enabled", unit.name)] = PermissionError("unit query denied")
+        return current
+
+    monkeypatch.setattr(system, "override_status", interrupt)
+    lab.services.run.reset_mock()
+    lab.writes.clear()
+    result = lab.status(include_pre_install=True)
+    assert result["effective_hex"] == result["persisted_hex"] == display_variant().hex()
+    assert result["state_label"] == "mismatch_needs_investigation" and result["activation"] == "incomplete"
+    assert not result["apply_verified"] and result["pending_confirmation"] is trial
+    assert result["pre_install_sha256"] is None and "pre_install_hex" not in result
+    assert result["systemd_service"] and result["systemd_service_enabled"] is trial
+    if change == "disabled":
+        issue = "Trial recovery is not enabled" if trial else "Systemd service is not enabled"
+    else:
+        issue = "Cannot verify trial recovery" if trial else "Cannot check systemd activation"
+    assert any(issue in message for message in result["issues"])
+    assert not lab.services.failures and (unit.name in lab.services.enabled) == (change == "unreadable")
+    _assert_only_service_queries(lab)
+
+
 @pytest.mark.parametrize("method", ["systemd", "udev"])
 def test_ordinary_live_writer_revalidates_identity_and_reads_back(lab, method):
     result = lab.install(method, display_variant())
@@ -2726,6 +2769,53 @@ def test_removal_rechecks_an_initially_disabled_writer_after_reload(lab, monkeyp
     for name in [e.connector for e in edits] + [name for name, _ in removals]:
         assert lab.status(name)["transaction_pending"]
     assert not lab.writes and not lab.restores
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("arrival", ["review", "commit"])
+def test_group_removal_preserves_new_trial_evidence_through_final_service_check(lab, monkeypatch, mixed, arrival):
+    roots = lab.roots
+    if mixed:
+        edits, owners, removals = _mixed_request(lab, monkeypatch)
+        options = dict(previous_ids=owners, removals=removals, roots=roots)
+    else:
+        removals = _removal_pair(lab)
+    name = removals[0][0]
+    unit = roots.primary(name, "systemd")[1]
+    extra = roots.trial_files(name)[0]
+
+    def review():
+        if mixed:
+            return persist.preflight_group(edits, **options)
+        return persist.preflight_removal(removals, roots=roots)
+
+    before, enabled = _group_install_state(lab)
+    if arrival == "commit":
+        approved = review()
+
+    def intervene(args, **kwargs):
+        result = lab.services.dispatch(args, **kwargs)
+        if args == ["systemctl", "is-enabled", unit.name] and unit.exists() == (arrival == "review"):
+            extra.write_bytes(b"new trial")
+            lab.services.run.side_effect = lab.services.dispatch
+        return result
+
+    lab.services.run.reset_mock()
+    lab.services.run.side_effect = intervene
+    with pytest.raises(ConfirmGateError, match="Unreviewed writer or recovery evidence") as failure:
+        if arrival == "review":
+            review()
+        elif mixed:
+            persist.install_group(edits, confirm=True, review_sha256=approved, **options)
+        else:
+            persist.remove_group(removals, confirm=True, review_sha256=approved, roots=roots)
+    assert str(extra) in str(failure.value)
+    after, current = _group_install_state(lab)
+    assert after.pop(extra)[1] == b"new trial"
+    assert (after, current) == (before, enabled)
+    if arrival == "review":
+        _assert_only_service_queries(lab)
+    assert not roots.journal("group").exists() and not lab.writes and not lab.restores
 
 
 def test_mixed_group_rechecks_retired_service_after_live_reads(lab, monkeypatch):

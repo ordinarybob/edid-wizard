@@ -52,6 +52,12 @@
             ". In Resolutions → Base EDID → Four descriptor slots, review the copies and remove extras before editing.";
     };
 
+    api.opaqueAudioLabel = item => {
+        if (item.cru_channels == null) return "";
+        const kind = item.format_code_extension == null ? "format 0" : "extension " + item.format_code_extension;
+        return "Other · " + kind + " · " + item.cru_channels + " ch (CRU)";
+    };
+
     api.isForumRecord = row => (row.tag === 3 && row.payload.startsWith("d85dc4")) ||
         (row.tag === 7 && row.payload.startsWith("79"));
 
@@ -98,7 +104,7 @@
         return reasons(refresh, depth);
     };
 
-    api.createWorkspaceUI = function ({run, notify, recall, toggleSections}) {
+    api.createWorkspaceUI = function ({run, notify, recall, toggleSections, historyChanged}) {
         const modal = byId("modal-root");
         const drawer = byId("history-drawer");
         const fields = byId("document-fields");
@@ -231,7 +237,11 @@
 
         function comparison(data, diff, digestPrefix) {
             const wrapper = node("div", null, "diff-modal-content");
-            if (data) wrapper.append(renderReview(data, digestPrefix));
+            if (data) {
+                const note = savedPropertyNote(data);
+                if (note) wrapper.append(note);
+                wrapper.append(renderReview(data, digestPrefix));
+            }
             const count = diff.total_byte_changes;
             wrapper.append(node("h3", `${count} changed byte${count === 1 ? "" : "s"} · ${diff.total_field_changes} field${diff.total_field_changes === 1 ? "" : "s"}`));
             const visible = diff.field_diffs.filter(field => !/(^|\.)(raw|raw_payload)$/.test(field.field));
@@ -272,6 +282,19 @@
             return wrapper;
         }
 
+        function savedPropertyNote(data) {
+            const saved = data.excludedProperties;
+            if (!saved || !Object.keys(saved).length) return null;
+            const values = [];
+            if (saved.range) {
+                const [vMin, vMax, hMin, hMax, clock] = saved.range.value;
+                values.push(vMin+"–"+vMax+" Hz, "+hMin+"–"+hMax+" kHz, "+clock+" MHz");
+            }
+            if (saved.name) values.push("Name · "+saved.name.value);
+            if (saved.serial) values.push("Text serial · "+saved.serial.value);
+            return node("p", "Kept in this tab only · " + values.join(" / "));
+        }
+
         async function showPreview(preview, fileName) {
             const {changed, resetNotice} = preview;
             const applicable = changed && preview.data.review.can_draft;
@@ -301,13 +324,23 @@
             return value === "apply";
         }
 
+        function defaultSummary(indices, count, format) {
+            // INF omits the entire keyed row, including interior defaults.
+            let last = format === "inf" ? 0 : count;
+            while (indices.includes(last)) last--;
+            return indices.map(index => "Block " + index +
+                (index > last ? " will be omitted." : " will be blank.")).join(" ") +
+                (indices.some(index => index <= last) ? " Each blank block contains 128 zero bytes." : "") +
+                (format === "cru-bin" ? ` The partial BIN contains ${(last + 1) * 128} bytes.` : "");
+        }
+
         function extensionDefaults(content, data, format, draft) {
             const eligible = data.review.default_extension_indices;
             if (!data.review.valid_export || !eligible?.length) return () => [];
             const panel = node("fieldset");
             panel.id = "mod-export-defaults";
-            panel.append(node("legend", "Use original extensions in CRU"),
-                node("p", "Use unchanged blocks from the matching original. Leave all clear for a complete file."));
+            const instructions = node("p");
+            panel.append(node("legend", "Use original extensions in CRU"), instructions);
             const boxes = new Map();
             for (const {index, name} of data.document.extensions) {
                 if (!eligible.includes(index)) continue;
@@ -326,24 +359,116 @@
 
             const selected = () => panel.hidden ? [] : [...boxes].filter(([, box]) => box.checked).map(([i]) => i);
             const update = event => {
-                panel.hidden = draft.checked || !["dat", "txt", "csv"].includes(format.value);
+                const binary = format.value === "cru-bin";
+                if (binary) draft.checked = false;
+                draft.disabled = binary || !data.review.can_draft;
+                instructions.textContent = binary ?
+                    "Choose at least one unchanged extension. This offline CRU file cannot be installed on Linux. " +
+                    "Choose Binary (.bin) for a complete EDID." :
+                    "Use unchanged blocks from the matching original. Leave all clear for a complete file.";
+                panel.hidden = draft.checked || !(binary || ["dat", "txt", "csv", "inf"].includes(format.value));
                 if (panel.hidden || event?.target === format) {
                     for (const input of boxes.values()) input.checked = false;
                 }
                 const indices = selected();
-                let last = data.document.extensions.length;
-                while (indices.includes(last)) last--;
                 status.hidden = !indices.length;
-                status.textContent = indices.map(index => "Block " + index +
-                    (index > last ? " will be omitted." : " will be blank.")).join(" ") +
-                    (indices.some(index => index <= last) ? " Each blank block contains 128 zero bytes." : "") +
-                    ` To reopen this partial ${format.value.toUpperCase()} file, ` +
+                status.textContent = defaultSummary(indices, data.document.extensions.length, format.value) +
+                    ` To reopen this partial ${binary ? "BIN" : format.value.toUpperCase()} file, ` +
                     "load the matching original and choose Resolve defaults. " +
                     "CRU leaves these blocks to the Windows driver and may rewrite other fields. " +
                     "Keep the original and the complete EDID.";
             };
             for (const control of [format, draft, panel]) control.addEventListener("change", update);
             update();
+            return selected;
+        }
+
+        function defaultTemplate(content, ordinary, data, formats) {
+            const {extensions, extension_override, base} = data.document;
+            const count = extensions.length;
+            if (!document.body.classList.contains("expert-mode") || !data.review.can_draft || count > 7)
+                return () => null;
+            const enable = node("input");
+            enable.type = "checkbox";
+            enable.id = "mod-export-template";
+            const label = node("label", null, "workspace-option");
+            label.append(enable, " Save an offline CRU template");
+            const panel = node("fieldset");
+            panel.id = "mod-template-settings";
+            panel.hidden = true;
+            panel.append(node("legend", "Incomplete CRU template"),
+                node("p", "This file cannot be installed on Linux. You need a matching original with the same " +
+                    "identity, date and every missing block. Open that original and choose Resolve defaults. " +
+                    "If the original is unavailable or incompatible, the template cannot be completed.", "workspace-warning"));
+            const format = node("select"), end = node("select");
+            format.id = "mod-template-format";
+            format.add(new Option("CRU template binary (.bin)", "cru-bin"));
+            for (const key of ["dat", "txt", "csv", "inf"]) format.add(new Option(formats[key], key));
+            end.id = "mod-template-blocks";
+            end.add(new Option(count ? "None · keep the current count" : "Choose new blocks…", ""));
+            end.disabled = count === 7;
+            for (let i = count + 1; i <= 7; i++) {
+                const name = i === count + 1 ? "Block " + i : `Blocks ${count + 1}–${i}`;
+                end.add(new Option(name, String(i)));
+            }
+            for (const [title, control] of [["Template format ", format], ["New default blocks ", end]]) {
+                const caption = node("label", title, "workspace-option");
+                caption.append(control);
+                panel.append(caption);
+            }
+            const hdmi = extension_override != null;
+            const mapped = extensions[0]?.tag === 240;
+            if (hdmi && count > 1) panel.append(node("p", "Block 1 stays in the file to carry the HDMI extension count."));
+            if (count) panel.append(node("p", "Omitting a block leaves out all edits to that block. " +
+                "It keeps its position and will come from the original when you resolve the template."));
+            const existing = new Map();
+            for (const {index, name} of extensions) {
+                if (hdmi && count > 1 && index === 1) continue;
+                const box = node("input");
+                box.type = "checkbox";
+                box.id = "mod-template-default-" + index;
+                const row = node("label", null, "workspace-option");
+                row.append(box, " Omit current block " + index + " · " + name + " and use the original");
+                panel.append(row);
+                existing.set(index, box);
+            }
+            const status = node("p", null, "workspace-warning");
+            status.setAttribute("role", "status");
+            panel.append(status);
+            content.append(label, panel);
+            const declared = () => Number(end.value) || count;
+            const problem = () => {
+                const omitFirst = existing.get(1)?.checked;
+                if (hdmi && declared() > 1 && omitFirst)
+                    return "Keep block 1 to carry the HDMI extension count.";
+                const needsMap = base.edid_revision === 3 && declared() > 1;
+                if (!hdmi && count && !omitFirst && (mapped ? declared() > count : needsMap))
+                    return "Omit block 1 so the matching original supplies the block map.";
+                return "";
+            };
+            const selected = () => {
+                if (!enable.checked) return null;
+                const slots = [];
+                if (!problem()) {
+                    for (const [index, box] of existing) if (box.checked) slots.push(index);
+                    for (let i = count + 1; i <= declared(); i++) slots.push(i);
+                }
+                return {format: format.value, draft: true, template_extensions: slots};
+            };
+            enable.addEventListener("change", () => {
+                ordinary.hidden = enable.checked;
+                panel.hidden = !enable.checked;
+                end.value = "";
+                for (const box of existing.values()) box.checked = false;
+                status.textContent = "";
+            });
+            panel.addEventListener("change", () => {
+                const slots = selected()?.template_extensions;
+                const total = declared();
+                status.textContent = slots?.length ?
+                    `The template declares ${total} extension block${total === 1 ? "" : "s"}. ` +
+                    defaultSummary(slots, total, format.value) : problem();
+            });
             return selected;
         }
 
@@ -356,23 +481,28 @@
             const formats = {bin: "Binary (.bin)", dat: "Phoenix (.dat)", txt: "Text (.txt)",
                 csv: "CSV (.csv)", inf: "Monitor INF (.inf)", hex: "Hexadecimal (.hex)"};
             for (const [value, name] of Object.entries(formats)) select.add(new Option(name, value));
+            if (review.valid_export && review.default_extension_indices?.length)
+                select.add(new Option("CRU partial binary (.bin)", "cru-bin"));
             const prompt = node("label", "File format ");
             prompt.htmlFor = select.id;
             prompt.append(select);
+            const ordinary = node("div");
+            ordinary.append(prompt);
             content.append(node("p",
-                "Keep this file private. It may contain a serial number or other display identifiers."), prompt);
+                "Keep this file private. It may contain a serial number or other display identifiers."), ordinary);
             const draft = node("input");
             draft.type = "checkbox";
             draft.id = "mod-export-draft";
             draft.disabled = !review.can_draft;
             const warning = node("label", null, "workspace-draft-label");
             warning.append(draft, " Save an offline draft. This does not establish compatibility with a display.");
-            content.append(warning);
-            const selectedDefaults = extensionDefaults(content, data, select, draft);
+            ordinary.append(warning);
+            const selectedDefaults = extensionDefaults(ordinary, data, select, draft);
             if (!review.valid_export && review.can_draft) {
-                content.append(node("p", "Only a draft can be saved. Select the checkbox to acknowledge the warning.",
+                ordinary.append(node("p", "Only a draft can be saved. Select the checkbox to acknowledge the warning.",
                     "workspace-warning"));
             }
+            const template = defaultTemplate(content, ordinary, data, formats);
             content.append(comparison(data, preview.overallDiff, "Complete EDID · "));
             const modalResult = dialog({
                 title: "Review export", content, wide: true,
@@ -382,10 +512,17 @@
                     {label: "Download", value: "download", id: "export-download", disabled: !review.valid_export},
                 ],
             });
-            draft.addEventListener("change", () => {
-                byId("export-download").disabled = draft.checked ? !review.can_draft : !review.valid_export;
+            content.addEventListener("change", () => {
+                const partial = template();
+                const action = byId("export-download");
+                action.textContent = partial ? "Download template" : "Download";
+                action.disabled = partial ? !partial.template_extensions.length :
+                    select.value === "cru-bin" ? !selectedDefaults().length :
+                    draft.checked ? !review.can_draft : !review.valid_export;
             });
             if (await modalResult !== "download") return null;
+            const partial = template();
+            if (partial) return partial.template_extensions.length ? partial : null;
             const options = {format: select.value, draft: draft.checked};
             const indices = selectedDefaults();
             if (indices.length) options.default_extensions = indices;
@@ -580,9 +717,11 @@
                 time: new Date().toLocaleTimeString(),
                 edid_hex: snapshot.data.edid_hex,
                 blockOrigins: snapshot.data.blockOrigins,
+                excludedProperties: snapshot.data.excludedProperties,
             });
             history.length = Math.min(history.length, 10);
             histories.set(snapshot.key, history);
+            historyChanged();
         }
 
         function showHistory(snapshot) {
@@ -595,6 +734,8 @@
             for (const entry of entries) {
                 const card = node("article", null, "history-entry");
                 card.append(node("h3", entry.title, "history-entry-summary"), node("p", entry.time, "history-entry-ts"));
+                const note = savedPropertyNote(entry);
+                if (note) card.append(note);
                 const view = node("details");
                 view.append(node("summary", "View bytes"),
                     node("pre", entry.edid_hex.match(/.{1,32}/g).join("\n"), "history-hex-dump"));
@@ -604,6 +745,8 @@
                     run(() => recall(snapshot, entry));
                 }), button("Remove", () => {
                     entries.splice(entries.indexOf(entry), 1);
+                    if (!entries.length) histories.delete(snapshot.key);
+                    historyChanged();
                     showHistory(snapshot);
                     byId("history-drawer-close").focus();
                 }));
@@ -681,7 +824,12 @@
         return {
             node, button, dialog, display, renderReview, comparison, remember, showHistory, settings,
             showPreview, chooseExport, download, init,
+            hasHistory: () => histories.size > 0,
             forgetHistory: key => histories.delete(key),
+            clearHistory() {
+                histories.clear();
+                byId("history-drawer-list").replaceChildren();
+            },
             collapsed: () => preferences.collapse,
         };
     };

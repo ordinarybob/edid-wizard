@@ -10,7 +10,7 @@ import secrets
 import subprocess
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Any
 
@@ -35,6 +35,7 @@ from .._naming import validate_connector
 from ..editor import MAX_PLAN_BYTES, strict_json
 from ..interchange import MAX_INPUT_BYTES
 from ..layout import MAX_EDID
+from ..persist._io import encode_json
 from ..system import OverrideRollbackError
 from . import listener_config
 
@@ -139,6 +140,8 @@ class Delivery:
     original: bytes
     candidate: bytes
     connector: str | None
+    override_sha256: str | None = None
+    model_profile: bool = False
 
 
 class Reviews:
@@ -146,28 +149,38 @@ class Reviews:
 
     def __init__(self) -> None:
         self._key = secrets.token_bytes(32)
-        self._tickets: dict[str, tuple[str, str]] = {}
+        self._tickets: dict[str, tuple[str, str, str | None]] = {}
         self._lock = Lock()
 
-    def origin(self, original: bytes, connector: str | None) -> dict[str, Any]:
+    def origin(
+        self, original: bytes, connector: str | None, *, model_profile: bool = False,
+    ) -> dict[str, Any]:
         if connector is not None:
+            if model_profile:
+                abort(409, "A model profile cannot identify a display connector.")
             validate_connector(connector)
         sha = digest(original)
         message = f"{owner()}/{connector or ''}/{sha}".encode()
-        token = hmac.digest(self._key, message, "sha256").hex()
-        return {"connector": connector, "original_sha256": sha, "token": token}
+        origin: dict[str, Any] = {"connector": connector, "original_sha256": sha}
+        if model_profile:
+            # A candidate and a separately loaded original can contain identical bytes.
+            message = b"profile/" + message
+            origin["model_profile"] = True
+        origin["token"] = hmac.digest(self._key, message, "sha256").hex()
+        return origin
 
     def verify(self, data: dict[str, Any], original: bytes) -> dict[str, Any]:
-        value = fields(data["origin"], ("connector", "original_sha256", "token"))
-        expected = self.origin(original, value["connector"])
+        value = fields(data["origin"], ("connector", "original_sha256", "token"), ("model_profile",))
+        expected = self.origin(original, value["connector"], model_profile=flag(value, "model_profile"))
         if not matches(value["token"], expected["token"]) or value["original_sha256"] != expected["original_sha256"]:
             abort(409, "The source document or session changed. Read or import it again.")
         return expected
 
-    def issue(self, origin: dict[str, Any], candidate: bytes) -> str:
-        return self._remember(secrets.token_urlsafe(32), (origin["token"], digest(candidate)))
+    def issue(self, origin: dict[str, Any], candidate: bytes, override_sha256: str | None = None) -> str:
+        """Without a prior digest, a review can never replace an occupied override slot."""
+        return self._remember(secrets.token_urlsafe(32), (origin["token"], digest(candidate), override_sha256))
 
-    def _remember(self, token: str, binding: tuple[str, str]) -> str:
+    def _remember(self, token: str, binding: tuple[str, str, str | None]) -> str:
         with self._lock:
             # A single request can contain two hex-encoded 128-byte EDIDs
             # per display. Keep enough tickets for any group fitting the body limit.
@@ -182,13 +195,27 @@ class Reviews:
         """Issue or consume a single review without requiring a connected display."""
         targets = [f"{connector}:{identifier}" for connector, identifier in installations]
         message = "\n".join(["unpersist-group", owner(), plan, *targets]).encode("ascii")
-        binding = ("unpersist-group", digest(message))
+        return self._single_use(
+            "unpersist-group", message, supplied,
+            "The removal review is stale, different or already used. Check all installations again.",
+        )
+
+    def recovery_review(self, plan: dict[str, Any], supplied: str | None) -> str:
+        """Only the owning session may confirm this exact retained snapshot and live state."""
+        message = encode_json(["trial-recovery", owner(), plan])
+        return self._single_use(
+            "trial-recovery", message, supplied,
+            "The recovery review changed or was already used. Review the display again.",
+        )
+
+    def _single_use(self, scope: str, message: bytes, supplied: str | None, stale: str) -> str:
+        binding = (scope, digest(message), None)
         if supplied is None:
             token = hmac.digest(self._key, secrets.token_bytes(32) + message, "sha256").hex()
             return self._remember(token, binding)
         with self._lock:
             if self._tickets.get(supplied) != binding:
-                abort(409, "The removal review is stale, different or already used. Check all installations again.")
+                abort(409, stale)
             del self._tickets[supplied]
         return supplied
 
@@ -210,7 +237,21 @@ class Reviews:
             if delivery.connector is None:
                 raise ValueError("Read the intended display before starting a trial")
             system.validate_connector_candidate(delivery.connector, delivery.original, delivery.candidate)
-            edits.append(system.DisplayEdit(delivery.connector, delivery.original, delivery.candidate))
+            # None means only an empty slot was authorized. An existing
+            # override must still match the server-held review digest, then
+            # the exact bytes are checked again under the transaction lock.
+            expected = b""
+            if delivery.override_sha256 is not None:
+                current = system.override_status(delivery.connector)
+                if (
+                    not current.connected or current.original != delivery.original or current.override is None
+                    or digest(current.override) != delivery.override_sha256
+                ):
+                    abort(409, f"Display or override changed on {delivery.connector}. Read and review it again.")
+                if current.activation_issue:
+                    raise ValueError(f"Cannot safely restore the existing override on {delivery.connector}")
+                expected = current.override
+            edits.append(system.DisplayEdit(delivery.connector, delivery.original, delivery.candidate, expected))
         return edits
 
     def check_many(
@@ -235,10 +276,16 @@ class Reviews:
             if not isinstance(token, str) or token in tickets:
                 abort(409, "Each display needs a separate, current review.")
             tickets[token] = origin["token"], digest(candidate)
-            deliveries.append(Delivery(original, candidate, connector))
+            deliveries.append(Delivery(
+                original, candidate, connector, model_profile=origin.get("model_profile", False),
+            ))
         with self._lock:
-            if any(self._tickets.get(token) != expected for token, expected in tickets.items()):
-                abort(409, "Review the current bytes again. This review is stale, different or already used.")
+            for index, (token, expected) in enumerate(tickets.items()):
+                stored = self._tickets.get(token)
+                if stored is None or stored[:2] != expected:
+                    abort(409, "Review the current bytes again. This review is stale, different or already used.")
+                if stored[2] is not None:
+                    deliveries[index] = replace(deliveries[index], override_sha256=stored[2])
             if consume:
                 for token in tickets:
                     del self._tickets[token]
@@ -268,6 +315,8 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
     extra: dict[str, Any] = {}
     if isinstance(exc, HTTPException):
         status, code, message = exc.code or 500, exc.name.lower().replace(" ", "_"), exc.description or exc.name
+    elif isinstance(exc, system.RecoveryUnverified):
+        return 500, exc.details()
     elif isinstance(exc, (OverrideRollbackError, PersistenceRollbackError)):
         code, message = "rollback_failed", str(exc)
         extra["rollback_failed"] = True

@@ -16,6 +16,7 @@ from ..modes import DMT_STANDARD_CODES
 from ..parser.displayid import (
     _NATIVE_DEPTHS,
     _PRODUCT_TYPES,
+    cru_tile_record,
     decode_displayid_timing,
     displayid_code,
     displayid_tag_issue,
@@ -192,7 +193,7 @@ def add_displayid_timing(
     h_sync_positive: bool = True, v_sync_positive: bool = True, interlaced: bool = False,
     timing_type: int | None = None, index: int | None = None, preferred: bool = False, ycbcr420: bool = False,
     stereo: int = 0, aspect_code: int = 8, h_blanking: int | None = None, v_blanking: int | None = None,
-    record_index: int | None = None, create: bool = False,
+    record_index: int | None = None, create: bool = False, cru_type_i: bool = False,
 ) -> EdidData:
     """Append or insert in a physical list, create a separate list or use the flattened order."""
     section = _Section(edid)
@@ -205,7 +206,31 @@ def add_displayid_timing(
     if hb is None or vb is None:
         raise ValueError("Both horizontal and vertical blanking counts are required")
     tag = 0x22 if section.v2 else 3
-    flags = 2 if ycbcr420 and section.v2 else 0
+    row, start, target, flags = _timing_insertion(
+        section, index=index, record_index=record_index, create=create, preferred=preferred, ycbcr420=ycbcr420,
+        cru_type_i=cru_type_i,
+    )
+    raw = _detailed(
+        bytes(20), type7=section.v2, flags=flags, pixel_clock_khz=pixel_clock_khz,
+        h_active=h_active, h_blank=hb, h_front_porch=h_front_porch, h_sync_width=h_sync_width,
+        h_sync_positive=h_sync_positive, v_active=v_active, v_blank=vb, v_front_porch=v_front_porch,
+        v_sync_width=v_sync_width, v_sync_positive=v_sync_positive, interlaced=interlaced,
+        preferred=preferred, ycbcr420=ycbcr420, stereo=stereo, aspect_code=aspect_code,
+    )
+    return _insert_descriptor(section, row, start, target, Record(0, tag, raw, flags))
+
+
+def _timing_insertion(
+    section: _Section, *, index: int | None, record_index: int | None, create: bool,
+    preferred: bool, ycbcr420: bool, cru_type_i: bool = False,
+) -> tuple[int, int, Record | None, int]:
+    """Choose the list and flag meaning before packing, including automatic appends."""
+    tag = 0x22 if section.v2 else 3
+    # CRU 1.5.3 writes revision 1 for a new Type I list. Existing records
+    # always keep their own revision and bit meanings.
+    if _bool("cru_type_i", cru_type_i) and (not create or section.v2):
+        raise ValueError("CRU revision 1 requires a new Type I list")
+    flags = 1 if cru_type_i else (2 if ycbcr420 and section.v2 else 0)
     slots = [] if create else section.timings(record_index)
     at = len(slots) if index is None else _integer("index", index, 0, len(slots))
     row, start, target = _insertion_point(section, slots, at)
@@ -218,14 +243,7 @@ def add_displayid_timing(
         revision = (target.revision or 0) & 7
         if not (preferred and revision >= 2 or ycbcr420 and revision < 2):
             flags = target.revision or 0
-    raw = _detailed(
-        bytes(20), type7=section.v2, flags=flags, pixel_clock_khz=pixel_clock_khz,
-        h_active=h_active, h_blank=hb, h_front_porch=h_front_porch, h_sync_width=h_sync_width,
-        h_sync_positive=h_sync_positive, v_active=v_active, v_blank=vb, v_front_porch=v_front_porch,
-        v_sync_width=v_sync_width, v_sync_positive=v_sync_positive, interlaced=interlaced,
-        preferred=preferred, ycbcr420=ycbcr420, stereo=stereo, aspect_code=aspect_code,
-    )
-    return _insert_descriptor(section, row, start, target, Record(0, tag, raw, flags))
+    return row, start, target, flags
 
 
 def _insertion_point(
@@ -513,13 +531,38 @@ def set_displayid_tiled_topology(
     partial_tile_behavior: int | None = None, pixel_multiplier: int | None = None,
     top_bezel: int | None = None, bottom_bezel: int | None = None,
     right_bezel: int | None = None, left_bezel: int | None = None, create: bool = False,
+    cru_layout: bool = False, record_index: int | None = None, reviewed_tile: bytes | None = None,
 ) -> EdidData:
     """Tile locations are zero-based. Bezel values are tenths of the pixel multiplier.
 
     DisplayID 2.x needs a positive pixel multiplier for a single enclosure, even for zero-size bezels.
+    With cru_layout, positions start at 1, a six-digit vendor is raw hex, and serial 0 is blank.
+    Product code remains an integer. The resulting record may require offline draft export.
+    For repeated or nonstandard tiles, specify the physical record_index and the entire reviewed_tile.
+    CRU rewrites that record as revision 0 and discards any bytes beyond its 22-byte payload.
     """
-    section = _Section(edid)
-    index, data, added = section.singleton((0x12, 0x28), create, "Tiled Display Topology", 22)
+    _bool("cru_layout", cru_layout)
+    if record_index is not None or reviewed_tile is not None:
+        if not cru_layout or _bool("create", create) or record_index is None or reviewed_tile is None:
+            raise ValueError("A CRU tile repair requires record_index and reviewed_tile without creation")
+        section = _Section(edid, reviewed_tile=(record_index, reviewed_tile))
+        index, data, added = record_index, bytearray(section.records[record_index].payload), False
+    else:
+        section = _Section(edid)
+        index, data, added = section.singleton((0x12, 0x28), create, "Tiled Display Topology", 22)
+    if cru_layout:
+        if section.records[index].revision:
+            raise ValueError("CRU layout requires a revision 0 tiled display record")
+        if added:
+            data[0] = 0x89  # One enclosure, show tiles at their location.
+            if serial_number is None:
+                serial_number = 0
+        # CRU's dialog maps unsupported behaviors to Other, even after an unrelated edit.
+        data[0] &= 0x80 | (0 if data[0] & 4 else 7) | (0 if data[0] & 16 else 8)
+        if column is not None:
+            column = _integer("column", column, 1, 64) - 1
+        if row is not None:
+            row = _integer("row", row, 1, 64) - 1
     required = (columns, rows, column, row, tile_width, tile_height, manufacturer, product_code, serial_number)
     if added and None in required:
         raise ValueError("New topology requires grid, location, dimensions and tile identity")
@@ -528,7 +571,8 @@ def set_displayid_tiled_topology(
         data[0] = (data[0] & ~7) | _integer("single_tile_behavior", single_tile_behavior, 0, 3)
     if partial_tile_behavior is not None:
         # The 2.x decoder validates these bits against the completed grid dimensions.
-        partial = _integer("partial_tile_behavior", partial_tile_behavior, 0, 3 if section.v2 else 1)
+        high = 3 if section.v2 and not cru_layout else 1
+        partial = _integer("partial_tile_behavior", partial_tile_behavior, 0, high)
         data[0] = (data[0] & ~24) | (partial << 3)
     for name, value, pos, lower, upper, bias in (
         ("columns", columns, 1, 4, 6, 1), ("rows", rows, 1, 0, 4, 1),
@@ -544,6 +588,7 @@ def set_displayid_tiled_topology(
         data[6:8] = (_integer("tile_height", tile_height, 1, 65536) - 1).to_bytes(2, "little")
     if pixel_multiplier is not None:
         data[8] = _integer("pixel_multiplier", pixel_multiplier)
+    if pixel_multiplier is not None or cru_layout:
         _flag(data, 0, bool(data[8]), 64, "bezel")
     for at, name, size in (
         (9, "top_bezel", top_bezel), (10, "bottom_bezel", bottom_bezel),
@@ -552,15 +597,29 @@ def set_displayid_tiled_topology(
         if size is not None:
             data[at] = _integer(name, size)
     # An unrelated legacy tile edit must not erase or rewrite inherited bezel bytes.
-    if (not section.v2 and not data[8] and any(data[9:13])
+    if (not cru_layout and not section.v2 and not data[8] and any(data[9:13])
             and data[8:13] != section.records[index].payload[8:13]):
         raise ValueError("Nonzero bezel sizes require a pixel multiplier")
     if manufacturer is not None:
-        data[13:16] = _manufacturer(manufacturer, section.v2)
+        if cru_layout and isinstance(manufacturer, str):
+            manufacturer = manufacturer.strip().upper()
+            if re.fullmatch("[0-9A-F]{6}", manufacturer):
+                data[13:16] = bytes.fromhex(manufacturer)
+            else:
+                data[13:16] = _manufacturer(manufacturer, section.v2)
+        else:
+            data[13:16] = _manufacturer(manufacturer, section.v2)
     if product_code is not None:
         data[16:18] = _integer("product_code", product_code, 0, 65535).to_bytes(2, "little")
     if serial_number is not None:
-        data[18:22] = _integer("serial_number", serial_number, 1, 0xFFFFFFFF).to_bytes(4, "little")
+        serial = _integer("serial_number", serial_number, 0 if cru_layout else 1, 0xFFFFFFFF)
+        data[18:22] = serial.to_bytes(4, "little")
+    if cru_layout:
+        record = replace(section.records[index], payload=bytes(data))
+        if not cru_tile_record(record):
+            raise ValueError("Invalid CRU tiled display fields")
+        section.records[index] = record
+        return section.commit()
     return section.update(index, data)
 
 

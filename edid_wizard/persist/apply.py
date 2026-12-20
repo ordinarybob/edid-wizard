@@ -13,7 +13,7 @@ from .._lockdown import require_debugfs_unlocked
 from .._naming import validate_connector
 from ._io import Transaction, connector_lock, regular_file
 from ._paths import GRACE_STATE_DIR, Paths
-from ._state import Installation, boot_id, digest, read_installation
+from ._state import Installation, boot_id, check_unmanaged_firmware, digest, read_installation
 from .oneshot import confirmed_oneshot, witness, witnessed
 
 
@@ -98,6 +98,9 @@ def apply_locked(record: Installation, tx: Transaction) -> bool:
         raise ConfirmGateError(f"Connector {connector} is not connected")
     if consumed:
         return False  # Reconnected during the disconnect check.
+    # A disconnected slot can still be released. Never accept or write a connected
+    # override over a firmware mapping, even when the reported bytes still match.
+    check_unmanaged_firmware(connector)
     if trial and prior is not None:
         raise ConfirmGateError("A separate override appeared before the one-shot trial")
     if prior is not None and prior != candidate and not _replaced_override(record, prior):
@@ -119,7 +122,7 @@ def apply_locked(record: Installation, tx: Transaction) -> bool:
         raise PersistError("Live override readback did not match the candidate")
     if not tx.live_snapshot.activate or not record.matches_active(read_edid_from_drm(connector), baseline=baseline):
         raise PersistError("DRM activation did not verify the exact installed EDID")
-    record.check_writer()
+    record.check_live_writer()
     if trial:
         tx.publish(applied, witness(record, current))
         tx.consume(claim)

@@ -17,7 +17,7 @@ edid-wizard --help
 For a **local wheel**, create and activate the environment as above. Replace the install line with the following, adjusting the path to your copy.
 
 ```bash
-python -m pip install "./dist/edid_wizard-0.2.1-py3-none-any.whl[gui]"
+python -m pip install "./dist/edid_wizard-0.3.0-py3-none-any.whl[gui]"
 ```
 
 Omit `[gui]` for the CLI alone. Extract the source archive for the documentation, example plans, desktop launcher and offline sample. In later sessions, activate the same environment or run `.venv/bin/edid-wizard` directly. Run `python -I -m edid_wizard --version` to check the installed package even from a directory containing another source copy.
@@ -38,7 +38,7 @@ printf '%s\n' "$launcher"
 "$launcher" --version
 ```
 
-Check that the version is `0.2.1`. From the extracted source directory, copy the template only if you have no personal entry yet.
+Check that the version is `0.3.0`. From the extracted source directory, copy the template only if you have no personal entry yet.
 
 ```bash
 entry="$HOME/.local/share/applications/edid-wizard.desktop"
@@ -54,7 +54,7 @@ For both new installations and upgrades, edit `~/.local/share/applications/edid-
 
 Prepare a trusted, non-editable wheel for privileged operations. Systemd, udev and next-boot trials require an interpreter and package available at boot. The installer checks ownership, permissions, path and an isolated import. A working personal virtual environment can fail these checks.
 
-Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.2.1 wheel.
+Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.3.0 wheel.
 
 ```bash
 python -m pip install build
@@ -65,7 +65,7 @@ For a new installation under `/opt`, run the following from the directory contai
 
 ```bash
 sudo /usr/bin/python3 -I -m venv /opt/edid-wizard
-sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.2.1-py3-none-any.whl
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.3.0-py3-none-any.whl
 sudo /opt/edid-wizard/bin/python -I -m edid_wizard --version
 sudo /opt/edid-wizard/bin/edid-wizard grace-revert --help
 ```
@@ -80,7 +80,7 @@ For connector-specific card events, the rule checks `/sys/class/drm/CONNECTOR/co
 
 Updating the package leaves installed rules in place. Older rules can treat a change in content protection or privacy screen state as a reconnect. Do not edit an installed rule by hand. Its contents are checked against the installation record.
 
-For an ordinary udev installation, finish any pending grace trial first. Use the same display and saved candidate. Substitute your connector and file below. For a [next-boot trial](QUICKSTART.md#configure-a-boot-trial) with automatic recovery on a systemd host, add `--grace` to **both** commands before you start.
+Use this procedure for an ordinary udev rule or a **confirmed** [one-shot trial](QUICKSTART.md#try-udev-on-this-boot). Finish any pending boot trial first. Keep the same display, installation directories and way of starting the helper, through systemd or directly from udev. Substitute your connector and reviewed candidate below. For a [next-boot trial](QUICKSTART.md#configure-a-boot-trial) with automatic recovery on a systemd host, add `--grace` to **both** commands before you start.
 
 ```bash
 ew=/opt/edid-wizard/bin/edid-wizard
@@ -97,22 +97,109 @@ sudo "$ew" persist "$port" "$HOME/candidate.bin" --method udev \
   --previous-installation-id "$previous" --review-sha256 "$review" --confirm
 ```
 
-Save the new installation ID and backup path. If the replacement fails, the installer tries to restore the previous rule. Explicit removal never reinstates it.
+For a confirmed one-shot, leave out `--oneshot` on both commands. The installer saves the old rule, helper and confirmation evidence before installing a regular udev rule. It leaves the live EDID alone. To start a fresh one-shot after an unconfirmed trial has run, [remove the used trial](QUICKSTART.md#remove-an-installation) by ID and check the original display again.
 
-For a [one-shot udev trial](QUICKSTART.md#try-udev-on-this-boot), `--confirm` on `persist` starts the trial. The separate `confirm` command keeps the rule across reboots. To update either a consumed or a confirmed one-shot installation, [remove it](QUICKSTART.md#remove-an-installation) and verify the original display before installing again.
+Save the new installation ID and keep both backup archives. A failed update attempts to restore the previous installation. With `--grace`, recovery can also restore it on a later boot if you leave the replacement unconfirmed. Explicit removal ends that recovery and leaves the connector without a saved override.
+
+### Apply an override by display model
+
+Use `persist-model` to stage the same change for all connected displays with the same manufacturer and product code. Supply a separate **unedited** binary original and a complete candidate edited from it. Different serial numbers match. For individual connectors, use the [single](QUICKSTART.md#configure-a-boot-trial) or [group](QUICKSTART.md#stage-several-displays-for-the-next-boot) commands.
+
+```bash
+ew=/opt/edid-wizard/bin/edid-wizard
+sudo "$ew" persist-model "$HOME/original.bin" "$HOME/candidate.bin" --dry-run
+```
+
+Check the model in the preview. On Linux, EDID Wizard matches `CID1234-12-34-56` only to displays with
+device ID `CID1234` and company ID `12-34-56`. The company ID comes from the original EDID’s first CTA
+Product Information Data Block (PIDB) or a DisplayID 2.x Product Identification record. Missing or conflicting
+company IDs block CID model matching.
+
+Check the original, active and candidate hashes for each connector. Each recipient needs a fresh display read. The active EDID must be the saved original or the exact override from a verified, settled installation. A disconnected matching installation, unrelated override or stale read blocks staging. Finish any recovery rehearsal on a matching display first. Replacing active firmware also requires its exact running mapping and a candidate compatible with both EDIDs.
+
+The command prepares each candidate from that display’s original, then shows the changes from the active EDID.
+Check which earlier changes the replacement will undo. Timing or extension edits transfer the set together.
+A panel whose original matches the source byte for byte receives the complete candidate. For other panels,
+the wizard retains each panel’s identity and base dimensions and uses its local HDMI address when transferring
+HDMI data. Review calibration, capabilities and any removed HDMI data for each display.
+
+If a panel’s original EDID differs from the source original, use the
+[single-display procedure](QUICKSTART.md#configure-a-boot-trial) to review changes to receiver-specific fields
+such as the DisplayID primary use case. Even if that panel already reports the proposed use case, copying the
+source timings could replace its modes.
+
+When some extensions should come from each individual panel, add `--default-extension N` to **both** the preview and confirmation. Repeat it for each unchanged physical position from 1 through 7. Supply two complete files. Each selected block must remain byte-identical to that panel’s original. Check all unselected changes and timing references. A missing or incompatible block stops the plan. Changing the selection requires a new review even when all the bytes happen to match.
+
+By default, the command keeps existing methods and prefers a joint systemd trial for multiple compatible displays. Check the method, boot targets and paths. **Atomic group** uses one systemd transaction for 2 to 16 changes. **Sequential** applies separate transactions in the order shown. A failure stops the sequence and leaves earlier successes in place. Check each outcome and `persist-status` before rebooting.
+
+Only a verified preview with changes supplies a review digest. A blocked preview shows mode `none`.
+The JSON model report sets `review_sha256` to `null` for a blocked review, an empty plan or a failed operation.
+After a failure, check each result and repeat the preview before retrying.
+
+Copy the digest from the reviewed preview. Changing the files, methods or recipients requires a fresh preview.
+
+```bash
+read -r -p "Model installation review SHA-256 " review
+sudo "$ew" persist-model "$HOME/original.bin" "$HOME/candidate.bin" --review-sha256 "$review" --confirm
+```
+
+Save each installation ID, backup path and recovery command. Each trial requires systemd recovery and [separate verification and confirmation](QUICKSTART.md#verify-and-keep) after checking the picture on the first trial boot. Unconfirmed trials attempt recovery at the following boot.
+
+To remove this model’s saved overrides, use the same unedited original. Removal checks the original in each verified backup, including disconnected displays. Check each installation ID and path before using the new removal digest. For firmware, also confirm the kernel mapping and every listed boot target. If the verified inventory has no matching installations, the preview reports no changes and supplies no digest. Stop there. Missing or damaged evidence is an error.
+
+```bash
+sudo "$ew" unpersist-model "$HOME/original.bin" --dry-run
+```
+
+```bash
+read -r -p "Model removal review SHA-256 " review
+sudo "$ew" unpersist-model "$HOME/original.bin" --review-sha256 "$review" --confirm
+```
+
+Removal leaves backups in place and does not change the live picture. Review the results before rebooting.
+
+### Share a model change in one file
+
+A model profile contains the complete original and edited EDIDs, including any serial numbers and identifying data. Share it only with the intended recipient. It also records which extension positions each receiver should supply. The file contains no executable installer or approval.
+
+```bash
+"$ew" export-model "$HOME/original.bin" "$HOME/candidate.bin" -o "$HOME/model.json" --dry-run
+```
+
+If needed, repeat `--default-extension N` for the selected unchanged blocks. Check the model and file hashes before replacing `--dry-run` with `--confirm` to save a new file. On the receiving system you can inspect the file without administrator access.
+
+```bash
+"$ew" inspect "$HOME/model.json"
+```
+
+In the browser, choose **Open file** and use automatic format detection. The editor opens the complete edited EDID as an offline document. Check the model, the file’s original and edited EDID hashes and the listed default positions. Each position still contains the source panel’s data. **Copy from file** can use these resolutions in a separate edit. Opening or copying a profile never selects a display for installation.
+
+To use each recipient’s own default blocks, start a fresh installation review.
+
+```bash
+sudo "$ew" persist-model --profile "$HOME/model.json" --dry-run
+```
+
+For removal, preview the managed installations of the same model.
+
+```bash
+sudo "$ew" unpersist-model --profile "$HOME/model.json" --dry-run
+```
+
+Review all recipients and follow [the same confirmation procedure](#apply-an-override-by-display-model) using the digest for that operation. Keep `--profile` and its path in the confirmation command. The receiving machine checks its own displays and backups. Removal leaves the backups available.
 
 ### Optional administrator web session
 
 The installation above provides the CLI. To use **Test on display** or **Review installation** directly from the browser, also install the web dependencies. As a normal user with the same Python version, [download the wheels](https://pip.pypa.io/en/stable/cli/pip_download/) into a new directory.
 
 ```bash
-python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.2.1-py3-none-any.whl[gui]"
+python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.3.0-py3-none-any.whl[gui]"
 ```
 
 Review the files, then [install from the local directory](https://pip.pypa.io/en/stable/cli/pip_install/) and start the server in a private, interactive terminal.
 
 ```bash
-sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.2.1"
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.3.0"
 sudo /opt/edid-wizard/bin/edid-wizard gui --port 0 --no-browser
 ```
 
@@ -144,7 +231,7 @@ Use the [quick start](QUICKSTART.md) to preview and test before installation. Se
 ## Uninstall
 
 1. Undo any temporary [single](TROUBLESHOOTING.md#undo-a-temporary-override) or [group](TROUBLESHOOTING.md#undo-a-group-trial) trials and stop the web server with Ctrl+C after recovery finishes.
-2. If you used startup overrides, keep the administrator CLI installed. Run `sudo /opt/edid-wizard/bin/edid-wizard persist-status --json` and check every installation, including unplugged displays. Use the [single](QUICKSTART.md#remove-an-installation) or [group](QUICKSTART.md#remove-several-systemd-installations) removal procedure. Reboot, check the picture and repeat the status check. Resolve any discovery error, remaining installation, [interrupted operation](TROUBLESHOOTING.md#undo-a-group-trial) or [pending service reload](TROUBLESHOOTING.md#a-service-reload-failed-during-rollback) before removing the CLI.
+2. If you used startup overrides, keep the administrator CLI installed. Run `sudo /opt/edid-wizard/bin/edid-wizard persist-status --json` and check every installation, including unplugged displays. Remove [one installation](QUICKSTART.md#remove-an-installation), [selected systemd installations](QUICKSTART.md#remove-several-systemd-installations) or [all reviewed installations](QUICKSTART.md#remove-all-saved-installations). Reboot, check the picture and repeat the status check. Resolve any discovery error, remaining installation, [interrupted operation](TROUBLESHOOTING.md#undo-a-group-trial) or [pending service reload](TROUBLESHOOTING.md#a-service-reload-failed-during-rollback) before removing the CLI.
 3. If you installed the optional launcher, remove your copy of `~/.local/share/applications/edid-wizard.desktop`. Run the applicable commands below. Check the package path at each prompt. Substitute your own virtual environment paths if needed.
 
 ```bash

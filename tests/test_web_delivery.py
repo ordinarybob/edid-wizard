@@ -47,7 +47,8 @@ def effects(monkeypatch):
     closed = threading.Event()
 
     @contextmanager
-    def simulate(connector, raw, *, confirm, activate, expected_original):
+    def simulate(connector, raw, *, confirm, activate, expected_original, expected_override):
+        assert expected_override == b""
         assert confirm is True and activate is True and connector == CONNECTOR
         calls.append(("apply", raw, expected_original))
         try:
@@ -233,8 +234,11 @@ def test_default_dat_export_requires_exact_review_and_explicit_non_draft_dat(cli
     source = client.post("/api/parse", json={"edid_hex": original.hex()}).json
     ticket = {**delivery(source), "default_extensions": [1]}
     assert client.post("/api/export", json=ticket).status_code == 400
-    for fmt in ("bin", "inf", "hex"):
+    for fmt in ("bin", "hex"):
         assert client.post("/api/export", json={**ticket, "format": fmt}).status_code == 400
+    assert client.post("/api/export", json={**ticket, "format": "inf", "draft": True}).status_code == 400
+    partial = client.post("/api/export", json={**ticket, "format": "inf"})
+    assert partial.status_code == 200 and interchange.resolve_defaults(original, partial.data) == (original, (1,))
     for fmt in ("dat", "txt", "csv"):
         assert client.post("/api/export", json={**ticket, "format": fmt, "draft": True}).status_code == 400
         result = client.post("/api/export", json={**ticket, "format": fmt})
@@ -664,6 +668,45 @@ def test_trial_observation_requires_consistent_readbacks(app, client, payload, e
     assert read.call_count == len(samples) and len(effects[0]) == 2
 
 
+def test_recovery_needs_a_fresh_review_when_the_original_edid_returns(client, payload, effects, lg_g4, monkeypatch):
+    from unittest.mock import Mock
+
+    candidate = modifier.set_base_features(lg_g4, gamma=2.3).raw
+    imported = client.post("/api/import", data=_complete_upload(payload, candidate)).json
+    ticket = delivery(imported, payload["original_hex"])
+    trial = client.post("/api/write", json={**ticket, "connector": CONNECTOR, "confirm": True}).json
+    trial_id = trial["trial_id"]
+    assert client.post("/api/trial", json={"trial_id": trial_id, "decision": "keep"}).json["state"] == "kept"
+    saved = system.OverrideSnapshot(
+        CONNECTOR, lg_g4.raw, None, PurePosixPath(trial["backup_path"]), candidate, activate=True,
+    )
+    # An external reset cleared the slot before Linux refreshed the reported EDID.
+    review = Mock(return_value=system.OverrideStatus(True, candidate, None))
+    restore = Mock()
+    monkeypatch.setattr(system, "load_override_snapshot", lambda path: saved)
+    monkeypatch.setattr(system, "review_restore_override", review)
+    monkeypatch.setattr(system, "restore_override", restore)
+    route = "/api/trial/recovery"
+    request = {"trial_id": trial_id, "connector": CONNECTOR, "action": "restore"}
+    first = client.post(route, json={**request, "dry_run": True}).json
+    assert first["verify_returned"] is False and first["override_sha256"] is None
+
+    review.return_value = system.OverrideStatus(True, lg_g4.raw, None)
+    stale = client.post(route, json={**request, "confirm": True, "review_sha256": first["review_sha256"]})
+    assert stale.status_code == 409 and "recovery review changed" in stale.json["error"]
+    assert "recovery" not in client.get("/api/trials").json["trials"][0]
+    fresh = client.post(route, json={**request, "dry_run": True}).json
+    assert fresh["verify_returned"] is True and fresh["edid_sha256"] == fresh["restore_edid_sha256"]
+    approved = {**request, "confirm": True, "review_sha256": fresh["review_sha256"]}
+    wrong = client.post(route, json={**approved, "connector": "card0-DP-9"})
+    assert wrong.status_code == 404 and "No such connector in this trial" in wrong.json["error"]
+    restore.assert_not_called()
+    result = client.post(route, json=approved)
+    assert result.status_code == 200 and result.json["recovery_verified"]
+    restore.assert_called_once_with(saved, confirm=True, reviewed=review.return_value, verify_returned=True)
+    assert effects[0] == [("apply", candidate, lg_g4.raw), "keep"]
+
+
 def test_abandoned_trial_restores_without_poll_or_client(client, payload, effects):
     calls, closed = effects
     result = client.post("/api/write", json={**payload, "timeout_seconds": 1})
@@ -714,7 +757,7 @@ def test_full_history_only_evicts_an_outcome_when_a_new_worker_starts(app, effec
     from werkzeug.exceptions import Conflict
 
     trials = app.extensions["edid_wizard_trials"]
-    edits = [system.DisplayEdit(CONNECTOR, lg_g4_raw, lg_g4_raw)]
+    edits = [system.DisplayEdit(CONNECTOR, lg_g4_raw, lg_g4_raw, expected_override=b"")]
 
     def finish():
         trial = trials.start("browser", edits, 30, authorize=lambda: None)

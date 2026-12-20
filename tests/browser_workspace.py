@@ -16,6 +16,8 @@ ALT = "card1-DP-1"
 ORIGIN = "http://127.0.0.1:5000"
 DOCUMENT = {
     "/api/connectors", "/api/catalog", "/api/diff", "/api/modify", "/api/import", "/api/parse",
+    "/api/timing-preview",
+    "/api/import/recovery",
     "/api/export", "/api/vic-table", "/api/hw-limits", "/api/read/" + PORT, "/api/read/" + ALT,
 }
 

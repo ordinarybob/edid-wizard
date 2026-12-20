@@ -252,13 +252,36 @@ def displayid_color_issues(sections: Iterable[DisplayIdBlock]) -> Iterator[str]:
         yield "DisplayID EOTF 7 requires a native gamma in the DisplayID 2.x parameters"
 
 
-def _tile(data: bytes, v2: bool) -> DisplayIdTiledTopology:
+def tile_fields(data: bytes, v2: bool) -> DisplayIdTiledTopology:
+    """Unpack editable fields even if a draft cannot describe a working tile."""
+    if len(data) != 22:
+        raise ValueError("A tiled display record needs 22 bytes")
     caps, grid, location, high = data[:4]
     columns = 1 + (grid >> 4) + ((high >> 2) & 0x30)
     rows = 1 + (grid & 15) + (high & 0x30)
     column = (location >> 4) + ((high & 12) << 2)
     row = (location & 15) + ((high & 3) << 4)
-    if column >= columns or row >= rows:
+    vendor = data[13:16]
+    maker = (vendor.hex().upper() if not v2 and not re.fullmatch(b"[A-Z]{3}", vendor)
+             else _manufacturer(vendor, v2))
+    return DisplayIdTiledTopology(
+        columns, rows, column, row, _uint(data, 4) + 1, _uint(data, 6) + 1,
+        maker, _uint(data, 16), _uint(data, 18, 4),
+        bool(caps & 128), caps & 7, (caps >> 3) & 3, data[8], data[9], data[10], data[11], data[12],
+    )
+
+
+def cru_tile_record(record: Record) -> bool:
+    """CRU writes revision 0, clears reserved codes and derives the bezel bit."""
+    data = record.payload
+    return (record.tag in (0x12, 0x28) and record.revision == 0 and len(data) == 22
+            and not data[0] & 0x34 and bool(data[0] & 64) == bool(data[8]))
+
+
+def _tile(data: bytes, v2: bool) -> DisplayIdTiledTopology:
+    tile = tile_fields(data, v2)
+    caps = data[0]
+    if tile.column >= tile.columns or tile.row >= tile.rows:
         raise ValueError("Tile location outside grid")
     if bool(caps & 64) != bool(data[8]):
         raise ValueError("Tile bezel flag and multiplier disagree")
@@ -266,20 +289,17 @@ def _tile(data: bytes, v2: bool) -> DisplayIdTiledTopology:
         # DisplayID 2.1a Table 4-41. A two-tile grid ignores partial-operation bits.
         if (caps & 7) > 3:
             raise ValueError("Reserved single-tile behavior")
-        if columns * rows != 2 and caps & 0x10:
+        if tile.columns * tile.rows != 2 and caps & 0x10:
             raise ValueError("Reserved partial-tile behavior")
         if caps & 128 and not caps & 64:
             raise ValueError("A single enclosure requires a nonzero tile pixel multiplier")
         if not caps & 64 and any(data[9:13]):
             raise ValueError("Tile bezel sizes must be zero when the bezel descriptor is absent")
-    serial = _uint(data, 18, 4)
-    if not serial:
+    if not tile.serial_number:
         raise ValueError("Tiled display serial number must be nonzero")
-    return DisplayIdTiledTopology(
-        columns, rows, column, row, _uint(data, 4) + 1, _uint(data, 6) + 1,
-        _manufacturer(data[13:], v2), _uint(data, 16), serial,
-        bool(caps & 128), caps & 7, (caps >> 3) & 3, data[8], data[9], data[10], data[11], data[12],
-    )
+    if not v2 and len(tile.manufacturer) != 3:
+        raise ValueError("Expected a three-letter DisplayID 1.x manufacturer")
+    return tile
 
 
 def _depths(value: int, depths: tuple[int, ...]) -> tuple[int, ...]:

@@ -27,14 +27,11 @@ def witnessed(record: Installation, current_boot: str) -> bool:
 
 
 def confirmed_oneshot(record: Installation) -> bool:
-    """Require both the owner's confirmation and its exact marker before repeated writes."""
-    pending, _, _, permanent, claim = record.roots.trial_files(record.connector)
+    """A kept trial retains the original installation and apply evidence across boots."""
+    permanent = record.roots.trial_files(record.connector)[3]
     present = regular_file(permanent) is not None
     if present != (record.activation == "confirmed") or (
-        present and (
-            regular_file(pending) is not None or regular_file(claim) is not None
-            or permanent.read_bytes() != witness(record, record.boot)
-        )
+        present and (not witnessed(record, record.boot) or permanent.read_bytes() != witness(record, record.boot))
     ):
         raise ConfirmGateError("Permanent one-shot marker does not match the confirmed installation")
     return present
@@ -55,10 +52,17 @@ def confirm_oneshot(
         if not record or not record.oneshot:
             raise ConfirmGateError(f"no grace install pending for {connector} (missing installation record)")
         record.check_id(expected_installation_id)
-        record.check_files()
-        pending, installed, applied, permanent, claim = record.roots.trial_files(connector)
+        # Include both absent claims and the original witnesses in the same
+        # transaction as the permanent marker. Reading DRM may block.
+        tx = Transaction(record.roots, connector, record.files, "udev")
+        tx.retain_backup(connector, record.installation_id)
+        if read_installation(connector, state_dir) != record:
+            raise ConfirmGateError("The one-shot installation changed before confirmation")
+        pending, _, _, permanent, claim = record.roots.trial_files(connector)
         if confirmed_oneshot(record):
             record.verify_active()
+            tx.check_owner()
+            record.check_writer()
             return True
         current = boot_id()
         if current != record.boot:
@@ -66,12 +70,13 @@ def confirm_oneshot(
         if regular_file(pending) is not None or regular_file(claim) is not None:
             raise ConfirmGateError("No complete apply observed. A one-shot claim is still pending.")
         try:
-            if not witnessed(record, current):
+            if record.activation != "applied" or not witnessed(record, current):
                 raise ConfirmGateError("Application evidence belongs to different bytes, installation or boot")
         except OSError as exc:
             raise ConfirmGateError(f"No apply observed for {connector}: {exc}") from exc
         record.verify_active()
-        with Transaction(record.roots, connector, [permanent, record.record], "udev").protect() as tx:
+        tx.check_owner()
+        with tx.protect():
             tx.publish(permanent, witness(record, current))
             record.activation = "confirmed"
             record.publish(tx)

@@ -212,6 +212,7 @@
         if (!sameRevision(session)) {
             session.stale = true;
             session.preview = null;
+            session.form?.probe?.clear();
             error = new Error("The document or pending fields changed. Cancel and start a new review.");
         }
         busy(session);
@@ -251,6 +252,10 @@
     async function launchWizard(id) {
         if (active?.spec || active?.waiting) return;
         const ws = workspace();
+        const returnTo = active?.returnTo || document.activeElement;
+        // Opening a modal blurs the focused field. Commit its change event
+        // before binding this wizard to a particular document revision.
+        if (!active && returnTo?.matches("#mod-panels input, #mod-panels select")) returnTo.blur();
         const snapshot = ws.snapshot();
         if (!snapshot || !snapshot.data?.document) {
             ws.notify("Read a display or open a file before using a guided edit.", "warning");
@@ -262,7 +267,7 @@
             return;
         }
         const session = {
-            spec, revision: snapshot.revision, returnTo: active?.returnTo || document.activeElement,
+            spec, revision: snapshot.revision, returnTo,
             waiting: false, stale: false, blocked: false,
         };
         active = session;
@@ -295,6 +300,7 @@
             const reason = limit && window.EDIDWIZ.limitRestrictions(data.document)[limit];
             if (reason) add(root, "p", reason, "wiz-warning");
             else session.form = spec.build({root, doc: data.document, catalog, ui: tools});
+            session.form?.probe?.trigger.addEventListener("click", changeTiming);
             session.blocked = !session.form;
             stage(session, false);
         } catch (error) {
@@ -373,7 +379,7 @@
             busy(session, "Calculating the current timing…");
             const fill = await calculate(step, () => {
                 if (!sameRevision(session)) throw new Error("The timing changed.");
-            });
+            }, session.baseline);
             if (!sameRevision(session)) return fail(session, new Error());
             fill();
             busy(session);
@@ -422,6 +428,9 @@
     document.addEventListener("DOMContentLoaded", () => {
         const dialog = byId("wizard-dialog");
         byId("wizards-btn").addEventListener("click", () => launchWizard());
+        const clearTiming = () => active?.form?.probe?.clear();
+        byId("wiz-settings").addEventListener("input", clearTiming, true);
+        byId("wiz-settings").addEventListener("change", clearTiming);
         byId("wiz-settings").addEventListener("change", changeTiming);
         byId("wiz-next").addEventListener("click", advance);
         byId("wiz-cancel").addEventListener("click", exitWizard);

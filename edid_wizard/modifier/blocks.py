@@ -101,12 +101,10 @@ def _sync_displayid(edid: EdidData, blocks: list[bytes]) -> None:
             section = bytearray(blocks[index])
             if section[1] != first[1]:
                 raise ValueError("DisplayID section versions must agree within a structure")
-            # Replacing a continuation must not rewrite the untouched first
-            # section of an older file that counts its following sections.
-            if not slot and first == before and before[4] == len(sections) - 1:
-                continue
+            # Older files can count the following sections. Like the use case,
+            # that count belongs to the first position, even after a swap.
             section[3] = before[3] if not slot else 0
-            section[4] = 0
+            section[4] = before[4] if not slot and before[4] == len(sections) - 1 else 0
             checked = 5 + section[2]
             section[checked] = -sum(section[1:checked]) & 255
             blocks[index] = checksum_block(section)
@@ -330,6 +328,18 @@ def move_extension(edid: EdidData, index: int, destination: int) -> EdidData:
     origins.insert(dst, origins.pop(src))
     blocks.insert(dst, blocks.pop(src))
     return _ordered(edid, blocks, origins)
+
+
+def _exchange_extensions(edid: EdidData, index: int, other: int) -> EdidData:
+    """Swap two physical data slots without rotating intervening blocks or maps."""
+    src, dst = _slot(edid, index), _slot(edid, other)
+    if src == dst:
+        return edid
+    blocks = _content(edid)
+    origins = _origins(edid)
+    blocks[src], blocks[dst] = blocks[dst], blocks[src]
+    origins[src], origins[dst] = origins[dst], origins[src]
+    return _ordered(edid, blocks, origins, keep_map_slots=True)
 
 
 def set_extension_override(edid: EdidData, enabled: bool) -> EdidData:

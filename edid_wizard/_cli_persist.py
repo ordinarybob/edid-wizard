@@ -7,6 +7,7 @@ import re
 import shlex
 import subprocess
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -124,6 +125,8 @@ def cmd_persist(args: argparse.Namespace) -> int:
             if previous:
                 _preview_line(f"Replaces installation {previous}.")
                 _preview_line(f"To replace it, include --previous-installation-id {previous} with --confirm.")
+                if method == "udev" and persist.is_oneshot_install_pending(connector):
+                    _preview_line("Archive the confirmed one-shot rule and evidence. Install a regular udev rule.")
                 if method != "firmware":
                     _preview_line(
                         "If the prior override masks the saved EDID, the service may clear it to verify the original."
@@ -150,12 +153,15 @@ def cmd_persist(args: argparse.Namespace) -> int:
                     connector, firmware_dir=roots.firmware, edid_dir=roots.overrides, rules_dir=roots.rules,
                 ))
                 _preview_line("Enable recovery on the next boot after an unconfirmed test boot.")
+                if previous:
+                    _preview_line("Recovery will try to restore the prior installation and its writer.")
             _preview_line(review_hint(plan.sha256))
             return preview_exit(args)
         if method == "firmware":
             result = persist.install_firmware_edid(
                 connector, candidate, confirm=True, expected_original=actual, install_grace=grace,
                 bootloader=loader, initramfs=image, expected_previous_installation_id=expected,
+                review_sha256=key,
             )
         elif method == "systemd":
             result = persist.install_systemd_override(
@@ -372,6 +378,52 @@ def _print_removals(installations: list[tuple[str, str]]) -> None:
     for connector, identifier in installations:
         print(f"Removed systemd installation {identifier} for {connector}.")
     print("Existing backups are unchanged. Reboot to refresh the active EDIDs.")
+
+
+@command
+def cmd_reset_all(args: argparse.Namespace) -> int:
+    """Reset saved installations, including unplugged displays, without changing live EDIDs."""
+    dry, key = review_request(args)
+    if dry and args.dry_run:
+        report = persist.preflight_reset_all()
+    elif not dry and key is not None:
+        report = persist.reset_all(confirm=True, review_sha256=key)
+    else:
+        raise UsageError("Use reset-all --dry-run, then supply --review-sha256 DIGEST --confirm")
+    removed = sum(item.outcome == "removed" for item in report.installations)
+    if json_requested(args):
+        emit({**asdict(report), "ok": report.ok, "dry_run": dry, "removed": removed})
+    else:
+        for item in report.installations:
+            print(f"{item.connector}  {item.outcome}  {item.method}  {item.mode}  {item.installation_id}".rstrip())
+            if item.kernel_parameter:
+                print(f"  Firmware mapping {item.kernel_parameter}")
+            for target in item.boot_targets:
+                print(f"  {target}")
+            for path in item.backups:
+                print(f"  Keep backup {path}")
+            if item.issue:
+                print(f"  {item.issue}")
+                print(f"  Check sudo {admin_cli()} persist-status {item.connector}")
+            if item.recovery_record and item.recovery_record not in item.issue:
+                print(f"  Recovery record {item.recovery_record}")
+        if report.issue:
+            print(report.issue)
+        if not report.installations and report.ok:
+            print("No saved EDID Wizard installations. Nothing to remove.")
+        elif dry:
+            print("Each installation is removed separately. Backups and live EDIDs are left in place.")
+            if report.review_sha256:
+                print(f"To proceed, replace --dry-run with --review-sha256 {report.review_sha256} --confirm")
+            else:
+                print("Resolve the blocked entries and repeat the dry run. No changes made.")
+        elif removed:
+            print(f"Removed {removed} installation(s). Existing backups and live EDIDs were left in place.")
+        if not dry and not report.ok:
+            print("Reset incomplete. Check the remaining installations before rebooting.")
+        elif removed:
+            print("Reboot and check each display.")
+    return EX_OK if report.ok else EX_GENERIC
 
 
 @command

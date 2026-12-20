@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 
 from .._capabilities import _rows
-from ..layout import Record, collections, encode_cta
+from ..layout import Record, encode_cta
 from ..parser import OUI_HDMI, OUI_HF_VSDB, DisplayIdBlock, DisplayInfoBlock, EdidData
 from ..parser.cta import (
     FRL_GBPS,
@@ -20,8 +20,9 @@ from ..parser.cta import (
     forum_version_issue,
 )
 from ..parser.models import HdmiVsdb, HfVsdb
-from ..signals import HDMI_VICS, video_code
+from ..signals import HDMI_VICS
 from ._cta_records import find_record, selected, write_record, write_records
+from ._cta_video import _vics, add_video_mode
 
 _SCDB = b"\x79\0\0"
 
@@ -131,15 +132,16 @@ def _address(address: str) -> bytes:
     return bytes([values[0] * 16 + values[1], values[2] * 16 + values[3]])
 
 
-def add_hdmi_support(edid: EdidData, address: str = "0.0.0.0") -> EdidData:
-    """Append a minimal HDMI record with a CEC physical address."""
+def add_hdmi_support(edid: EdidData, address: str = "0.0.0.0", *, cru_defaults: bool = False) -> EdidData:
+    """Append HDMI support with a CEC address and optionally CRU's 340 MHz clock."""
     if find_record(edid, 3, OUI_HDMI):
         raise ValueError("HDMI VSDB already exists in this CTA extension")
-    return write_record(edid, None, 3, OUI_HDMI + _address(address))
+    clock = bytes((0, 340 // 5)) if _boolean(cru_defaults, "cru_defaults") else b""
+    return write_record(edid, None, 3, OUI_HDMI + _address(address) + clock)
 
 
-def add_hdmi_forum(edid: EdidData, *, scdb: bool = False) -> EdidData:
-    """Insert a version-one Forum record immediately after its legacy HDMI record."""
+def add_hdmi_forum(edid: EdidData, *, scdb: bool = False, cru_defaults: bool = False) -> EdidData:
+    """Insert a version-one Forum record after HDMI, optionally with CRU's 600 MHz rate and SCDC."""
     _boolean(scdb, "scdb")
     index, _, rows = selected(edid)
     if scdb and (index != 1 or edid.cta_collection_index is not None):
@@ -149,7 +151,8 @@ def add_hdmi_forum(edid: EdidData, *, scdb: bool = False) -> EdidData:
     legacy, _ = _legacy(edid, None)
     records = [row.wire for row in rows]
     prefix = _SCDB if scdb else OUI_HF_VSDB
-    records.insert(legacy + 1, encode_cta(7 if scdb else 3, prefix + b"\x01\0\0\0"))
+    fields = (1, 600 // 5, 0x80, 0) if _boolean(cru_defaults, "cru_defaults") else (1, 0, 0, 0)
+    records.insert(legacy + 1, encode_cta(7 if scdb else 3, prefix + bytes(fields)))
     return write_records(edid, records)
 
 
@@ -186,13 +189,30 @@ def set_max_frl_rate(edid: EdidData, new_frl_rate: int, *, record_index: int | N
     return result
 
 
-def set_vrr_range(edid: EdidData, min_hz: int, max_hz: int, *, record_index: int | None = None) -> EdidData:
-    """Set HDMI VRR. A zero maximum is mode-dependent. Both zeros disable VRR."""
+def _pack_forum(data: bytes | bytearray, cru_packing: bool) -> bytes:
+    """CRU 1.5.3 reads DSC only with all three bytes. Keep opaque suffixes and partial VRR limits."""
+    payload = bytes(data)
+    if not _boolean(cru_packing, "cru_packing") or len(payload) > 13:
+        return payload
+    if any(payload[10:]):
+        return payload.ljust(13, b"\0")
+    if any(payload[8:10]):
+        return payload[:10]
+    return payload[:8] if any(payload[7:8]) else payload[:7]
+
+
+def set_vrr_range(
+    edid: EdidData, min_hz: int, max_hz: int, *, range_only: bool = False, cru_packing: bool = False,
+    record_index: int | None = None,
+) -> EdidData:
+    """Set HDMI VRR. Both zeros also disable the associated flags unless range_only is set."""
+    _boolean(range_only, "range_only")
     index, data = _forum(edid, record_index)
-    return _replace(edid, index, _vrr_payload(bytes(data), min_hz, max_hz))
+    payload = _vrr_payload(bytes(data), min_hz, max_hz, range_only=range_only)
+    return _replace(edid, index, _pack_forum(payload, cru_packing))
 
 
-def _vrr_payload(payload: bytes, min_hz: int, max_hz: int) -> bytes:
+def _vrr_payload(payload: bytes, min_hz: int, max_hz: int, *, range_only: bool = False) -> bytes:
     if type(min_hz) is int and type(max_hz) is int and 0 < max_hz < min_hz:
         raise ValueError("VRR min must not exceed max")
     _number(min_hz, 0, 48, "VRR min")
@@ -200,7 +220,7 @@ def _vrr_payload(payload: bytes, min_hz: int, max_hz: int) -> bytes:
     if max_hz and (not min_hz or max_hz < 100):
         raise ValueError("VRR requires minimum 1-48 Hz and maximum 0 or 100-1023 Hz")
     data = bytearray(payload)
-    if not min_hz:
+    if not min_hz and not range_only:
         # An explicit off request includes media switching. CinemaVRR permits
         # M_CONST operation even with no VRRmin (§10.3.2). FVA works alone,
         # and the MDelta preference is not itself a refresh capability.
@@ -244,26 +264,35 @@ def set_hdmi_forum_features(
     dsc_16bpc: bool | None = None,
     dsc_12bpc: bool | None = None,
     dsc_10bpc: bool | None = None,
+    keep_dsc_fields: bool = False,
+    cru_packing: bool = False,
     record_index: int | None = None,
 ) -> EdidData:
-    """Edit Forum flags. Turning DSC off clears its format and transport fields."""
+    """Edit Forum flags. Disable DSC and clear related fields by default, or edit them independently."""
+    _boolean(keep_dsc_fields, "keep_dsc_fields")
     index, data = _forum(edid, record_index)
     fields = locals()
     for name, (offset, mask) in HF_FLAGS.items():
         _bit(data, offset, mask, fields[name])
-    if dsc_1p2 is False:
+    if dsc_1p2 is False and not keep_dsc_fields:
         if any((dsc_native_420, dsc_all_bpp, dsc_16bpc, dsc_12bpc, dsc_10bpc)):
             raise ValueError("Cannot enable DSC format flags while disabling DSC 1.2")
         # Leave QMS transition flags, reserved chunk bits and short records intact.
         _put(data, 10, 0x4F, 0)
         _put(data, 11, 0xFF, 0)
         _put(data, 12, 0x3F, 0)
-    return _replace(edid, index, data)
+    return _replace(edid, index, _pack_forum(data, cru_packing))
 
 
-def set_dsc_1p2(edid: EdidData, enabled: bool, *, record_index: int | None = None) -> EdidData:
-    """Set DSC 1.2a support. Disabling it also clears DSC flags, FRL rate, slices and chunk size."""
-    return set_hdmi_forum_features(edid, dsc_1p2=_boolean(enabled, "enabled"), record_index=record_index)
+def set_dsc_1p2(
+    edid: EdidData, enabled: bool, *, keep_dsc_fields: bool = False, cru_packing: bool = False,
+    record_index: int | None = None,
+) -> EdidData:
+    """Disabling DSC 1.2a clears its flags, rate, slices and chunk size unless keep_dsc_fields is set."""
+    return set_hdmi_forum_features(
+        edid, dsc_1p2=_boolean(enabled, "enabled"), keep_dsc_fields=keep_dsc_fields,
+        cru_packing=cru_packing, record_index=record_index,
+    )
 
 
 def set_allm(edid: EdidData, enabled: bool, *, record_index: int | None = None) -> EdidData:
@@ -276,33 +305,40 @@ def set_fapa(edid: EdidData, enabled: bool, *, record_index: int | None = None) 
     return set_hdmi_forum_features(edid, fapa=_boolean(enabled, "enabled"), record_index=record_index)
 
 
-def set_dsc_max_slices(edid: EdidData, slices: int, *, record_index: int | None = None) -> EdidData:
+def set_dsc_max_slices(
+    edid: EdidData, slices: int, *, cru_packing: bool = False, record_index: int | None = None,
+) -> EdidData:
     """Set the encoded selector 0–7, with separate eight-slice clock limits at 4 and 5."""
     _number(slices, 0, 7, "DSC max slices selector")
     index, data = _forum(edid, record_index)
     _put(data, 11, 15, slices)
-    return _replace(edid, index, data)
+    return _replace(edid, index, _pack_forum(data, cru_packing))
 
 
-def set_dsc_max_chunk_bytes(edid: EdidData, chunk_kb: int, *, record_index: int | None = None) -> EdidData:
+def set_dsc_max_chunk_bytes(
+    edid: EdidData, chunk_kb: int, *, cru_packing: bool = False, record_index: int | None = None,
+) -> EdidData:
     """Set 1–64 KiB per line. Zero resets the code without adding a missing byte.
 
     With DSC enabled an existing byte reset to code zero still declares 1 KiB.
+    CRU packing writes that byte for any populated DSC group, even with a blank code.
     """
     _number(chunk_kb, 0, 64, "DSC max chunk KiB")
     index, data = _forum(edid, record_index)
     if chunk_kb == 1 and len(data) < 13:
         data.extend(bytes(13 - len(data)))
     _put(data, 12, 63, chunk_kb - 1 if chunk_kb else 0)
-    return _replace(edid, index, data)
+    return _replace(edid, index, _pack_forum(data, cru_packing))
 
 
-def set_dsc_frl_rate(edid: EdidData, rate: int, *, record_index: int | None = None) -> EdidData:
+def set_dsc_frl_rate(
+    edid: EdidData, rate: int, *, cru_packing: bool = False, record_index: int | None = None,
+) -> EdidData:
     """Set the DSC-specific FRL selector."""
     _number(rate, 0, len(FRL_GBPS) - 1, "DSC FRL rate")
     index, data = _forum(edid, record_index)
     _put(data, 11, 240, rate << 4)
-    return _replace(edid, index, data)
+    return _replace(edid, index, _pack_forum(data, cru_packing))
 
 
 def _tmds(value: int, *, forum: bool, allow_unassigned: bool) -> int:
@@ -327,22 +363,41 @@ def set_max_tmds_character_rate(
     return _replace(edid, index, data)
 
 
+def _pack_legacy(data: bytes | bytearray, cru_packing: bool) -> bytes:
+    """Reclaim empty HDMI fields without shortening latency pairs or moving opaque data."""
+    payload = bytes(data)
+    if not _boolean(cru_packing, "cru_packing"):
+        return payload
+    video = _hdmi_video(payload)
+    # Both flags and lengths must be zero, and the video header must be last.
+    # Image size, 3D declarations and unknown suffixes keep the complete header.
+    if video is not None and payload[video[0]:] == b"\0\0":
+        payload = payload[:7] + bytes([payload[7] & ~32]) + payload[8:video[0]]
+    if len(payload) <= 8:
+        # The physical address is mandatory and can itself end with zeros.
+        return payload[:5] + payload[5:].rstrip(b"\0")
+    return payload
+
+
 def set_hdmi_tmds_clock(
-    edid: EdidData, clock_mhz: int, *, allow_unassigned: bool = False, record_index: int | None = None,
+    edid: EdidData, clock_mhz: int, *, allow_unassigned: bool = False, cru_packing: bool = False,
+    record_index: int | None = None,
 ) -> EdidData:
     """Set the legacy TMDS clock in 5 MHz steps. Unassigned codes are for offline drafts."""
     value = _tmds(clock_mhz, forum=False, allow_unassigned=allow_unassigned)
     index, data = _legacy(edid, record_index)
     _put(data, 6, 255, value)
-    return _replace(edid, index, data)
+    return _replace(edid, index, _pack_legacy(data, cru_packing))
 
 
-def set_hdmi_physical_address(edid: EdidData, address: str, *, record_index: int | None = None) -> EdidData:
+def set_hdmi_physical_address(
+    edid: EdidData, address: str, *, cru_packing: bool = False, record_index: int | None = None,
+) -> EdidData:
     """Set four CEC nibbles in dotted notation."""
     value = _address(address)
     index, data = _legacy(edid, record_index)
     data[3:5] = value
-    return _replace(edid, index, data)
+    return _replace(edid, index, _pack_legacy(data, cru_packing))
 
 
 def set_hdmi_deep_color(
@@ -354,6 +409,7 @@ def set_hdmi_deep_color(
     dc_y444: bool | None = None,
     supports_ai: bool | None = None,
     dual_link_dvi: bool | None = None,
+    cru_packing: bool = False,
     record_index: int | None = None,
 ) -> EdidData:
     """Update legacy deep color, auxiliary infoframe and dual-link DVI flags."""
@@ -362,7 +418,7 @@ def set_hdmi_deep_color(
         bytes(data), dc_30bit=dc_30bit, dc_36bit=dc_36bit, dc_48bit=dc_48bit,
         dc_y444=dc_y444, supports_ai=supports_ai, dual_link_dvi=dual_link_dvi,
     )
-    return _replace(edid, index, payload)
+    return _replace(edid, index, _pack_legacy(payload, cru_packing))
 
 
 def _deep_color_payload(
@@ -394,13 +450,14 @@ def set_hdmi_content_types(
     photo: bool | None = None,
     cinema: bool | None = None,
     game: bool | None = None,
+    cru_packing: bool = False,
     record_index: int | None = None,
 ) -> EdidData:
     """Edit the four content bits below the latency and HDMI video presence flags."""
     index, data = _legacy(edid, record_index)
     for mask, value in ((1, graphics), (2, photo), (4, cinema), (8, game)):
         _bit(data, 7, mask, value)
-    return _replace(edid, index, data)
+    return _replace(edid, index, _pack_legacy(data, cru_packing))
 
 
 def set_hdmi_latency(
@@ -417,6 +474,7 @@ def set_hdmi_latency(
     interlaced_video_supported: bool | None = None,
     interlaced_audio_supported: bool | None = None,
     unknown: list[Literal["video", "audio", "interlaced_video", "interlaced_audio"]] | None = None,
+    cru_packing: bool = False,
     record_index: int | None = None,
 ) -> EdidData:
     """Edit latency pairs. Names in unknown write code 0 without changing the other times."""
@@ -440,7 +498,7 @@ def set_hdmi_latency(
         if key in unknown and supplied:
             raise ValueError(f"Cannot mark {key} latency unknown while setting its duration or support")
         requested.append(supplied or key in unknown)
-    if not any(requested) and include is None and include_interlaced is None:
+    if not any(requested) and include is None and include_interlaced is None and cru_packing is False:
         return edid
     if include is False and (any(requested) or include_interlaced):
         raise ValueError("Cannot remove latency fields while setting them")
@@ -453,7 +511,7 @@ def set_hdmi_latency(
     interlaced = include_interlaced if include_interlaced is not None else bool(flags & 64) or any(requested[2:])
     present = include if include is not None else bool(flags & 128) or any(requested) or interlaced
     size = 2 + 2 * interlaced if present else 0
-    if not old_length and not size:
+    if not old_length and not size and cru_packing is False:
         return edid
     pairs = data[8 : 8 + min(size, old_length)].ljust(size, b"\0")
     for slot in range(size):
@@ -468,12 +526,16 @@ def set_hdmi_latency(
             pairs[slot] = 0
     _put(data, 7, 192, {0: 0, 2: 128, 4: 192}[size])
     data[8 : 8 + old_length] = pairs
-    return _replace(edid, index, data)
+    return _replace(edid, index, _pack_legacy(data, cru_packing))
 
 
-def _video_codes(edid: EdidData) -> list[int]:
-    # DRM indexes across all VDBs, including additional CTA collections.
-    return [video_code(x) for rows in collections(edid) for row in rows if row.tag == 2 for x in row.payload]
+def _hdmi_owner(edid: EdidData, index: int) -> tuple[int, int | None, int]:
+    """Identify an HDMI row by its block, collection and occurrence, even for identical duplicates."""
+    block, _, rows = selected(edid)
+    matches = [i for i, row in enumerate(rows) if row.tag == 3 and row.payload.startswith(OUI_HDMI)]
+    if index not in matches:
+        raise ValueError("Adding TV resolutions moved the selected HDMI record")
+    return block, edid.cta_collection_index, matches.index(index)
 
 
 def _videos(
@@ -521,24 +583,47 @@ def set_hdmi_vics(
     vics: list[int],
     *,
     image_size_code: int | None = None,
+    add_missing_tv: bool = False,
     allow_unassigned: bool = False,
+    allow_repeats: bool = False,
+    cru_packing: bool = False,
     record_index: int | None = None,
 ) -> EdidData:
-    """Set ordered HDMI VICs. Only an explicit offline draft may use unassigned codes."""
+    """Set ordered HDMI VICs and optionally add missing regular TV modes in this collection.
+
+    Unassigned or repeated codes require separate offline draft choices.
+    """
+    _boolean(add_missing_tv, "add_missing_tv")
     _boolean(allow_unassigned, "Allow unassigned HDMI codes")
+    _boolean(allow_repeats, "allow_repeats")
     if not isinstance(vics, list):
         raise ValueError("HDMI VICs must be a list")
     for code in vics:
         _number(code, 0, 255, "HDMI VIC")
         if code not in HDMI_VICS and not allow_unassigned:
             raise ValueError("HDMI VICs must be codes 1-4 unless unassigned codes are allowed in an offline draft")
-    if len(set(vics)) != len(vics):
-        raise ValueError("Duplicate HDMI VIC")
+    if not allow_repeats and len(set(vics)) != len(vics):
+        raise ValueError("Duplicate HDMI VIC. Allow repeated codes for an offline draft or remove duplicates.")
     index, data = _legacy(edid, record_index)
-    missing = {HDMI_VICS[v] for v in vics if v in HDMI_VICS} - set(_video_codes(edid))
-    if missing:
+    required = dict.fromkeys(HDMI_VICS[v] for v in vics if v in HDMI_VICS)
+    present = set(_vics(edid))
+    missing = [vic for vic in required if vic not in present]
+    if missing and not add_missing_tv:
         raise ValueError(f"Add matching CTA VICs before the HDMI list: {sorted(missing)}")
-    return _replace(edid, index, _videos(bytes(data), vics=bytes(vics), image_size=image_size_code))
+    if add_missing_tv and (conflicts := required.keys() & set(_vics(edid, restricted=True))):
+        raise ValueError(f"Cannot add regular TV resolutions for 4:2:0-only CTA VICs: {sorted(conflicts)}")
+
+    # Replacing the HDMI list first can free exactly the space the TV modes need.
+    # Keep the subsequent 3D and 4:2:0 remaps, including those in this HDMI record.
+    payload = _videos(bytes(data), vics=bytes(vics), image_size=image_size_code)
+    result = _replace(edid, index, _pack_legacy(payload, cru_packing))
+    if missing:
+        owner = _hdmi_owner(edid, index)
+        for vic in missing:
+            result = add_video_mode(result, vic)
+            if _hdmi_owner(result, index) != owner:
+                raise ValueError("Adding TV resolutions moved the selected HDMI record")
+    return result
 
 
 def set_hdmi_3d(
@@ -548,6 +633,7 @@ def set_hdmi_3d(
     structures_all: int = 0,
     mask: int | None = None,
     enabled: bool = True,
+    cru_packing: bool = False,
     record_index: int | None = None,
 ) -> EdidData:
     """Write an optional common 3D bitmap and (SVD index, structure, detail) tuples."""
@@ -558,7 +644,7 @@ def set_hdmi_3d(
     if structures_all & ~0x817F:
         raise ValueError("Reserved bit in HDMI 3D structure bitmap")
     index, data = _legacy(edid, record_index)
-    count = min(16, len(_video_codes(edid)))
+    count = min(16, len(_vics(edid)))
     raw = bytearray()
     flags = 128 if enabled else 0
     if structures_all:
@@ -585,7 +671,8 @@ def set_hdmi_3d(
         raw.append(pos << 4 | code)
         if code == 8:
             raw.append(detail << 4)
-    return _replace(edid, index, _videos(bytes(data), stereo=bytes(raw), stereo_flags=flags))
+    payload = _videos(bytes(data), stereo=bytes(raw), stereo_flags=flags)
+    return _replace(edid, index, _pack_legacy(payload, cru_packing))
 
 
 def remap_3d(

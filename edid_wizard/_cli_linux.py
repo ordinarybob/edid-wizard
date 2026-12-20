@@ -8,6 +8,7 @@ import shlex
 import sys
 from collections.abc import Collection
 from dataclasses import replace
+from typing import Any
 
 from . import system
 from ._cli_common import (
@@ -25,6 +26,7 @@ from ._cli_common import (
     review_request,
 )
 from ._cli_files import backup_location, save_copy
+from ._invariants import validate_complete_edid
 from ._naming import validate_connector
 from .interchange import load_edid
 from .persist._state import admin_cli, digest
@@ -233,21 +235,10 @@ def cmd_write_group(args: argparse.Namespace) -> int:
     return EX_OK
 
 
-def _status_fields(connector: str, current: system.OverrideStatus) -> dict[str, object]:
-    result: dict[str, object] = {
-        "connector": connector,
-        "connected": current.connected,
-        "active": current.active,
-        "edid_sha256": digest(current.original) if current.original else None,
-        "override_sha256": digest(current.override) if current.override is not None else None,
-    }
-    if current.activation_issue:
-        result["activation_issue"] = current.activation_issue
-    return result
-
-
 def _print_status(connector: str, current: system.OverrideStatus, result: dict[str, object]) -> None:
-    print(f"{connector}  connected={current.connected}  override active={current.active}")
+    connected = "unknown" if current.connection_unknown else current.connected
+    active = "unknown" if current.connection_unknown else current.active
+    print(f"{connector}  connected={connected}  override active={active}")
     if current.activation_issue:
         print(current.activation_issue)
     elif current.active:
@@ -260,7 +251,7 @@ def _print_status(connector: str, current: system.OverrideStatus, result: dict[s
 def cmd_override_status(args: argparse.Namespace) -> int:
     validate_connector(args.connector)
     current = system.override_status(args.connector, allow_empty=True)
-    result = _status_fields(args.connector, current)
+    result = current.summary(args.connector)
     if json_requested(args):
         emit(result)
     else:
@@ -268,19 +259,390 @@ def cmd_override_status(args: argparse.Namespace) -> int:
     return EX_OK
 
 
+def _clear_group(args: argparse.Namespace, connectors: list[str], dry_run: bool, key: str | None) -> int:
+    """Review the ordered recovery set before clearing any slot. Never replay a failed peer."""
+    backup = backup_location(args.backup_dir, default=system._DEFAULT_BACKUP_DIR)
+    reviews = system.review_group_bypass(connectors)
+    displays = []
+    bindings = []
+    for item in reviews:
+        current = item.current
+        if not current.connected or current.connection_unknown or current.override is None:
+            raise ValueError(f"Cannot verify a connected display with a live override on {item.connector}")
+        displays.append((item.connector, digest(current.original), digest(current.override)))
+        bindings.append((item.endpoint, item.status_endpoint, item.snapshot_ready, current.activation_issue))
+    review = check_review(key, "clear-override-group", displays, rescan=True, backup_dir=backup, bindings=bindings)
+    as_json = json_requested(args)
+    if dry_run:
+        if as_json:
+            emit({
+                "dry_run": True, "mode_scan": True, "backup_dir": backup, "review_sha256": review,
+                "displays": [{
+                    **item.current.summary(item.connector), "snapshot_ready": item.snapshot_ready,
+                    "replay_supported": item.current.activation_issue is None,
+                    "identity_available": item.display_id is not None,
+                } for item in reviews],
+            })
+        else:
+            print("Dry run. Back up every selected override before bypassing and rescanning each display in order.")
+            print("Startup settings stay unchanged. Screens may go blank. No automatic replay on failure.")
+            for item in reviews:
+                _print_status(item.connector, item.current, item.current.summary(item.connector))
+                if item.display_id is None:
+                    print("The current EDID cannot establish display identity. Recovery will remain unverified.")
+            print(f"Backup directory: {backup!r}")
+            print(review_hint(review))
+        return EX_OK
+
+    results = system.bypass_group(reviews, confirm=True, backup_dir=backup)
+    rows: list[dict[str, object]] = []
+    verified = True
+    for item, result in zip(reviews, results, strict=True):
+        status = result.status
+        row: dict[str, object] = {
+            "connector": result.connector, "backup_path": str(result.backup_path), "cleared": result.cleared,
+            "snapshot_ready": item.snapshot_ready, "recovery_verified": status is not None,
+        }
+        if status is None:
+            verified = False
+            row.update(code="recovery_unverified", error=result.issue)
+        else:
+            row.update(status.summary(result.connector))
+        rows.append(row)
+        if not as_json:
+            print(f"{result.connector} backup: {result.backup_path}")
+            if status is None:
+                state = "Slot cleared." if result.cleared else "Slot clearance unverified."
+                print(f"Recovery unverified. {state} {result.issue}")
+            else:
+                _print_status(result.connector, status, row)
+    if as_json:
+        emit({"dry_run": False, "recovery_verified": verified, "displays": rows})
+    else:
+        print("Check every picture and override-status. Startup overrides can return at the next device event.")
+    return EX_OK if verified else EX_GENERIC
+
+
+def _clear_disconnected(args: argparse.Namespace, dry_run: bool, key: str | None) -> int:
+    """Clear only a reviewed, disconnected slot. The saved bytes have no known display baseline."""
+    connector = args.connector
+    backup = backup_location(args.backup_dir, default=system._DEFAULT_BACKUP_DIR)
+    plan = system.review_disconnected_override(connector)
+    current = plan.current
+    if plan.connector != connector or current.connected or current.connection_unknown or not current.override:
+        raise ValueError(f"Cannot verify a disconnected connector with an override on {connector}")
+    previous = digest(current.override)
+    review = check_review(
+        key, "clear-disconnected-override", [(connector, "", previous)], backup_dir=backup,
+        endpoint=plan.endpoint, status_endpoint=plan.status_endpoint,
+    )
+    result = {
+        "connector": connector, "dry_run": dry_run, "mode_scan": False,
+        "offline_only": True, "replay_supported": False,
+    }
+    as_json = json_requested(args)
+    if dry_run:
+        if as_json:
+            emit({
+                **result, "connected": False, "snapshot_ready": False, "override_sha256": previous,
+                "backup_dir": backup, "review_sha256": review,
+            })
+        else:
+            print(f"Dry run for {connector}. Save the disconnected override for offline inspection and clear its slot.")
+            print(f"Override SHA-256 {previous}")
+            print(f"Backup directory {backup!r}")
+            print("No mode scan. Startup settings remain in place and can reapply the override.")
+            print(f"To proceed, replace --dry-run with --review-sha256 {review} --confirm")
+        return EX_OK
+
+    try:
+        path = system.release_disconnected_override(plan, confirm=True, backup_dir=args.backup_dir)
+    except system.RecoveryUnverified as exc:
+        logger.error("%s", exc)
+        if as_json:
+            emit({**result, **exc.details()})
+        return EX_GENERIC
+    if as_json:
+        emit({
+            **result, "connected": False, "cleared": True, "previous_override_sha256": previous,
+            "backup_path": str(path),
+        })
+    else:
+        print(f"Cleared the disconnected override on {connector}. No mode scan.")
+        print(f"Saved the previous override for offline inspection only at {str(path)!r}.")
+        print("Startup settings remain in place and can reapply the override.")
+    return EX_OK
+
+
 @command
 def cmd_clear_override(args: argparse.Namespace) -> int:
-    validate_connector(args.connector)
-    if preview(args):
+    connector = args.connector
+    connectors = [connector, *getattr(args, "additional_connectors", ())]
+    for name in connectors:
+        validate_connector(name)
+    disconnected = getattr(args, "disconnected", False)
+    if disconnected and (args.rescan or len(connectors) != 1):
+        raise UsageError("Use --disconnected with exactly one connector and without --rescan")
+    if len(connectors) > 1:
+        if not args.rescan:
+            raise UsageError("Use --rescan to recover multiple connectors together")
+        if len(connectors) > 16 or len(set(connectors)) != len(connectors):
+            raise UsageError("Choose 2 to 16 distinct connectors for group recovery")
+    dry_run, key = review_request(args)
+    if dry_run and not args.dry_run:
+        if json_requested(args):
+            emit({"error": "Use --dry-run to preview clearing the override or --confirm to clear it."})
         return preview_exit(args)
-    system.require_root("clear-override")
-    snapshot = system.reset_override(
-        args.connector, confirm=True, backup_dir=getattr(args, "backup_dir", None),
-        expected_original=system.read_edid_from_drm(args.connector),
+    if not dry_run:
+        if (args.rescan or disconnected) and key is None:
+            option = "--disconnected" if disconnected else "--rescan"
+            raise UsageError(f"Preview {option} with --dry-run first and supply its --review-sha256 with --confirm")
+        system.require_root("clear-override")
+    if disconnected:
+        return _clear_disconnected(args, dry_run, key)
+    if len(connectors) > 1:
+        return _clear_group(args, connectors, dry_run, key)
+    bypass = system.review_bypass(connector) if args.rescan else None
+    current = bypass.current if bypass else system.override_status(connector)
+    if not current.connected or current.connection_unknown:
+        raise ValueError(f"Cannot verify a connected display on {connector}")
+    if current.override is None:
+        raise ValueError(f"No override to clear on {connector}")
+    # Preserve recovery of structurally sound bytes even if today's driver
+    # or validation rules would refuse to replay them.
+    if not bypass:
+        validate_complete_edid(current.original)
+        validate_complete_edid(current.override)
+    backup = backup_location(args.backup_dir, default=system._DEFAULT_BACKUP_DIR)
+    review = check_review(
+        key, "clear-override", [(connector, digest(current.original), digest(current.override))],
+        backup_dir=backup, issue=current.activation_issue, rescan=args.rescan,
+        endpoint=(bypass.endpoint, bypass.status_endpoint, bypass.snapshot_ready) if bypass else current.endpoint,
     )
-    _recovery(snapshot)
-    print(f"Cleared {args.connector} override. Check the picture and reconnect if the EDID needs refreshing.")
+    if dry_run:
+        result = current.summary(connector)
+        if json_requested(args):
+            emit({
+                **result, "dry_run": True, "mode_scan": args.rescan, "backup_dir": backup,
+                "review_sha256": review, "replay_supported": current.activation_issue is None,
+                "snapshot_ready": bypass.snapshot_ready if bypass else True,
+            })
+        else:
+            if bypass:
+                print(f"Dry run for {connector}. Save both readbacks, bypass this override and request one mode scan.")
+                print("Startup settings stay unchanged. The screen may go blank. No automatic replay on failure.")
+                if bypass.display_id is None:
+                    print("The current EDID cannot establish display identity. Recovery will remain unverified.")
+            else:
+                print(f"Dry run for {connector}. Back up the EDID and clear only the override slot. No mode scan.")
+            _print_status(connector, current, result)
+            if current.activation_issue:
+                print("The saved override cannot currently be replayed. Keep the backup offline.")
+            print(f"Backup directory: {backup!r}")
+            print(review_hint(review))
+        return EX_OK
+    if bypass:
+        try:
+            observed, path = system.bypass_override(bypass, confirm=True, backup_dir=args.backup_dir)
+        except system.RecoveryUnverified as exc:
+            logger.error("%s", exc)
+            if json_requested(args):
+                emit({"connector": connector, "dry_run": False, **exc.details()})
+            return EX_GENERIC
+        if json_requested(args):
+            emit({
+                **observed.summary(connector), "dry_run": False, "mode_scan": True, "cleared": True,
+                "recovery_verified": True, "backup_path": str(path), "snapshot_ready": bypass.snapshot_ready,
+            })
+        else:
+            print(f"Backup: {path}")
+            _print_status(connector, observed, observed.summary(connector))
+            print("The live slot is empty. Check the picture. Startup overrides can return at the next device event.")
+            if bypass.snapshot_ready and not current.activation_issue:
+                print(f"Review the saved slot separately with sudo {admin_cli()} restore-override "
+                      f"{shlex.quote(str(path))} --dry-run")
+        return EX_OK
+    expected: dict[str, Any] = {"expected_original": current.original, "expected_override": current.override}
+    if current.endpoint is not None:
+        expected["expected_endpoint"] = current.endpoint
+    snapshot = system.reset_override(connector, confirm=True, backup_dir=args.backup_dir, **expected)
+    if json_requested(args):
+        emit({
+            "connector": connector, "dry_run": False, "cleared": True, "mode_scan": False,
+            "backup_path": str(snapshot.backup_path.absolute()), "previous_override_sha256": digest(current.override),
+            "replay_supported": current.activation_issue is None,
+        })
+    else:
+        _recovery(snapshot)
+        print(f"Cleared {connector} override. Check the picture. Linux may still report the previous EDID.")
+        print(f"Preview a fresh mode scan with sudo {admin_cli()} reprobe {connector} --dry-run")
     return EX_OK
+
+
+def _reprobe_group(
+    args: argparse.Namespace, reviews: tuple[system.ReprobeReview, ...], *, dry_run: bool, key: str | None,
+    seconds: int, backup: str | None,
+) -> int:
+    """Review the entire scan order. Only occupied slots participate in the timed trial."""
+    trial = backup is not None
+    displays = []
+    bindings = []
+    for item in reviews:
+        current = item.current
+        displays.append((item.connector, digest(current.original), digest(current.override or b"")))
+        bindings.append((item.endpoint, item.status_endpoint, current.override is not None, current.activation_issue))
+    review = check_review(
+        key, "reprobe-group", displays, bindings=bindings, grace=seconds if trial else None, backup_dir=backup,
+    )
+    as_json = json_requested(args)
+    if dry_run:
+        if as_json:
+            emit({
+                "dry_run": True, "mode_scan": True, "review_sha256": review,
+                "trial": trial, "grace": seconds if trial else None, "backup_dir": backup,
+                "displays": [
+                    {**item.current.summary(item.connector), "trial": item.current.override is not None}
+                    for item in reviews
+                ],
+            })
+        else:
+            print("Dry run. Scan each display once in the listed order. Screens may go blank.")
+            for item in reviews:
+                _print_status(item.connector, item.current, item.current.summary(item.connector))
+            if trial:
+                print(f"Backup directory: {backup!r}")
+                print(f"Without KEEP within {seconds}s, try to restore the staged overrides and their prior EDIDs.")
+                print("Empty slots retain their refreshed EDIDs even when the trial is cancelled.")
+            else:
+                print("Every slot is empty. Refresh the EDIDs without writing overrides or starting a trial.")
+            print(f"Replace --dry-run with --review-sha256 {review} --confirm")
+        return preview_exit(args)
+
+    if trial and (sys.stdin is None or not sys.stdin.isatty()):
+        raise UsageError("An interactive terminal is required to test staged overrides")
+    kept = True
+    paths = {}
+    with system.reprobe_group(reviews, confirm=True, backup_dir=backup) as (refreshed, snapshots, keep):
+        for snapshot in snapshots:
+            path = str(snapshot.backup_path.absolute())
+            paths[snapshot.connector] = path
+            if as_json:
+                print(f"{snapshot.connector} backup: {path!r}", file=sys.stderr)
+            else:
+                print(snapshot.connector)
+                _recovery(snapshot)
+        if trial:
+            print(f"Check every picture. Type KEEP and press Enter within {seconds}s to keep all staged overrides.",
+                  file=sys.stderr if as_json else sys.stdout, flush=True)
+            kept = system.await_confirmation(seconds, "KEEP")
+            if kept:
+                keep()
+
+    # A clean cancellation verified the old staged state and the new empty-slot readbacks under lock.
+    rows = []
+    for item, scanned in zip(reviews, refreshed, strict=True):
+        staged = item.current.override is not None
+        after = item.current if staged and not kept else scanned
+        result = after.summary(item.connector)
+        rows.append({
+            **result, "trial": staged, "kept": kept if staged else None,
+            "backup_path": paths.get(item.connector),
+        })
+        if not as_json:
+            _print_status(item.connector, after, result)
+    if as_json:
+        emit({"dry_run": False, "mode_scan": True, "trial": trial, "kept": kept if trial else None, "displays": rows})
+    elif not kept:
+        logger.error("Trial not confirmed. Restored the staged overrides and their previous reported EDIDs.")
+    return EX_OK if kept else EX_GENERIC
+
+
+@command
+def cmd_reprobe(args: argparse.Namespace) -> int:
+    """Scan unforced connectors, supervising any staged overrides together."""
+    connector = args.connector
+    connectors = [connector, *getattr(args, "additional_connectors", ())]
+    if len(connectors) > 16 or len(set(connectors)) != len(connectors):
+        raise UsageError("Choose 1 to 16 distinct connectors for a mode scan")
+    for name in connectors:
+        validate_connector(name)
+    dry_run, key = review_request(args)
+    if not dry_run:
+        if key is None:
+            raise UsageError("Use --dry-run first and supply its --review-sha256 with --confirm")
+        system.require_root("reprobe")
+    reviews = tuple(system.review_reprobe(name) for name in connectors)
+    seconds = args.grace if args.grace is not None else 30
+    if any(item.current.override is not None for item in reviews):
+        system.validate_confirmation(seconds, "KEEP")
+        backup = backup_location(args.backup_dir, default=system._DEFAULT_BACKUP_DIR)
+    else:
+        if args.grace is not None or args.backup_dir is not None:
+            raise UsageError("--grace and --backup-dir require a staged override")
+        backup = None
+    if len(reviews) > 1:
+        return _reprobe_group(args, reviews, dry_run=dry_run, key=key, seconds=seconds, backup=backup)
+    reviewed, = reviews
+    current = reviewed.current
+    staged = current.override
+    review = check_review(
+        key, "reprobe", [(connector, digest(current.original), digest(staged or b""))],
+        grace=seconds if staged else None, backup_dir=backup,
+        endpoint=reviewed.endpoint, status_endpoint=reviewed.status_endpoint,
+    )
+    as_json = json_requested(args)
+    if dry_run:
+        result = current.summary(connector)
+        if as_json:
+            emit({
+                **result, "dry_run": True, "mode_scan": True, "review_sha256": review,
+                "trial": staged is not None, "grace": seconds if staged else None, "backup_dir": backup,
+            })
+        else:
+            print(f"Dry run for {connector}. Request one mode scan. The screen may go blank.")
+            _print_status(connector, current, result)
+            if staged is None:
+                print("The slot is empty. Report the refreshed EDID without writing an override.")
+            else:
+                print(f"Backup directory: {backup!r}")
+                print(f"Test the staged override. Type KEEP within {seconds}s or try to restore both prior readbacks.")
+            print(f"Replace --dry-run with --review-sha256 {review} --confirm")
+        return preview_exit(args)
+
+    kept = True
+    path = None
+    if staged is None:
+        after = system.reprobe_empty(connector, reviewed=reviewed, confirm=True)
+    else:
+        if sys.stdin is None or not sys.stdin.isatty():
+            raise UsageError("An interactive terminal is required to test a staged override")
+        with system.write_trial(
+            connector, staged, confirm=True, activate=True, backup_dir=args.backup_dir,
+            expected_original=current.original, expected_override=staged, reprobe=reviewed,
+        ) as (snapshot, keep):
+            path = str(snapshot.backup_path.absolute())
+            if as_json:
+                print(f"Backup: {path!r}", file=sys.stderr)
+            else:
+                _recovery(snapshot)
+            print(f"Check the picture. Type KEEP and press Enter within {seconds}s to keep it.",
+                  file=sys.stderr if as_json else sys.stdout, flush=True)
+            kept = system.await_confirmation(seconds, "KEEP")
+            if kept:
+                keep()
+        # Both outcomes were verified while the trial held the connector lock.
+        after = replace(current, original=staged) if kept else current
+    result = after.summary(connector)
+    if as_json:
+        emit({
+            **result, "dry_run": False, "mode_scan": True, "trial": staged is not None,
+            "kept": kept if staged else None, "backup_path": path,
+        })
+    else:
+        _print_status(connector, after, result)
+        if not kept:
+            logger.error("Trial not confirmed. Restored the previous override and reported EDID.")
+    return EX_OK if kept else EX_GENERIC
 
 
 def _show_restore_preview(
@@ -289,7 +651,7 @@ def _show_restore_preview(
 ) -> None:
     backup = snapshot.backup_path.absolute()
     metadata = backup.with_suffix(".override.json")
-    result = _status_fields(snapshot.connector, current)
+    result = current.summary(snapshot.connector)
     state = "empty" if current.override is None else "active" if current.active else "staged"
     if current.activation_issue:
         state = "unverified"

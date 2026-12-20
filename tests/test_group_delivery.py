@@ -6,6 +6,7 @@ import hashlib
 import shlex
 import threading
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from unittest.mock import Mock
 
@@ -23,6 +24,7 @@ from edid_wizard.web.app import create_app  # noqa: E402
 from tests.web_helpers import authenticated_client, delivery  # noqa: E402
 
 live = test_direct_activation.live
+immediate = test_direct_activation.immediate
 
 
 @pytest.fixture
@@ -31,6 +33,8 @@ def client(live, monkeypatch):
     read = partial(system.read_edid_from_drm, drm_base=options["drm_base"])
     monkeypatch.setattr("edid_wizard.web.app.read_edid_from_drm", read)
     monkeypatch.setattr(system, "read_edid_from_drm", read)
+    for name in ("override_status", "review_restore_override", "restore_override", "review_bypass", "bypass_override"):
+        monkeypatch.setattr(system, name, partial(getattr(system, name), **options))
     monkeypatch.setattr(system, "write_trial", partial(system.write_trial, **options))
     monkeypatch.setattr(system, "write_group_trial", partial(system.write_group_trial, **options))
     monkeypatch.setattr(_state, "read_installation", lambda connector: None)
@@ -105,6 +109,37 @@ def test_group_shared_decision_and_ordered_recovery(client, group, live, decisio
     assert _decide(client, trial, "keep").status_code == 409
     for entry in group["displays"]:
         assert client.post("/api/write", json={**entry, "confirm": True}).status_code == 409
+
+
+@pytest.mark.parametrize("same_session", [True, False])
+def test_f8_rechecks_the_only_running_trial_for_this_session(client, live, same_session):
+    device = live.device
+    other = client if same_session else authenticated_client(client.application)
+    first = _review(client, HDMI, device.previous)
+    second = _review(other, DP, device.candidate)
+    started = client.post("/api/write", json={**first, "confirm": True}).json
+    assert started["pending_confirmation"]
+    shortcut = {"trial_id": started["trial_id"], "decision": "undo", "shortcut": "F8"}
+    # The first tab still sees just one trial while the second starts.
+    later = other.post("/api/write", json={**second, "confirm": True}).json
+    try:
+        assert later["pending_confirmation"]
+        for invalid in ({"shortcut": "F7"}, {"decision": "keep"}, {"shortcut": None}):
+            assert client.post("/api/trial", json={**shortcut, **invalid}).status_code == 400
+        if same_session:
+            assert client.post("/api/trial", json=shortcut).status_code == 409
+            _check_endpoints(device, kept=True)
+            assert _decide(client, started, "undo").json["state"] == "reverted"
+            assert client.post("/api/trial", json=shortcut).status_code == 409
+        else:
+            assert other.post("/api/trial", json=shortcut).status_code == 404
+            assert client.post("/api/trial", json=shortcut).json["state"] == "reverted"
+        assert not device.node(HDMI).read_bytes()
+        assert _decide(other, later, "status").json["pending_confirmation"]
+        assert device.node(DP).read_bytes() == device.candidate
+    finally:
+        _decide(other, later, "undo")
+    _check_endpoints(device)
 
 
 def test_trial_history_after_replacement_and_external_restore(client, group, live, monkeypatch):
@@ -222,6 +257,331 @@ def test_group_and_single_reservations_exclude_each_other_and_persistence(client
     _check_endpoints(live.device)
 
 
+def _live_payload(client, device, grouped):
+    last = _review(client, DP, device.candidate)
+    if grouped:
+        entries = [_review(client, HDMI, device.previous), last]
+        return "/api/write-group", {"displays": entries, "confirm": True}
+    return "/api/write", {**last, "confirm": True}
+
+
+TRIAL_RECOVERY = "/api/trial/recovery"
+
+
+def _recovery_request(trial, action="restore", connector=DP):
+    return {"trial_id": trial["trial_id"], "connector": connector, "action": action}
+
+
+def _recovery_approval(client, request):
+    preview = client.post(TRIAL_RECOVERY, json={**request, "dry_run": True})
+    assert preview.status_code == 200, preview.json
+    assert preview.json["dry_run"] and preview.json["connector"] == request["connector"]
+    assert preview.json["action"] == request["action"] and len(preview.json["review_sha256"]) == 64
+    return {**request, "review_sha256": preview.json["review_sha256"], "confirm": True}
+
+
+@pytest.mark.parametrize("action", ["restore", "bypass"])
+def test_recovery_binds_session_target_and_single_use_approval(client, group, live, action):
+    device = live.device
+    trial = client.post("/api/write-group", json=group).json
+    request = _recovery_request(trial, action)
+    dry = {**request, "dry_run": True}
+    assert client.post(TRIAL_RECOVERY, json=dry).status_code == 409
+    kept = _decide(client, trial, "keep").json
+    before = {p: p.read_bytes() for p in device.backup.iterdir()}
+    writes, scans = device.commands.copy(), live.notices.copy()
+    other = authenticated_client(client.application)
+    assert other.post(TRIAL_RECOVERY, json=dry).status_code == 404
+    unknown = client.post(TRIAL_RECOVERY, json={**dry, "connector": "card0-DP-9"})
+    assert unknown.status_code == 404 and "No such connector" in unknown.json["error"]
+    for invalid in (
+        {"backup_path": kept["targets"][0]["backup_path"]}, {"action": "reset"},
+        {"confirm": True}, {"review_sha256": "a" * 64}, {"connector": "../DP-1"},
+    ):
+        assert client.post(TRIAL_RECOVERY, json={**dry, **invalid}).status_code == 400
+    assert client.post(TRIAL_RECOVERY, json={**request, "confirm": True}).status_code == 400
+    approved = _recovery_approval(client, request)
+    assert other.post(TRIAL_RECOVERY, json=approved).status_code == 404
+    for change in (
+        {"review_sha256": "0" * 64}, {"connector": HDMI}, {"action": "bypass" if action == "restore" else "restore"},
+    ):
+        assert client.post(TRIAL_RECOVERY, json={**approved, **change}).status_code == 409
+    assert writes == device.commands and scans == live.notices and before.keys() == set(device.backup.iterdir())
+    result = client.post(TRIAL_RECOVERY, json=approved)
+    assert result.status_code == 200 and result.json["recovery_verified"]
+    assert not result.json["dry_run"] and result.json["action"] == action and result.json["connector"] == DP
+    assert result.json["edid_sha256"] == hashlib.sha256(device.original).hexdigest()
+    assert result.json["override_sha256"] is None and not device.node().read_bytes()
+    assert device.node(HDMI).read_bytes() == device.previous and live.active.read_bytes() == device.original
+    assert all(path.read_bytes() == contents for path, contents in before.items())
+    if action == "bypass":
+        capture = system.load_override_snapshot(result.json["backup_path"])
+        assert capture.previous == device.candidate and capture.backup_path not in before
+    current = client.get("/api/trials").json["trials"][0]
+    assert current["targets"][1]["recovery"]["action"] == action and "recovery" not in current["targets"][0]
+    assert client.post(TRIAL_RECOVERY, json=approved).status_code == 409
+    assert client.post(TRIAL_RECOVERY, json=dry).status_code == 409
+
+
+@pytest.mark.parametrize("change", [
+    "property", "slot", "metadata", "newer", "forced", "status", "endpoint", "evicted",
+])
+def test_trial_recovery_refuses_stale_hardware_history_and_backup(client, live, change, monkeypatch):
+    device = live.device
+    route, payload = _live_payload(client, device, False)
+    trial = client.post(route, json=payload).json
+    assert _decide(client, trial, "keep").status_code == 200
+    approved = _recovery_approval(client, _recovery_request(trial, "bypass"))
+    if change == "property":
+        live.active.write_bytes(device.original)
+    elif change == "slot":
+        device.node().write_bytes(device.previous)
+    elif change == "metadata":
+        saved = system.load_override_snapshot(trial["backup_path"])
+        altered = replace(saved, previous=device.previous)
+        saved.backup_path.with_suffix(".override.json").write_bytes(system._metadata(altered))
+        assert system.load_override_snapshot(saved.backup_path) == altered
+    elif change == "status":
+        previous = live.status.rename(live.status.with_name("old_status"))
+        live.status.write_bytes(previous.read_bytes())
+    elif change == "endpoint":
+        previous = device.node().rename(device.node().with_name("old_override"))
+        device.node().write_bytes(previous.read_bytes())
+    elif change == "evicted":
+        registry = client.application.extensions["edid_wizard_trials"]
+        lookup = registry.lookup
+
+        def evict_after_lookup(user, trial_id):
+            retained = lookup(user, trial_id)
+            del registry._trials[trial_id]
+            return retained
+
+        monkeypatch.setattr(registry, "lookup", evict_after_lookup)
+    elif change == "newer":
+        replacement = {**_review(client, DP, device.previous), "confirm": True}
+        second = client.post("/api/write", json=replacement).json
+        assert _decide(client, second, "keep").status_code == 200
+    else:
+        live.force.write_bytes(b"off\n")
+    writes, scans = device.commands.copy(), live.notices.copy()
+    result = client.post(TRIAL_RECOVERY, json=approved)
+    assert result.status_code == (400 if change == "forced" else 409) and "error" in result.json
+    if change == "evicted":
+        assert "Trial history changed" in result.json["error"]
+    if change == "endpoint":
+        assert "trial connector changed" in result.json["error"]
+    assert writes == device.commands and scans == live.notices
+
+
+@pytest.mark.parametrize("change", ["property", "metadata"])
+def test_retained_bypass_rechecks_display_and_backup_under_lock(client, live, monkeypatch, change):
+    device = live.device
+    route, payload = _live_payload(client, device, False)
+    trial = client.post(route, json=payload).json
+    assert _decide(client, trial, "keep").json["state"] == "kept"
+    approved = _recovery_approval(client, _recovery_request(trial, "bypass"))
+    before = set(device.backup.iterdir())
+    commit = system.bypass_override
+
+    def changed(review, *, confirm, retained):
+        if change == "property":
+            live.active.write_bytes(device.previous)
+        else:
+            altered = replace(retained, previous=device.previous)
+            retained.backup_path.with_suffix(".override.json").write_bytes(system._metadata(altered))
+            assert system.load_override_snapshot(retained.backup_path) == altered
+        return commit(review, confirm=confirm, retained=retained)
+
+    monkeypatch.setattr(system, "bypass_override", changed)
+    result = client.post(TRIAL_RECOVERY, json=approved)
+    message = "Reviewed display or override changed" if change == "property" else "retained trial no longer matches"
+    assert result.status_code == 400 and message in result.json["error"]
+    assert device.node().read_bytes() == device.candidate and set(device.backup.iterdir()) == before
+    assert device.commands == [device.candidate] and live.notices == [DP]
+    assert "recovery" not in client.get("/api/trials").json["trials"][0]
+
+
+@pytest.mark.parametrize("prior_active", [False, True])
+def test_retained_bypass_distinguishes_native_edid_from_prior_active_override(client, live, prior_active):
+    device = live.device
+    # The mode scan returns the same display identity with different capabilities.
+    live.active.write_bytes(device.previous)
+    if prior_active:
+        device.node().write_bytes(device.previous)
+    route, payload = _live_payload(client, device, False)
+    trial = client.post(route, json=payload).json
+    assert _decide(client, trial, "keep").json["state"] == "kept"
+    approved = _recovery_approval(client, _recovery_request(trial, "bypass"))
+    result = client.post(TRIAL_RECOVERY, json=approved)
+    current = client.get("/api/trials").json["trials"][0]
+    if prior_active:
+        assert result.status_code == 200 and result.json["recovery_verified"]
+        assert result.json["edid_sha256"] == hashlib.sha256(device.original).hexdigest()
+        assert current["recovery"]["action"] == "bypass"
+    else:
+        assert result.status_code == 500 and result.json["code"] == "recovery_unverified"
+        assert result.json["cleared"] and not result.json["recovery_verified"]
+        assert "display recorded before the trial" in result.json["error"] and "recovery" not in current
+    assert system.load_override_snapshot(result.json["backup_path"]).previous == device.candidate
+    assert live.active.read_bytes() == device.original and not device.node().read_bytes()
+    assert live.notices == [DP, DP] and device.commands == [device.candidate, b"reset"]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_recovery_unwinds_overlapping_trials_one_connector_at_a_time(client, group, live, grouped):
+    device = live.device
+    first = client.post("/api/write-group", json=group).json
+    assert _decide(client, first, "keep").json["state"] == "kept"
+    dp = _recovery_request(first)
+    hdmi = _recovery_request(first, connector=HDMI)
+    old_dp = _recovery_approval(client, dp)
+    old_hdmi = _recovery_approval(client, hdmi)
+
+    replacement = _review(client, DP, device.previous)
+    if grouped:
+        edits = [replacement, _review(client, HDMI, device.candidate)]
+        second = client.post("/api/write-group", json={"displays": edits, "confirm": True}).json
+    else:
+        second = client.post("/api/write", json={**replacement, "confirm": True}).json
+    assert _decide(client, second, "keep").json["state"] == "kept"
+    assert client.post(TRIAL_RECOVERY, json={**dp, "dry_run": True}).status_code == 409
+    restore = _recovery_approval(client, _recovery_request(second))
+    assert client.post(TRIAL_RECOVERY, json=restore).json["recovery_verified"]
+    assert live.active.read_bytes() == device.node().read_bytes() == device.candidate
+
+    # Replaying an earlier approval must fail even though both readbacks match again.
+    writes, scans = device.commands.copy(), live.notices.copy()
+    assert client.post(TRIAL_RECOVERY, json=old_dp).status_code == 409
+    assert writes == device.commands and scans == live.notices
+    assert client.post(TRIAL_RECOVERY, json=_recovery_approval(client, dp)).json["recovery_verified"]
+    if grouped:
+        assert client.post(TRIAL_RECOVERY, json={**hdmi, "dry_run": True}).status_code == 409
+        restore = _recovery_approval(client, _recovery_request(second, connector=HDMI))
+        assert client.post(TRIAL_RECOVERY, json=restore).json["recovery_verified"]
+        assert client.post(TRIAL_RECOVERY, json=old_hdmi).status_code == 409
+        old_hdmi = _recovery_approval(client, hdmi)
+    assert client.post(TRIAL_RECOVERY, json=old_hdmi).json["recovery_verified"]
+    _check_endpoints(device)
+
+
+@pytest.mark.parametrize("failure", ["cached", "forced"])
+def test_failed_bypass_reports_backup_and_requires_new_explicit_restore_review(client, live, failure, monkeypatch):
+    device = live.device
+    route, payload = _live_payload(client, device, False)
+    trial = client.post(route, json=payload).json
+    assert _decide(client, trial, "keep").status_code == 200
+    approved = _recovery_approval(client, _recovery_request(trial, "bypass"))
+    detect = system._Endpoint.detect
+
+    def force_after_scan(target, *args, **kwargs):
+        detect(target, *args, **kwargs)
+        live.force.write_bytes(b"on\n")
+
+    with monkeypatch.context() as patch:
+        if failure == "cached":
+            live.actions.append("ignore")
+        else:
+            patch.setattr(system._Endpoint, "detect", force_after_scan)
+        result = client.post(TRIAL_RECOVERY, json=approved)
+    assert result.status_code == 500 and result.json["code"] == "recovery_unverified"
+    assert result.json["cleared"] and not result.json["recovery_verified"]
+    assert system.load_override_snapshot(result.json["backup_path"]).previous == device.candidate
+    assert not device.node().read_bytes() and device.commands == [device.candidate, b"reset"]
+    if failure == "forced":
+        assert live.force.read_bytes() == b"on\n"
+        live.force.write_bytes(b"unspecified\n")
+    assert client.post(TRIAL_RECOVERY, json=approved).status_code != 200
+    retry = _recovery_approval(client, _recovery_request(trial))
+    assert client.post(TRIAL_RECOVERY, json=retry).json["recovery_verified"]
+    assert device.commands == [device.candidate, b"reset"] and live.active.read_bytes() == device.original
+
+
+def test_trial_recovery_retries_a_failed_rollback_without_resending_the_bad_slot(client, live):
+    device = live.device
+    route, payload = _live_payload(client, device, False)
+    trial = client.post(route, json=payload).json
+    live.actions.append("ignore")
+    assert _decide(client, trial, "undo").json["state"] == "rollback_failed"
+    assert live.active.read_bytes() == device.candidate and not device.node().read_bytes()
+    approved = _recovery_approval(client, _recovery_request(trial))
+    result = client.post(TRIAL_RECOVERY, json=approved)
+    assert result.status_code == 200 and result.json["recovery_verified"]
+    assert live.active.read_bytes() == device.original and not device.node().read_bytes()
+    assert device.commands == [device.candidate, b"reset"]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_live_review_binds_prior_override_and_undo_restores_staging(client, live, grouped):
+    device = live.device
+    device.node().write_bytes(device.previous)
+    route, payload = _live_payload(client, device, grouped)
+    # A different slot can coexist with the original, unchanged DRM property.
+    device.node().write_bytes(device.candidate)
+    stale = client.post(route, json=payload)
+    assert stale.status_code == 409 and "override changed" in stale.json["error"]
+    assert not device.commands and not live.notices and not device.backup.exists()
+    assert not client.get("/api/trials").json["trials"]
+    device.node().write_bytes(device.previous)
+    trial = client.post(route, json=payload)
+    assert trial.status_code == 200 and trial.json["state"] == "pending"
+    target = trial.json["targets"][-1] if grouped else trial.json
+    saved = system.load_override_snapshot(target["backup_path"])
+    assert saved.previous == device.previous and saved.original == device.original
+    assert _decide(client, trial.json, "undo").json["state"] == "reverted"
+    assert live.active.read_bytes() == device.original and device.node().read_bytes() == device.previous
+    assert not device.node(HDMI).read_bytes()
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("initial", ["empty", "staged", "unreadable"])
+def test_live_review_rechecks_every_slot_under_lock_before_backup(client, live, grouped, initial, monkeypatch):
+    device = live.device
+    if initial != "empty":
+        device.node().write_bytes(device.previous)
+    with monkeypatch.context() as limited:
+        if initial == "unreadable":
+            limited.setattr(system, "override_status", Mock(side_effect=PermissionError("restricted")))
+        route, payload = _live_payload(client, device, grouped)
+    name = "write_group_trial" if grouped else "write_trial"
+    operation = getattr(system, name)
+
+    def compete(*args, **kwargs):
+        if initial != "unreadable":
+            device.node().write_bytes(device.candidate)
+        return operation(*args, **kwargs)
+
+    monkeypatch.setattr(system, name, compete)
+    result = client.post(route, json=payload)
+    assert result.status_code == 400 and "override" in result.json["error"].lower()
+    assert result.json["state"] == "failed" and not result.json["pending_confirmation"]
+    assert not device.commands and not live.notices and not device.backup.exists()
+    assert device.node().read_bytes() == (device.previous if initial == "unreadable" else device.candidate)
+
+
+def test_group_refuses_unrestorable_prior_override_before_either_write(client, live):
+    device = live.device
+    damaged = device.previous[:-1]
+    device.node().write_bytes(damaged)
+    route, payload = _live_payload(client, device, True)
+    result = client.post(route, json=payload)
+    assert result.status_code == 400 and "Cannot safely restore" in result.json["error"]
+    assert device.node().read_bytes() == damaged and not device.node(HDMI).read_bytes()
+    assert not device.commands and not live.notices and not device.backup.exists()
+    assert not client.get("/api/trials").json["trials"]
+
+
+def test_failed_second_scan_restores_first_staged_override(client, live):
+    device = live.device
+    device.node(HDMI).write_bytes(device.candidate)
+    route, payload = _live_payload(client, device, True)
+    live.actions[:] = ["adopt", "ignore"]
+    result = client.post(route, json=payload)
+    assert result.status_code == 500 and result.json["state"] == "failed"
+    assert not result.json["pending_confirmation"] and not result.json.get("rollback_failed")
+    assert device.node(HDMI).read_bytes() == device.candidate and not device.node(DP).read_bytes()
+    assert all((device.drm / name / "edid").read_bytes() == device.original for name in (HDMI, DP))
+
+
 def test_stale_second_display_prevents_first_write(client, group, live):
     live.active.write_bytes(live.device.previous)
     result = client.post("/api/write-group", json=group)
@@ -248,7 +608,7 @@ def test_one_inactive_display_prevents_keep_for_both(client, group, live):
 
 
 @pytest.mark.parametrize("failed_before_prompt", [True, False])
-def test_incomplete_undo_exposes_recovery_for_each_target(client, group, live, failed_before_prompt):
+def test_incomplete_undo_distinguishes_verified_targets(client, group, live, failed_before_prompt):
     if failed_before_prompt:
         # Second display refuses activation. The first then ignores its undo.
         live.actions[:] = ["adopt", "ignore", "ignore"]
@@ -267,8 +627,134 @@ def test_incomplete_undo_exposes_recovery_for_each_target(client, group, live, f
     assert not live.device.node(HDMI).read_bytes() and not live.device.node(DP).read_bytes()
     for target in result.json["targets"]:
         snapshot = system.load_override_snapshot(target["backup_path"])
-        system.restore_override(snapshot, confirm=True, **live.device.options)
+        request = _recovery_request(result.json, connector=target["connector"])
+        if target["connector"] == restored:
+            assert target["recovery"] == {"action": "rollback", "backup_path": str(snapshot.backup_path)}
+            assert client.post(TRIAL_RECOVERY, json={**request, "dry_run": True}).status_code == 409
+        else:
+            assert "recovery" not in target
+            assert client.post(TRIAL_RECOVERY, json=_recovery_approval(client, request)).json["recovery_verified"]
     _check_endpoints(live.device)
+
+
+@pytest.mark.parametrize("final_read_failed", [False, True])
+def test_older_recovery_requires_verified_group_rollback_on_that_connector(
+    client, group, live, monkeypatch, final_read_failed,
+):
+    device = live.device
+    first = client.post("/api/write-group", json=group).json
+    assert _decide(client, first, "keep").json["state"] == "kept"
+    edits = [_review(client, HDMI, device.candidate), _review(client, DP, device.previous)]
+    second = client.post("/api/write-group", json={"displays": edits, "confirm": True}).json
+    verify = system._Endpoint.verify_restored
+    reads = 0
+
+    def recheck(target, saved):
+        nonlocal reads
+        verify(target, saved)
+        if target.connector == HDMI:
+            reads += 1
+            if final_read_failed and reads == 2:
+                raise OSError("Final connector readback unavailable")
+
+    monkeypatch.setattr(system._Endpoint, "verify_restored", recheck)
+    live.actions.append("ignore")  # DP fails its undo. HDMI adopts its previous EDID.
+    result = _decide(client, second, "undo")
+    assert result.json["state"] == "rollback_failed" and reads == 2
+    hdmi, dp = result.json["targets"]
+    assert "recovery" not in dp and ("recovery" in hdmi) is not final_read_failed
+    assert device.node(HDMI).read_bytes() == (device.drm / HDMI / "edid").read_bytes() == device.previous
+    for connector in (DP, HDMI):
+        request = _recovery_request(first, connector=connector)
+        response = client.post(TRIAL_RECOVERY, json={**request, "dry_run": True})
+        assert response.status_code == (409 if connector == DP or final_read_failed else 200)
+
+    if final_read_failed:
+        # The earlier HDMI trial stays blocked until a fresh reviewed check
+        # succeeds on the later one. The unresolved DP is independent.
+        request = _recovery_request(second, connector=HDMI)
+        writes, scans = device.commands.copy(), live.notices.copy()
+        approved = _recovery_approval(client, request)
+        old = _recovery_request(first, connector=HDMI)
+        assert client.post(TRIAL_RECOVERY, json={**old, "dry_run": True}).status_code == 409
+        assert live.notices == scans and device.commands == writes
+        assert client.post(TRIAL_RECOVERY, json=approved).json["recovery_verified"]
+        assert live.notices == scans + [HDMI] and device.commands == writes
+        assert client.post(TRIAL_RECOVERY, json=approved).status_code == 409
+        assert client.post(TRIAL_RECOVERY, json={**old, "dry_run": True}).status_code == 200
+        dp_request = _recovery_request(first, connector=DP)
+        assert client.post(TRIAL_RECOVERY, json={**dp_request, "dry_run": True}).status_code == 409
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_reviewed_retry_requires_a_successful_scan_after_immediate_native_echo(client, immediate, kept, monkeypatch):
+    device = immediate.device
+    route, payload = _live_payload(client, device, False)
+    trial = client.post(route, json=payload).json
+    request = _recovery_request(trial)
+    immediate.actions.append("denied")
+    if kept:
+        assert _decide(client, trial, "keep").json["state"] == "kept"
+        result = client.post(TRIAL_RECOVERY, json=_recovery_approval(client, request))
+        assert result.json["code"] == "recovery_unverified"
+    else:
+        assert _decide(client, trial, "undo").json["state"] == "rollback_failed"
+    assert immediate.active.read_bytes() == device.original and not device.node().read_bytes()
+    writes, scans = device.commands.copy(), immediate.notices.copy()
+    approved = _recovery_approval(client, request)
+    assert device.commands == writes and immediate.notices == scans
+    detect = system._Endpoint.detect
+
+    def forced_during_scan(target, expected, **kwargs):
+        detect(target, expected, **kwargs)
+        immediate.force.write_bytes(b"off\n")
+
+    with monkeypatch.context() as patches:
+        if kept:
+            immediate.actions.append("denied")
+        else:
+            patches.setattr(system._Endpoint, "detect", forced_during_scan)
+        assert client.post(TRIAL_RECOVERY, json=approved).json["code"] == "recovery_unverified"
+    immediate.force.write_bytes(b"unspecified\n")
+    assert client.post(TRIAL_RECOVERY, json=approved).status_code == 409
+    assert "recovery" not in client.get("/api/trials").json["trials"][0]
+    assert client.post(TRIAL_RECOVERY, json=_recovery_approval(client, request)).json["recovery_verified"]
+    assert device.commands == writes and immediate.notices == scans + [DP, DP]
+
+
+@pytest.mark.parametrize("change", ["none", "slot", "edid", "force", "unsafe"])
+def test_reverification_leaves_an_inactive_prior_slot_staged(client, live, monkeypatch, change):
+    device = live.device
+    device.node().write_bytes(device.previous)
+    route, payload = _live_payload(client, device, False)
+    trial = client.post(route, json=payload).json
+    with monkeypatch.context() as patches:
+        patches.setattr(system._Endpoint, "verify_restored", Mock(side_effect=OSError("unavailable")))
+        assert _decide(client, trial, "undo").json["state"] == "rollback_failed"
+    assert live.active.read_bytes() == device.original and device.node().read_bytes() == device.previous
+    request = _recovery_request(trial)
+    approved = _recovery_approval(client, request)
+    writes, scans = device.commands.copy(), live.notices.copy()
+    if change == "edid":
+        live.active.write_bytes(device.candidate)
+    elif change == "slot":
+        device.node().write_bytes(device.candidate)
+    elif change == "force":
+        live.force.write_bytes(b"off\n")
+    elif change == "unsafe":
+        review = system.review_restore_override
+        monkeypatch.setattr(system, "review_restore_override",
+                            lambda saved: replace(review(saved), activation_issue="Replay unavailable"))
+    result = client.post(TRIAL_RECOVERY, json=approved)
+    if change == "unsafe":
+        assert result.status_code == 409 and "previous display settings" in result.json["error"]
+    if change == "none":
+        assert result.json["recovery_verified"]
+        assert live.active.read_bytes() == device.original and device.node().read_bytes() == device.previous
+    else:
+        assert result.status_code in (400, 409)
+        assert "recovery" not in client.get("/api/trials").json["trials"][0]
+    assert live.notices == scans and device.commands == writes
 
 
 def test_swapped_recovery_records_never_reach_the_confirmation_prompt(client, group, live, monkeypatch):

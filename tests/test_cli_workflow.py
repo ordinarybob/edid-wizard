@@ -19,7 +19,8 @@ from edid_wizard._cli_files import encode_output
 from edid_wizard.interchange import EXPORT_FORMATS, load_edid
 from edid_wizard.parser import parse_edid
 from tests.persist_lab import DISPLAY, PORT, display_variant
-from tests.test_cru_interchange_parity import _cta, _dat, _edid, _reg
+from tests.test_cru_interchange_parity import _DTD, _cta, _dat, _edid, _nested, _reg
+from tests.test_cta_records import _cta as _cta_with_dtd
 
 
 @pytest.fixture()
@@ -177,6 +178,26 @@ def test_copy_extensions_previews_sparse_slots_and_preserves_receiver(tmp_path, 
     assert donor.read_bytes() == rows and source.read_bytes() == original
 
 
+@pytest.mark.parametrize("single", [False, True], ids=["copy-extensions", "copy-inf-extension"])
+def test_cli_indexed_copy_reports_direct_and_embedded_timing_updates(tmp_path, target, capsys, single):
+    before = _edid(_cta(""), _cta_with_dtd("e3 0d 81 83", tail=_DTD * 2), _nested("e2 08 83"))
+    incoming = _cta_with_dtd(tail=_DTD)
+    expected = _edid(incoming, _cta_with_dtd("e3 0d 81 84", tail=_DTD * 2), _nested("e2 08 84"))
+    source, donor = tmp_path / "receiver.bin", tmp_path / "one.inf"
+    source.write_bytes(before)
+    donor.write_bytes(_reg(1, incoming))
+    mode = ["--copy-inf-extension", str(donor), "1"] if single else ["--copy-extensions", str(donor)]
+    args = ["modify", str(source), *mode, "--draft", "-o", target]
+    assert cli.main([*args, "--dry-run"]) == 0
+    summary = capsys.readouterr().out
+    assert f"Copied extension block 1 from {donor}" in summary
+    assert "Updated timing references in blocks 2, 3" in summary and not Path(target).exists()
+    assert cli.main([*args, "--confirm", "--json"]) == 0
+    report = as_json(capsys)
+    assert report["copied_blocks"] == [1] and report["relinked_blocks"] == [2, 3]
+    assert Path(target).read_bytes() == expected and source.read_bytes() == before
+
+
 def test_copy_extensions_reports_a_localized_noop(tmp_path, target, capsys):
     original = _edid(_cta("41 10 65 03 0c 00 10 00"))
     source = tmp_path / "receiver.bin"
@@ -189,6 +210,7 @@ def test_copy_extensions_reports_a_localized_noop(tmp_path, target, capsys):
     assert cli.main([*args, "--json"]) == 0
     result = as_json(capsys)
     assert result["copied_blocks"] == [1] and not result["changed"] and not result["written"]
+    assert result["relinked_blocks"] == []
     assert result["sha256"] == hashlib.sha256(original).hexdigest() and not Path(target).exists()
 
 
@@ -253,7 +275,8 @@ def test_default_extension_previews_both_digests_and_resolves_exactly(source, tm
 
 @pytest.mark.parametrize("options", [
     [], ["--output-format", "bin"], ["--output-format", "hex"],
-    ["--output-format", "inf"], ["--output-format", "txt", "--draft"], ["--output-format", "dat", "--draft"],
+    ["--output-format", "inf", "--draft"], ["--output-format", "txt", "--draft"],
+    ["--output-format", "dat", "--draft"],
     ["--output-format", "dat", "--default-extension", "3"],
     ["--output-format", "dat", "--default-extension", "4"],
     ["--output-format", "dat", "--default-extension", "0"],
@@ -491,8 +514,11 @@ def test_live_staging_and_recovery_are_bound_to_the_exact_snapshot(source, targe
     assert "Linux reports the previous EDID" in capsys.readouterr().out
     assert cli.main(["clear-override", PORT]) != 0
     reset.assert_not_called()
+    monkeypatch.setattr(system, "override_status", lambda connector: system.OverrideStatus(True, DISPLAY, DISPLAY))
     assert cli.main(["clear-override", PORT, "--confirm"]) == 0
-    reset.assert_called_once_with(PORT, confirm=True, backup_dir=None, expected_original=DISPLAY)
+    reset.assert_called_once_with(
+        PORT, confirm=True, backup_dir=None, expected_original=DISPLAY, expected_override=DISPLAY,
+    )
     assert cli.main(["read", PORT, "-o", target, "--confirm"]) == 0
     assert Path(target).read_bytes() == DISPLAY
 

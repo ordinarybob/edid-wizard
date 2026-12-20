@@ -22,16 +22,20 @@ from ..layout import (
     vtb_sections,
 )
 from ..modes import CTA_MODES
-from ..parser import OUI_HDMI, DisplayIdBlock, EdidData, parse_edid
+from ..parser import OUI_HDMI, DisplayIdBlock, EdidData, Extension, parse_edid
+from ..parser.displayid import displayid_version_issue
 from ..signals import HDMI_VICS, hdmi_codes, video_code
 from . import dtd
 from ._common import rebind, rebind_replacement, rebuild_base_edid, replace_extension
 from ._cta_records import enable_basic_audio, selected
 from ._cta_video import _vics
 from ._descriptors import (
+    DUMMY,
     base_slots,
+    boolean,
     integer,
     is_padding,
+    is_timing,
     matching_slots,
     replace_descriptors,
     validate_vtb_links,
@@ -40,9 +44,19 @@ from ._descriptors import (
 )
 from ._displayid_section import _Section
 from ._positions import ResetOrigin, relink, restored_positions
-from .blocks import _has_audio, _prepare_conversion, _reindex_conversion, edit_record
+from .base import _cru_established
+from .blocks import (
+    EXTENSION_KINDS,
+    _exchange_extensions,
+    _has_audio,
+    _new_block,
+    _prepare_conversion,
+    _reindex_conversion,
+    edit_record,
+    paste_block,
+)
 from .displayid import _convert_timing_record, _recalculate_displayid_checksums, set_displayid_parameters
-from .transfer import copy_extension
+from .transfer import _check_links, _paste_checked, _remap_retained_timings, copy_extension
 
 _BASE_LISTS = {"additional": 0xFA, "established-iii": 0xF7, "cvt": 0xF8}
 
@@ -53,11 +67,29 @@ def _base(edid: EdidData, group: str, source: EdidData | None) -> EdidData:
         if source is None:
             raise ValueError("The manufacturer and product ID can be reset but not cleared")
         raw[8:12] = source.base.raw[8:12]
+    elif group == "established-cru":
+        raw[35:38] = _cru_established(source.base.raw) if source else bytes(3)
+    elif group == "established-bytes":
+        if source is None:
+            raise ValueError("Restoring all three established timing bytes requires the original EDID")
+        raw[35:38] = source.base.raw[35:38]
     elif group == "established":
         defined = source.base.raw[35:38] if source else bytes(3)
         raw[35:38] = defined[:2] + bytes([defined[2] & 128 | raw[37] & 127])
-    elif group == "standard":
+    elif group in ("standard", "combined"):
         raw[38:54] = source.base.raw[38:54] if source else b"\x01\x01" * 8
+        if group == "combined":
+            if edid.base.edid_revision < 2:
+                raise ValueError("Additional standard timing descriptors require EDID 1.2 or later")
+            current = base_slots(edid.base.raw)
+            saved = base_slots(source.base.raw) if source else []
+            for i in matching_slots(current, 0xFA, multiple=True):
+                current[i] = saved[i] if saved and is_padding(saved[i]) else DUMMY
+            for i in matching_slots(saved, 0xFA, multiple=True):
+                if not is_padding(current[i]):
+                    raise ValueError(f"Free descriptor slot {i + 1} to restore the original standard timings")
+                current[i] = saved[i]
+            raw[54:126] = b"".join(current)
     elif group in _BASE_LISTS:
         tag = _BASE_LISTS[group]
         slots = base_slots(source.base.raw) if source else []
@@ -181,6 +213,7 @@ def _dtd_layout(doc: EdidData, block: int) -> tuple[object, ...]:
 
 def _detailed(
     edid: EdidData, block: int, source: EdidData | None, source_block: int, keep_first: bool, index: int | None,
+    *, allow_empty_base: bool,
 ) -> EdidData:
     ext = edid.extension(block) if block else None
     if ext and ext.tag == 0x70:
@@ -198,7 +231,13 @@ def _detailed(
         return dtd._write_list(edid, block, current, fixed=True)
     if rows == current:
         return edid
-    result = dtd._write_list(edid, block, rows, fixed=len(rows) == len(current))
+    if allow_empty_base:
+        # Only a reviewed base-list clear can omit the required first timing.
+        # Keep non-timing descriptors in their slots and remap CTA links below.
+        slots = [DUMMY if is_timing(r) else r for r in base_slots(edid.base.raw)]
+        result = write_slots(edid, slots)
+    else:
+        result = dtd._write_list(edid, block, rows, fixed=len(rows) == len(current))
     if ext and ext.tag == 0x10:
         return result
     order = dtd._order(edid)
@@ -231,6 +270,8 @@ def _records(
         raise ValueError("Use remove_extension to delete an extension")
     if whole and original and raw[0] == 0x10:
         return replace_extension(edid, block, original)
+    if whole and source and raw[0] == 2 and raw[1] < 3:
+        return _reset_type(edid, block, source, source_block)
     if raw[0] == 2:
         # The extension count belongs to the entire document. Never import
         # or drop it as a side effect of restoring this list.
@@ -375,6 +416,7 @@ def _reset_type(edid: EdidData, block: int, saved: EdidData, source_block: int) 
 
 def _convert_video(
     edid: EdidData, block: int, index: int, collection: int | None, *, restricted: bool,
+    allow_unassigned: bool, allow_repeats: bool,
 ) -> EdidData:
     """Change a whole TV list in place. Preserve the exact SVDs and their order."""
     if collection is None and edid.extension(block).tag != 2:
@@ -394,11 +436,15 @@ def _convert_video(
         raise ValueError("A 4:2:0-only list requires 1 to 30 TV resolutions")
 
     # Only 129-192 encode a native flag. Higher bytes are independent VICs.
-    codes = {video_code(value) for value in data}
-    if not codes <= CTA_MODES.keys():
-        raise ValueError("Cannot convert reserved TV resolution codes")
+    local = Counter(map(video_code, data))
+    codes = set(local)
+    if not allow_unassigned and not codes <= CTA_MODES.keys():
+        raise ValueError("To convert reserved TV resolution codes, allow unassigned codes in an offline draft")
+    if not allow_repeats and len(codes) != len(data):
+        raise ValueError("To convert duplicate TV resolution codes, allow repeated codes in an offline draft")
+    # All occurrences must move together. A sibling would leave the same VIC in both encodings.
     counts = Counter(_vics(edid) + _vics(edid, restricted=True))
-    if any(counts[code] != 1 for code in codes):
+    if any(counts[code] != local[code] for code in codes):
         raise ValueError("Cannot convert duplicate TV resolution codes across CTA lists")
     for group in collections(edid):
         for item in group:
@@ -424,21 +470,117 @@ def _convert_video(
     return result
 
 
+def _restore_hdmi(
+    edid: EdidData, block: int, saved: EdidData, source_block: int, collection: int | None,
+) -> EdidData:
+    """Replay only original HDMI VIC bytes, including unusual imported lists."""
+    from ..validation import validated_document
+    from . import hdmi
+
+    def select(doc: EdidData, owner: int, *, original: bool = False) -> EdidData:
+        ext = doc.extension(owner)
+        if ext.error or ext.tag != (2 if collection is None else 0x70):
+            raise ValueError("Choose a readable CTA or embedded CTA collection for HDMI reset")
+        count = sum(r.tag == 3 and r.payload.startswith(OUI_HDMI)
+                    for rows in record_groups(ext.raw) for r in rows)
+        if count != 1:
+            raise ValueError("HDMI reset requires exactly one HDMI record in each extension")
+        if collection is None:
+            return doc.with_extension(owner)
+        position = collection
+        if original:
+            # A sibling edit can shift the sole 81h record. Never infer a
+            # different saved position when either section has multiple collections.
+            slots = [i for i, row in enumerate(displayid_records(ext.raw)) if row.tag == 0x81]
+            current = displayid_records(edid.extension(block).raw)
+            if len(slots) == 1 and sum(row.tag == 0x81 for row in current) == 1:
+                position = slots[0]
+        return doc.with_cta_collection(owner, position)
+
+    if edid.extension(block).raw[:2] != saved.extension(source_block).raw[:2]:
+        raise ValueError("The HDMI extensions must have the same type and revision")
+    target = select(edid, block)
+    _, original = hdmi._legacy(select(saved, source_block, original=True), None)
+    index, active = hdmi._legacy(target, None)
+    result = hdmi._replace(target, index, hdmi._videos(bytes(active), vics=hdmi_codes(bytes(original))))
+    # The current document must still provide every assigned code's CTA alias.
+    validated_document(result.raw, draft=True)
+    return result
+
+
+def _check_replaceable(ext: Extension) -> None:
+    if (ext.error or ext.tag not in (2, 0x10, 0x70) or ext.tag == 2 and ext.raw[1] not in (1, 2, 3)
+            or ext.tag == 0x70 and displayid_version_issue(ext.raw[1])):
+        raise ValueError("Choose a readable CTA, VTB or DisplayID block to replace")
+    if cta_extension_override(ext.raw) is not None:
+        raise ValueError("Disable the extension count override before replacing the first CTA")
+
+
+def _replace_block(edid: EdidData, block: int, kind: str, *, keep_shared: bool) -> EdidData:
+    """Keep only the selected shared list, preserving the targets of every surviving link."""
+    from ..validation import validated_document
+
+    current = edid.extension(block)
+    _check_replaceable(current)
+    if kind == "vtb" and edid.base.edid_revision < 3:
+        raise ValueError("VTB-EXT requires EDID 1.3 or newer")
+    retained = [e.raw for e in edid.extensions if e.index != block]
+    replacement = _new_block(kind, retained)
+    timings: list[bytes] = []
+    if keep_shared:
+        if {current.tag, replacement[0]} == {2, 0x10}:
+            timings = dtd._timings(edid, block)
+            if not timings:
+                raise ValueError("No detailed timings to keep in this block")
+        elif current.tag == replacement[0] == 0x70 and current.raw[1] >> 4 != replacement[1] >> 4:
+            # CRU changes the section version without changing record tags, clocks or units.
+            # It writes a full section and does not declare a new panel use case.
+            records = displayid_records(current.raw)
+            if not records:
+                raise ValueError("No DisplayID records to keep in this block")
+            replacement = pack_displayid(replacement[:3] + bytes(2) + replacement[5:], (r.wire for r in records))
+        else:
+            raise ValueError("A shared list requires CTA to VTB, VTB to CTA or a DisplayID generation change")
+    result = paste_block(edid, replacement, block)
+    if timings:
+        result = dtd._write_list(result, block, timings)
+    result = _remap_retained_timings(edid, result, frozenset({block}))
+    _check_links(edid, result, retained, retained=True)
+    validated_document(result.raw, draft=True)
+    return result
+
+
 def edit_list(
     edid: EdidData, group: str,
     action: Literal[
-        "clear", "reset", "keep-first", "to-cta", "to-vtb", "to-displayid-1", "to-displayid-2", "to-y420", "to-video"
+        "clear", "reset", "keep-first", "to-cta", "to-vtb", "to-displayid-1", "to-displayid-2", "to-y420", "to-video",
+        "exchange", "replace-cta", "replace-vtb", "replace-displayid-1", "replace-displayid-2",
     ], *,
     block: int = 0, source: bytes | None = None, collection_index: int | None = None,
     index: int | None = None, source_block: int | None = None,
+    keep_shared: bool = False, restore_local: bool = False, allow_empty_base: bool = False,
+    allow_partial_base: bool = False, allow_unassigned: bool = False, allow_repeats: bool = False,
     panel_features: int | None = None, native_pixels: list[int] | None = None,
     confirmed_native_rgbw: list[float] | None = None,
 ) -> EdidData:
     """Clear, reset or convert a list, or keep the preferred base timing.
 
+    For a detailed list clear in the base block, allow_empty_base explicitly
+    removes even a required preferred timing for an offline draft. Restore it
+    before checked export or use on a display.
+    For a VTB standard list reset, allow_partial_base restores the original
+    timings as an offline draft before the eight base slots have been filled.
+    The established group leaves manufacturer bits alone. The established-cru
+    group clears all three bytes or restores only the original 11 CRU presets.
+    Reset established-bytes to recover the original three bytes in full.
     Reset the property group with the zero-based slot of a missing monitor
     name, text serial or frequency limits descriptor in the opened original.
     The extension group converts a detailed-timing-only CTA or VTB in place.
+    Its exchange action swaps block with the physical block number in index.
+    Its replace-* actions start empty. Set keep_shared to retain the detailed
+    list across CTA and VTB or the raw record list across DisplayID versions.
+    Incompatible tags require an offline draft. On a whole-block reset after
+    changing type, restore_local restores the opened original's hardware fields.
     For a single DisplayID 1.2 section with unspecified use, to-displayid-2
     declares a generic display. Supply native_pixels [width, height] matching
     its first preferred timing, confirmed_native_rgbw matching the eight base
@@ -446,7 +588,10 @@ def edit_list(
     are not integrated). Reset restores the exact original. Test equipment
     retains its use in either direction without panel inputs.
     The video group converts a CTA record at index to 4:2:0 only (to-y420)
-    or back (to-video). Use collection_index for a CTA record inside DisplayID.
+    or back (to-video). For an offline draft, allow_unassigned preserves
+    reserved bytes and allow_repeats preserves repeats within this list.
+    The hdmi group resets only the original HDMI VIC list,
+    preserving the current address. Use collection_index for CTA inside DisplayID.
     Block is the current physical index. For a moved extension supply its original
     physical index in source_block. Otherwise use the same index in both documents.
     """
@@ -454,25 +599,48 @@ def edit_list(
     integer("block", block, 0, len(edid.extensions))
     convert_video = action in ("to-y420", "to-video")
     convert_displayid = action in ("to-displayid-1", "to-displayid-2")
+    replacing = isinstance(action, str) and action.startswith("replace-") and action[8:] in EXTENSION_KINDS
+    if type(keep_shared) is not bool or keep_shared and not replacing:
+        raise ValueError("keep_shared requires a block replacement")
+    if type(restore_local) is not bool or restore_local and (group != "extension" or action != "reset" or not block):
+        raise ValueError("restore_local requires a single extension reset")
     if not isinstance(group, str) or (
-        not (convert_video or convert_displayid) and action not in ("clear", "reset", "keep-first", "to-cta", "to-vtb")
+        not (convert_video or convert_displayid or replacing)
+        and action not in ("clear", "reset", "keep-first", "to-cta", "to-vtb", "exchange")
     ):
         raise ValueError("Select a list and a valid action")
     if not convert_displayid and any(v is not None for v in (panel_features, native_pixels, confirmed_native_rgbw)):
         raise ValueError("Panel inputs require a DisplayID version conversion")
-    if collection_index is not None and not convert_video:
-        raise ValueError("collection_index requires a TV resolution list conversion")
+    if collection_index is not None and not convert_video and not (group == "hdmi" and action == "reset"):
+        raise ValueError("collection_index requires a TV resolution list conversion or HDMI reset")
+    for name, enabled in (("allow_unassigned", allow_unassigned), ("allow_repeats", allow_repeats)):
+        if boolean(name, enabled) and not (convert_video and group == "video"):
+            raise ValueError(f"{name} requires a TV resolution list conversion")
+    if type(allow_partial_base) is not bool or allow_partial_base and (
+        group != "standard" or action != "reset" or not block or edid.extension(block).tag != 0x10
+        or len(edid.base.standard_timings) == 8
+    ):
+        raise ValueError("allow_partial_base requires a VTB standard timing reset and a free base slot")
+    if type(allow_empty_base) is not bool or allow_empty_base and (
+        group != "detailed" or action != "clear" or block or
+        not (edid.base.edid_revision >= 3 or edid.base.raw[24] & 2)
+    ):
+        raise ValueError("allow_empty_base requires clearing base detailed resolutions with a required first timing")
     if action == "keep-first" and (group != "detailed" or block):
         raise ValueError("Keep-first only applies to base detailed resolutions")
     if (source is not None) != (action == "reset"):
         raise ValueError("Supply a saved EDID only when resetting a list")
-    if index is not None and not convert_video:
+    if action == "exchange":
+        if group != "extension" or not block or index is None:
+            raise ValueError("Choose two physical extensions to exchange")
+        integer("index", index, 1, len(edid.extensions))
+    elif index is not None and not convert_video:
         if group not in ("detailed", "property") or action != "reset":
             raise ValueError("Only a timing or property reset or TV list conversion accepts an index")
         integer("index", index, 0, 3 if group == "property" else 255)
     if source_block is not None:
         if (action != "reset" or not block
-                or group not in ("extension", "records", "detailed", "standard", "cvt")):
+                or group not in ("extension", "records", "detailed", "standard", "cvt", "hdmi")):
             raise ValueError("source_block requires a reset targeting one extension")
         integer("source_block", source_block, 1, 255)
     else:
@@ -485,14 +653,37 @@ def edit_list(
         saved = parse_edid(source)
         if saved.raw[18:20] != edid.raw[18:20]:
             raise ValueError("The saved EDID revision differs from the current one")
-    if group == "property":
+    if action == "exchange":
+        assert index is not None
+        result = _exchange_extensions(edid, block, index)
+    elif replacing:
+        if group != "extension" or not block:
+            raise ValueError("Replacement must target one extension")
+        result = _replace_block(edid, block, action[8:], keep_shared=keep_shared)
+    elif restore_local:
+        assert saved is not None
+        current = edid.extension(block)
+        original = saved.extension(source_block)
+        _check_replaceable(current)
+        _check_replaceable(original)
+        if current.raw[:2] == original.raw[:2] and not (current.tag == 2 and current.raw[1] < 3):
+            raise ValueError("Use the regular block reset for an unchanged extension type")
+        result = _paste_checked(edid, saved, source_block, original.raw, block, require_exact=True, restore_local=True)
+    elif group == "hdmi":
+        if saved is None or not block:
+            raise ValueError("HDMI list reset requires the original document and one extension")
+        result = _restore_hdmi(edid, block, saved, source_block, collection_index)
+    elif group == "property":
         if saved is None or block or index is None:
             raise ValueError("Choose one original base descriptor slot to restore")
         result = _restore_property(edid, saved, index)
     elif convert_video:
         if group != "video" or not block or index is None:
             raise ValueError("Conversion must target one TV resolution list by block and record index")
-        result = _convert_video(edid, block, index, collection_index, restricted=action == "to-y420")
+        result = _convert_video(
+            edid, block, index, collection_index, restricted=action == "to-y420",
+            allow_unassigned=allow_unassigned, allow_repeats=allow_repeats,
+        )
     elif convert_displayid:
         if group != "extension" or not block:
             raise ValueError("Conversion must target one extension")
@@ -510,7 +701,9 @@ def edit_list(
             raise ValueError("Extension type or revision differs. Reset the whole block instead.")
         result = _reset_type(edid, block, saved, source_block)
     elif group == "detailed":
-        result = _detailed(edid, block, saved, source_block, action == "keep-first", index)
+        result = _detailed(
+            edid, block, saved, source_block, action == "keep-first", index, allow_empty_base=allow_empty_base,
+        )
     elif group == "extensions" and not block:
         result = _extensions(edid, saved)
     elif not block:
@@ -520,10 +713,14 @@ def edit_list(
     elif edid.extension(block).tag == 0x10 and group in ("standard", "cvt"):
         section = 2 if group == "standard" else 1
         vtb_rows = vtb_sections(saved.extension(source_block).raw)[section] if saved else ()
+        if allow_partial_base and not vtb_rows:
+            raise ValueError("allow_partial_base requires a nonempty VTB standard list")
         result = write_vtb(edid, block, section, vtb_rows)
     else:
         raise ValueError(f"List {group!r} is not available in extension {block}")
     validate_complete_edid(result.raw)
-    if group in ("standard", "extension", "extensions"):
-        validate_vtb_links(result)
+    if group in ("standard", "combined", "extension", "extensions"):
+        # Clearing one VTB standard list does not approve or alter another pending draft.
+        cleared_vtb = group == "standard" and block > 0 and not result.extension(block).raw[4]
+        validate_vtb_links(result, allow_partial_base=allow_partial_base or cleared_vtb)
     return result

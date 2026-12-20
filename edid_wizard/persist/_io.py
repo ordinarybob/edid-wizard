@@ -21,6 +21,10 @@ from ._paths import Paths, _install_lock_path
 
 _SUBPROCESS_TIMEOUT = 30.0
 
+# Competing writers use the configured search directories, including methods
+# whose directories are unused by the owner stored on disk.
+RemovalReview = tuple[Paths, dict[str, object]]
+
 
 def _atomic_write_bytes(
     path: str | os.PathLike[str], data: bytes, *, mode: int = 0o644, exclusive: bool = False,
@@ -55,6 +59,26 @@ def regular_file(path: Path) -> os.stat_result | None:
     if not stat.S_ISREG(info.st_mode):
         raise OSError(errno.ELOOP, "Expected a regular file, refusing link or device", str(path))
     return info
+
+
+def check_removal_directory(path: Path) -> None:
+    """Do not follow a substituted state, service, helper or payload directory."""
+    try:
+        actual = path.resolve()
+    except RuntimeError as exc:
+        raise PersistError(f"Cannot resolve installation directory {path}") from exc
+    # On merged-usr systems /lib is a distribution link to /usr/lib.
+    if actual != path and not (
+        path == Path("/lib/firmware/edid") and actual == Path("/usr/lib/firmware/edid")
+        and Path("/lib").resolve() == Path("/usr/lib")
+    ):
+        raise PersistError(f"Refusing a linked installation directory: {path}")
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return
+    if os.name == "posix" and (info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022):
+        raise PersistError(f"Untrusted installation directory: {path}")
 
 
 @contextmanager
@@ -223,6 +247,7 @@ class Transaction:
         self.members: dict[str, list[Path]] = {}
         self.retired: set[Path] = set()
         self.retained: set[Path] = set()
+        self.removing: tuple[str, ...] = ()
         self.removal_paths: tuple[Path, ...] = ()
 
     @classmethod
@@ -236,7 +261,8 @@ class Transaction:
             raise ValueError("Group operation paths overlap")
         tx = cls(roots, "group", paths, "systemd-group")
         tx.members = members
-        tx.removal_paths = tuple(path for name in removing for path in members[name])
+        tx.removing = tuple(removing)
+        tx.removal_paths = tuple(path for name in tx.removing for path in members[name])
         # Prior backups are dependencies, never destinations. Check them
         # through commit and rollback without nesting archives on every edit.
         tx.retained = set(retained)
@@ -311,11 +337,38 @@ class Transaction:
             if unit is None or any(path.name == unit for path in paths):
                 self._check_original(paths)
 
+    def check_removal(self, roots: Paths, *, started: bool = False) -> None:
+        """An independent writer or trial can appear while a service query is pending."""
+        name = self.connector
+        check_pending(name, roots, allow_pending=started)
+        directories = {path.parent for path in self.previous}
+        if not self.retained:  # Rehearsals have a log directory instead of an archive.
+            directories.add(Path(roots.rehearsal))
+        for directory in sorted(directories):
+            check_removal_directory(directory)
+        self._check_unowned_paths(roots, name)
+
+    def check_group_removals(self) -> None:
+        """Check each retiring owner independently of the group's own journal."""
+        for name in self.removing:
+            if regular_file(self.roots.journal(name)) is not None:
+                raise ConfirmGateError(f"Unexpected recovery record for {name}: {self.roots.journal(name)}")
+            self._check_unowned_paths(self.roots, name)
+
+    def _check_unowned_paths(self, roots: Paths, name: str) -> None:
+        paths = [*roots.grace_files(name), *roots.trial_files(name), roots.primary(name, "udev", oneshot=True)[1]]
+        for method in ("firmware", "systemd", "udev"):
+            paths.extend(roots.primary(name, method))
+        for path in dict.fromkeys(paths):
+            if path not in self.previous and regular_file(path) is not None:
+                raise ConfirmGateError(f"Unreviewed writer or recovery evidence on {name}: {path}")
+
     def retire_group(self) -> None:
         if not self.removal_paths:
             raise RuntimeError("Expected a group removal")
         # Other group members may already have published their new trials.
         # Recheck every retiring owner, then each file immediately before unlink.
+        self.check_group_removals()
         self._check_original(self.removal_paths)
         for path in reversed(self.removal_paths):
             self.consume(path)
@@ -495,9 +548,16 @@ class Transaction:
     @contextmanager
     def protect(
         self, units: Sequence[Path] = (), *, boot: AbstractContextManager[None] | None = None,
-        verify_display: Callable[[], None] | None = None,
+        verify_display: Callable[[], None] | None = None, reviewed: RemovalReview | None = None,
     ) -> Iterator[Transaction]:
         self.capture_services(units)
+        if reviewed is not None:
+            # Adapter discovery and service queries may outlive a removal review.
+            if self.review_state() != reviewed[1]:
+                raise ConfirmGateError(f"The reviewed installation changed for {self.connector}")
+            self.check_removal(reviewed[0])
+            self.check_owner()
+        self.check_group_removals()
         journal_bytes = encode_json(self.serialize())
         guard = Snapshot.write(self.journal, journal_bytes, exclusive=True)
         try:
@@ -510,6 +570,9 @@ class Transaction:
                 # rollback of the boot image, services and files is still armed.
                 if verify_display is not None:
                     verify_display()
+                if reviewed is not None:
+                    self.check_removal(reviewed[0], started=True)
+                self.check_group_removals()
                 for path in self.previous:
                     if path in self.retired:
                         if regular_file(path) is not None:

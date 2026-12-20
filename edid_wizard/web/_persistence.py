@@ -179,6 +179,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 result = persist.install_firmware_edid(
                     connector, candidate, confirm=True, install_grace=grace, expected_original=original,
                     bootloader=loader, initramfs=image, expected_previous_installation_id=expected,
+                    review_sha256=supplied,
                 )
             elif resolved == "systemd":
                 result = persist.install_systemd_override(

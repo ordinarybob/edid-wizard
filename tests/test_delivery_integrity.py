@@ -978,6 +978,130 @@ def test_first_install_refuses_a_manual_or_shared_firmware_mapping(delivery, map
     assert not any(path.exists() for path in lab.roots.primary(PORT, "systemd"))
 
 
+@pytest.mark.parametrize("method", ["systemd", "udev"])
+def test_local_writer_rejects_foreign_firmware_but_allows_cleanup(delivery, method):
+    lab = delivery
+    candidate = display_variant()
+    result = lab.install(method, candidate)
+    param = _parameter(lab, "drm", "edid_firmware", b"HDMI-A-1:foreign\n")
+    with pytest.raises(ConfirmGateError, match="Reboot without this mapping"):
+        lab.apply(result)
+    with pytest.raises(ConfirmGateError, match="Reboot without this mapping"):
+        lab.install(method, display_variant(2))
+    assert not lab.device.commands and result.path.read_bytes() == candidate
+
+    param.write_bytes(b"DP-2:other\n")
+    assert lab.apply(result) and lab.status()["apply_verified"]
+    param.write_bytes(b"HDMI-A-1:foreign\n")
+    status = lab.status()
+    assert not status["apply_verified"] and status["pre_install_sha256"] is None
+    assert any("Reboot without this mapping" in issue for issue in status["issues"])
+    with pytest.raises(ConfirmGateError, match="Reboot without this mapping"):
+        lab.apply(result)  # A matching active slot must not bypass the check.
+    assert lab.device.commands == [candidate]
+    if method == "udev":
+        lab.status_path.write_bytes(b"disconnected\n")
+        assert lab.apply(result) is False and not lab.node.read_bytes()
+    assert lab.remove(method, expected_installation_id=result.installation_id)
+    assert param.read_bytes() == b"HDMI-A-1:foreign\n" and result.backup_path.exists()
+
+
+@pytest.mark.parametrize("oneshot", [False, True])
+def test_firmware_appearing_during_apply_rolls_back_the_live_write(delivery, monkeypatch, oneshot):
+    lab = delivery
+    write = system.write_edid_to_drm
+    param = _parameter(lab, "drm", "edid_firmware", b"\n")
+    candidate = display_variant()
+
+    def interfere(*args, **kwargs):
+        snapshot = write(*args, **kwargs)
+        param.write_bytes(b"shared.bin\n")
+        return snapshot
+
+    monkeypatch.setattr(system, "write_edid_to_drm", interfere)
+    with pytest.raises(ConfirmGateError, match="Reboot without this mapping"):
+        if oneshot:
+            lab.install("udev", candidate, oneshot=True)
+        else:
+            lab.apply(lab.install("systemd", candidate))
+    assert lab.device.commands == [candidate, b"reset"]
+    assert not lab.node.read_bytes() and lab.edid_path.read_bytes() == DISPLAY
+    if oneshot:
+        assert not lab.roots.record(PORT).exists()
+        assert not any(path.exists() for path in lab.roots.primary(PORT, "udev", oneshot=True))
+    else:
+        assert lab.roots.record(PORT).exists() and not lab.status()["apply_verified"]
+    assert not any(path.exists() for path in lab.roots.trial_files(PORT))
+    assert not lab.roots.journal(PORT).exists() and param.read_bytes() == b"shared.bin\n"
+
+
+@pytest.mark.parametrize("method,oneshot", [("systemd", False), ("udev", True)])
+def test_local_confirmation_rechecks_firmware_after_publishing(delivery, monkeypatch, method, oneshot):
+    lab = delivery
+    keep = _trial(lab, method, oneshot)
+    record = lab.roots.record(PORT)
+    before = record.read_bytes()
+    publish = _io.Transaction.publish
+
+    def interfere(self, path, data, **kwargs):
+        publish(self, path, data, **kwargs)
+        if path == record:
+            _parameter(lab, "drm", "edid_firmware", b"HDMI-A-1:foreign\n")
+
+    monkeypatch.setattr(_io.Transaction, "publish", interfere)
+    with pytest.raises(ConfirmGateError, match="Reboot without this mapping"):
+        keep()
+    assert record.read_bytes() == before and not lab.roots.journal(PORT).exists()
+    status = lab.status()
+    assert status["pending_confirmation"] and not status["apply_verified"]
+    assert lab.device.commands == [display_variant()]
+
+
+def test_grace_can_retry_local_recovery_after_a_foreign_mapping_is_removed(delivery):
+    lab = delivery
+    prior = lab.install("systemd", display_variant())
+    trial = lab.install("systemd", display_variant(2), install_grace=True)
+    assert lab.reboot(trial) == "record-test-boot"
+    param = _parameter(lab, "drm", "edid_firmware", b"HDMI-A-1:foreign\n")
+    with pytest.raises(PersistError, match="Reboot without this mapping"):
+        lab.reboot(trial)
+    assert lab.status()["installation_id"] == trial.installation_id
+    assert trial.path.read_bytes() == display_variant(2) and not lab.roots.journal(PORT).exists()
+    assert param.read_bytes() == b"HDMI-A-1:foreign\n" and not lab.device.commands
+
+    param.write_bytes(b"\n")
+    assert lab.reboot(trial) == "reverted"
+    assert lab.status()["installation_id"] == prior.installation_id
+    assert prior.path.read_bytes() == display_variant() and prior.backup_path.exists()
+
+
+@pytest.mark.parametrize("group", [False, True])
+def test_last_display_read_rechecks_firmware_for_every_local_install(delivery, monkeypatch, group):
+    lab, roots = delivery, delivery.roots
+    read = system.override_status
+    ports = [PORT, DP] if group else [PORT]
+    param = _parameter(lab, "drm", "edid_firmware", b"\n")
+
+    def interfere(connector):
+        observed = read(connector)
+        if connector == ports[-1] and roots.record(connector).exists():
+            param.write_bytes(b"HDMI-A-1:foreign\n")
+        return observed
+
+    monkeypatch.setattr(system, "override_status", interfere)
+    with pytest.raises(ConfirmGateError, match="Reboot without this mapping"):
+        if group:
+            edits = [system.DisplayEdit(port, DISPLAY, display_variant()) for port in ports]
+            persist.install_group(edits, roots=roots, confirm=True)
+        else:
+            lab.install("systemd", display_variant())
+    for port in ports:
+        files = [roots.record(port), roots.journal(port), *roots.primary(port, "systemd"), *roots.grace_files(port)]
+        assert not any(path.exists() for path in files)
+    assert not roots.journal("group").exists() and not lab.services.enabled
+    assert not lab.device.commands and param.read_bytes() == b"HDMI-A-1:foreign\n"
+
+
 def test_prefix_and_fallback_can_mask_a_port_without_proving_ownership(delivery):
     port = "card0-DP-10"
     arg = persist.get_firmware_kernel_param(port)

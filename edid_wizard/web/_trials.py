@@ -15,12 +15,16 @@ from flask import abort
 
 from .. import system
 from ..persist._state import admin_cli
-from ._http import digest, failure
+from ._http import Reviews, digest, failure, privilege
 
 _FINAL = ("kept", "reverted", "failed", "rollback_failed")
 
 
-class _Target(TypedDict):
+class _Outcome(TypedDict, total=False):
+    recovery: dict[str, str]
+
+
+class _Target(_Outcome):
     connector: str
     sha256: str
     backup_path: str | None
@@ -66,6 +70,7 @@ def _write(
         edit = edits[0]
         with system.write_trial(
             edit.connector, edit.candidate, confirm=True, activate=True, expected_original=edit.original,
+            expected_override=edit.expected_override,
         ) as (snapshot, keep):
             yield [snapshot], keep
     else:
@@ -78,6 +83,10 @@ class Trial:
         self.session_id = session_id
         self.connectors = frozenset(edit.connector for edit in edits)
         self.trial_id = secrets.token_urlsafe(24)
+        self._metadata: dict[str, str] = {}
+        # Trials owns these counters under its registry lock. A later trial
+        # invalidates earlier approvals even if undo restores identical bytes.
+        self.recovery_versions = dict.fromkeys(self.connectors, 0)
         self._targets: list[_Target] = [
             {
                 "connector": edit.connector, "sha256": digest(edit.candidate),
@@ -92,7 +101,10 @@ class Trial:
         self._error: dict[str, Any] = {}
         self._status = 200
 
-    def _recovery(self, edits: list[system.DisplayEdit], snapshots: Sequence[system.OverrideSnapshot]) -> bool:
+    def _recovery(
+        self, edits: list[system.DisplayEdit], snapshots: Sequence[system.OverrideSnapshot],
+        *, restored: frozenset[str] = frozenset(),
+    ) -> bool:
         if len(edits) != len(snapshots) or any(
             (edit.connector, edit.original, edit.candidate) != (saved.connector, saved.original, saved.applied)
             for edit, saved in zip(edits, snapshots, strict=True)
@@ -101,10 +113,41 @@ class Trial:
         for target, snapshot in zip(self._targets, snapshots, strict=True):
             backup = str(snapshot.backup_path)
             target["backup_path"] = backup
+            self._metadata[snapshot.connector] = snapshot.metadata_sha256
             command = ["sudo", admin_cli(), "restore-override", backup]
             target["recovery_command"] = shlex.join([*command, "--confirm"])
             target["recovery_preview_command"] = shlex.join([*command, "--dry-run"])
+            # Only a final readback after all peer scans proves this target
+            # was restored. Unknown outcomes remain available for review.
+            if snapshot.connector in restored:
+                target["recovery"] = {"action": "rollback", "backup_path": backup}
         return True
+
+    def awaits_recovery(self, connector: str) -> bool:
+        with self._lock:
+            return self._state in ("kept", "rollback_failed") and any(
+                row["connector"] == connector and "recovery" not in row for row in self._targets
+            )
+
+    def recovery_snapshot(self, connector: str) -> system.OverrideSnapshot:
+        """Use server-owned paths and the exact metadata captured at trial time."""
+        with self._lock:
+            if connector not in self.connectors:
+                abort(404, "No such connector in this trial.")
+            target = next(row for row in self._targets if row["connector"] == connector)
+            path = target["backup_path"]
+            if not path or not self.awaits_recovery(connector):
+                abort(409, "No retained trial backup is awaiting recovery for this display.")
+            expected = self._metadata[connector]
+        saved = system.load_override_snapshot(path)
+        if saved.connector != connector or not saved.activate or saved.metadata_sha256 != expected:
+            abort(409, "The original trial backup changed. Check the recorded backup files.")
+        return saved
+
+    def recovered(self, connector: str, action: str, backup: str) -> None:
+        with self._lock:
+            target = next(row for row in self._targets if row["connector"] == connector)
+            target["recovery"] = {"action": action, "backup_path": backup}
 
     def run(self, edits: list[system.DisplayEdit]) -> None:
         """Keep the same kernel lock for apply, decision, final readback and rollback."""
@@ -134,7 +177,7 @@ class Trial:
             # result after the kernel context finishes compensation.
             with self._lock:
                 if isinstance(exc, system.OverrideRollbackError) and exc.snapshots:
-                    self._recovery(edits, exc.snapshots)
+                    self._recovery(edits, exc.snapshots, restored=exc.restored_connectors)
                 self._status, self._error = failure(exc if isinstance(exc, Exception) else InterruptedError())
                 self._state = "rollback_failed" if self._error.get("rollback_failed") else "failed"
                 self._lock.notify_all()
@@ -157,6 +200,14 @@ class Trial:
         with self._lock:
             return self._state in _FINAL
 
+    def request_decision(self, decision: str) -> None:
+        """Claim a pending trial without waiting for the driver's readback."""
+        with self._lock:
+            if self._state != "pending" or time.monotonic() >= self._deadline:
+                abort(409, "This trial is no longer pending. Check its current status.")
+            self._state = "keeping" if decision == "keep" else "reverting"
+            self._lock.notify_all()
+
     def result(self, decision: str = "status", *, wait_start: bool = False) -> tuple[dict[str, Any], int]:
         if decision == "observe":
             # Final targets cannot change. Read them outside the worker lock and never during history polling.
@@ -167,10 +218,7 @@ class Trial:
             if wait_start:
                 self._lock.wait_for(lambda: self._state != "starting")
             if decision != "status":
-                if self._state != "pending" or time.monotonic() >= self._deadline:
-                    abort(409, "This trial is no longer pending. Check its current status.")
-                self._state = "keeping" if decision == "keep" else "reverting"
-                self._lock.notify_all()
+                self.request_decision(decision)
                 self._lock.wait_for(lambda: self._state in _FINAL)
             pending = self._state == "pending"
             kept = self._state == "kept"
@@ -243,7 +291,10 @@ class Trials:
             # available for reloads until the replacement worker has started.
             oldest = None
             if len(self._trials) >= 32:
-                oldest = next((key for key, item in self._trials.items() if item.finished), None)
+                oldest = next((
+                    key for key, item in self._trials.items()
+                    if item.finished and item.connectors.isdisjoint(self._mutations)
+                ), None)
                 if oldest is None:
                     abort(409, "All display trials are busy.")
             authorize()
@@ -251,8 +302,75 @@ class Trials:
             worker.start()
             if oldest is not None:
                 del self._trials[oldest]
+            for previous in self._trials.values():
+                for name in previous.connectors & trial.connectors:
+                    previous.recovery_versions[name] += 1
             self._trials[trial.trial_id] = trial
         return trial
+
+    def recover(
+        self, user: str, trial_id: str, connector: str, action: str, reviews: Reviews, supplied: str | None,
+    ) -> dict[str, Any]:
+        """Review or recover one session-owned target. Never accept a browser-supplied file path."""
+        trial = self.lookup(user, trial_id)
+        with self.reserve(connector):
+            with self._lock:
+                if trial_id not in self._trials:
+                    abort(409, "Trial history changed. Check the retained backups.")
+                for newer in reversed(self._trials.values()):
+                    if newer is trial:
+                        break
+                    if connector in newer.connectors and newer.awaits_recovery(connector):
+                        abort(409, "A newer trial used this connector. Check its recovery options first.")
+                version = trial.recovery_versions.get(connector)
+            saved = trial.recovery_snapshot(connector)
+            bypass = system.review_bypass(connector) if action == "bypass" else None
+            current = bypass.current if bypass else system.review_restore_override(saved)
+            if bypass and bypass.endpoint != saved.endpoint:
+                abort(409, "The trial connector changed. Review the display again.")
+            # A failed undo can restore the slot alone, or both readbacks
+            # before the final scan or read fails. Require a new review either way.
+            prior_slot = not bypass and current.override == saved.previous
+            retry = prior_slot and current.original == saved.applied
+            returned = prior_slot and current.original == saved.original
+            if returned and current.activation_issue:
+                abort(409, "The previous display settings could not be verified.")
+            if (current.override != saved.applied and not retry and not returned) or current.original not in (
+                saved.original, saved.applied, b"",
+            ):
+                abort(409, "The current display or override no longer matches this trial.")
+            plan = {
+                **current.summary(connector), "trial_id": trial_id, "action": action,
+                "backup_path": str(saved.backup_path), "metadata_sha256": saved.metadata_sha256,
+                "restore_edid_sha256": None if bypass else digest(saved.original),
+                "restore_override_sha256": digest(saved.previous) if not bypass and saved.previous else None,
+                "snapshot_ready": bypass.snapshot_ready if bypass else True, "verify_returned": returned,
+            }
+            approval = {**plan, "version": version}
+            if bypass:
+                approval["status_endpoint"] = bypass.status_endpoint
+            if supplied is None:
+                return {**plan, "dry_run": True, "review_sha256": reviews.recovery_review(approval, None)}
+            privilege("bypass_override" if bypass else "restore_override")
+            reviews.recovery_review(approval, supplied)
+            if bypass:
+                observed, backup = system.bypass_override(bypass, confirm=True, retained=saved)
+                reported = digest(observed.original)
+            else:
+                try:
+                    system.restore_override(saved, confirm=True, reviewed=current, verify_returned=returned)
+                except (ValueError, OSError) as exc:
+                    raise system.RecoveryUnverified(
+                        saved.backup_path, False, "The prior trial settings could not be verified.",
+                    ) from exc
+                backup = saved.backup_path
+                reported = digest(saved.original)
+            trial.recovered(connector, action, str(backup))
+            return {
+                "trial_id": trial_id, "connector": connector, "action": action, "dry_run": False,
+                "recovery_verified": True, "backup_path": str(backup), "edid_sha256": reported,
+                "override_sha256": plan["restore_override_sha256"],
+            }
 
     def lookup(self, user: str, trial_id: str) -> Trial:
         with self._lock:
@@ -260,6 +378,18 @@ class Trials:
             if trial is None or trial.session_id != user:
                 abort(404, "No such trial in this session.")
             return trial
+
+    def undo_shortcut(self, user: str, trial_id: str) -> Trial:
+        # Another tab may have started a second trial since the last poll.
+        # Exclude new starts until this decision is claimed, then release the
+        # registry while the worker restores its displays.
+        with self._lock:
+            trial = self.lookup(user, trial_id)
+            if any(t is not trial and t.session_id == user and not t.finished for t in self._trials.values()):
+                abort(409, "More than one trial is running. Choose Undo for the intended trial.")
+            trial.request_decision("undo")
+        trial.wait_finished()
+        return trial
 
     def recent(self, user: str) -> list[dict[str, Any]]:
         with self._lock:

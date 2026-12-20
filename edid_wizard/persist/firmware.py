@@ -26,12 +26,14 @@ from .._initramfs_backends import (
 )
 from .._naming import extract_connector_suffix, validate_connector
 from ..backup import _read_file
+from ..layout import MAX_EDID
 from . import _kernel
-from ._io import Transaction, remove_file
+from ._io import Snapshot, Transaction, remove_file
 from ._kernel import custom_firmware_directory
 from ._paths import FIRMWARE_DIR, GRACE_SCRIPT_DIR, GRACE_STATE_DIR, SERVICE_DIR, Paths
 from ._result import InstallResult
-from ._state import Installation, iter_journals
+from ._state import Installation, digest, iter_journals
+from .cascade import InstallReview, installation_review
 
 
 def _check_firmware_journals(state_dir: str) -> None:
@@ -132,6 +134,28 @@ class FirmwareTarget:
         if not record.bootloader:
             record.bootloader, record.initramfs = names
         return cls(bootloader, initramfs, get_firmware_kernel_param(record.connector), str(record.primary[0]))
+
+    def review(
+        self, record: Installation, active: bytes, candidate: bytes, previous: str | None,
+    ) -> InstallReview:
+        """Rebuild the approved plan from the adapters bound to this transaction."""
+        return installation_review(
+            record.connector, active, candidate, previous=previous, method=record.method,
+            grace=record.grace, oneshot=False, loader=self.loader, image=self.image,
+            recovery=bool(self.loader.supports_recovery_entry),
+        )
+
+    def removal_review(self, record: Installation) -> InstallReview:
+        """Review saved firmware and selected boot outputs without requiring an attached display."""
+        name = record.connector
+        if has_stored_kernel_arg(self.loader, self.arg) is not True:
+            raise PersistError(f"Cannot verify the saved firmware mapping for {name}")
+        if self.image.is_firmware_file_registered(self.path) is not True:
+            raise PersistError(f"Cannot verify the saved firmware registration for {name}")
+        saved = Snapshot.capture(Path(self.path), limit=MAX_EDID)
+        if not saved or digest(saved.data) != record.sha256:
+            raise PersistError(f"Cannot verify the installed firmware for {name}")
+        return self.review(record, record.baseline(), saved.data, record.installation_id)
 
     def preflight(self, *, replacing: bool) -> None:
         from . import require_firmware_support
@@ -241,7 +265,7 @@ def install_firmware_edid(
     grace_service_dir: str = SERVICE_DIR, grace_script_dir: str = GRACE_SCRIPT_DIR,
     grace_state_dir: str = GRACE_STATE_DIR, initramfs: InitramfsBackend | None = None,
     bootloader: BootloaderBackend | None = None, expected_original: bytes | None = None,
-    expected_previous_installation_id: str | None = None,
+    expected_previous_installation_id: str | None = None, review_sha256: str | None = None,
 ) -> InstallResult:
     """Commit a verified file, kernel mapping, image registration, image and supported recovery entry."""
     from ._manage import install
@@ -250,7 +274,7 @@ def install_firmware_edid(
     return install(
         connector, edid_data, "firmware", roots, confirm=confirm, grace=install_grace,
         expected_original=expected_original, bootloader=bootloader, initramfs=initramfs,
-        expected_previous_installation_id=expected_previous_installation_id,
+        expected_previous_installation_id=expected_previous_installation_id, reviewed_firmware=review_sha256,
     )
 
 

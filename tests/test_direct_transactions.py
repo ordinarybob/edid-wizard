@@ -494,7 +494,7 @@ def test_interrupted_undo_rechecks_display_before_restaging(adopting_device, mon
     foreign = _change(device.original, 12)
     validate = system.validate_candidate
 
-    def interrupt(target, expected):
+    def interrupt(target, expected, **kwargs):
         raise KeyboardInterrupt
 
     def check(original, candidate):

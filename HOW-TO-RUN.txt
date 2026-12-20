@@ -1,4 +1,4 @@
-EDID Wizard 0.2.1 on Linux
+EDID Wizard 0.3.0 on Linux
 ==========================
 
 From this source directory, use Python 3.10 or newer.
@@ -8,9 +8,11 @@ From this source directory, use Python 3.10 or newer.
     python -m pip install ".[gui]"
     edid-wizard gui
 
-Select the connected display and choose Read display. In the status bar,
-choose Save original, then Download original. Store edid-original.bin
-privately. Linux may already be applying an override.
+Choose Identify displays and check the full connector name, product ID
+and monitor name. Display sources shows the current EDID, temporary
+override and startup installation separately. Choose Read display.
+In the status bar, choose Save original, then Download original. Store
+edid-original.bin privately. Linux may already be applying an override.
 To compare a saved edit with the connected display, choose Review file
 for display and then Compare file. Review the changes before applying
 them to the browser copy.

@@ -310,7 +310,7 @@ class Chromaticity:
 class ShortAudioDescriptor:
     """CTA-861 Short Audio Descriptor."""
     format_code: int
-    max_channels: int | None  # absent for formats carrying a level or reserved zeros
+    max_channels: int | None  # absent for opaque formats, levels and reserved zeros
     sample_rates_khz: list[float]
     raw: bytes  # full 3-byte SAD for format-dependent data
     max_bitrate_kbps: int | None = None  # compressed formats 2 through 8
@@ -322,6 +322,7 @@ class ShortAudioDescriptor:
     record_index: int | None = None
     index: int | None = None
     codec_flags: dict[str, bool] = field(default_factory=dict)
+    cru_channels: int | None = None  # CRU’s generic editor value, never a decoded codec limit
 
 
 @dataclass

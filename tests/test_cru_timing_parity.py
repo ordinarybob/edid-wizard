@@ -100,6 +100,62 @@ def test_576i100_native_geometry_and_profile_fallbacks(method, ht, vt, hf, hs, c
     assert (t.h_total, t.v_total, t.h_front_porch, t.h_sync_width, t.pixel_clock_khz) == (ht, vt, hf, hs, clock)
 
 
+@pytest.mark.parametrize("digital,front,sync,back,profile", [
+    (False, 49, 49, 81, "cvt"),
+    (False, 49, 48, 81, "hdtv"),
+    (True, 49, 49, 81, "hdtv"),
+    (True, 48, 49, 81, "pc"),
+    (True, 49, 32, 81, "pc"),
+    (True, 49, 33, 80, "pc"),
+])
+def test_cru_starting_timing_outside_the_native_table(digital, front, sync, back, profile):
+    from edid_wizard.editor import preview_timing
+    from edid_wizard.layout import checksum_block
+    from edid_wizard.modifier import set_detailed_timing
+    from tests.test_cru_interchange_parity import _edid
+
+    raw = bytearray(_edid())
+    raw[20] = 0x80 if digital else 0
+    source = set_detailed_timing(
+        parse_edid(checksum_block(raw)), 0, h_active=2560, v_active=1080,
+        h_blanking=front + sync + back, h_front_porch=front, h_sync_width=sync,
+    )
+    t = preview_timing(source.raw, {"type": "cru_starting_timing", "params": {"target": "base"}})
+    # CRU 1.5.3 DetailedResolutionClass::CalculateNative. Only AutomaticHDTV lists 2560x1080.
+    # The CVT and CVT-RB clocks drop from 230.10 and 181.32 MHz to the lower quarter MHz.
+    expected = {
+        "cvt": (864, 160, 272, 40, 3, 10, False, True, 230000, 59.975),
+        "hdtv": (440, 248, 44, 20, 4, 5, True, True, 198000, 60.0),
+        "pc": (160, 48, 32, 31, 3, 10, True, False, 181250, 59.978),
+    }
+    assert (
+        t["h_blanking"], t["h_front_porch"], t["h_sync_width"], t["frame_v_blanking"],
+        t["frame_v_front_porch"], t["frame_v_sync_width"], t["h_sync_positive"], t["v_sync_positive"],
+        t["pixel_clock_khz"], t["edit_refresh_hz"],
+    ) == expected[profile]
+
+
+@pytest.mark.parametrize("digital,hblank,vtotal,clock,rate", [
+    (False, 672, 1245, 193500, 59.962),
+    (True, 160, 1235, 154000, 59.950),
+])
+def test_cru_starting_timing_floors_clock_above_quarter_mhz_midpoint(digital, hblank, vtotal, clock, rate):
+    from edid_wizard.editor import preview_timing
+    from edid_wizard.layout import checksum_block
+    from tests.test_cru_interchange_parity import _edid
+
+    # DMT 45h, 1920x1200. The same wide sync selects CVT on analog and CVT-RB
+    # via AutomaticHDTV on digital. Both 60 Hz clocks (193.63 and 154.13 MHz)
+    # would round up to the next quarter MHz without CalculateNative's floor.
+    raw = bytearray(_edid())
+    raw[20] = 0x80 if digital else 0x08
+    raw[54:72] = bytes.fromhex("7d 4b 80 a0 72 b0 2d 40 88 c8 36 00 80 68 21 00 00 1c")
+    t = preview_timing(checksum_block(raw), {"type": "cru_starting_timing", "params": {"target": "base"}})
+    assert (t["h_blanking"], t["frame_v_total"], t["pixel_clock_khz"], t["edit_refresh_hz"]) == (
+        hblank, vtotal, clock, rate,
+    )
+
+
 @pytest.mark.parametrize("target", ["base", "cta", "vtb", "displayid"])
 @pytest.mark.parametrize("method", ["exact", "exact-reduced"])
 def test_exact_replacement_inherits_both_polarities_unless_overridden(lg_g4, method, target):
@@ -169,6 +225,95 @@ def test_qft_cli_preview_and_export(lg_g4_raw, tmp_path, capsys):
 
 browser = browser_workspace.browser
 display_page = browser_workspace.display_page
+
+
+@pytest.mark.parametrize("revision,flags", [(2, 2), (3, 2), (4, 0), (4, 2)])
+def test_cru_clear_base_timings_is_an_explicit_offline_edit(revision, flags):
+    from edid_wizard.modifier import edit_list
+    from tests.test_preferred_timing import _DUMMY, _draft_only, _source
+
+    original = _source(revision, flags)
+    with pytest.raises(ValueError, match="preferred timing"):
+        edit_list(original, "detailed", "clear")
+    cleared = edit_list(original, "detailed", "clear", allow_empty_base=True)
+    _draft_only(original, cleared, "preferred detailed timing")
+    assert cleared.raw[:54] == original.raw[:54] and cleared.raw[54:72] == _DUMMY
+    assert cleared.raw[72:127] == original.raw[72:127] and cleared.raw[128:] == original.raw[128:]
+    assert edit_list(cleared, "detailed", "reset", source=original.raw).raw == original.raw
+
+
+def test_cru_removing_a_misplaced_last_timing_is_distinct_from_an_inherited_omission():
+    from edid_wizard.editor import review_document
+    from edid_wizard.modifier import edit_list
+    from tests.test_preferred_timing import _draft_only, _source
+    from tests.test_range_limits import _DUMMY, _change
+
+    source = _source(4, 2)
+    displaced = _change(source, 54, _DUMMY + source.raw[54:72])
+    empty = edit_list(displaced, "detailed", "clear", allow_empty_base=True)
+    assert empty.raw == _change(displaced, 72, _DUMMY).raw
+    _draft_only(displaced, empty, "preferred detailed timing")
+    # A display that already had no timing can still keep its own VIC and adjust gamma.
+    gamma = _change(empty, 23, b"\x77")
+    review = review_document(empty.raw, gamma.raw)
+    assert review["valid_export"] and review["can_activate"]
+    assert any("preferred detailed timing" in item for item in review["existing_warnings"])
+
+
+def test_cru_clear_base_timings_relinks_only_surviving_cta_targets():
+    from edid_wizard.editor import review_document
+    from edid_wizard.modifier import edit_list
+    from tests.test_cru_interchange_parity import _DTD, _DUMMY, _NAME, _SERIAL, _block, _edid
+    from tests.test_cta_records import _cta
+
+    # Two base DTDs precede the CTA DTD. Only the third preference and its native status survive.
+    cta = _cta("e4 0d 81 82 83", flags=3, tail=_DTD)
+    raw = _edid(cta, descriptors=_DTD + _NAME + _SERIAL)
+    plan = [{"type": "edit_list", "params": {"group": "detailed", "action": "clear", "allow_empty_base": True}}]
+    cleared = edit_document(raw, plan)
+    base = _block(raw[:54] + _DUMMY * 2 + raw[90:127])
+    assert cleared.raw == base + _cta("e2 0d 81", flags=1, tail=_DTD)
+    review = review_document(raw, cleared.raw)
+    assert review["can_draft"] and not review["valid_export"] and not review["can_activate"]
+    for group, action, block, flag in [
+        ("detailed", "clear", 1, True), ("standard", "clear", 0, True),
+        ("detailed", "keep-first", 0, True), ("detailed", "clear", 0, 1),
+    ]:
+        with pytest.raises(ValueError, match="allow_empty_base"):
+            edit_list(parse_edid(raw), group, action, block=block, allow_empty_base=flag)
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("single", [True, False])
+def test_cru_delete_all_base_timings_requires_review_and_restores_the_list(display_page, single):
+    from tests import test_organizer_browser as expert
+    from tests.test_cru_interchange_parity import _DTD, _DUMMY, _NAME, _SERIAL, _block, _edid
+    from tests.test_cta_records import _cta
+
+    descriptors = _NAME + _SERIAL + _DUMMY if single else _DTD + _NAME + _SERIAL
+    original = _edid(_cta("41 10"), descriptors=descriptors)
+    page = expert.start(display_page, original)
+    menu = page.get_by_label("Detailed resolutions list actions", exact=True)
+    action = "Delete all as offline draft"
+    menu.select_option(label=action)
+    assert "removes the required preferred timing" in expert.review(page, direct=True)
+    expert.dismiss(page)
+    assert expert.current(page) == original
+    if single:
+        page.locator('#organizer select[aria-label="More…"]').first.select_option(label="Remove as offline draft")
+    else:
+        menu.select_option(label=action)
+    expert.review(page, direct=True)
+    expert.accept(page, draft=True)
+    count = 1 if single else 2
+    expected = _block(original[:54] + _DUMMY * count + original[54 + 18 * count:127]) + original[128:]
+    assert expert.current(page) == expected
+    assert action not in menu.locator("option").all_text_contents()
+    menu.select_option(label="Reset list")
+    expert.review(page, direct=True)
+    expert.accept(page)
+    assert expert.current(page) == original
+    assert not display_page.bodies("/api/write") and not display_page.bodies("/api/persist")
 
 
 @pytest.mark.e2e
@@ -303,8 +448,8 @@ def test_invalid_or_late_calculation_cannot_discard_the_edited_rate(display_page
         assert driver.input_value() == "pixel_clock_khz" and pixel.input_value() == value
 
     pixel.fill("178200")
-    display_page.delay.add("/api/modify")
-    with page.expect_request("**/api/modify"):
+    display_page.delay.add("/api/timing-preview")
+    with page.expect_request("**/api/timing-preview"):
         driver.select_option("refresh_hz")
     assert dialog.get_by_role("button", name="Review changes").is_disabled()
     pixel.fill("148510")
@@ -372,7 +517,7 @@ def test_impossible_scan_change_keeps_the_previous_form(display_page):
         assert dialog.locator("[data-field=height]").input_value() == str(height)
         assert dialog.locator("[data-field=v_total]").input_value() == str(total)
     dialog.get_by_role("button", name="Reset", exact=True).click()
-    display_page.failures["/api/modify"] = (400, {"error": "Timing refused"})
+    display_page.failures["/api/timing-preview"] = (400, {"error": "Timing refused"})
     expert.set_field(page, "scan", "i")
     dialog.locator(".ew-error:visible", has_text="Timing refused").wait_for()
     for key, value in (("scan", "p"), ("v_sync_width", 5), ("pixel_clock_khz", 148500)):

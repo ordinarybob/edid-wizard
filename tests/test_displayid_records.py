@@ -187,6 +187,52 @@ def test_physical_timing_lists_keep_intervening_cta_references(version, tag, sca
     assert original.raw[128:] == _section(a, middle, b, version=version)
 
 
+def test_cru_type_i_revision_is_only_for_explicit_new_lists():
+    from edid_wizard.editor import preview_timing
+
+    prior = _record(3, _timing(14850))
+    doc = _did(prior, version=0x12)
+    plain = _add(doc, 150000, preferred=True, create=True)
+    cru = _add(doc, 150000, preferred=True, create=True, cru_type_i=True)
+    assert plain.raw[128:] == _section(prior, _record(3, _timing(15000)), version=0x12)
+    assert cru.raw[128:] == _section(prior, _record(3, _timing(15000), 1), version=0x12)
+    appended = _add(cru, 150000, preferred=True, record_index=1)
+    assert appended.raw[128:] == _section(prior, _record(3, _timing(15000) * 2, 1), version=0x12)
+    assert remove_displayid_timing(appended, 1, record_index=1).raw == cru.raw
+    params = dict(target="displayid", width=1920, height=1080, refresh_hz=60, create=True, cru_type_i=True)
+    step = {"type": "program_timing", "params": params}
+    assert preview_timing(doc.raw, step)["revision"] == 1
+    assert program_timing(doc, **params).displayid.timings[-1].revision == 1
+    for other in (_did(_record(0x22, _TIMING)), doc):
+        if other is doc:
+            params.update(create=False, replace_index=0)
+        with pytest.raises(ValueError, match="new Type I"):
+            preview_timing(other.raw, step)
+        with pytest.raises(ValueError, match="new Type I"):
+            program_timing(other, **params)
+    with pytest.raises(ValueError, match="new Type I"):
+        _add(doc, cru_type_i=True, record_index=0)
+    with pytest.raises(ValueError, match="boolean"):
+        _add(doc, create=True, cru_type_i=1)
+
+
+def test_cru_type_i_copy_and_reset_keep_revision_boundaries():
+    from edid_wizard.modifier.lists import edit_list
+
+    base = _did(_record(3, _timing(14850)), version=0x12)
+    cru = _add(base, 150000, preferred=True, create=True, cru_type_i=True)
+    copied = move_displayid_timing(cru, 0, 1, record_index=1, copy=True)
+    assert copied.raw == _add(cru, 150000, preferred=True, record_index=1).raw
+    with pytest.raises(ValueError, match="different revision"):
+        move_displayid_timing(cru, 0, 1, record_index=1, destination_record_index=0, copy=True)
+    edited = set_displayid_timing(cru, 0, record_index=1, pixel_clock_khz=150010)
+    assert edit_list(edited, "detailed", "reset", index=1, block=1, source=cru.raw).raw == cru.raw
+    plain = _add(base, 150000, preferred=True, create=True)
+    with pytest.raises(ValueError, match="formats differ"):
+        edit_list(edited, "detailed", "reset", index=1, block=1, source=plain.raw)
+    assert edit_list(edited, "detailed", "reset", block=1, source=plain.raw).raw == plain.raw
+
+
 def test_selected_timing_list_programming_preserves_local_sync_and_flags():
     later = bytearray(_timing(149000))
     later[9] &= 0x7F

@@ -11,9 +11,12 @@ from pathlib import Path
 import pytest
 
 from edid_wizard import persist, system
+from edid_wizard.modifier import set_displayid_product_identity, set_manufacturer_id
+from edid_wizard.parser import parse_edid
 from tests import test_delivery_integrity, test_direct_activation
 from tests.persist_lab import PORT
-from tests.test_direct_transactions import DP, _change
+from tests.test_cru_interchange_parity import _cta, _edid, _nested
+from tests.test_direct_transactions import DP, HDMI, _change
 from tests.test_system import FAKE_EDID_128
 
 live = test_direct_activation.live
@@ -118,6 +121,387 @@ def test_udev_release_rechecks_status_force_and_slot(live, monkeypatch, change):
             release()
     assert not device.commands and not live.notices
     assert device.node().read_bytes() == (device.previous if change.endswith("foreign") else device.candidate)
+
+
+@pytest.mark.parametrize("issue", ["connected", "unknown", "truncated", "empty", "forced", "missing-force"])
+def test_disconnected_review_requires_an_unforced_occupied_port(live, issue):
+    device = live.device
+    status = {"connected": b"connected\n", "unknown": b"unknown\n", "truncated": b"disconnected"}
+    live.status.write_bytes(status.get(issue, b"disconnected\n"))
+    prior = b"" if issue == "empty" else device.previous
+    device.node().write_bytes(prior)
+    if issue == "forced":
+        live.force.write_bytes(b"off\n")
+    elif issue == "missing-force":
+        live.force.unlink()
+    with pytest.raises(OSError if issue == "missing-force" else ValueError):
+        system.review_disconnected_override(DP, **device.options)
+    assert device.node().read_bytes() == prior
+    assert not device.commands and not device.backup.exists() and not live.notices
+
+
+def test_disconnected_clear_requires_confirmation_and_privilege(live, monkeypatch):
+    device = live.device
+    live.status.write_bytes(b"disconnected\n")
+    device.node().write_bytes(device.previous)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    review = system.review_disconnected_override(DP, **device.options)
+    assert not review.snapshot_ready and review.display_id is None
+    assert not review.current.connected and not review.current.original and review.current.override == device.previous
+    with pytest.raises(ValueError, match="confirm=True"):
+        system.release_disconnected_override(review, **device.options)
+    with pytest.raises(PermissionError):
+        system.release_disconnected_override(review, confirm=True, **device.options)
+    assert device.node().read_bytes() == device.previous
+    assert not device.commands and not device.backup.exists() and not live.notices
+
+
+def test_disconnected_review_stops_if_the_panel_returns_during_the_slot_read(live, monkeypatch):
+    device = live.device
+    live.status.write_bytes(b"disconnected\n")
+    device.node().write_bytes(device.previous)
+    read = system._read_override
+
+    def reconnect(path, identity):
+        prior = read(path, identity)
+        live.status.write_bytes(b"connected\n")
+        return prior
+
+    monkeypatch.setattr(system, "_read_override", reconnect)
+    with pytest.raises(ValueError, match="Disconnected status changed while reviewing"):
+        system.review_disconnected_override(DP, **device.options)
+    assert device.node().read_bytes() == device.previous
+    assert not device.commands and not live.notices and not device.backup.exists()
+
+
+def test_disconnected_clear_refuses_a_new_slot_before_capture(live):
+    device = live.device
+    live.status.write_bytes(b"disconnected\n")
+    device.node().write_bytes(device.previous)
+    review = system.review_disconnected_override(DP, **device.options)
+    device.node().write_bytes(device.candidate)
+    with pytest.raises(ValueError, match="Reviewed disconnected port or override changed"):
+        system.release_disconnected_override(review, confirm=True, **device.options)
+    assert device.node().read_bytes() == device.candidate
+    assert not device.commands and not live.notices and not device.backup.exists()
+
+
+@pytest.mark.parametrize("failure", ["denied", "capture", "reconnect"])
+def test_disconnected_clear_reports_whether_reset_completed(live, monkeypatch, failure):
+    device = live.device
+    live.status.write_bytes(b"disconnected\n")
+    device.node().write_bytes(device.previous)
+    review = system.review_disconnected_override(DP, **device.options)
+
+    def reset(fd, payload):
+        if failure == "denied":
+            raise PermissionError("reset refused")
+        device.program(fd, payload)
+        if failure == "capture":
+            path, = device.backup.glob("*.recovery.json")
+            path.write_bytes(b"{}")
+        else:
+            live.status.write_bytes(b"connected\n")
+
+    monkeypatch.setattr(system, "_write_once", reset)
+    with pytest.raises(system.RecoveryUnverified) as error:
+        system.release_disconnected_override(review, confirm=True, **device.options)
+    cleared = failure != "denied"
+    assert error.value.cleared is cleared
+    assert device.commands == ([b"reset"] if cleared else [])
+    assert device.node().read_bytes() == (b"" if cleared else device.previous)
+    assert not live.notices and live.active.read_bytes() == device.original
+    saved = json.loads(error.value.backup_path.read_bytes())
+    if failure == "capture":
+        assert saved == {}
+    else:
+        assert saved["offline_only"] and saved["override_hex"] == device.previous.hex()
+    if failure == "reconnect":
+        assert "status changed after clearing" in error.value.problem
+    else:
+        assert "Slot or offline backup could not be verified" in error.value.problem
+
+
+@pytest.mark.parametrize("change", ["status", "endpoint", "reconnect", "force", "slot", "corrupt", "full"])
+def test_disconnected_clear_rechecks_target_and_capture_before_reset(live, monkeypatch, change):
+    device = live.device
+    live.status.write_bytes(b"disconnected\n")
+    device.node().write_bytes(device.previous)
+    review = system.review_disconnected_override(DP, **device.options)
+    save = system.atomic_write
+    attempted = []
+
+    def race(path, data, **options):
+        attempted.append(path)
+        if change == "full":
+            raise OSError("No backup space")
+        save(path, data, **options)
+        if change == "status":
+            exchange(live.status, b"disconnected\n")
+        elif change == "endpoint":
+            exchange(device.node(), device.previous)
+        elif change == "reconnect":
+            live.status.write_bytes(b"connected\n")
+        elif change == "force":
+            live.force.write_bytes(b"on\n")
+        elif change == "slot":
+            device.node().write_bytes(device.candidate)
+        else:
+            # A valid capture of the same length for a different slot must also fail.
+            path.write_bytes(data.replace(device.previous.hex().encode(), device.candidate.hex().encode()))
+
+    monkeypatch.setattr(system, "atomic_write", race)
+    with pytest.raises((OSError, ValueError)):
+        system.release_disconnected_override(review, confirm=True, **device.options)
+    path, = attempted
+    if change == "full":
+        assert not path.exists()
+    else:
+        preserved = device.candidate if change == "corrupt" else device.previous
+        assert json.loads(path.read_bytes())["override_hex"] == preserved.hex()
+    assert device.node().read_bytes() == (device.candidate if change == "slot" else device.previous)
+    assert not device.commands and not live.notices and live.active.read_bytes() == device.original
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["manual", "udev"])
+@pytest.mark.parametrize("change", ["reconnect", "rebind"])
+def test_disconnected_clear_rechecks_status_after_final_override_read(live, monkeypatch, automatic, change):
+    device = live.device
+    live.status.write_bytes(b"disconnected\n")
+    device.node().write_bytes(device.previous)
+    review = system.review_disconnected_override(DP, **device.options)
+    read = system._read_file
+    armed = False
+
+    def hotplug(path, limit):
+        nonlocal armed
+        data = read(path, limit)
+        # Ignore preliminary reviews. The manual clear saves its capture before the final force check.
+        if path == live.force and (automatic or device.backup.exists()):
+            armed = True
+        elif armed and path == device.node() and not device.commands:
+            monkeypatch.setattr(system, "_read_file", read)
+            if change == "reconnect":
+                live.status.write_bytes(b"connected\n")
+            else:
+                exchange(live.status, b"disconnected\n")
+        return data
+
+    monkeypatch.setattr(system, "_read_file", hotplug)
+    if automatic:
+        assert not system._release_disconnected_override(DP, device.previous, confirm=True, **device.options)
+    else:
+        with pytest.raises(ValueError, match="Disconnected status changed"):
+            system.release_disconnected_override(review, confirm=True, **device.options)
+    assert device.node().read_bytes() == device.previous
+    assert not device.commands and not live.notices
+
+
+def _cid_panel(pidb="e4 21 56 34 12", *, nested=False, displayid=None):
+    """Keep the entire base block identical while changing only the delegated identity or name."""
+    extension = _nested if nested or displayid else _cta
+    panel = set_manufacturer_id(parse_edid(_edid(extension("41 10 " + pidb))), "CID")
+    if displayid:
+        panel = set_displayid_product_identity(panel, create=True, manufacturer=displayid, product_code=0x1234)
+    return panel.raw
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["cta", "embedded"])
+def test_bypass_rejects_different_cid_manufacturers_before_backup(live, nested):
+    device = live.device
+    original = _cid_panel(nested=nested)
+    staged = _cid_panel("e4 21 57 34 12", nested=nested)
+    assert original[:128] == staged[:128]
+    live.active.write_bytes(original)
+    device.node().write_bytes(staged)
+    with pytest.raises(ValueError, match="identities differ"):
+        system.review_bypass(DP, **device.options)
+    assert device.node().read_bytes() == staged and live.active.read_bytes() == original
+    assert not device.commands and not live.notices and not device.backup.exists()
+
+
+def test_empty_reprobe_checks_displayid_cid_manufacturer(live):
+    device = live.device
+    cached = _cid_panel("", displayid="12-34-56")
+    device.original = _cid_panel("", displayid="12-34-57")
+    assert cached[:128] == device.original[:128]
+    live.active.write_bytes(cached)
+    review = system.review_reprobe(DP, **device.options)
+    with pytest.raises(ValueError, match="connected display changed during the mode scan"):
+        system.reprobe_empty(DP, reviewed=review, confirm=True, **device.options)
+    assert live.active.read_bytes() == device.original and not device.node().read_bytes()
+    assert live.notices == [DP] and not device.commands and not device.backup.exists()
+
+
+@pytest.mark.parametrize("pidb", ["e4 21 56 34 12", "e3 21 56 34"], ids=["same-company", "incomplete"])
+def test_empty_reprobe_can_identify_the_native_cid_panel_from_displayid(live, pidb):
+    device = live.device
+    # A complete CTA identifier is little-endian. An incomplete one cannot identify the old property.
+    live.active.write_bytes(_cid_panel(pidb))
+    device.original = _cid_panel("", displayid="12-34-56")
+    review = system.review_reprobe(DP, **device.options)
+    result = system.reprobe_empty(DP, reviewed=review, confirm=True, **device.options)
+    assert result.original == device.original and result.override is None
+    assert live.notices == [DP] and not device.commands and not device.backup.exists()
+
+
+def _publish_native_on_reset(live, monkeypatch):
+    def republish(fd, payload):
+        live.device.program(fd, payload)
+        live.active.write_bytes(live.device.original)
+
+    monkeypatch.setattr(system, "_write_once", republish)
+
+
+@pytest.mark.parametrize("phase", ["reset", "scan"])
+@pytest.mark.parametrize("reserved_bit", [False, True], ids=["cid", "cid-reserved-bit"])
+def test_bypass_does_not_verify_a_replacement_cid_panel(live, monkeypatch, phase, reserved_bit):
+    device = live.device
+    prior = _cid_panel()
+    device.original = _cid_panel("e4 21 57 34 12")
+    if reserved_bit:
+        prior = _change(prior, index=8, step=0x80)
+        device.original = _change(device.original, index=8, step=0x80)
+        assert prior[8:10] == device.original[8:10] == b"\x8d\x24"
+    live.active.write_bytes(prior)
+    device.node().write_bytes(prior)
+    review = system.review_bypass(DP, **device.options)
+
+    if phase == "reset":
+        _publish_native_on_reset(live, monkeypatch)
+    message = "changed after reset" if phase == "reset" else "changed after the mode scan"
+    with pytest.raises(system.RecoveryUnverified, match=message) as failure:
+        system.bypass_override(review, confirm=True, **device.options)
+    assert failure.value.cleared and system.load_override_snapshot(failure.value.backup_path).previous == prior
+    assert live.notices == ([] if phase == "reset" else [DP])
+    assert device.commands == [b"reset"] and not device.node().read_bytes()
+
+
+def test_clear_and_snapshot_restore_refuse_a_replacement_cid_panel(live, monkeypatch):
+    device = live.device
+    original = _cid_panel()
+    device.original = _cid_panel("e4 21 57 34 12")
+    live.active.write_bytes(original)
+    device.node().write_bytes(original)
+    _publish_native_on_reset(live, monkeypatch)
+    with pytest.raises(system.OverrideRollbackError, match="connected display changed") as failure:
+        system.reset_override(DP, confirm=True, **device.options)
+    saved, = failure.value.snapshots
+    assert system.load_override_snapshot(saved.backup_path) == saved and saved.original == saved.previous == original
+    with pytest.raises(ValueError, match="connected display changed"):
+        system.review_restore_override(saved, **device.options)
+    with pytest.raises(ValueError, match="connected display changed"):
+        system.restore_override(saved, confirm=True, **device.options)
+    assert live.active.read_bytes() == device.original and not device.node().read_bytes()
+    assert device.commands == [b"reset"] and not live.notices
+
+
+def test_cid_bypass_and_restore_allow_a_different_product_name(live):
+    device = live.device
+    prior = _cid_panel("e6 21 56 34 12 00 41")
+    device.original = _cid_panel("e6 21 56 34 12 00 42")
+    live.active.write_bytes(prior)
+    device.node().write_bytes(prior)
+    review = system.review_bypass(DP, **device.options)
+    result, path = system.bypass_override(review, confirm=True, **device.options)
+    assert result.original == device.original and result.override is None
+    saved = system.load_override_snapshot(path)
+    current = system.review_restore_override(saved, **device.options)
+    system.restore_override(saved, reviewed=current, confirm=True, **device.options)
+    assert device.node().read_bytes() == prior and live.active.read_bytes() == device.original
+    assert device.commands == [b"reset", prior] and live.notices == [DP]
+
+
+@pytest.mark.parametrize("unknown", ["display", "override"])
+def test_incomplete_cid_bypass_preserves_offline_evidence(live, unknown):
+    device = live.device
+    device.original = _cid_panel()
+    truncated = _cid_panel("e3 21 56 34")
+    original = truncated if unknown == "display" else device.original
+    prior = truncated if unknown == "override" else _change(device.original)
+    live.active.write_bytes(original)
+    device.node().write_bytes(prior)
+    review = system.review_bypass(DP, **device.options)
+    assert not review.snapshot_ready and (review.display_id is None) == (unknown == "display")
+    if unknown == "display":
+        with pytest.raises(system.RecoveryUnverified) as failure:
+            system.bypass_override(review, confirm=True, **device.options)
+        assert failure.value.cleared
+        path = failure.value.backup_path
+    else:
+        result, path = system.bypass_override(review, confirm=True, **device.options)
+        assert result.original == device.original and result.override is None
+    assert path.name.endswith(".recovery.json")
+    assert json.loads(path.read_bytes()) == {
+        "connector": DP, "offline_only": True, "override_hex": prior.hex(), "edid_hex": original.hex(),
+    }
+    assert device.commands == [b"reset"] and live.notices == [DP] and not device.node().read_bytes()
+
+
+def test_retained_bypass_cannot_verify_an_earlier_inactive_override(live):
+    device = live.device
+    device.node().write_bytes(device.previous)
+    trial = device.apply(activate=True)
+    review = system.review_bypass(DP, **device.options)
+    # A mode scan reports the old staged bytes, not the EDID active before the trial.
+    device.original = device.previous
+    with pytest.raises(system.RecoveryUnverified, match="display recorded before the trial") as error:
+        system.bypass_override(review, retained=trial, confirm=True, **device.options)
+    assert error.value.cleared and system.load_override_snapshot(error.value.backup_path).previous == trial.applied
+    assert system.load_override_snapshot(trial.backup_path) == trial
+    assert device.commands == [device.candidate, b"reset"] and live.notices == [DP, DP]
+    assert live.active.read_bytes() == trial.previous and not device.node().read_bytes()
+
+
+@pytest.mark.parametrize("case", ["empty", "active", "staged", "changed-panel", "replaced-slot"])
+def test_verify_interrupted_undo_checks_both_readbacks_without_replaying(live, case):
+    device = live.device
+    prior = {"active": device.original, "staged": device.previous}.get(case, b"")
+    device.node().write_bytes(prior)
+    saved = device.apply(activate=True)
+    live.actions.append("interrupt")
+    with pytest.raises(KeyboardInterrupt):
+        system.restore_override(saved, confirm=True, **device.options)
+    assert live.active.read_bytes() == saved.original and device.node().read_bytes() == prior
+    assert live.notices == [DP, DP]
+    commands = device.commands.copy()
+    current = system.review_restore_override(saved, **device.options)
+    verify = partial(
+        system.restore_override, saved, confirm=True, reviewed=current, verify_returned=True, **device.options,
+    )
+    if case == "replaced-slot":
+        exchange(device.node(), prior)
+        with pytest.raises(ValueError, match="review of both saved readbacks"):
+            verify()
+    elif case == "changed-panel":
+        device.original = device.previous
+        with pytest.raises(ValueError, match="Display state changed while verifying recovery"):
+            verify()
+    else:
+        verify()
+    assert device.commands == commands and device.node().read_bytes() == prior
+    assert live.notices == [DP] * (2 if case in ("staged", "replaced-slot") else 3)
+    assert live.active.read_bytes() == device.original
+
+
+def test_disconnected_restore_matches_preview(live):
+    device = live.device
+    saved = device.apply()
+    assert saved.previous is None
+    reviewed = system.review_restore_override(saved, **device.options)
+    live.status.write_bytes(b"disconnected\n")
+    with pytest.raises(ValueError, match="not connected"):
+        system.review_restore_override(saved, **device.options)
+    for prior in (None, reviewed):
+        with pytest.raises(ValueError, match="not connected"):
+            system.restore_override(saved, confirm=True, reviewed=prior, **device.options)
+    assert device.commands == [device.candidate] and device.node().read_bytes() == device.candidate
+    assert system.load_override_snapshot(saved.backup_path) == saved
+    live.status.write_bytes(b"connected\n")
+    current = system.review_restore_override(saved, **device.options)
+    system.restore_override(saved, confirm=True, reviewed=current, **device.options)
+    assert device.commands == [device.candidate, b"reset"] and not device.node().read_bytes()
+    assert live.active.read_bytes() == device.original and not live.notices
 
 
 def test_redirected_connector_does_not_authorize_writes(live):
@@ -338,6 +722,57 @@ def test_mismatched_but_loadable_backup_blocks_first_write(live, monkeypatch):
     with pytest.raises(OSError, match="snapshot failed verification"):
         d.apply()
     assert not d.commands and not d.node().read_bytes() and live.active.read_bytes() == d.original
+
+
+@pytest.mark.parametrize("bypass", [False, True], ids=["write", "bypass"])
+def test_group_refuses_a_loadable_backup_replaced_while_saving_its_peer(live, monkeypatch, bypass):
+    device = live.device
+    names = [DP, HDMI]
+    for name in names:
+        device.node(name).write_bytes(device.previous)
+    prepare = system._Endpoint.prepare
+    saved = []
+
+    def save(target, *args, **kwargs):
+        snapshot = prepare(target, *args, **kwargs)
+        saved.append(snapshot)
+        if len(saved) == 2:
+            first = saved[0]
+            altered = replace(first, previous=device.original)
+            first.backup_path.with_suffix(".override.json").write_bytes(system._metadata(altered))
+            assert system.load_override_snapshot(first.backup_path) == altered
+        return snapshot
+
+    monkeypatch.setattr(system._Endpoint, "prepare", save)
+    if bypass:
+        reviews = system.review_group_bypass(names, **device.options)
+        with pytest.raises(OSError, match="snapshot failed verification"):
+            system.bypass_group(reviews, confirm=True, **device.options)
+    else:
+        result = system.write_edid_to_connectors(names, device.candidate, confirm=True, **device.options)
+        assert all("snapshot failed verification" in (result[name] or "") for name in names)
+    assert len(saved) == 2 and not device.commands and not live.notices
+    assert all(device.node(name).read_bytes() == device.previous for name in names)
+
+
+def test_group_bypass_stops_before_first_reset_if_last_check_spans_a_slot_change(live, monkeypatch):
+    device = live.device
+    for name in (DP, HDMI):
+        device.node(name).write_bytes(device.previous)
+    reviews = system.review_group_bypass([DP, HDMI], **device.options)
+    check = system._check_bypass
+
+    def change_first(target, review, path, expected):
+        check(target, review, path, expected)
+        if target.connector == HDMI:
+            device.node().write_bytes(device.candidate)
+
+    monkeypatch.setattr(system, "_check_bypass", change_first)
+    with pytest.raises(ValueError, match="newer override"):
+        system.bypass_group(reviews, confirm=True, **device.options)
+    assert device.node().read_bytes() == device.candidate
+    assert device.node(HDMI).read_bytes() == device.previous
+    assert not device.commands and not live.notices
 
 
 def test_direct_trial_busy_after_staging_reports_recovery_path(live):

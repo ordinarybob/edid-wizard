@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Literal, get_args
 
-from ._common import AUDIO_CODEC_FLAGS, BIT_DEPTHS, SAMPLE_RATES_KHZ, SPEAKER_IDS, SPEAKERS
+from ._common import AUDIO_CODEC_FLAGS, AUDIO_EXTENSION_NAMES, BIT_DEPTHS, SAMPLE_RATES_KHZ, SPEAKER_IDS, SPEAKERS
 from .models import (
     HdmiAudio,
     HdmiAudioDescriptor,
@@ -47,11 +47,14 @@ def parse_audio_data_block(payload: bytes) -> list[ShortAudioDescriptor]:
         control, rates, info = raw
         code = control >> 3 & 15
         ext = info >> 3 if code == 15 else None
+        # CRU 1.5.3 reads both high bits for Other and unnamed extensions.
+        # These fields have no assigned codec meaning. Never inherit them on repair.
+        opaque = code == 0 or (code == 15 and ext not in AUDIO_EXTENSION_NAMES)
         count = (control & 7) + 1
-        if ext == 13:
+        if ext == 13 or opaque:
             count += (control & 128) >> 4
             count += (rates & 128) >> 3
-        channels = None if ext in (11, 12, 14) else count
+        channels = None if opaque or ext in (11, 12, 14) else count
         flags = info if 9 <= code <= 13 else None
         if code == 15 and ext != 13:
             flags = info & 7
@@ -61,6 +64,7 @@ def parse_audio_data_block(payload: bytes) -> list[ShortAudioDescriptor]:
             bit_depths=_depths(info) if code == 1 or ext == 13 else [],
             profile=info & 7 if code == 14 else None, format_code_extension=ext,
             format_flags=flags, level=control & 7 if ext == 11 else None,
+            cru_channels=count if opaque else None,
             codec_flags={key: bool(info & bit) for key, bit in AUDIO_CODEC_FLAGS.get(ext or 0, {}).items()},
         ))
     return descriptors

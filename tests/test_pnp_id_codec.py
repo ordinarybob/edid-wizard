@@ -59,6 +59,14 @@ class TestRoundTrip:
 
 
 class TestEncodeValidation:
+    def test_cru_codes_require_explicit_consent_and_fit_five_bits(self) -> None:
+        with pytest.raises(ValueError, match="allow_nonletters must be a boolean"):
+            encode_pnp_id("@A_", allow_nonletters=1)
+        assert encode_pnp_id("@A_", allow_nonletters=True) == bytes.fromhex("00 3f")
+        for code in ("?AA", "AA`"):
+            with pytest.raises(ValueError, match="ASCII range"):
+                encode_pnp_id(code, allow_nonletters=True)
+
     @pytest.mark.parametrize("bad", ["", "A", "AB", "ABCD", "ABCDE"])
     def test_wrong_length(self, bad: str) -> None:
         with pytest.raises(ValueError, match="exactly 3 characters"):

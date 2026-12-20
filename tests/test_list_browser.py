@@ -1,6 +1,7 @@
 """The per-list controls must honor the same review as individual changes."""
 
 import hashlib
+import json
 import re
 
 import pytest
@@ -102,6 +103,43 @@ def test_base_and_vtb_cvt_choices_and_reduced_only_review(display_page):
     panel.get_by_text("1360×768 @ 60 Hz RB", exact=True).wait_for()
 
 
+def test_combined_standard_reorder_crosses_both_physical_boundaries_and_resets(display_page):
+    def document(order):
+        pairs = b"".join(bytes([0x81, 0xC0 + i]) for i in order)
+        header = bytes.fromhex("00 00 00 fa 00")
+        records = header + pairs[16:28] + b"\n" + _NAME + header + pairs[28:] + b"\1" * 10 + b"\n"
+        base = _edid(descriptors=records)
+        return _block(base[:38] + pairs[:16] + base[54:127])
+
+    original = document(range(15))
+    page = start(display_page, original)
+    panel = page.locator("#organizer")
+    panel.get_by_role("button", name="Edit together", exact=True).click()
+    form = dialog(page)
+    form.get_by_text("5 rows available", exact=True).wait_for()
+    add = form.get_by_role("button", name="+ Add row", exact=True)
+    for _ in range(5):
+        add.click()
+    assert add.is_disabled()
+    form.get_by_role("button", name="Reset", exact=True).click()
+    rates = form.locator("[data-field=refresh_rate]")
+    assert rates.count() == 15 and rates.nth(7).input_value() == "67"
+    form.get_by_role("button", name="Move row 9 up", exact=True).click()
+    assert rates.nth(7).input_value() == "68"
+    form.get_by_role("button", name="Reset", exact=True).click()
+    assert rates.nth(7).input_value() == "67"
+    form.get_by_role("button", name="Move row 9 up", exact=True).click()
+    form.get_by_role("button", name="Move row 15 up", exact=True).click()
+    moved = document([0, 1, 2, 3, 4, 5, 6, 8, 7, 9, 10, 11, 12, 14, 13])
+    _check_and_apply(page, original, moved)
+    step, = display_page.bodies("/api/modify")[-1]["modifications"]
+    assert step["type"] == "set_standard_timings" and step["params"]["target"] == "combined"
+    _action(page, "Combined standard", "Delete all")
+    assert current(page) == _edid(descriptors=_DUMMY + _NAME + _DUMMY)
+    _action(page, "Combined standard", "Reset list")
+    assert current(page) == original and not display_page.bodies("/api/write")
+
+
 def test_established_preset_and_list_reset_preserve_other_edits(display_page, lg_g4):
     page = start(display_page, lg_g4.raw)
     _action(page, "Standard", "Delete all")
@@ -134,6 +172,11 @@ def test_properties_keep_required_descriptors_editable(display_page, rev, flag, 
     page = start(display_page, original)
     page.get_by_text("Four descriptor slots", exact=True).click()
     name_reason = "EDID 1.3 requires a monitor name." if rev == 3 else None
+    form = _property_form(page)
+    assert form.get_by_label("Include monitor name", exact=True).is_disabled() == bool(name_reason)
+    assert form.get_by_label("Include frequency limits", exact=True).is_disabled() == bool(range_reason)
+    assert form.get_by_label("Include text serial", exact=True).is_enabled()
+    dismiss(page)
     for slot, reason in enumerate((name_reason, range_reason, None), start=2):
         row = page.locator("#organizer .ew-row", has_text=f"Slot {slot} ·")
         assert row.get_by_role("button", name="Remove", exact=True).is_disabled() == bool(reason)
@@ -157,6 +200,7 @@ def test_properties_protect_the_last_required_copy_after_removal(display_page, d
     remove = first.get_by_role("button", name="Remove", exact=True)
     edit = first.get_by_role("button", name="Edit", exact=True)
     assert remove.is_enabled() and edit.is_disabled()
+    assert page.locator("#organizer [data-operation=set_property_inclusion]").is_disabled()
     copy = page.locator("#organizer .ew-row", has_text="Slot 4 ·")
     copy.get_by_role("button", name="Remove", exact=True).click()
     review(page, direct=True)
@@ -165,8 +209,460 @@ def test_properties_protect_the_last_required_copy_after_removal(display_page, d
     assert current(page) == _edid(rev=3, descriptors=_NAME + _GTF_LIMITS + _DUMMY)
     slots.click()
     assert remove.is_disabled() and edit.is_enabled()
+    assert page.locator("#organizer [data-operation=set_property_inclusion]").is_enabled()
     assert "EDID 1.3 requires" in first.inner_text()
     assert not display_page.bodies("/api/write")
+
+
+def _property_form(page):
+    page.locator("#organizer [data-operation=set_property_inclusion]").click()
+    form = dialog(page)
+    form.get_by_label("Include monitor name", exact=True).wait_for()
+    return form
+
+
+def _commit_properties(page):
+    accept(page, draft=dialog(page).get_by_role("button", name="Keep as offline draft", exact=True).is_visible())
+
+
+def test_cru_inclusion_requires_explicit_choice_to_omit_an_edid_13_property(display_page):
+    original = _edid(rev=3, descriptors=_GTF_LIMITS + _NAME + _SERIAL)
+    page = start(display_page, original)
+    form = _property_form(page)
+    name = form.get_by_label("Include monitor name", exact=True)
+    mode = form.get_by_label("Use CRU 1.5.3 property rules", exact=True)
+    assert name.is_disabled() and name.is_checked() and not mode.is_checked()
+    mode.check()
+    name.uncheck()
+    mode.uncheck()
+    assert name.is_disabled() and name.is_checked()
+    mode.check()
+    name.uncheck()
+    report = review(page)
+    assert "Default GTF off" in report and "New omissions require an offline draft" in report
+    assert current(page) == original
+    assert not form.get_by_role("button", name="Apply changes", exact=True).count()
+    accept(page, draft=True)
+    assert current(page) == _edid(rev=3, descriptors=_GTF_LIMITS + _SERIAL + _DUMMY)
+    assert not display_page.bodies("/api/write")
+
+
+def test_text_edit_keeps_legacy_zero_clock_but_cru_requires_a_valid_clock(display_page):
+    limits = _GTF_LIMITS[:9] + b"\0" + _GTF_LIMITS[10:]
+    source = _edid(rev=3, descriptors=limits + _NAME + _SERIAL)
+    page = start(display_page, source)
+    _property_form(page)
+    set_field(page, "name", "Saved panel")
+    review(page)
+    step, = display_page.bodies("/api/modify")[-1]["modifications"]
+    assert "limits" not in step["params"]
+    _commit_properties(page)
+    expected = _edid(rev=3, descriptors=limits + _NAME.replace(b"Local", b"Saved") + _SERIAL)
+    assert current(page) == expected
+    form = _property_form(page)
+    form.get_by_label("Use CRU 1.5.3 property rules", exact=True).check()
+    form.get_by_role("button", name="Review changes", exact=True).click()
+    form.locator(".ew-error:visible", has_text="max_pixel_clock_mhz").wait_for()
+    assert current(page) == expected and not display_page.bodies("/api/write")
+
+
+def test_property_spaces_survive_exclusion_and_explicit_edits(display_page):
+    name = _NAME.replace(b"\n ", b"  ")
+    serial = _SERIAL.replace(b"\n   ", b"  \n ")
+    source = _edid(descriptors=name + serial + _DUMMY)
+    page = start(display_page, source)
+    assert page.locator("#mod-monitor-name").input_value() == "Local panel  "
+    for include in (False, True):
+        form = _property_form(page)
+        assert form.locator("[data-field=name]").input_value() == "Local panel  "
+        assert form.locator("[data-field=text_serial]").input_value() == "Local 123  "
+        for label in ("Include monitor name", "Include text serial"):
+            form.get_by_label(label, exact=True).set_checked(include)
+        review(page)
+        _commit_properties(page)
+        assert current(page) == (source if include else _edid(descriptors=_DUMMY * 3))
+    page.get_by_text("Four descriptor slots", exact=True).click()
+    page.locator("#organizer [data-operation=set_monitor_serial]").click()
+    assert dialog(page).locator("[data-field=serial]").input_value() == "Local 123  "
+    set_field(page, "serial", "Local 123")
+    review(page)
+    _commit_properties(page)
+    assert current(page) == _edid(descriptors=name + _SERIAL + _DUMMY)
+    assert not display_page.bodies("/api/write")
+
+
+def test_include_properties_restores_edited_values_after_history_and_clears_on_reset(display_page):
+    limits = bytes.fromhex("00 00 00 fd 00 18 90 0f aa 1e 01 0a") + b" " * 6
+    original = _edid(descriptors=_NAME + _SERIAL + limits)
+    hidden = _edid(descriptors=_DUMMY * 3)
+    edited = _edid(descriptors=limits[:6] + b"\x78" + limits[7:] +
+                   _NAME.replace(b"Local", b"Saved") + _SERIAL.replace(b"Local", b"Typed"))
+    page = start(display_page, original)
+    form = _property_form(page)
+    fields = {"name": "Saved panel", "text_serial": "Typed 123", "max_v_rate_hz": "120"}
+    boxes = ["Include monitor name", "Include text serial", "Include frequency limits"]
+    for key, value in fields.items():
+        set_field(page, key, value)
+    for label in boxes:
+        form.get_by_label(label, exact=True).uncheck()
+    summary = review(page)
+    assert "Kept in this tab only" in summary and "24–120 Hz, 15–170 kHz, 300 MHz" in summary
+    assert "Name · Saved panel" in summary and "Text serial · Typed 123" in summary
+    assert current(page) == original
+    form.get_by_role("button", name="Back", exact=True).click()
+    form.get_by_role("button", name="Reset", exact=True).click()
+    assert form.locator("[data-field=name]").input_value() == "Local panel"
+    assert all(form.get_by_label(label, exact=True).is_checked() for label in boxes)
+    for key, value in fields.items():
+        set_field(page, key, value)
+    for label in boxes:
+        form.get_by_label(label, exact=True).uncheck()
+    review(page)
+    _commit_properties(page)
+    assert current(page) == hidden
+
+    def check_hidden():
+        restored = _property_form(page)
+        for key, value in fields.items():
+            assert restored.locator(f"[data-field={key}]").input_value() == value
+        assert not any(restored.get_by_label(label, exact=True).is_checked() for label in boxes)
+
+    check_hidden()
+    for label in boxes:
+        form.get_by_label(label, exact=True).check()
+    assert hashlib.sha256(edited).hexdigest() in review(page)
+    assert current(page) == hidden
+    _commit_properties(page)
+    assert current(page) == edited
+    page.locator("#history-btn").click()
+    entry = page.locator("#history-drawer[open] article").nth(1)
+    assert "Saved panel" in entry.inner_text()
+    entry.get_by_text("Review and restore", exact=True).click()
+    page.locator("#diff-apply-btn").click()
+    page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=hidden.hex())
+    check_hidden()
+    dismiss(page)
+    page.locator("#mod-reset-btn").click()
+    page.locator("#modal-footer").get_by_text("Reset", exact=True).click()
+    page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=original.hex())
+    form = _property_form(page)
+    assert form.locator("[data-field=name]").input_value() == "Local panel"
+    assert form.locator("[data-field=text_serial]").input_value() == "Local 123"
+    assert form.locator("[data-field=max_v_rate_hz]").input_value() == "144"
+    assert all(form.get_by_label(label, exact=True).is_checked() for label in boxes)
+    assert not display_page.bodies("/api/write")
+
+
+def test_plan_cannot_reset_local_records_from_another_display(display_page):
+    original = _edid(_cta("65 03 0c 00 10 00 41 04"))
+    other = _edid(_cta("65 03 0c 00 20 00 41 10"), foreign=True)
+    page = start(display_page, original)
+    page.get_by_role("button", name="Open plan").click()
+    form = dialog(page)
+    plan = [{"type": "set_monitor_name", "params": {"name": "Saved panel"}},
+            {"type": "edit_list", "params": {"action": "reset", "group": "records", "block": 1,
+                                              "source": other.hex()}}]
+    form.get_by_label("JSON operations").fill(json.dumps(plan))
+    form.get_by_role("button", name="Review changes").click()
+    form.locator(".ew-error:visible", has_text="opened for editing").wait_for()
+    assert not form.locator(".ew-review").is_visible() and current(page) == original
+    assert not page.evaluate("EDIDWIZ.workspace.hasEdits()") and not display_page.bodies("/api/write")
+
+
+def test_property_plan_can_review_hidden_values_without_changing_the_edid(display_page):
+    original = _edid(descriptors=_DUMMY * 3)
+    page = start(display_page, original)
+    page.get_by_role("button", name="Open plan").click()
+    dialog(page).get_by_label("JSON operations").fill(
+        '[{"type":"set_property_inclusion","params":{"include":[],"name":"Plan panel",'
+        '"text_serial":"Plan 123","limits":[24,120,15,170,300]}}]'
+    )
+    summary = review(page)
+    assert "Name · Plan panel" in summary and "Text serial · Plan 123" in summary
+    assert "24–120 Hz, 15–170 kHz, 300 MHz" in summary and current(page) == original
+    _commit_properties(page)
+    assert current(page) == original and page.evaluate("EDIDWIZ.workspace.hasEdits()")
+    form = _property_form(page)
+    assert form.locator("[data-field=name]").input_value() == "Plan panel"
+    assert form.locator("[data-field=text_serial]").input_value() == "Plan 123"
+    assert form.locator("[data-field=max_v_rate_hz]").input_value() == "120"
+    assert not form.get_by_label("Include monitor name", exact=True).is_checked()
+    assert not display_page.bodies("/api/write")
+
+
+def test_ordered_plan_keeps_earlier_edits_after_exclusion_cancel_and_history(display_page):
+    limits = bytes.fromhex("00 00 00 fd 00 18 90 0f aa 1e 01 0a") + b" " * 6
+    original = _edid(descriptors=limits + _NAME + _SERIAL)
+    hidden = _edid(descriptors=_DUMMY * 3)
+    page = start(display_page, original)
+    plan = [
+        {"type": "set_monitor_name", "params": {"name": "Saved panel"}},
+        {"type": "set_monitor_serial", "params": {"serial": "Typed 123"}},
+        {"type": "set_display_range_limits", "params": {"max_v_rate_hz": 120}},
+        {"type": "set_property_inclusion", "params": {"include": ["serial"]}},
+        {"type": "set_property_inclusion", "params": {"include": []}},
+    ]
+
+    def preview():
+        page.get_by_role("button", name="Open plan").click()
+        dialog(page).get_by_label("JSON operations").fill(json.dumps(plan))
+        summary = review(page)
+        assert "Name · Saved panel" in summary and "Text serial · Typed 123" in summary
+        assert "24–120 Hz, 15–170 kHz, 300 MHz" in summary and current(page) == original
+
+    preview()
+    dismiss(page)
+    assert not page.evaluate("EDIDWIZ.workspace.hasEdits()")
+    assert _property_form(page).locator("[data-field=name]").input_value() == "Local panel"
+    dismiss(page)
+    preview()
+    _commit_properties(page)
+    assert current(page) == hidden
+
+    def inspect_saved():
+        form = _property_form(page)
+        assert form.locator("[data-field=name]").input_value() == "Saved panel"
+        assert form.locator("[data-field=text_serial]").input_value() == "Typed 123"
+        assert form.locator("[data-field=max_v_rate_hz]").input_value() == "120"
+        assert not form.get_by_label("Include monitor name", exact=True).is_checked()
+        return form
+
+    inspect_saved().get_by_label("Include monitor name", exact=True).check()
+    review(page)
+    _commit_properties(page)
+    assert current(page) == _edid(descriptors=_NAME.replace(b"Local", b"Saved") + _DUMMY * 2)
+    page.locator("#history-btn").click()
+    row = page.locator("#history-drawer[open] article").nth(1)
+    row.get_by_text("Review and restore", exact=True).click()
+    page.locator("#diff-apply-btn").click()
+    page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=hidden.hex())
+    inspect_saved()
+    assert not display_page.bodies("/api/write")
+
+
+@pytest.mark.parametrize("spaces", [False, True])
+def test_selective_copy_retains_local_properties_for_a_later_paste(display_page, spaces):
+    donor = _edid(descriptors=(_NAME + _SERIAL).replace(b"Local", b"Other") + _DUMMY, foreign=True)
+    limits = bytes.fromhex("00 00 00 fd 00 18 90 0f aa 1e 01 0a") + b" " * 6
+    name = _NAME.replace(b"\n ", b"  ") if spaces else _NAME
+    serial = _SERIAL.replace(b"\n   ", b"  \n ") if spaces else _SERIAL
+    target = _edid(descriptors=limits + name + serial)
+    expected = _edid(descriptors=name + serial + _DUMMY)
+    page = start(display_page, donor)
+    page.locator("#copy-resolution-set").click()
+    display_page.upload(target)
+    page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=target.hex())
+    page.get_by_role("button", name="Copy from file", exact=True).click()
+    form = dialog(page)
+    form.locator('input[type="file"]').set_input_files({
+        "name": "no-text.bin", "mimeType": "application/octet-stream",
+        "buffer": _edid(descriptors=_DUMMY * 3, foreign=True),
+    })
+    form.locator("#copy-cru-mask").check()
+    summary = review(page)
+    assert "Name · Local panel" in summary and "Text serial · Local 123" in summary
+    assert "24–144 Hz, 15–170 kHz, 300 MHz" in summary
+    _commit_properties(page)
+    assert current(page) == _edid(descriptors=_DUMMY * 3)
+    form = _property_form(page)
+    assert not form.get_by_label("Include monitor name", exact=True).is_checked()
+    suffix = "  " if spaces else ""
+    assert form.locator("[data-field=name]").input_value() == "Local panel" + suffix
+    assert form.locator("[data-field=text_serial]").input_value() == "Local 123" + suffix
+    dismiss(page)
+    page.get_by_label("Pasted established timings").select_option("cru")
+    page.locator("#paste-resolution-set").click()
+    assert hashlib.sha256(expected).hexdigest() in review(page, direct=True)
+    _commit_properties(page)
+    assert current(page) == expected
+    assert not display_page.bodies("/api/write")
+
+
+@pytest.mark.parametrize(("cru", "requested"), [(False, "name"), (True, "name"), (True, "serial"), (True, None)])
+def test_cru_paste_remembers_checked_omissions_without_copying_text(display_page, cru, requested):
+    donor = _edid(descriptors=_DTD * 3, foreign=True)
+    limits = bytes.fromhex("00 00 00 fd 00 18 90 0f aa 1e 01 0a") + b" " * 6
+    target = _edid(descriptors=limits + _NAME + _SERIAL if requested else _DTD * 3)
+    page = start(display_page, donor)
+    form = _property_form(page)
+    for key, value in {"name": "Private donor", "text_serial": "Other serial", "min_v_rate_hz": 24,
+                       "max_v_rate_hz": 120, "min_h_rate_khz": 15, "max_h_rate_khz": 170,
+                       "max_pixel_clock_mhz": 290}.items():
+        set_field(page, key, value)
+    form.get_by_label("Include frequency limits", exact=True).check()
+    which = "Include text serial" if requested == "serial" else "Include monitor name"
+    form.get_by_label(which, exact=True).check()
+    assert "No room for" in review(page)
+    _commit_properties(page)
+    assert current(page) == donor
+    page.locator("#copy-resolution-set").click()
+    display_page.upload(target)
+    page.locator("#replace-document").click()
+    page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=target.hex())
+    if cru:
+        page.get_by_label("Pasted established timings").select_option("cru")
+    page.locator("#paste-resolution-set").click()
+    summary = review(page, direct=True)
+    assert ("Checked for later inclusion" in summary) == cru
+    assert ("24–120 Hz, 15–170 kHz, 290 MHz" in summary) == cru
+    assert "Private donor" not in summary and "Other serial" not in summary
+    step, = display_page.bodies("/api/modify")[-1]["modifications"]
+    assert step["params"] == {"source": donor.hex(), "match_descriptors": True, **({"cru_mask": True} if cru else {})}
+    assert current(page) == target
+    _commit_properties(page)
+    assert current(page) == _edid(descriptors=_DTD * 3)
+    form = _property_form(page)
+    assert form.get_by_label("Include frequency limits", exact=True).is_checked() == cru
+    assert form.locator("[data-field=max_v_rate_hz]").input_value() == ("120" if cru else "144")
+    assert form.locator("[data-field=name]").input_value() == ("Local panel" if requested else "")
+    assert form.locator("[data-field=text_serial]").input_value() == ("Local 123" if requested else "")
+    assert form.get_by_label("Include monitor name", exact=True).is_checked() == (cru and requested == "name")
+    assert form.get_by_label("Include text serial", exact=True).is_checked() == (cru and requested == "serial")
+    assert not display_page.bodies("/api/write")
+
+
+@pytest.mark.parametrize(("rev", "room", "cru", "name_only"), [
+    (4, 1, True, False), (3, 2, True, False), (4, 3, True, False), (4, 2, False, False), (4, 2, True, True),
+])
+def test_cru_paste_refits_checked_properties_after_combined_list_frees_slots(display_page, rev, room, cru, name_only):
+    # Eight base rows plus one or more six-row descriptors share the four
+    # descriptor slots with detailed timings. No property fits initially.
+    timings = _DTD * (3 - room)
+    codes = b"".join(bytes([0x81, 0xc0 + i]) for i in range(8 + 6 * room))
+    groups = b"".join(b"\0\0\0\xfa\0" + codes[i:i + 12] + b"\n" for i in range(16, len(codes), 12))
+    donor = _edid(descriptors=timings + groups, foreign=True)
+    donor = _block(donor[:38] + codes[:16] + donor[54:127])
+    page = start(display_page, donor)
+    form = _property_form(page)
+    for key, value in {"name": "Donor name", "text_serial": "Donor serial", "min_v_rate_hz": 24,
+                       "max_v_rate_hz": 120, "min_h_rate_khz": 15, "max_h_rate_khz": 170,
+                       "max_pixel_clock_mhz": 300}.items():
+        set_field(page, key, value)
+    labels = ["Include monitor name"] if name_only else [
+        "Include frequency limits", "Include monitor name", "Include text serial",
+    ]
+    for label in labels:
+        form.get_by_label(label, exact=True).check()
+    assert "No room for" in review(page)
+    _commit_properties(page)
+    assert current(page) == donor
+    _action(page, "Combined standard", "Delete all")
+    assert current(page) == _edid(descriptors=timings + _DUMMY * room, foreign=True)
+    page.locator("#copy-resolution-set").click()
+
+    original_limits = _GTF_LIMITS[:10] + bytes([int(rev == 4)]) + _GTF_LIMITS[11:]
+    target = _edid(rev=rev, descriptors=original_limits + _NAME + _SERIAL)
+    display_page.upload(target)
+    page.locator("#replace-document").click()
+    page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=target.hex())
+    if cru:
+        page.get_by_label("Pasted established timings").select_option("cru")
+    page.locator("#paste-resolution-set").click()
+    summary = review(page, direct=True)
+    limits = original_limits[:6] + b"\x78" + original_limits[7:]
+    desired = _NAME + _DUMMY * 2 if name_only else limits + _NAME + _SERIAL
+    fitted = desired[:18 * room] if cru else _DUMMY * room
+    expected = _edid(rev=rev, descriptors=timings + fitted)
+    if cru and rev == 4 and not name_only:
+        expected = _block(expected[:24] + b"\x03" + expected[25:127])
+    assert hashlib.sha256(expected).hexdigest() in summary and current(page) == target
+    assert "Donor name" not in summary and "Donor serial" not in summary
+    steps = display_page.bodies("/api/modify")[-1]["modifications"]
+    assert steps[0]["type"] == "copy_resolutions" and len(steps) == (2 if cru else 1)
+    if cru:
+        assert steps[1]["type"] == "set_property_inclusion"
+        checked = ["name"] if name_only else ["range", "name", "serial"]
+        assert steps[1]["params"]["include"] == checked and steps[1]["params"]["omit"] == checked[room:]
+    _commit_properties(page)
+    assert current(page) == expected and not display_page.bodies("/api/write")
+    form = _property_form(page)
+    assert form.locator("[data-field=name]").input_value() == "Local panel"
+    assert form.locator("[data-field=text_serial]").input_value() == "Local 123"
+    assert form.get_by_label("Include text serial", exact=True).is_checked() == (cru and not name_only)
+    assert form.locator("[data-field=max_v_rate_hz]").input_value() == ("120" if cru and not name_only else "144")
+
+
+@pytest.mark.parametrize("revision", [3, 4])
+def test_cru_paste_rejects_an_unrepresentable_hidden_range_before_applying(display_page, revision):
+    donor = _edid(descriptors=_DTD * 3, foreign=True)
+    target = _edid(rev=3, descriptors=_GTF_LIMITS + _NAME + _SERIAL) if revision == 3 else _edid()
+    page = start(display_page, donor)
+    params = {"include": ["range"], "omit": ["range"], "limits": [24, 300, 15, 170, 300]}
+    if revision == 4:
+        params.update(limits=[24, 144, 15, 170, 299.75], range_template="000000fd0018900faa1e041104008008003c")
+    page.get_by_role("button", name="Open plan").click()
+    plan = [{"type": "set_property_inclusion", "params": params}]
+    dialog(page).get_by_label("JSON operations").fill(json.dumps(plan))
+    assert "Kept in this tab only" in review(page)
+    _commit_properties(page)
+    assert current(page) == donor
+    page.locator("#copy-resolution-set").click()
+    display_page.upload(target)
+    page.locator("#replace-document").click()
+    page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=target.hex())
+    page.get_by_label("Pasted established timings").select_option("cru")
+    page.locator("#paste-resolution-set").click()
+    dialog(page).locator(".ew-error:visible", has_text="omitted limits cannot be copied exactly").wait_for()
+    assert not dialog(page).locator(".ew-review").is_visible()
+    dismiss(page)
+    assert current(page) == target and not page.evaluate("EDIDWIZ.workspace.hasEdits()")
+    assert not display_page.bodies("/api/write")
+
+
+@pytest.mark.parametrize("room", [0, 1, 2, 3])
+def test_property_inclusion_previews_slot_omissions_without_losing_requested_values(display_page, room):
+    limits = bytes.fromhex("00 00 00 fd 00 18 90 0f aa 1e 01 0a") + b" " * 6
+    timings = _DTD * (3 - room)
+    original = _edid(descriptors=timings + _DUMMY * room)
+    expected = _edid(descriptors=timings + (limits + _NAME + _SERIAL)[:18 * room])
+    page = start(display_page, original)
+    form = _property_form(page)
+    for key, value in {"name": "Local panel", "text_serial": "Local 123", "min_v_rate_hz": 24, "max_v_rate_hz": 144,
+                       "min_h_rate_khz": 15, "max_h_rate_khz": 170, "max_pixel_clock_mhz": 300}.items():
+        set_field(page, key, value)
+    labels = ["Include text serial", "Include monitor name", "Include frequency limits"]
+    for label in labels:
+        form.get_by_label(label, exact=True).check()
+    report = review(page)
+    assert ("No room for" in report) == (room < 3)
+    if room < 3:
+        assert "Kept in this tab only" in report and "Text serial · Local 123" in report
+    assert current(page) == original
+    step, = display_page.bodies("/api/modify")[-1]["modifications"]
+    assert step["params"]["omit"] == ["range", "name", "serial"][room:]
+    _commit_properties(page)
+    assert current(page) == expected
+    form = _property_form(page)
+    assert all(form.get_by_label(label, exact=True).is_checked() for label in labels)
+    assert form.locator("[data-field=text_serial]").input_value() == "Local 123"
+    assert not display_page.bodies("/api/write")
+
+
+def test_excluded_properties_follow_only_their_display_even_for_identical_edids(display_page):
+    from tests.browser_workspace import ALT
+    from tests.test_display_drafts import _open
+
+    original = _edid(descriptors=_DTD * 3)
+    display_page.devices[PORT] = display_page.devices[ALT] = original
+    page = start(display_page, original, live=True)
+    form = _property_form(page)
+    set_field(page, "name", "Source A")
+    form.get_by_label("Include monitor name", exact=True).check()
+    assert "No room for monitor name" in review(page)
+    _commit_properties(page)
+    assert current(page) == original and page.evaluate("EDIDWIZ.workspace.hasEdits()")
+    page.locator("#connector-select").select_option(ALT)
+    page.locator("#read-btn").click()
+    page.locator("#replace-document").click()
+    page.locator("#workspace-source", has_text=ALT).wait_for(state="attached")
+    assert _property_form(page).locator("[data-field=name]").input_value() == ""
+    dismiss(page)
+    row = _open(page).filter(has_text=PORT)
+    assert not row.get_by_role("checkbox").count()
+    row.get_by_text("Read and resume", exact=True).click()
+    page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.origin.connector === x", arg=PORT)
+    assert _property_form(page).locator("[data-field=name]").input_value() == "Source A"
+    assert current(page) == original and not display_page.bodies("/api/write")
 
 
 def test_restore_original_properties_one_at_a_time_with_review(display_page):
@@ -314,6 +810,58 @@ def test_moved_cta_list_reset_keeps_the_420_map_on_its_video_code(display_page):
         "type": "edit_list",
         "params": {"group": "records", "action": "reset", "block": 2, "source_block": 1, "source": original.hex()},
     }]
+    assert not display_page.bodies("/api/write")
+
+
+def test_reset_block_relinks_identical_cta_bytes_after_moving_base_timings(display_page):
+    second = bytes.fromhex("64 19 00 40 41 00 26 30 18 88 36 00 80 68 21 00 00 1e")
+    original = _edid(_cta("e2 0d 81"), descriptors=second + _NAME + _SERIAL)
+    swapped = original[:54] + second + _DTD + original[90:128]
+    moved = swapped + _cta("e2 0d 82")
+    retargeted = swapped + original[128:]
+    page = start(display_page, original)
+    panel = page.locator("#organizer")
+    reset = panel.get_by_role("button", name="Reset block", exact=True)
+    view(page, "extensions")
+    assert not reset.count()
+
+    view(page, "timings")
+    panel.get_by_role("button", name=re.compile(r"^Move 1920 × 1080p .* Hz down$")).click()
+    _check_and_apply(page, original, moved, direct=True)
+    view(page, "extensions")
+    panel.get_by_label("Record…", exact=True).select_option(label="Edit raw bytes")
+    set_field(page, "wire", "e2 0d 81")
+    _check_and_apply(page, moved, retargeted)
+    assert "Use Reset list above" in panel.inner_text()
+    reset.click()
+    _check_and_apply(page, retargeted, moved, direct=True)
+    assert not display_page.bodies("/api/write")
+
+
+def test_reset_block_follows_the_cta_copy_of_identical_base_and_cta_timings(display_page):
+    # The embedded preference starts on the CTA copy. Moving the second
+    # base timing past it changes its position without changing any DTD value.
+    saved = _nested("e2 0d 83", use=0)
+    original = _edid(_cta_with_dtd(tail=_DTD), saved, descriptors=_DTD + _NAME + _SERIAL)
+    retargeted = _edid(_cta_with_dtd(tail=_DTD * 2), saved, descriptors=_DUMMY + _NAME + _SERIAL)
+    restored = retargeted[:256] + _nested("e2 0d 82", use=0)
+    page = start(display_page, original)
+    panel = page.locator("#organizer")
+    panel.get_by_role("button", name="Open plan").click()
+    dialog(page).get_by_label("JSON operations").fill(json.dumps([
+        {"type": "move_detailed_timing", "params": {"index": 1, "destination": 1, "destination_target": "cta"}},
+        {"type": "edit_record", "params": {
+            "index": 2, "collection_index": 0, "position": 0, "action": "replace", "wire": "e20d83",
+        }},
+    ]))
+    _check_and_apply(page, original, retargeted)
+
+    view(page, "extensions")
+    block = panel.locator(".ew-row").filter(has=page.locator(".ew-block-link")).nth(1)
+    block.locator(".ew-block-link").click()
+    assert "Use Reset list above" in panel.inner_text()
+    block.get_by_role("button", name="Reset block", exact=True).click()
+    _check_and_apply(page, retargeted, restored, direct=True)
     assert not display_page.bodies("/api/write")
 
 
@@ -500,9 +1048,29 @@ def test_invalid_hdmi_codes_allow_clear_and_full_record_restoration(display_page
     assert "Reset list" not in menu.locator("option").all_text_contents()
     menu.select_option(label="Delete all")
     review(page, direct=True)
-    accept(page, draft=dialog(page).get_by_role("button", name="Keep as offline draft").is_visible())
-    assert current(page) == _hdmi_document(embedded, b"")
-    assert menu.count() == 0
+    accept(page)
+    cleared = _hdmi_document(embedded, b"")
+    assert current(page) == cleared
+    closed = page.locator("#organizer details:not([open]) > summary", has_text="CTA collection")
+    if embedded and closed.count():
+        closed.click()
+    menu.select_option(label="Reset as offline draft")
+    assert "unassigned or duplicate HDMI codes" in review(page, direct=True)
+    assert current(page) == cleared
+    dismiss(page)
+    assert current(page) == cleared
+    menu.select_option(label="Reset as offline draft")
+    review(page, direct=True)
+    accept(page, draft=True)
+    assert current(page) == original
+    step, = display_page.bodies("/api/modify")[-1]["modifications"]
+    assert step["type"] == "edit_list" and step["params"]["group"] == "hdmi"
+    assert step["params"].get("collection_index") == (0 if embedded else None)
+    if embedded and closed.count():
+        closed.click()
+    menu.select_option(label="Delete all")
+    review(page, direct=True)
+    accept(page)
     _action(page, "Data blocks", "Reset list")
     assert current(page) == original
     assert not display_page.bodies("/api/write")
@@ -666,6 +1234,41 @@ def test_hdmi_reset_follows_a_moved_record_and_keeps_the_address_edit(display_pa
     assert not display_page.bodies("/api/write")
 
 
+@pytest.mark.parametrize(("codes", "label"), [("01", "Reset list"), ("0101", "Reset as offline draft")])
+def test_hdmi_reset_follows_a_shifted_sole_cta_collection(display_page, codes, label):
+    from tests.test_displayid_records import _record, _section, _timing
+
+    def collection(address, vics):
+        payload = bytes.fromhex(f"03 0c 00 {address} 00 00 44 20 00") + bytes([len(vics) << 5]) + vics
+        return _record(0x81, bytes.fromhex("41 5f") + bytes([0x60 + len(payload)]) + payload)
+
+    vics = bytes.fromhex(codes)
+    timing = _record(0x22, _timing(148500))
+    original = _edid(_section(timing, collection("10", vics), product=0))
+    page = start(display_page, original)
+    view(page, "extensions")
+    page.locator("#organizer .ew-block-link").first.click()
+    empty = collection("20", b"")
+    _stage_record_edits(page, [
+        {"index": 1, "position": 0, "action": "remove"},
+        {"index": 1, "position": 0, "action": "replace", "wire": empty.hex()},
+    ])
+    cleared = _edid(_section(empty, product=0))
+    assert current(page) == cleared
+    page.locator("#organizer summary", has_text="CTA collection").first.click()
+    page.get_by_label("HDMI resolutions…", exact=True).select_option(label=label)
+    review(page, direct=True)
+    assert current(page) == cleared
+    accept(page, draft=len(vics) > 1)
+    assert current(page) == _edid(_section(collection("20", vics), product=0))
+    step, = display_page.bodies("/api/modify")[-1]["modifications"]
+    if len(vics) > 1:
+        assert step["type"] == "edit_list" and step["params"]["collection_index"] == 0
+    else:
+        assert step["type"] == "set_hdmi_vics" and step["collection"] == 0
+    assert not display_page.bodies("/api/write")
+
+
 @pytest.mark.parametrize("original_count", [1, 2])
 def test_hdmi_reset_refuses_ambiguous_original_or_current_records(display_page, original_count):
     hdmi = "6b 03 0c 00 10 00 00 44 20 00 20 01 "
@@ -708,6 +1311,180 @@ def test_hdmi_resolution_reset_does_not_undo_a_physical_address_edit(display_pag
     review(page, direct=True)
     accept(page)
     assert current(page) == lg_g4.raw
+
+
+def test_swap_then_replace_populated_extension_reviews_loss_and_restores_history(display_page):
+    first, middle, last = _cta("41 04"), _cta("41 10"), _cta("41 1f")
+    original, swapped = _edid(first, middle, last), _edid(last, middle, first)
+    replaced = _edid(last, middle, _block(bytes.fromhex("10 01")))
+    page = start(display_page, original)
+    view(page, "extensions")
+    panel = page.locator("#organizer")
+    panel.locator(".ew-block-link").first.click()
+    panel.get_by_label("Swap with…", exact=True).select_option(index=2)
+    _check_and_apply(page, original, swapped, direct=True)
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [3, 2, 1]
+    assert "Block 3 " in panel.locator(".ew-selected .ew-block-link").inner_text()
+
+    replace = panel.get_by_label("Replace with empty…", exact=True)
+    for commit in (False, True):
+        replace.select_option(label="Video Timing Block (VTB-EXT)")
+        summary = review(page, direct=True)
+        assert "discards every timing" in summary and "History" in summary
+        assert hashlib.sha256(replaced).hexdigest() in summary and current(page) == swapped
+        if not commit:
+            dismiss(page)
+            assert current(page) == swapped
+        else:
+            accept(page, draft=dialog(page).get_by_role("button", name="Keep as offline draft").is_visible())
+    assert current(page) == replaced
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [3, 2, 1]
+    page.locator("#history-btn").click()
+    page.locator("#history-drawer[open] article").nth(1).get_by_text("Review and restore", exact=True).click()
+    page.locator("#diff-apply-btn").click()
+    page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=swapped.hex())
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [3, 2, 1]
+    assert not display_page.bodies("/api/write")
+
+
+@pytest.mark.parametrize(("cta", "allowed"), [("e1 12", False), ("41 10", True)])
+def test_displayid_conversion_requires_readable_embedded_cta(display_page, cta, allowed):
+    from tests.test_displayid_records import _record, _section, _timing
+
+    records = _record(3, _timing(14850)) + _record(0x81, bytes.fromhex(cta))
+    source = _edid(_section(records.ljust(121, b"\0"), version=0x12, product=1))
+    page = start(display_page, source)
+    view(page, "extensions")
+    panel = page.locator("#organizer")
+    convert = panel.get_by_role("button", name="Convert to DisplayID 2.0", exact=True)
+    if allowed:
+        assert convert.is_visible()
+    else:
+        assert not convert.count()
+        assert "repair the unreadable record in the CTA collection" in panel.inner_text()
+        panel.get_by_text("CTA collection (1)", exact=True).click()
+        assert "HDMI Audio header too short" in panel.inner_text()
+    assert current(page) == source and not display_page.bodies("/api/modify")
+
+
+@pytest.mark.parametrize("displayid", [False, True])
+def test_keep_shared_list_reviews_loss_and_restores_original_bytes(display_page, displayid):
+    from tests.test_displayid_records import _record, _section, _timing
+
+    if displayid:
+        record = _record(3, _timing(14850), 1)
+        original = _edid(_section(record, version=0x12, product=0))
+        expected = _edid(_section(record.ljust(121, b"\0"), product=0))
+        label, warning = "Keep raw records in DisplayID 2.0", "Incompatible tags"
+    else:
+        original = _edid(_cta_with_dtd("65 03 0c 00 10 00 41 04", tail=_DTD + _NAME))
+        expected = _edid(_block(bytes.fromhex("10 01 01 00 00") + _DTD))
+        label, warning = "Keep detailed timings in VTB", "Discard the CTA records"
+    page = start(display_page, original)
+    view(page, "extensions")
+    button = page.get_by_role("button", name=label, exact=True)
+    button.click()
+    summary = review(page, direct=True)
+    assert warning in summary and hashlib.sha256(expected).hexdigest() in summary
+    assert current(page) == original
+    dismiss(page)
+    button.click()
+    review(page, direct=True)
+    accept(page, draft=displayid)
+    assert current(page) == expected
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [1]
+    page.get_by_role("button", name="Reset block", exact=True).click()
+    assert "Restore all 128 bytes" in review(page, direct=True)
+    step, = display_page.bodies("/api/modify")[-1]["modifications"]
+    assert step["params"]["restore_local"] is True
+    accept(page)
+    assert current(page) == original and not display_page.bodies("/api/write")
+
+
+def test_exact_extension_paste_checks_all_128_bytes_across_file_switch(display_page):
+    block = _block(bytes.fromhex("02 02 08 00 00 00 00 00") + _DTD)
+    donor = _edid(block, foreign=True)
+    target = _edid(_cta("41 10"))
+    page = start(display_page, donor)
+    view(page, "extensions")
+    panel = page.locator("#organizer")
+    panel.get_by_role("button", name="Copy", exact=True).click()
+    display_page.upload(target)
+    page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=target.hex())
+    view(page, "extensions")
+    panel.get_by_role("checkbox", name="Require all 128 bytes to match").check()
+    panel.get_by_role("button", name="Paste here", exact=True).click()
+    assert "All 128 bytes" in review(page, direct=True)
+    assert current(page) == target
+    step, = display_page.bodies("/api/modify")[-1]["modifications"]
+    assert step["type"] == "copy_extension" and step["params"]["require_exact"] is True
+    accept(page, draft=dialog(page).get_by_role("button", name="Keep as offline draft").is_visible())
+    assert current(page) == _edid(block) and not display_page.bodies("/api/write")
+
+
+def _vtb_with_standard(standard):
+    b = _edid(_block(bytes([16, 1, 6, 4, len(standard) // 2]) + _DTD * 6 +
+                     bytes.fromhex("7f 14 29") * 4 + standard))
+    return _block(b[:38] + b"".join(bytes([0x81, 0xc0 + i]) for i in range(8)) + b[54:127]) + b[128:]
+
+
+@pytest.mark.parametrize(("timings", "row_bytes"), [("standard", 2), ("cvt", 3)])
+def test_vtb_row_capacity_tracks_unsaved_edits_and_reset(display_page, timings, row_bytes):
+    source = _vtb_with_standard(bytes.fromhex("d1 c0"))
+    page = start(display_page, source)
+    page.get_by_label("Resolution block", exact=True).select_option("1")
+    page.locator(f"#organizer [data-operation=set_{timings}_timings]").click()
+    form = dialog(page)
+    add = form.get_by_role("button", name="+ Add row", exact=True)
+    empty = form.get_by_text("0 bytes free · 0 rows available", exact=True)
+    empty.wait_for()
+    assert add.is_disabled()
+    form.get_by_role("button", name="Remove row 1", exact=True).click()
+    form.get_by_text(f"{row_bytes} bytes free · 1 row available", exact=True).wait_for()
+    add.click()
+    assert add.is_disabled() and empty.is_visible()
+    form.get_by_role("button", name="Remove row 1", exact=True).click()
+    assert add.is_enabled()
+    form.get_by_role("button", name="Reset", exact=True).click()
+    assert add.is_disabled() and empty.is_visible()
+    dismiss(page)
+    assert current(page) == source and not display_page.bodies("/api/modify") and not display_page.bodies("/api/write")
+
+
+def test_vtb_capacity_reserves_cvt_and_prevents_overfilling_the_selected_block(display_page):
+    full = _vtb_with_standard(bytes.fromhex("d1 c0"))
+    page = start(display_page, full)
+    panel = page.locator("#organizer")
+    page.get_by_label("Resolution block", exact=True).select_option("1")
+    panel.get_by_text("0 bytes free · Room for 0 detailed, 0 standard or 0 CVT", exact=False).wait_for()
+    assert panel.locator("[data-operation=program_timing]").first.is_disabled()
+    assert panel.locator("[data-operation=add_detailed_timing]").first.is_disabled()
+    _action(page, "Standard", "Delete all")
+    assert current(page) == _vtb_with_standard(b"")
+    panel.get_by_text("2 bytes free · Room for 0 detailed, 1 standard or 0 CVT", exact=False).wait_for()
+    panel.locator("[data-operation=set_cvt_timings]").click()
+    dialog(page).get_by_text("2 bytes free · 0 rows available", exact=True).wait_for()
+    assert dialog(page).get_by_role("button", name="+ Add row", exact=True).is_disabled()
+    dismiss(page)
+    panel.locator("[data-operation=set_standard_timings]").click()
+    dialog(page).get_by_text("2 bytes free · 1 row available", exact=True).wait_for()
+    add = dialog(page).get_by_role("button", name="+ Add row", exact=True)
+    add.click()
+    assert add.is_disabled()
+    dismiss(page)
+    _action(page, "Standard", "Reset list")
+    assert current(page) == full and not display_page.bodies("/api/write")
+
+
+def test_vtb_standard_slots_require_the_base_list_first(display_page):
+    page = start(display_page, _edid(_block(bytes.fromhex("10 01 00 01 00 7f 14 29"))))
+    page.get_by_label("Resolution block", exact=True).select_option("1")
+    panel = page.locator("#organizer")
+    panel.get_by_text("119 bytes free · Room for 6 detailed, 59 standard or 39 CVT", exact=False).wait_for()
+    panel.get_by_text("Fill all eight base standard timing slots first.", exact=True).wait_for()
+    assert panel.locator("[data-operation=set_standard_timings]").is_disabled()
+    assert panel.locator("[data-operation=set_cvt_timings]").is_enabled()
+    assert not display_page.bodies("/api/modify") and not display_page.bodies("/api/write")
 
 
 @pytest.mark.parametrize("target", ["VTB", "CTA"])
@@ -949,6 +1726,19 @@ def test_copy_extensions_invalid_or_unchanged_donor_never_applies(display_page, 
     assert page.evaluate("EDIDWIZ.workspace.snapshot().revision") == revision
     assert current(page) == original and not page.evaluate("EDIDWIZ.workspace.hasEdits()")
     assert not display_page.bodies("/api/write") and not display_page.bodies("/api/persist")
+
+
+@pytest.mark.parametrize("revision", [1, 2])
+def test_copy_from_inf_for_legacy_cea_reviews_and_preserves_block_layout(display_page, revision):
+    original = _edid(_block(bytes([2, revision, 4, 0])))
+    incoming = _block(bytes([2, revision, 8, 0]) + bytes(4) + _DTD)
+    expected = _edid(incoming)
+    page = start(display_page, original)
+    _open_indexed_copy(page, True, _reg(1, incoming))
+    summary = review(page)
+    assert hashlib.sha256(expected).hexdigest() in summary and current(page) == original
+    accept(page, draft=dialog(page).get_by_role("button", name="Keep as offline draft", exact=True).is_visible())
+    assert current(page) == expected and not display_page.bodies("/api/write")
 
 
 def test_copy_from_inf_reviews_selected_block_and_preserves_local_data(display_page):

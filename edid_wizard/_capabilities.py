@@ -261,7 +261,12 @@ def _base_descriptor_issues(document: EdidData) -> Iterator[str]:
     base = document.base
     revision, flags = base.edid_revision, base.raw[24]
     if (revision >= 3 or flags & 2) and base.raw[54:56] == b"\0\0":
-        yield "The first base descriptor must specify the preferred detailed timing."
+        # A misplaced timing and an absent timing are distinct inherited defects.
+        # Removing the last misplaced DTD must still require an offline draft.
+        if base.detailed_timings:
+            yield "The preferred detailed timing is misplaced. Move it to the first base descriptor."
+        else:
+            yield "The first base descriptor must specify the preferred detailed timing."
     if revision == 3:
         if not flags & 2:
             yield "EDID 1.3 requires the preferred timing flag."
@@ -516,6 +521,42 @@ def _stereo_issues(document: EdidData, sections: list[DisplayIdBlock]) -> Iterat
             )
 
 
+def cid_manufacturer(document: EdidData) -> str:
+    """Resolve the CID placeholder using CTA-861.7 §7.5.20 or DisplayID 2.1a §4.1."""
+    companies = set()
+    for ext in document.extensions:
+        section = ext.decoded
+        if not isinstance(section, DisplayIdBlock) or section.version_major != 2:
+            continue
+        # The inspection parser retains the first identity even if a later one is malformed.
+        if sum(row.tag == 0x20 and not _opaque_metadata(row.tag, row.revision) for row in section.data_blocks) > 1:
+            raise ValueError("Multiple DisplayID product identities cannot identify a CID manufacturer")
+        if section.product_identity is not None:
+            companies.add(section.product_identity.manufacturer)
+    product = document.product_information
+    if product is not None and product.identifier is not None:
+        companies.add(product.identifier)
+    if not companies:
+        raise ValueError(
+            "CID requires a three-byte manufacturer ID in CTA product information "
+            "or DisplayID 2.x product identification"
+        )
+    # A later PIDB cannot replace a truncated first one or name a different manufacturer.
+    companies.update(
+        row.decoded.identifier for row in _rows(document)
+        if isinstance(row.decoded, ProductInformation) and row.decoded.identifier is not None
+    )
+    if len(companies) != 1:
+        raise ValueError("Conflicting CID manufacturer identifiers. Review the product identification records.")
+    return next(iter(companies))
+
+
+def check_cid_match(original: EdidData, final: EdidData) -> None:
+    """After checking the base, verify the manufacturer for operations on the same display."""
+    if original.base.manufacturer_id == "CID" and cid_manufacturer(original) != cid_manufacturer(final):
+        raise ValueError("CID manufacturer differs from the target")
+
+
 def declaration_issues(
     document: EdidData, *, original: EdidData | None = None, activation: bool = False,
 ) -> list[str]:
@@ -659,18 +700,11 @@ def declaration_issues(
     # appear first, even in a separate CTA or embedded collection.
     if ictcp and not pq_or_hlg:
         errors.append("ICtCp requires PQ or HLG in the HDR static metadata block")
-    # UEFI's reserved PNP ID delegates to CTA-861.7 §7.5.20 or DisplayID 2.1a §4.1.
     if document.base.manufacturer_id == "CID":
-        # An inherited truncated PIDB has a tag but no manufacturer ID.
-        # The three identifier bytes precede the optional version and name.
-        product = document.product_information
-        if (product is None or product.identifier is None) and not any(
-            section.version_major == 2 and section.product_identity is not None for section in sections
-        ):
-            errors.append(
-                "CID requires a three-byte manufacturer ID in CTA product information "
-                "or DisplayID 2.x product identification"
-            )
+        try:
+            cid_manufacturer(document)
+        except ValueError as exc:
+            errors.append(str(exc))
     # Clearing the last HDMI identifier changes the file's profile but not the connected sink.
     target = original if activation else None
     if sections and (hdmi_sink_profile(document) or (target is not None and hdmi_sink_profile(target))):
@@ -692,6 +726,22 @@ def _reserved_colorimetry(document: EdidData) -> Counter[int]:
     )
 
 
+def _repeated_video_entries(document: EdidData) -> Counter[tuple[int, int]]:
+    """Count extra occurrences in a single list. Native bytes 129–192 still name VICs 1–64."""
+    repeats: Counter[tuple[int, int]] = Counter()
+    for row in _rows(document):
+        if row.tag == 2:
+            codes = row.payload
+        elif row.tag == 7 and row.payload[:1] == b"\x0e":
+            codes = row.payload[1:]
+        else:
+            continue
+        for vic, count in Counter(map(video_code, codes)).items():
+            if count > 1:
+                repeats[row.tag, vic] += count - 1
+    return repeats
+
+
 def _unsupported_cta_collections(document: EdidData) -> Counter[tuple[int, int, bytes]]:
     """Keep Linux-visible CTA data, but do not author a new unsupported 81h wrapper."""
     return Counter(
@@ -707,8 +757,15 @@ def check_declarations(original: EdidData, final: EdidData, *, activation: bool 
     flags = _reserved_colorimetry(final) - _reserved_colorimetry(original)
     if flags:
         raise ValueError(f"CTA-861.7 reserves colorimetry bit MD{min(flags)}. Save new flags as an offline draft.")
+    if repeats := _repeated_video_entries(final) - _repeated_video_entries(original):
+        tag, vic = min(repeats)
+        kind = "regular" if tag == 2 else "4:2:0-only"
+        raise ValueError(f"Repeated CTA VIC {vic} in one {kind} TV resolution list requires an offline draft")
     if _unsupported_cta_collections(final) - _unsupported_cta_collections(original):
         raise ValueError("Unsupported DisplayID CTA collection header. Keep the original record or repair it.")
+    # An inherited invalid PNP field is no longer the same device ID after a product edit.
+    if original.raw[10:12] != final.raw[10:12] and not final.base.manufacturer_id.isalpha():
+        raise ValueError("A device ID with nonletter manufacturer codes requires an offline draft")
     issues = declaration_issues(final, original=original, activation=activation)
     added = Counter(issues) - Counter(declaration_issues(original))
     if added:
@@ -1231,6 +1288,7 @@ def check_hardware_claims(original: EdidData, final: EdidData) -> None:
         raise ValueError("CTA product identifier differs from the target")
     if new.identities - old.identities:
         raise ValueError("DisplayID product identity differs from the target")
+    check_cid_match(original, final)
     if new.addresses - old.addresses:
         raise ValueError("HDMI physical address differs from the target")
     if added := new.linux_speaker_issues(final, original) - old.linux_speaker_issues(original):

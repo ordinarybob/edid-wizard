@@ -140,7 +140,7 @@ def test_reviewed_installation_refuses_a_changed_plan_before_consuming_review(cl
     plans[:] = [Path("initial")]
     resolved[:] = ["firmware", loader, image, True]
     assert client.post("/api/persist", json=command).status_code == 200
-    assert len(installs) == 1
+    assert len(installs) == 1 and installs[0]["review_sha256"] == command["review_sha256"]
 
 
 @pytest.mark.parametrize("method", ["firmware", "systemd", "udev"])
@@ -198,7 +198,7 @@ def test_preview_and_install_with_actual_preflight(client, monkeypatch, proposed
     expected = {"confirm": True, "install_grace": grace, "expected_original": bytes.fromhex(proposed["original_hex"])}
     expected["expected_previous_installation_id"] = previous or ""
     if method == "firmware":
-        expected.update(bootloader=loader, initramfs=image)
+        expected.update(bootloader=loader, initramfs=image, review_sha256=None)
     if once:
         expected["oneshot"] = True
     assert installs == [(CONNECTOR, bytes.fromhex(proposed["edid_hex"]), expected)]

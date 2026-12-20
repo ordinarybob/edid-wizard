@@ -171,51 +171,20 @@
     </div>
     <div class="mod-section-body" id="mod-standard-timings-body">
         <div class="mod-field mod-field-row mod-field-col-header">
+            <div>Resolution size</div>
             <div>H Active</div>
+            <div>Height</div>
             <div>Aspect Ratio</div>
             <div>Refresh (Hz)</div>
         </div>
-        <!-- a11y: aria-label on every input/select in the 8x3 standard-timings grid. The column-header divs
-             above are visual-only — screen readers need each cell to announce its own row+column. -->
+        {% for i in range(8) %}
         <div class="mod-field mod-field-row">
-            <div><input type="number" autocomplete="off" id="mod-std-timing-0-hactive" step="8" min="256" max="2288" data-tooltip-key="h_active" data-limit-key="standard_timing_h_active" aria-label="Standard Timing 1 — H Active"></div>
-            <div><select id="mod-std-timing-0-aspect" data-tooltip-key="aspect_ratio" aria-label="Standard Timing 1 — Aspect Ratio"><option value="16:10">16:10</option><option value="4:3">4:3</option><option value="5:4">5:4</option><option value="16:9">16:9</option></select></div>
-            <div><input type="number" autocomplete="off" id="mod-std-timing-0-refresh" min="60" max="123" data-tooltip-key="refresh_rate" data-limit-key="refresh_rate" aria-label="Standard Timing 1 — Refresh Hz"></div>
+            <div><label for="mod-std-timing-{{ i }}-mode">Resolution size</label><select id="mod-std-timing-{{ i }}-mode" aria-label="Standard Timing {{ i+1 }} — Resolution size"></select></div>
+            <div><label for="mod-std-timing-{{ i }}-hactive">H Active</label><input type="number" autocomplete="off" id="mod-std-timing-{{ i }}-hactive" step="8" min="256" max="2288" data-tooltip-key="h_active" data-limit-key="standard_timing_h_active" aria-label="Standard Timing {{ i+1 }} — H Active"></div>
+            <div><label for="mod-std-timing-{{ i }}-height">Height</label><input type="text" autocomplete="off" inputmode="numeric" id="mod-std-timing-{{ i }}-height" aria-label="Standard Timing {{ i+1 }} — Height"></div>
+            <div><label for="mod-std-timing-{{ i }}-aspect">Aspect Ratio</label><select id="mod-std-timing-{{ i }}-aspect" data-tooltip-key="aspect_ratio" aria-label="Standard Timing {{ i+1 }} — Aspect Ratio"><option value="16:10">16:10</option><option value="4:3">4:3</option><option value="5:4">5:4</option><option value="16:9">16:9</option></select></div>
+            <div><label for="mod-std-timing-{{ i }}-refresh">Refresh (Hz)</label><input type="number" autocomplete="off" id="mod-std-timing-{{ i }}-refresh" min="60" max="123" data-tooltip-key="refresh_rate" data-limit-key="refresh_rate" aria-label="Standard Timing {{ i+1 }} — Refresh Hz"></div>
         </div>
-        <div class="mod-field mod-field-row">
-            <div><input type="number" autocomplete="off" id="mod-std-timing-1-hactive" step="8" min="256" max="2288" data-tooltip-key="h_active" data-limit-key="standard_timing_h_active" aria-label="Standard Timing 2 — H Active"></div>
-            <div><select id="mod-std-timing-1-aspect" data-tooltip-key="aspect_ratio" aria-label="Standard Timing 2 — Aspect Ratio"><option value="16:10">16:10</option><option value="4:3">4:3</option><option value="5:4">5:4</option><option value="16:9">16:9</option></select></div>
-            <div><input type="number" autocomplete="off" id="mod-std-timing-1-refresh" min="60" max="123" data-tooltip-key="refresh_rate" data-limit-key="refresh_rate" aria-label="Standard Timing 2 — Refresh Hz"></div>
-        </div>
-        <div class="mod-field mod-field-row">
-            <div><input type="number" autocomplete="off" id="mod-std-timing-2-hactive" step="8" min="256" max="2288" data-tooltip-key="h_active" data-limit-key="standard_timing_h_active" aria-label="Standard Timing 3 — H Active"></div>
-            <div><select id="mod-std-timing-2-aspect" data-tooltip-key="aspect_ratio" aria-label="Standard Timing 3 — Aspect Ratio"><option value="16:10">16:10</option><option value="4:3">4:3</option><option value="5:4">5:4</option><option value="16:9">16:9</option></select></div>
-            <div><input type="number" autocomplete="off" id="mod-std-timing-2-refresh" min="60" max="123" data-tooltip-key="refresh_rate" data-limit-key="refresh_rate" aria-label="Standard Timing 3 — Refresh Hz"></div>
-        </div>
-        <div class="mod-field mod-field-row">
-            <div><input type="number" autocomplete="off" id="mod-std-timing-3-hactive" step="8" min="256" max="2288" data-tooltip-key="h_active" data-limit-key="standard_timing_h_active" aria-label="Standard Timing 4 — H Active"></div>
-            <div><select id="mod-std-timing-3-aspect" data-tooltip-key="aspect_ratio" aria-label="Standard Timing 4 — Aspect Ratio"><option value="16:10">16:10</option><option value="4:3">4:3</option><option value="5:4">5:4</option><option value="16:9">16:9</option></select></div>
-            <div><input type="number" autocomplete="off" id="mod-std-timing-3-refresh" min="60" max="123" data-tooltip-key="refresh_rate" data-limit-key="refresh_rate" aria-label="Standard Timing 4 — Refresh Hz"></div>
-        </div>
-        <div class="mod-field mod-field-row">
-            <div><input type="number" autocomplete="off" id="mod-std-timing-4-hactive" step="8" min="256" max="2288" data-tooltip-key="h_active" data-limit-key="standard_timing_h_active" aria-label="Standard Timing 5 — H Active"></div>
-            <div><select id="mod-std-timing-4-aspect" data-tooltip-key="aspect_ratio" aria-label="Standard Timing 5 — Aspect Ratio"><option value="16:10">16:10</option><option value="4:3">4:3</option><option value="5:4">5:4</option><option value="16:9">16:9</option></select></div>
-            <div><input type="number" autocomplete="off" id="mod-std-timing-4-refresh" min="60" max="123" data-tooltip-key="refresh_rate" data-limit-key="refresh_rate" aria-label="Standard Timing 5 — Refresh Hz"></div>
-        </div>
-        <div class="mod-field mod-field-row">
-            <div><input type="number" autocomplete="off" id="mod-std-timing-5-hactive" step="8" min="256" max="2288" data-tooltip-key="h_active" data-limit-key="standard_timing_h_active" aria-label="Standard Timing 6 — H Active"></div>
-            <div><select id="mod-std-timing-5-aspect" data-tooltip-key="aspect_ratio" aria-label="Standard Timing 6 — Aspect Ratio"><option value="16:10">16:10</option><option value="4:3">4:3</option><option value="5:4">5:4</option><option value="16:9">16:9</option></select></div>
-            <div><input type="number" autocomplete="off" id="mod-std-timing-5-refresh" min="60" max="123" data-tooltip-key="refresh_rate" data-limit-key="refresh_rate" aria-label="Standard Timing 6 — Refresh Hz"></div>
-        </div>
-        <div class="mod-field mod-field-row">
-            <div><input type="number" autocomplete="off" id="mod-std-timing-6-hactive" step="8" min="256" max="2288" data-tooltip-key="h_active" data-limit-key="standard_timing_h_active" aria-label="Standard Timing 7 — H Active"></div>
-            <div><select id="mod-std-timing-6-aspect" data-tooltip-key="aspect_ratio" aria-label="Standard Timing 7 — Aspect Ratio"><option value="16:10">16:10</option><option value="4:3">4:3</option><option value="5:4">5:4</option><option value="16:9">16:9</option></select></div>
-            <div><input type="number" autocomplete="off" id="mod-std-timing-6-refresh" min="60" max="123" data-tooltip-key="refresh_rate" data-limit-key="refresh_rate" aria-label="Standard Timing 7 — Refresh Hz"></div>
-        </div>
-        <div class="mod-field mod-field-row">
-            <div><input type="number" autocomplete="off" id="mod-std-timing-7-hactive" step="8" min="256" max="2288" data-tooltip-key="h_active" data-limit-key="standard_timing_h_active" aria-label="Standard Timing 8 — H Active"></div>
-            <div><select id="mod-std-timing-7-aspect" data-tooltip-key="aspect_ratio" aria-label="Standard Timing 8 — Aspect Ratio"><option value="16:10">16:10</option><option value="4:3">4:3</option><option value="5:4">5:4</option><option value="16:9">16:9</option></select></div>
-            <div><input type="number" autocomplete="off" id="mod-std-timing-7-refresh" min="60" max="123" data-tooltip-key="refresh_rate" data-limit-key="refresh_rate" aria-label="Standard Timing 8 — Refresh Hz"></div>
-        </div>
+        {% endfor %}
     </div>
 </div>

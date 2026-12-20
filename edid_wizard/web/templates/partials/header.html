@@ -6,9 +6,12 @@
             <option value="">Loading connectors…</option>
         </select>
         <button type="button" id="read-btn" disabled title="Read the EDID from the selected connector">Read</button>
-        <button type="button" id="refresh-btn" aria-label="Refresh connectors" title="Refresh connectors">↻</button>
-        <button type="button" id="file-label" title="Open an EDID file for offline editing">Open file</button>
-        <input type="file" id="file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe" hidden>
+        <button type="button" id="refresh-btn" title="Refresh connectors and read their display names">Identify displays</button>
+        <button type="button" id="display-sources-btn" aria-haspopup="dialog" disabled>Display sources</button>
+        <button type="button" id="file-label" title="Open an EDID file or model profile for offline editing">Open file</button>
+        <input type="file" id="file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe,.json" hidden>
+        <button type="button" id="recover-file-btn" title="Review a missing checksum, repeated copies or speaker allocation repairs offline">Recover file</button>
+        <input type="file" id="recover-file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe" hidden>
         <button type="button" id="wizards-btn">Wizards</button>
         <div id="mode-toggle" class="mode-toggle" role="group" aria-label="Editor mode">
             <button id="mode-toggle-quick" class="mode-toggle-btn" type="button"
@@ -36,5 +39,8 @@
         <button id="settings-btn" type="button">Settings</button>
         <button id="drafts-btn" type="button" disabled aria-haspopup="dialog">Drafts (0)</button>
         <button id="history-btn" type="button" disabled>History</button>
+        <button id="cancel-all-btn" type="button" hidden disabled aria-haspopup="dialog"
+                title="Discard this tab’s edits, drafts and removal marks">Cancel all</button>
     </div>
 </header>
+<p id="model-profile-source" role="note" hidden></p>

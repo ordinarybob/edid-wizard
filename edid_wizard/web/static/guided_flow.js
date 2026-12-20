@@ -13,6 +13,7 @@
         return node;
     };
     const cancel = {label: "Cancel", value: null};
+    const reviewSource = snapshot => snapshot.origin.model_profile ? "profile candidate" : "original EDID";
     const resetNotice = "Only the original blocks used for Reset have changed. The EDID bytes are unchanged.";
     const checkingInstallation = "Installation status is still being checked. Try again in a moment.";
     const descriptions = {
@@ -36,6 +37,7 @@
     let currentOwner = null;
     let recoveryId = "";
     let shownRecord = null;
+    let shownMark = false;
     let shownProblem = "";
     let checkController = null;
 
@@ -78,6 +80,7 @@
     function hardwareReason(snapshot, installation = false) {
         if (!snapshot) return "Read the intended display first.";
         if (!snapshot.origin.connector) return "This file is offline. Read a connector to test or install changes.";
+        if (status().isMarked(snapshot.origin.connector)) return "Undo the removal mark in Drafts before using these edits.";
         if (!w().readyForDevice()) return "Finish any display trial, then read the intended display again.";
         if (w().hasPending()) return "Review and apply pending edits before testing or installing.";
         if (!snapshot.data.review.changed) return "Change a setting to enable testing and installation.";
@@ -101,20 +104,21 @@
     function syncSource() {
         const selector = get("guided-connector-select");
         const names = w().getConnectors();
-        if (selector.dataset.connectors !== names.join(",")) {
-            const options = names.map(name => new Option(name, name));
-            if (!options.length) options.push(new Option("No display connectors", ""));
-            selector.replaceChildren(...options);
-            selector.dataset.connectors = names.join(",");
+        const master = get("connector-select");
+        const options = Array.from(master.options);
+        if (selector.options.length !== options.length || options.some((item, index) =>
+            selector.options[index].text !== item.text || selector.options[index].value !== item.value)) {
+            selector.replaceChildren(...options.map(item => new Option(item.text, item.value)));
         }
-        selector.value = get("connector-select").value;
+        selector.value = master.value;
         selector.disabled = working || !names.length;
+        get("guided-sources-btn").disabled = working || !selector.value;
         get("guided-read-btn").disabled = working || !selector.value;
         get("guided-refresh-btn").disabled = working;
         get("guided-open-btn").disabled = working;
         get("guided-source-hint").textContent = names.length ?
             "Reading a matching display resumes its draft. Opening a file leaves the display unchanged." :
-            "Connect a display and refresh, or open an EDID file to work offline.";
+            "Connect a display and choose Identify displays, or open an EDID file to work offline.";
     }
 
     function render() {
@@ -143,9 +147,9 @@
             const review = get("guided-review-text");
             if (pending) review.textContent = "Preview your pending edits before applying them in this browser.";
             else if (snapshot.data.review.changed)
-                review.textContent = "Compare all changes with the original EDID. The display has not been changed by editing.";
+                review.textContent = `Compare all changes with the ${reviewSource(snapshot)}. Editing leaves the display unchanged.`;
             else review.textContent = edited ? resetNotice :
-                "There are no changes yet. Review the original display information or choose a setting.";
+                `There are no changes yet. Review the ${reviewSource(snapshot)} or choose a setting.`;
         }
         for (const card of document.querySelectorAll("#guided-home [data-wizard-id]")) {
             card.disabled = !snapshot || working;
@@ -205,23 +209,31 @@
         return w().comparison(reference.data, changes);
     }
 
+    // Only local previews and file exports can discard errors from an earlier copy.
+    function localReview(reference, pending) {
+        return pending.catch(error => {
+            if (w().snapshot()?.revision === reference?.revision) throw error;
+        });
+    }
+
     async function preview() {
         const reference = w().snapshot();
         if (w().hasPending()) {
-            const prepared = await w().prepare();
-            if (await w().showPreview(prepared)) {
+            const prepared = await localReview(reference, w().prepare());
+            if (prepared && await localReview(reference, w().showPreview(prepared))) {
                 await w().commit(prepared);
                 openStep(3, true);
             }
             return;
         }
-        const content = await compareOriginal(reference);
+        const content = await localReview(reference, compareOriginal(reference));
+        if (!content) return;
         const choice = await w().dialog({
-            title: "Changes from the original EDID", content, wide: true,
+            title: `Changes from the ${reviewSource(reference)}`, content, wide: true,
             message: !reference.data.review.changed && w().hasEdits() ? resetNotice : "",
             actions: [{label: "Close", value: null}, {label: "Export or apply options", value: "options"}],
         });
-        if (choice === "options") {
+        if (choice === "options" && reference.revision === w().snapshot()?.revision) {
             assertCurrent(reference);
             openStep(4, true);
         }
@@ -403,13 +415,20 @@
     }
 
     function selectedRemovals() {
-        return Array.from(get("guided-remove-group-list").querySelectorAll("input:checked"),
-            box => ({connector: box.value, installation_id: box.dataset.id}));
+        return status().marked().filter(r => r.installed_method === "systemd")
+            .map(({connector, installation_id}) => ({connector, installation_id}));
     }
 
     function updateRemovals() {
-        const count = selectedRemovals().length;
-        get("guided-remove-group-review").disabled = count < 2 || count > 16;
+        const installations = selectedRemovals();
+        const count = installations.length;
+        const valid = count >= 2 && count <= 16;
+        get("guided-remove-group-review").disabled = !valid;
+        const help = get("guided-remove-group-command");
+        help.hidden = !valid;
+        const cli = document.querySelector('meta[name="admin-cli"]').content;
+        const entries = installations.map(row => " --installation " + row.connector + " " + row.installation_id);
+        help.querySelector("code").textContent = valid ? "sudo " + cli + " unpersist-group" + entries.join("") + " --dry-run" : "";
         get("guided-remove-group-clear").disabled = !count;
         const journal = get("guided-remove-group").dataset.journal;
         get("guided-remove-group-notice").textContent = journal ?
@@ -418,8 +437,7 @@
     }
 
     function clearRemovals() {
-        for (const box of get("guided-remove-group-list").querySelectorAll("input:checked")) box.checked = false;
-        updateRemovals();
+        status().clearMarks();
     }
 
     function renderRemovals(bar) {
@@ -433,9 +451,14 @@
         const key = JSON.stringify([journal, owners.map(r => [
             r.connector, r.installation_id, r.pending_confirmation, !!r.effective_hex, r.transaction_pending,
         ])]);
-        if (list.dataset.owners === key) return;
-        // Carry a choice through a status refresh only for the same available generation.
-        const prior = new Map(selectedRemovals().map(row => [row.connector, row.installation_id]));
+        if (list.dataset.owners === key) {
+            for (const box of list.querySelectorAll("input")) {
+                box.checked = bar.isMarked(box.value);
+                box.disabled = Boolean(journal || !bar.canMark(bar.status(box.value)));
+            }
+            updateRemovals();
+            return;
+        }
         list.dataset.owners = key;
         list.replaceChildren();
         for (const record of owners) {
@@ -444,8 +467,8 @@
             box.type = "checkbox";
             box.value = record.connector;
             box.dataset.id = record.installation_id;
-            box.disabled = Boolean(journal || record.transaction_pending);
-            box.checked = !box.disabled && prior.get(record.connector) === record.installation_id;
+            box.disabled = Boolean(journal || !bar.canMark(record));
+            box.checked = !box.disabled && bar.isMarked(record.connector);
             box.setAttribute("aria-label", record.connector);
             const text = element("span", record.connector);
             const state = record.transaction_pending ? "Recovery pending" :
@@ -540,23 +563,33 @@
         return record;
     }
 
-    async function openSavedCopy() {
+    async function openSavedCopy(beforeInstall = false) {
         const selected = savedCopy();
         const changed = "The saved installation changed or could not be verified. Refresh status and choose it again.";
-        if (!selected) throw new Error(changed);
-        const opened = await w().replaceSource(async () => {
+        if (!selected || (beforeInstall && !validDigest(selected.pre_install_sha256))) throw new Error(changed);
+        const opened = await w().replaceSource(async check => {
             // A switch prompt can stay open while another process replaces the installation.
-            const revision = w().snapshot()?.revision;
-            const bytes = await w().verifiedBytes(selected.persisted_hex, selected.installation_sha256);
-            if (!await status().refresh()) throw new Error(changed);
+            const {connector, installation_id} = selected;
+            const sha256 = beforeInstall ? selected.pre_install_sha256 : selected.installation_sha256;
+            let hex = selected.persisted_hex;
+            if (beforeInstall) {
+                const copy = await post("/api/installation-original", {connector, installation_id, sha256})
+                    .finally(check);
+                if (copy.connector !== connector || copy.installation_id !== installation_id || copy.sha256 !== sha256)
+                    throw new Error(changed);
+                hex = copy.edid_hex;
+            }
+            const bytes = await w().verifiedBytes(hex, sha256).finally(check);
+            if (!await status().refresh().finally(check)) throw new Error(changed);
             const current = savedCopy();
-            if (!current || current.connector !== selected.connector ||
-                current.installation_id !== selected.installation_id ||
+            if (!current || current.connector !== connector || current.installation_id !== installation_id ||
                 current.installation_sha256 !== selected.installation_sha256 ||
-                current.persisted_hex !== selected.persisted_hex || revision !== w().snapshot()?.revision)
+                (beforeInstall && current.pre_install_sha256 !== sha256) ||
+                current.persisted_hex !== selected.persisted_hex)
                 throw new Error(changed);
             // The ordinary file parser issues a new origin with no connector or delivery authority.
-            return w().loadFile(new File([bytes], selected.connector + "-installed.bin", {type: "application/octet-stream"}));
+            const name = connector + (beforeInstall ? "-before-install.bin" : "-installed.bin");
+            return w().loadFile(new File([bytes], name, {type: "application/octet-stream"}));
         });
         if (opened) openStep(2, true);
     }
@@ -598,22 +631,30 @@
         get("guided-reload-btn").disabled = busy || !reload;
         const available = recoveryId && record?.installation_id === recoveryId &&
             record.connector === currentOwner && !record.error && !record.transaction_pending && !reload;
-        const ready = available && record.pending_confirmation && bar.verified(record);
+        const marked = bar.isMarked(currentOwner);
+        const ready = available && !marked && record.pending_confirmation && bar.verified(record);
+        const mark = get("guided-mark-btn");
+        mark.textContent = marked ? "Undo removal mark" : "Mark for removal";
+        mark.disabled = busy || !available || (!marked && !bar.canMark(record));
         const waiting = names.filter(name => {
             const item = bar.status(name);
             return item?.transaction_pending || item?.service_reload_id || item?.pending_confirmation;
         }).length;
         get("guided-note-5").textContent = bar.loading() ? "Checking…" : waiting ? waiting + " pending" :
             (names.length ? names.length + " installed" : "Recovery");
-        get("guided-open-saved-btn").disabled = busy || !savedCopy();
+        const saved = savedCopy();
+        get("guided-open-saved-btn").disabled = busy || !saved;
+        get("guided-open-original-btn").disabled = busy || !validDigest(saved?.pre_install_sha256);
         get("guided-confirm-btn").disabled = busy || !ready;
-        get("guided-revert-btn").disabled = busy || !available;
+        get("guided-revert-btn").disabled = busy || !available || (marked && bar.marked().length > 1);
         const instruction = !currentOwner && names.length ? "Choose a saved installation to manage." :
             !record && bar.problem() ? "" : recoveryText(record);
         const note = bar.loading() ? "Checking saved installations…" :
-            [bar.problem(), instruction].filter(Boolean).join(" ");
+            [bar.problem(), marked ? "Marked for removal in this tab. Review in Drafts or undo the mark to keep editing." : "",
+                instruction].filter(Boolean).join(" ");
         show("guided-recovery-notice", note);
-        if (record !== shownRecord || shownProblem !== bar.problem()) {
+        if (record !== shownRecord || shownMark !== marked || shownProblem !== bar.problem()) {
+            shownMark = marked;
             const details = get("guided-recovery-details");
             const previousOpen = details.querySelector("details[open]") && shownRecord?.installation_id === recoveryId;
             details.replaceChildren();
@@ -775,13 +816,25 @@
         }
     }
 
-    async function recover(remove) {
-        const connector = currentOwner;
-        const id = recoveryId;
+    async function reviewMarked(selection) {
+        const live = status().marked();
+        if (!selection.length || selection.length !== live.length ||
+            selection.some((row, i) => row.connector !== live[i].connector || row.installation_id !== live[i].installation_id))
+            throw new Error("The removal marks changed. Review the selection again.");
+        if (selection.length > 1) return removeGroup();
+        if (!await status().refresh()) throw new Error(checkingInstallation);
+        return recover(true, selection[0]);
+    }
+
+    async function recover(remove, marked = null) {
+        const connector = marked ? marked.connector : currentOwner;
+        const id = marked ? marked.installation_id : recoveryId;
+        const matches = () => marked ? status().isMarked(connector) && status().marked().length === 1 :
+            currentOwner === connector && recoveryId === id;
         if (!id || !connector || status().loading()) throw new Error("Refresh installation status first.");
         const record = status().status(connector);
-        if (record?.installation_id !== id || record.connector !== connector ||
-            record.transaction_pending || record.service_reload_id) {
+        if (!matches() || record?.installation_id !== id || record.connector !== connector ||
+            record.transaction_pending || record.service_reload_id || (!remove && status().isMarked(connector))) {
             throw new Error("The installation changed. Refresh before continuing.");
         }
         if (!remove && !(record.pending_confirmation && status().verified(record))) {
@@ -798,10 +851,11 @@
             actions: [cancel, {label: remove ? "Remove installation" : "Picture works, keep it", value: "confirm", danger: true}],
         });
         if (choice !== "confirm") return;
-        if (status().loading()) throw new Error(checkingInstallation);
+        if (status().loading() || (marked && !await status().refresh())) throw new Error(checkingInstallation);
         const selected = status().status(connector);
-        if (currentOwner !== connector || recoveryId !== id || selected?.installation_id !== id ||
-            selected.transaction_pending || selected.service_reload_id ||
+        if (!matches() || selected?.installation_id !== id || selected.pending_confirmation !== record.pending_confirmation ||
+            selected.trial_boot_id !== record.trial_boot_id || selected.backup_path !== record.backup_path ||
+            selected.transaction_pending || selected.service_reload_id || (!remove && status().isMarked(connector)) ||
             (!remove && !(selected.pending_confirmation && status().verified(selected)))) {
             throw new Error("The selected installation changed during review. Refresh and try again.");
         }
@@ -811,6 +865,7 @@
             if (result.success !== true || result.installation_id !== id || result.connector !== connector) {
                 throw new Error("The server did not verify this installation. Refresh its status.");
             }
+            if (remove) status().mark(connector, id, false);
             w().notify((remove ? "Removed the saved installation for " : "Kept the installation for ") + connector + ".");
         } catch (error) {
             await status().refresh();
@@ -867,6 +922,7 @@
         if (working) return;
         const trigger = control || document.activeElement;
         working = true;
+        document.dispatchEvent(new CustomEvent("edid-guided-change"));
         control?.setAttribute("aria-busy", "true");
         show("guided-feedback", label);
         render();
@@ -876,6 +932,7 @@
             w().notify(error.message || "The action could not be completed.", "error");
         } finally {
             working = false;
+            document.dispatchEvent(new CustomEvent("edid-guided-change"));
             control?.removeAttribute("aria-busy");
             show("guided-feedback", "");
             render();
@@ -890,6 +947,7 @@
     function documentChanged() {
         checkController?.abort();
         const snapshot = w().snapshot();
+        if (snapshot) show("guided-step1-error", "");
         render();
         if (snapshot && snapshot.revision !== lastRevision && !working) {
             if (snapshot.origin.connector && !w().readyForDevice()) {
@@ -900,6 +958,11 @@
         }
         lastRevision = snapshot?.revision ?? null;
     }
+
+    app.recovery = Object.freeze({
+        busy: () => working,
+        reviewMarked: selected => run("Checking marked installations…", () => reviewMarked(selected), get("drafts-btn")),
+    });
 
     function setup() {
         const click = (id, label, action) => get(id).addEventListener("click", event => run(label, action, event.currentTarget));
@@ -915,7 +978,10 @@
             const connector = get("guided-connector-select").value;
             return load(() => w().loadConnector(connector));
         });
-        click("guided-refresh-btn", "Checking connectors…", () => w().refreshConnectors());
+        click("guided-refresh-btn", "Identifying displays…", () => w().refreshConnectors(true));
+        click("guided-sources-btn", "Checking display sources…", async () => {
+            if (await w().inspectSources()) openStep(2, true);
+        });
         get("guided-open-btn").addEventListener("click", () => get("guided-file-input").click());
         get("guided-file-input").addEventListener("change", event => {
             const file = event.target.files[0];
@@ -929,7 +995,7 @@
         get("guided-expert-btn").addEventListener("click", () => w().setMode("expert"));
         click("guided-preview-btn", "Reviewing changes…", preview);
         click("guided-reset-btn", "Resetting the browser copy…", () => w().reset());
-        click("guided-export-btn", "Preparing an export…", () => w().exportFile());
+        click("guided-export-btn", "Preparing an export…", () => localReview(w().snapshot(), w().exportFile()));
         click("guided-trial-btn", "Preparing a display test…", () => w().startTrial());
         for (const id of ["guided-persist-btn", "mod-persist-btn"]) {
             click(id, "Checking the installation…", installation);
@@ -944,7 +1010,14 @@
             recoveryId = "";
             renderRecovery();
         });
-        get("guided-remove-group-list").addEventListener("change", updateRemovals);
+        get("guided-mark-btn").addEventListener("click", () => {
+            if (!status().mark(currentOwner, recoveryId, !status().isMarked(currentOwner)))
+                w().notify("The installation changed. Refresh its status and choose it again.", "warning");
+        });
+        get("guided-remove-group-list").addEventListener("change", event => {
+            const box = event.target;
+            if (!status().mark(box.value, box.dataset.id, box.checked)) renderRecovery();
+        });
         get("guided-remove-group-clear").addEventListener("click", () => {
             clearRemovals();
             get("guided-remove-group-list").querySelector("input")?.focus();
@@ -952,6 +1025,7 @@
         click("guided-remove-group-review", "Reviewing selected installations\u2026", removeGroup);
         click("guided-recovery-refresh", "Checking installations…", () => status().refresh());
         click("guided-open-saved-btn", "Checking the saved EDID…", openSavedCopy);
+        click("guided-open-original-btn", "Checking the pre-install EDID…", () => openSavedCopy(true));
         click("guided-confirm-btn", "Checking the trial…", () => recover(false));
         click("guided-reload-btn", "Checking restored files…", retryReload);
         click("guided-revert-btn", "Checking the installation…", () => recover(true));

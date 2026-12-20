@@ -18,6 +18,7 @@ from .._naming import validate_connector
 from . import _paths
 from . import grace as grace_driver
 from ._io import (
+    RemovalReview,
     Snapshot,
     Transaction,
     advisory_lock,
@@ -34,6 +35,7 @@ from ._safety import _validate_edid_data
 from ._state import (
     DisplayBaseline,
     Installation,
+    _check_running_mapping,
     boot_id,
     boot_python,
     digest,
@@ -132,7 +134,9 @@ def prepare_record(
         bootloader=previous.bootloader if previous else "",
         initramfs=previous.initramfs if previous else "",
     )
-    if previous and previous.primary != record.primary:
+    # A confirmed one-shot uses the 91 rule. Its ordinary successor uses 90.
+    # The shared helper and dispatcher must still have exactly the same paths.
+    if previous and method == "udev" and previous.systemd_udev != record.systemd_udev:
         raise ValueError("Service management changed. Remove the prior installation before replacing it.")
     if method == "firmware":
         check_firmware_selector(connector)
@@ -172,6 +176,7 @@ def install(
     connector: str, data: bytes, method: str, roots: Paths, *, confirm: bool, grace: bool,
     expected_original: bytes | None, oneshot: bool = False, bootloader: BootloaderBackend | None = None,
     initramfs: InitramfsBackend | None = None, expected_previous_installation_id: str | None = None,
+    reviewed_firmware: str | None = None, require_firmware_mapping: bool = False,
 ) -> InstallResult:
     from . import detect_lockdown_mode, probe_debugfs_writable, require_root
 
@@ -195,13 +200,20 @@ def install(
         with _target(record, bootloader, initramfs) as target:
             if target:
                 target.preflight(replacing=previous is not None)
-            tx = Transaction(roots, connector, [*record.files, record.backup], method)
+            files = [*record.files, record.backup]
+            if previous and previous.oneshot:
+                if expected_previous_installation_id is None:
+                    raise ConfirmGateError("Replacing a confirmed one-shot requires its previous installation ID")
+                # Compensation unwinds in reverse, removing 90 before reinstating 91.
+                files = [*previous.files, *files]
+            tx = Transaction(roots, connector, files, method)
             if previous is None:
                 tx.require_unused()
             else:
                 # A failed replacement restores the previous owner even without a trial.
                 tx.retain_backup(connector, previous.installation_id)
-                if {path for path, before in tx.previous.items() if before} != {*previous.files, previous.backup}:
+                occupied = {path for path, before in tx.previous.items() if before}
+                if occupied != {*previous.settled_files, previous.backup}:
                     raise ConfirmGateError(f"The prior installation files changed for {connector}")
                 _check_previous(previous, baseline)
 
@@ -209,18 +221,32 @@ def install(
                 _check_published_display(record, previous, data, baseline)
                 # A service can be disabled during a display read without changing its unit file.
                 tx.check_activation()
-                record.check_writer()
+                record.check_live_writer()
+                if require_firmware_mapping:
+                    _check_running_mapping(connector, required=True)
 
             # A one-shot changes the live EDID and verifies its new state in _publish_install.
             with tx.protect(
                 _units(record), boot=target.transaction() if target else None,
                 verify_display=None if oneshot else verify_display,
             ):
-                return _publish_install(record, tx, data, baseline.original, python, target)
+                if target and reviewed_firmware is not None:
+                    # The loader or image selection can change while we wait for either transaction.
+                    prior_id = previous.installation_id if previous else None
+                    current = target.review(record, baseline.active, data, prior_id)
+                    if current.sha256 != reviewed_firmware:
+                        raise ConfirmGateError(f"The reviewed firmware boot targets changed for {connector}")
+                # Model replacement relies on a live mapping. Cached EDID bytes can outlast it.
+                if require_firmware_mapping:
+                    _check_running_mapping(connector, required=True)
+                if previous and previous.oneshot:
+                    tx.check_owner()
+                return _publish_install(record, tx, data, baseline.original, python, target, previous=previous)
 
 
 def _publish_install(
     record: Installation, tx: Transaction, data: bytes, original: bytes, python: str, target: FirmwareTarget | None,
+    *, previous: Installation | None = None,
 ) -> InstallResult:
     from .apply import apply_locked
 
@@ -232,6 +258,11 @@ def _publish_install(
     backup_digest = digest(record.backup.read_bytes())
     if grace:
         record.recovery_data()
+    if previous and previous.oneshot:
+        # Save the full predecessor before retiring its rule and witnesses.
+        tx.consume(previous.primary[1])
+        for marker in roots.trial_files(connector):
+            tx.consume(marker)
     tx.publish(paths[0], data)
     if target:
         target.install()
@@ -387,6 +418,7 @@ def _prepare_group(
         if _removal_owner(record.connector, record.installation_id, roots) != record:
             raise ConfirmGateError(f"The removal owner changed for {record.connector}")
     tx.check_owner()
+    tx.check_group_removals()
     state = tx.review_state(new_backups=[item.record.backup for item in prepared])
     review: list[object] = ["persist-group", "systemd", "grace", plan, state]
     if removals:
@@ -435,7 +467,7 @@ def install_group(
             # Recheck activation before looking for competing writers one last time.
             tx.check_activation()
             for item in prepared:
-                item.record.check_writer()
+                item.record.check_live_writer()
 
         with tx.protect(verify_display=verify_displays):
             results = []
@@ -518,6 +550,7 @@ def _prepare_removal(
     if any(Snapshot.capture(path) != prior for path, prior in tx.previous.items()):
         raise ConfirmGateError("Installation files changed during the service checks")
     # Match the exact reviewed files, even after a byte-identical replacement.
+    tx.check_group_removals()
     review = digest(encode_json(["remove-group", requested, tx.review_state()]))
     return tx, records, review
 
@@ -529,7 +562,7 @@ def preflight_removal(installations: Sequence[tuple[str, str]], *, roots: Paths 
 
 def remove_group(
     installations: Sequence[tuple[str, str]], *, confirm: bool = False, review_sha256: str,
-    roots: Paths | None = None,
+    roots: Paths | None = None, reviewed_owners: Mapping[str, dict[str, object]] | None = None,
 ) -> None:
     """Remove reviewed systemd configurations together. Leave active displays and backups alone."""
     from . import require_root
@@ -546,7 +579,21 @@ def remove_group(
         if review_sha256 != current:
             raise ConfirmGateError("The reviewed removal changed. Review the installations again.")
         for record in records:
-            _retain_removal(tx, record)
+            _retain_removal(tx, record, recovery=reviewed_owners is not None)
+        if reviewed_owners is not None:
+            # Model selection depends on each private archive. Match the exact
+            # snapshots retained by this transaction, including trial predecessors.
+            state = tx.review_state()
+            captured = {
+                record.connector: {
+                    "files": {str(path): state["files"][str(path)] for path in tx.members[record.connector]},
+                    "services": {unit.name: state["services"][unit.name] for unit in _units(record)},
+                }
+                for record in records
+            }
+            if captured != reviewed_owners:
+                raise ConfirmGateError("The reviewed installations or backups changed. Repeat the dry run.")
+            tx.check_owner()
         with tx.protect():
             _retire_group(tx, records)
 
@@ -587,15 +634,17 @@ def _restore_previous(
 ) -> Installation | None:
     """A grace replacement must put the previous working generation back, including its writer."""
     try:
-        backup = record.recovery_data()
+        backup, prior = record.recovery_generation()
         previous = backup["files"]
-        if previous[str(record.record)] is None:
+        if prior is None:
             tx.check_owner()  # First-install recovery still depends on the files read with the archive.
             return None
+        if prior.oneshot and any(tx.previous[path] is not None for path in prior.files if path not in record.files):
+            raise ValueError("The prior one-shot rule or trial paths are already occupied")
         # Atomic replacement preserves the destination mode. Do not silently
         # inherit a permission change or override it during unattended recovery.
         if os.name == "posix":
-            for path in [*record.primary, record.record]:
+            for path in prior.settled_files:
                 current = tx.previous[path]
                 if current is not None and current.mode != previous[str(path)]["mode"]:
                     raise PersistError(f"Installation permissions changed before recovery: {path}")
@@ -608,18 +657,16 @@ def _restore_previous(
         payload = bytes.fromhex(previous[str(record.primary[0])]["data"])
         system.validate_connector_candidate(record.connector, bytes.fromhex(backup["original"]), payload)
         tx.check_owner()
-        for path in [*record.primary, record.record]:
+        if prior.oneshot:
+            tx.consume(record.primary[1])
+        for path in prior.settled_files:
             entry = previous[str(path)]
             tx.publish(path, bytes.fromhex(entry["data"]), mode=entry["mode"])
         restored = read_installation(record.connector, record.roots.state)
-        if (
-            not restored or restored.primary != record.primary or restored.method != record.method
-            or restored.grace or restored.oneshot or restored.installation_id == record.installation_id
-            or restored.roots != record.roots or restored.original_sha256 != record.original_sha256
-        ):
+        if restored is None or restored != prior:
             raise ValueError("Invalid prior generation")
         restored.baseline()
-        restored.check_writer()
+        restored.check_live_writer()
         if restored.method == "systemd":
             unit = restored.primary[1]
             if backup["services"][unit.name]:
@@ -633,17 +680,22 @@ def _restore_previous(
 
 def remove_record(
     record: Installation, *, recovery_boot: str | None = None, bootloader: BootloaderBackend | None = None,
-    initramfs: InitramfsBackend | None = None,
+    initramfs: InitramfsBackend | None = None, reviewed: RemovalReview | None = None,
+    reviewed_firmware: str | None = None,
 ) -> None:
     """Caller holds the connector lock. Successful removal includes every owned recovery artifact."""
     roots, connector = record.roots, record.connector
     if record.rehearsal:
-        grace_driver._finish_rehearsal(record, keep=False)
+        grace_driver._finish_rehearsal(record, keep=False, reviewed=reviewed)
         return
     with _target(record, bootloader, initramfs, recovery_boot=recovery_boot) as target:
         # Discovery can block. Validate the captured generation after it returns,
         # then check the same files again before the first change.
-        tx = Transaction(roots, connector, record.files, record.method)
+        files = record.files
+        if recovery_boot is not None and record.method == "udev":
+            # Guard all possible predecessor destinations, including absent claims.
+            files.extend([roots.primary(connector, "udev", oneshot=True)[1], *roots.trial_files(connector)])
+        tx = Transaction(roots, connector, files, record.method)
         if read_installation(connector, roots.state) != record:
             raise ConfirmGateError(f"The installation changed before removal for {connector}")
         if recovery_boot is not None and grace_driver._verify_marker(record) != recovery_boot:
@@ -655,12 +707,16 @@ def remove_record(
         def verify_restored_writer() -> None:
             # A competing rule can appear while retiring grace or checking services.
             if previous is not None:
-                previous.check_writer()
+                previous.check_live_writer()
 
         with tx.protect(
             _units(record), boot=target.transaction() if target else None,
-            verify_display=verify_restored_writer if recovery_boot is not None else None,
+            verify_display=verify_restored_writer if recovery_boot is not None else None, reviewed=reviewed,
         ):
+            # Check the actual builder and ordered boot outputs after entering
+            # the shared lock and both adapter transactions, before any removal.
+            if target and reviewed is not None and target.removal_review(record).sha256 != reviewed_firmware:
+                raise ConfirmGateError(f"The reviewed firmware boot targets changed for {connector}")
             # Service queries can outlive a trial witness. Never disable the
             # writer or retire recovery on the strength of a stale snapshot.
             tx.check_owner()

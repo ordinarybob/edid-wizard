@@ -2,26 +2,28 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 from flask import Flask, Response, abort, g, jsonify, render_template, request, session
 
-from .. import editor, interchange, system
+from .. import editor, interchange, persist, system
 from .._errors import PersistError
 from .._naming import validate_connector
 from ..diff import compare_documents
 from ..format import hex_dump
 from ..layout import EDID_HEADER
+from ..modifier.transfer import cru_extension_copy
 from ..parser import EdidData, parse_edid
 from ..parser._common import BIT_DEPTHS, SAMPLE_RATES_KHZ
 from ..parser.cta import iter_vic_table, resolve_vic
-from ..persist._state import admin_cli, validate_delivery
+from ..persist._state import admin_cli, digest, validate_delivery
 from ..system import list_drm_connectors, read_edid_from_drm
 from ..validation import FRL_GBPS, validate_draft, validate_export
 from ._http import DELIVERY, Reviews, body, confirmed, fields, flag, group_entries, hex_data, owner, privilege, protect
 from ._http import LocalRequestHandler as LocalRequestHandler
-from ._persistence import register_persistence
+from ._persistence import _installation_id, register_persistence
 from ._trials import Trial, Trials
 
 
@@ -389,6 +391,12 @@ def _upload(*, context: str | None) -> tuple[bytes, str]:
             raise ValueError("Supply one INF file and one target document")
         if context == "copy_extensions":
             raise ValueError("Supply one extension-only INF or DAT file and one original document")
+        if context == "cru_indexed_copy":
+            raise ValueError("Supply one extension-only INF or DAT file and one working document")
+        if context == "cru_file_copy":
+            raise ValueError("Supply one file with a base EDID and one working document")
+        if context == "cru_extension_copy":
+            raise ValueError("Supply one complete EDID file and one working document")
         raise ValueError("Supply one override and one original document" if context else "Upload exactly one file")
     if set(request.form) - {"format", "csrf_token"} or len(request.form.getlist("format")) > 1:
         raise ValueError("Only one optional file format is allowed")
@@ -408,6 +416,9 @@ def _trial_response(trial: Trial, decision: str = "status", *, wait: bool = Fals
     return jsonify(result), code
 
 
+_PROFILE_BASELINE = "Open an independent original EDID to resolve or export checked default blocks."
+
+
 def create_app() -> Flask:
     """Create a new authenticated editor with its own review and trial state."""
     app = Flask(__name__)
@@ -419,14 +430,22 @@ def create_app() -> Flask:
 
     def document(
         edid: EdidData, *, original: bytes | None = None, connector: str | None = None,
+        model_profile: bool = False,
     ) -> dict[str, Any]:
         original = edid.raw if original is None else original
-        origin = reviews.origin(original, connector)
+        origin = reviews.origin(original, connector, model_profile=model_profile)
         info = editor.inspect_document(edid)
         review = editor.review_document(original, edid.raw)
         review["default_extension_indices"] = (
-            interchange.default_extension_indices(original, edid.raw) if review["valid_export"] else []
+            interchange.default_extension_indices(original, edid.raw)
+            if review["valid_export"] and not model_profile else []
         )
+        if model_profile:
+            review["can_activate"] = False
+            review["activation_errors"] = [
+                "A model profile opens offline. Read the intended display before applying any change.",
+                *review["activation_errors"],
+            ]
         if connector and review["can_activate"]:
             # File export remains available even if this card cannot take the override.
             try:
@@ -445,10 +464,24 @@ def create_app() -> Flask:
                 replacement = None
             if replacement:
                 review["replacement_id"] = replacement
+        prior = None
+        if connector and review["can_activate"]:
+            # A read-only editor may lack debugfs access. Such a review
+            # permits a live trial only if the locked slot proves empty.
+            try:
+                current = system.override_status(connector)
+            except (OSError, ValueError):
+                current = None
+            if current and current.connected and current.original == original:
+                prior = digest(current.override) if current.override is not None else None
+                review["live_override"] = {
+                    "override_sha256": prior, "active": current.active,
+                    "replayable": current.activation_issue is None,
+                }
         result = _build_response(edid)
         result.update(
             edid_hex=edid.raw.hex(), document=info, review=review, origin=origin,
-            review_token=reviews.issue(origin, edid.raw), warnings=info["warnings"],
+            review_token=reviews.issue(origin, edid.raw, prior), warnings=info["warnings"],
         )
         return result
 
@@ -467,6 +500,7 @@ def create_app() -> Flask:
         return jsonify(
             **editor.editor_catalog(),
             import_formats=interchange.IMPORT_FORMATS, export_formats=interchange.EXPORT_FORMATS,
+            default_export_formats=interchange.DEFAULT_EXPORT_FORMATS,
         )
 
     @app.get("/api/hw-limits")
@@ -499,10 +533,48 @@ def create_app() -> Flask:
                 connected.append({
                     "connector": connector, "manufacturer": base.manufacturer_id,
                     "model_code": str(base.model_code), "monitor_name": display.display_name or "",
+                    "display_id": f"{base.manufacturer_id}{base.model_code:04X}", "edid_sha256": digest(display.raw),
                 })
             except (OSError, ValueError):
                 errors[connector] = "No readable EDID on this connector"
         return jsonify(connector_count=len(connectors), connected_displays=connected, read_errors=errors)
+
+    def source_request(*, installation: bool = False) -> dict[str, Any]:
+        if installation:
+            data = body("connector", "installation_id", "sha256")
+            _installation_id(data["installation_id"])
+        else:
+            data = body("connector", optional=("sha256",))
+        validate_connector(data["connector"])
+        if "sha256" in data and (not isinstance(data["sha256"], str)
+                                 or not re.fullmatch("[0-9a-f]{64}", data["sha256"])):
+            raise ValueError("Expected the SHA-256 from the selected display source")
+        return data
+
+    @app.post("/api/override-status")
+    def api_override_status() -> Response:
+        data = source_request()
+        connector = data["connector"]
+        current = system.override_status(connector, allow_empty=True)
+        result = current.summary(connector)
+        if "sha256" in data:
+            if current.override is None or result["override_sha256"] != data["sha256"]:
+                abort(409, "The temporary override changed or was cleared. Check the display sources again.")
+            parse_edid(current.override)
+            result["override_hex"] = current.override.hex()
+        return jsonify(result)
+
+    @app.post("/api/installation-original")
+    def api_installation_original() -> Response:
+        data = source_request(installation=True)
+        connector = data["connector"]
+        # Only the status check knows whether the backup and its owner still verify.
+        state = persist.get_persistence_status(connector, include_pre_install=True)
+        if (not state.get("pre_install_hex") or state["installation_id"] != data["installation_id"]
+                or state["pre_install_sha256"] != data["sha256"]):
+            abort(409, "The installation changed or its backup is unavailable. Refresh the installation status.")
+        return jsonify(connector=connector, installation_id=state["installation_id"],
+                       sha256=state["pre_install_sha256"], edid_hex=state["pre_install_hex"])
 
     @app.post("/api/read/<connector>")
     def api_read(connector: str) -> Response:
@@ -511,13 +583,23 @@ def create_app() -> Flask:
             body()
         return jsonify(document(parse_edid(read_edid_from_drm(connector)), connector=connector))
 
+    @app.post("/api/import/recovery")
+    def api_recovery() -> Response:
+        data, fmt = _upload(context=None)
+        report, draft = interchange.review_file_recovery(data, fmt)
+        # Recovery cannot mint an origin, review ticket or connector binding.
+        return jsonify(**report, draft_hex=draft.hex() if draft is not None else None)
+
     @app.post("/api/parse")
     @app.post("/api/import")
     def api_import() -> Response:
         inspect = request.path == "/api/parse"
         if inspect and request.is_json:
             return jsonify(document(parse_edid(hex_data(body("edid_hex"), "edid_hex"))))
-        contexts = () if inspect else ("defaults", "inf_extension", "copy_extensions", "complete")
+        contexts = () if inspect else (
+            "defaults", "inf_extension", "copy_extensions", "replace_extensions", "complete",
+            "cru_file_copy", "cru_extension_copy", "cru_indexed_copy",
+        )
         context = next((key for key in contexts if key in request.files), None)
         data, fmt = _upload(context=context)
         if context:
@@ -526,6 +608,51 @@ def create_app() -> Flask:
             except UnicodeDecodeError as exc:
                 raise ValueError("Expected UTF-8 JSON for the document") from exc
             packet = editor.strict_json(source)
+            if context == "cru_indexed_copy":
+                working = reviews.check(fields(packet, DELIVERY)).candidate
+                draft, copied, defaults, count = interchange.cru_indexed_copy(working, data, fmt)
+                # A sparse file has no complete document or display comparison.
+                detail = {} if defaults else {"diff": compare_documents(parse_edid(working), parse_edid(draft))}
+                return jsonify(
+                    input_sha256=digest(data), target_sha256=digest(working), draft_sha256=digest(draft),
+                    draft_hex=draft.hex(), copied_blocks=copied, default_extensions=defaults,
+                    declared_count=count, complete=not defaults, can_activate=False, **detail,
+                )
+            if context in ("cru_file_copy", "cru_extension_copy"):
+                # Use the authenticated working bytes without issuing a review ticket for the draft.
+                copy_info: dict[str, Any] = {}
+                if context == "cru_extension_copy":
+                    selection = fields(packet, (*DELIVERY, "source_index"), ("index",))
+                    if "index" in selection and selection["index"] is None:
+                        raise ValueError("Omit the destination index to add a block")
+                    copy_info = {"source_index": selection["source_index"], "index": selection.get("index")}
+                else:
+                    selection = fields(packet, DELIVERY, ("retained_name", "retained_serial"))
+                working = reviews.check(selection).candidate
+                if context == "cru_extension_copy":
+                    donor, profile = interchange.open_document(data, fmt)
+                    draft = cru_extension_copy(working, donor, selection["source_index"], index=selection.get("index"))
+                else:
+                    transfer = interchange.cru_file_transfer(
+                        working, data, fmt, retained_name=selection.get("retained_name"),
+                        retained_serial=selection.get("retained_serial"),
+                    )
+                    draft = transfer.draft
+                    if transfer.donor is None:
+                        return jsonify(
+                            input_sha256=digest(data), target_sha256=digest(working), draft_sha256=digest(draft),
+                            draft_hex=draft.hex(), copied_blocks=transfer.copied_blocks,
+                            default_extensions=transfer.default_extensions, declared_count=transfer.declared_count,
+                            complete=False, can_activate=False,
+                        )
+                    donor, profile = transfer.donor, transfer.model_profile
+                if profile is not None:
+                    copy_info["model_profile"] = profile
+                return jsonify(
+                    input_sha256=digest(data), target_sha256=digest(working), donor_sha256=digest(donor),
+                    draft_sha256=digest(draft), draft_hex=draft.hex(), can_activate=False,
+                    diff=compare_documents(parse_edid(working), parse_edid(draft)), **copy_info,
+                )
             if context == "inf_extension":
                 if fmt not in ("auto", "inf"):
                     raise ValueError("Expected an INF file for the selected block")
@@ -534,9 +661,17 @@ def create_app() -> Flask:
                 # Only a source for copy_extension. Never issue an origin or a review for a synthetic EDID.
                 return jsonify(source=donor.hex())
             # Keep the authenticated original as the baseline, including when checking a fresh read.
-            account = fields(packet, ("original_hex", "origin"))
-            original = hex_data(account, "original_hex")
-            connector = reviews.verify(account, original)["connector"]
+            if context == "replace_extensions":
+                # Previous edits supply the working base. Never use those edits to fill a default.
+                source_edit = reviews.check(fields(packet, DELIVERY))
+                original, before, connector = source_edit.original, source_edit.candidate, source_edit.connector
+                model_profile = source_edit.model_profile
+            else:
+                account = fields(packet, ("original_hex", "origin"))
+                original = before = hex_data(account, "original_hex")
+                origin = reviews.verify(account, original)
+                connector = origin["connector"]
+                model_profile = origin.get("model_profile", False)
             if context == "complete":
                 if not connector:
                     raise ValueError("Read the intended display before comparing a complete EDID")
@@ -548,44 +683,70 @@ def create_app() -> Flask:
                 if current != original:
                     abort(409, f"The EDID on {connector} changed. Read the display again before comparing this file.")
                 positions: dict[str, tuple[int, ...]] = {}
+            elif context == "replace_extensions":
+                raw, indices, restored = interchange.replace_indexed_extensions(
+                    original, data, fmt, current=before, allow_defaults=not model_profile,
+                )
+                positions = {"copied_blocks": indices, "restored_blocks": restored}
             elif context == "copy_extensions":
                 raw, indices, relinked = interchange.review_indexed_extensions(original, data, fmt)
                 positions = {"copied_blocks": indices, "relinked_blocks": relinked}
             else:
+                if model_profile:
+                    raise ValueError(_PROFILE_BASELINE)
                 raw, indices = interchange.resolve_defaults(original, data, fmt)
                 positions = {"restored_blocks": indices}
             resolved = parse_edid(raw)
-            result = document(resolved, original=original, connector=connector)
+            result = document(resolved, original=original, connector=connector, model_profile=model_profile)
             result.update(positions)
-            result["diff"] = compare_documents(parse_edid(original), resolved)
+            result["diff"] = compare_documents(parse_edid(before), resolved)
             return jsonify(result)
         # Passive inspection can preserve extension errors. Ordinary imports remain strict.
+        profile = None
         if not (inspect and fmt in ("auto", "bin") and data.startswith(EDID_HEADER)):
-            data = interchange.import_edid(data, fmt)
-        return jsonify(document(parse_edid(data)))
+            data, profile = interchange.open_document(data, fmt)
+        # Reset and subsequent editing start at the candidate. A profile is never a display read.
+        result = document(parse_edid(data), model_profile=profile is not None)
+        if profile is not None:
+            result["model_profile"] = profile
+        return jsonify(result)
+
+    @app.post("/api/timing-preview")
+    def api_timing_preview() -> Response:
+        data = body("edid_hex", "operation")
+        operation = fields(data["operation"], ("type", "params"), ("extension",))
+        return jsonify(timing=editor.preview_timing(hex_data(data, "edid_hex"), operation))
 
     @app.post("/api/modify")
     def api_modify() -> Response:
         g.applied_before_error = []
         data = _edit_request()
         raw = hex_data(data, "edid_hex")
-        original, connector = raw, None
+        original, connector, model_profile = raw, None, False
         if "origin" in data or "original_hex" in data:
             if "original_hex" not in data or "origin" not in data:
                 raise ValueError("Supply both original_hex and origin")
             original = hex_data(data, "original_hex")
-            connector = reviews.verify(data, original)["connector"]
+            origin = reviews.verify(data, original)
+            connector = origin["connector"]
+            model_profile = origin.get("model_profile", False)
         # Unbound edit requests are always an offline file, never a connector.
         try:
-            modified, positions, from_original = editor.edit_with_origins(raw, data["modifications"], original=original)
+            excluded: dict[str, Any] = {}
+            modified, positions, from_original = editor.edit_with_origins(
+                raw, data["modifications"], original=original, excluded=excluded,
+            )
         except editor.OperationError as exc:
             g.applied_before_error = [step["type"] for step in data["modifications"][:exc.index - 1]]
             name = data["modifications"][exc.index - 1].get("type")
             if isinstance(name, str):
                 raise ValueError(f"Operation {exc.index} ({name}): {exc.reason}") from exc
             raise
-        result = document(modified, original=original, connector=connector)
+        result = document(modified, original=original, connector=connector, model_profile=model_profile)
         result["applied"] = [step["type"] for step in data["modifications"]]
+        if request.mimetype == "multipart/form-data" and excluded:
+            # Only the values still hidden after the entire validated plan.
+            result["property_inclusion"] = excluded
         result["block_origins"] = positions
         if from_original:
             result["block_origins_from_original"] = True
@@ -601,22 +762,35 @@ def create_app() -> Flask:
 
     @app.post("/api/export")
     def api_export() -> Response:
-        data = body(*DELIVERY, optional=("format", "draft", "default_extensions"))
+        data = body(*DELIVERY, optional=("format", "draft", "default_extensions", "template_extensions"))
         delivery = reviews.check(data)
         fmt, draft = data.get("format", "bin"), flag(data, "draft")
-        if fmt not in interchange.EXPORT_FORMATS:
-            raise ValueError("Unsupported export format")
-        if "default_extensions" in data:
+        if "template_extensions" in data:
+            if not draft or "default_extensions" in data:
+                raise ValueError("Choose only template extensions and acknowledge the offline draft")
+            content = interchange.encode_default_template(
+                delivery.candidate, data["template_extensions"], fmt, edited_from=delivery.original,
+            )
+            suffix = "bin" if fmt == "cru-bin" else fmt
+            filename = f"edid-cru-template-draft.{suffix}"
+        elif "default_extensions" in data:
+            if delivery.model_profile:
+                raise ValueError(_PROFILE_BASELINE)
             if fmt not in interchange.DEFAULT_EXPORT_FORMATS or draft:
-                raise ValueError("CRU defaults require valid DAT, TXT or CSV output with draft mode off")
+                raise ValueError("CRU defaults require CRU partial BIN, DAT, TXT, CSV or INF with draft mode off")
             # The encoder rechecks normal export validity and the requested original positions.
             content = interchange.encode_default_export(
                 delivery.original, delivery.candidate, data["default_extensions"], fmt,
             )
-            filename = f"edid-cru-defaults.{fmt}"
+            suffix = "bin" if fmt == "cru-bin" else fmt
+            filename = f"edid-cru-defaults.{suffix}"
         else:
+            if fmt == "cru-bin":
+                raise ValueError("Choose at least one default extension for a CRU partial binary")
+            if fmt not in interchange.EXPORT_FORMATS:
+                raise ValueError("Unsupported export format")
             if draft:
-                validate_draft(delivery.candidate)
+                validate_draft(delivery.candidate, edited_from=delivery.original)
             else:
                 validate_export(delivery.original, delivery.candidate)
             content = interchange.export_edid(delivery.candidate, fmt)
@@ -648,11 +822,31 @@ def create_app() -> Flask:
     def api_trials() -> Response:
         return jsonify(trials=trials.recent(owner()))
 
+    @app.post("/api/trial/recovery")
+    def api_trial_recovery() -> Response:
+        data = body("trial_id", "connector", "action", optional=("dry_run", "confirm", "review_sha256"))
+        validate_connector(data["connector"])
+        if not isinstance(data["trial_id"], str) or data["action"] not in ("restore", "bypass"):
+            raise ValueError("Specify the trial and choose restore or bypass")
+        supplied = data.get("review_sha256")
+        if flag(data, "dry_run"):
+            if "confirm" in data or "review_sha256" in data:
+                raise ValueError("Review recovery separately before confirming")
+        else:
+            confirmed(data)
+            if not isinstance(supplied, str) or len(supplied) != 64:
+                raise ValueError("Supply the recovery review_sha256 from the preview")
+        return jsonify(trials.recover(owner(), data["trial_id"], data["connector"], data["action"], reviews, supplied))
+
     @app.post("/api/trial")
     def api_trial() -> tuple[Response, int]:
-        data = body("trial_id", "decision")
+        data = body("trial_id", "decision", optional=("shortcut",))
         if not isinstance(data["trial_id"], str) or data["decision"] not in ("keep", "undo", "status", "observe"):
             raise ValueError("Specify the trial_id and a decision of keep, undo, status or observe")
+        if "shortcut" in data:
+            if data["shortcut"] != "F8" or data["decision"] != "undo":
+                raise ValueError("F8 can only undo a pending trial")
+            return _trial_response(trials.undo_shortcut(owner(), data["trial_id"]))
         return _trial_response(trials.lookup(owner(), data["trial_id"]), data["decision"])
 
     return app
