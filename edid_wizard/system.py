@@ -46,6 +46,7 @@ __all__ = [
     "require_root",
     "reset_override",
     "restore_override",
+    "review_restore_override",
     "validate_confirmation",
     "validate_connector_candidate",
     "validate_driver_capacity",
@@ -75,11 +76,12 @@ class OverrideRollbackError(OSError):
 
 @dataclass(frozen=True)
 class DisplayEdit:
-    """One connector, the bytes reviewed for it and its requested replacement."""
+    """One connector and its reviewed EDIDs. An expected override of b"" pins an empty slot."""
 
     connector: str
     original: bytes | None
     candidate: bytes
+    expected_override: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +95,11 @@ class OverrideSnapshot:
     activate: bool = False
     baseline: bytes | None = None
 
+    @property
+    def metadata_sha256(self) -> str:
+        """Digest of the exact sidecar bytes required by load_override_snapshot."""
+        return hashlib.sha256(_metadata(self)).hexdigest()
+
 
 @dataclass(frozen=True)
 class OverrideStatus:
@@ -100,6 +107,7 @@ class OverrideStatus:
     original: bytes
     override: bytes | None
     activation_issue: str | None = None
+    connection_unknown: bool = False
 
     @property
     def active(self) -> bool:
@@ -267,10 +275,14 @@ def _read_override(path: Path, identity: tuple[int, int]) -> bytes | None:
     return data or None
 
 
+def _connector_status(connector: str, drm_base: str) -> bytes:
+    validate_connector(connector)
+    return _read_file(Path(drm_base) / connector / "status", 64).strip()
+
+
 def connector_connected(connector: str, *, drm_base: str = _DRM) -> bool:
     """Read the current connector status independently of any cached EDID."""
-    validate_connector(connector)
-    return _read_file(Path(drm_base) / connector / "status", 64).strip() == b"connected"
+    return _connector_status(connector, drm_base) == b"connected"
 
 
 def _property(connector: str, drm_base: str) -> bytes:
@@ -290,49 +302,54 @@ def override_status(
     if type(allow_empty) is not bool:
         raise ValueError("allow_empty must be boolean")
 
-    def display() -> tuple[bool, bytes]:
+    def display() -> tuple[bytes, bytes]:
         try:
-            if not connector_connected(connector, drm_base=drm_base):
-                return False, b""
+            status = _connector_status(connector, drm_base)
+            if status != b"connected":
+                return status, b""
             try:
-                return True, read_edid_from_drm(connector, drm_base=drm_base)
+                return status, read_edid_from_drm(connector, drm_base=drm_base)
             except _EmptyEdid:
                 if not allow_empty:
                     raise
                 if not connector_connected(connector, drm_base=drm_base):
                     raise ValueError(f"Display connection changed while reading {connector}") from None
-                return True, b""
+                return status, b""
         except (FileNotFoundError, PermissionError) as exc:
             # Firmware can work without debugfs. Losing sysfs is a different failure.
             raise ValueError(f"Display connection changed while reading {connector}") from exc
 
     path = _override_path(connector, debug_base)
     identity = _node(path)
-    connected, original = display()
+    status, original = display()
+    connected = status == b"connected"
+    issue = None
     try:
         override = _read_override(path, identity)
-        # Hotplug can replace the EDID without a visible disconnected interval.
-        if (connected, original) != display():
-            raise ValueError(f"Display connection changed while reading {connector}")
         if allow_empty and connected and not original:
-            if _read_override(path, identity) != override:
-                raise ValueError(f"Override changed while reading {connector}")
-            return OverrideStatus(
-                True, b"", override,
+            issue = (
                 f"Linux reports an empty EDID on {connector}. "
-                "Check the connector and read the display again before making changes.",
+                "Check the connector and read the display again before making changes."
             )
+        elif override is not None:
+            try:
+                validate_driver_capacity(connector, override, drm_base=drm_base)
+                if connected:
+                    validate_candidate(original, override)
+            except (OSError, ValueError) as exc:
+                # Keep both readbacks available when existing state cannot be used.
+                issue = str(exc)
+        # A hotplug can change the property without a disconnected interval.
+        # A staged override can change independently, even while validating.
+        if (status, original) != display():
+            raise ValueError(f"Display connection changed while reading {connector}")
+        if _read_override(path, identity) != override:
+            raise ValueError(f"Override changed while reading {connector}")
     except FileNotFoundError as exc:
         raise ValueError(f"The override endpoint changed at {path}") from exc
-    if override is not None:
-        try:
-            validate_driver_capacity(connector, override, drm_base=drm_base)
-            if connected:
-                validate_candidate(original, override)
-        except (OSError, ValueError) as exc:
-            # Keep both readbacks available when existing state cannot be used.
-            return OverrideStatus(connected, original, override, str(exc))
-    return OverrideStatus(connected, original, override)
+    return OverrideStatus(
+        connected, original, override, issue, connection_unknown=status not in (b"connected", b"disconnected"),
+    )
 
 
 def _metadata(snapshot: OverrideSnapshot) -> bytes:
@@ -433,6 +450,36 @@ def _write_once(fd: int, data: bytes) -> None:
         raise OSError(errno.EIO, f"Short override write ({count} of {len(data)} bytes)")
 
 
+def _check_restore_slot(
+    snapshot: OverrideSnapshot, current: bytes | None, *, failed_write: bytes | None = None,
+) -> None:
+    # A temporary reset can leave an empty slot. Only a payload we actually
+    # attempted can account for a short prefix during compensation.
+    expected = snapshot.applied if failed_write is None else failed_write
+    if current in (snapshot.previous, expected or None):
+        return
+    if failed_write is not None and (
+        (current is not None and failed_write.startswith(current))
+        or (current is None and snapshot.baseline is not None)
+    ):
+        return
+    if current is None:
+        raise ValueError(
+            f"The override slot is empty on {snapshot.connector}. Cannot verify ownership to replay the previous "
+            "override. Keep the backup and check the connector."
+        )
+    raise ValueError(f"Refusing to overwrite a newer override for {snapshot.connector}")
+
+
+def _check_restore_display(snapshot: OverrideSnapshot, actual: bytes) -> None:
+    if actual in (snapshot.original, snapshot.applied, snapshot.previous, snapshot.baseline):
+        return
+    # A reset can expose the native EDID. Require the same display before replay.
+    if snapshot.applied or snapshot.previous is None or actual[8:16] != snapshot.original[8:16]:
+        raise ValueError(f"The connected display changed for {snapshot.connector}")
+    validate_candidate(actual, snapshot.previous)
+
+
 @dataclass(frozen=True)
 class _Endpoint:
     connector: str
@@ -465,11 +512,22 @@ class _Endpoint:
     def current(self) -> bytes:
         return _property(self.connector, self.drm_base)
 
+    def property_before_write(self, value: bytes) -> bytes:
+        # Driver discovery can span a hotplug. Read the property afterwards,
+        # then check ownership of the override slot last.
+        validate_driver_capacity(self.connector, value, drm_base=self.drm_base)
+        return self.current()
+
+    def replay(self, value: bytes, *, expected: bytes | None, active: bytes) -> None:
+        if self.property_before_write(value) != active:
+            raise ValueError(f"The DRM property changed before replay for {self.connector}")
+        self.require_override(expected)
+        self.send(value)
+
     def send(self, value: bytes | None) -> None:
+        """Issue a single command after the caller has checked the slot."""
         if _node(self.path) != self.identity:
             raise ValueError(f"Changed override endpoint for {self.connector}")
-        if value is not None:
-            validate_driver_capacity(self.connector, value, drm_base=self.drm_base)
         try:
             _write_once(self.fd, value if value is not None else b"reset")
         except OSError as error:
@@ -581,6 +639,15 @@ class _Endpoint:
             raise OSError(f"Override snapshot failed verification at {path}")
         return snapshot
 
+    def check_prepared(self, snapshot: OverrideSnapshot) -> None:
+        """Recheck the live target after backup I/O or a peer's mode scan."""
+        if self.property_before_write(snapshot.applied) != snapshot.original:
+            raise ValueError(f"Display changed during preparation for {self.connector}")
+        if snapshot.activate:
+            self.check_force()
+        if self.read() != snapshot.previous:
+            raise ValueError(f"Override changed during preparation for {self.connector}")
+
     def verify(self, snapshot: OverrideSnapshot, *, require_active: bool = False) -> None:
         if snapshot.endpoint != self.identity or self.read() != (snapshot.applied or None):
             raise ValueError(f"The override changed after writing {self.connector}")
@@ -611,9 +678,10 @@ class _Endpoint:
         self,
         snapshot: OverrideSnapshot,
         *,
-        failed_write: bool = False,
+        failed_write: bytes | None = None,
         rollback: bool = False,
         require_active: bool = False,
+        reviewed: OverrideStatus | None = None,
     ) -> None:
         verify_property = snapshot.activate or require_active
         if snapshot.endpoint != self.identity:
@@ -626,24 +694,18 @@ class _Endpoint:
                 raise
             # A completed trial may have lost ownership. An interrupted command
             # can also be inspected through the descriptor that issued it.
-            current = self._read_interrupted() if failed_write else self.read()
+            current = self._read_interrupted() if failed_write is not None else self.read()
+        if reviewed is not None:
+            if verify_property:
+                self.check_force()
+            if current != reviewed.override or self.current() != reviewed.original:
+                raise ValueError(f"The reviewed override or DRM property changed for {self.connector}")
+            self.require_override(current)
         restored = current == snapshot.previous
         cleared = current is None
         if restored and not verify_property:
             return
-        # Account for an interrupted write or our temporary reset during
-        # replacement. A different complete override belongs to another writer.
-        interrupted = failed_write and (
-            (current is not None and snapshot.applied.startswith(current))
-            or (cleared and snapshot.baseline is not None)
-        )
-        if not restored and not interrupted and current != (snapshot.applied or None):
-            if cleared:
-                raise ValueError(
-                    f"The override slot is empty on {self.connector}. Cannot verify ownership to replay the previous "
-                    "override. Keep the backup and check the connector."
-                )
-            raise ValueError(f"Refusing to overwrite a newer override for {self.connector}")
+        _check_restore_slot(snapshot, current, failed_write=failed_write)
         # Never put a stored EDID on a replacement display. Removing our own
         # override remains safe even if the connector was unplugged.
         replay_active = False
@@ -653,12 +715,11 @@ class _Endpoint:
                     self.connector, snapshot.baseline or snapshot.original, snapshot.previous, drm_base=self.drm_base,
                 )
                 actual = self.current()
+                if reviewed is not None and actual != reviewed.original:
+                    raise ValueError(f"The reviewed DRM property changed for {self.connector}")
+                _check_restore_display(snapshot, actual)
                 if actual == snapshot.baseline:
                     prior = actual
-                elif actual not in (snapshot.original, snapshot.applied, snapshot.previous):
-                    if snapshot.applied or actual[8:16] != snapshot.original[8:16]:
-                        raise ValueError(f"The connected display changed for {self.connector}")
-                    validate_candidate(actual, snapshot.previous)
             except (OSError, ValueError):
                 if rollback and snapshot.applied and not restored and not cleared:
                     self.require_override(current)
@@ -681,7 +742,8 @@ class _Endpoint:
                     )
                     if self.current() != snapshot.baseline or self.read() is not None:
                         raise ValueError(f"The original display changed during restoration for {self.connector}")
-                    prior = snapshot.baseline
+                    actual = snapshot.baseline
+                    prior = actual
                     current = None
                 except BaseException:
                     # If the reset failed and the original active state persists,
@@ -690,8 +752,7 @@ class _Endpoint:
                         validate_candidate(snapshot.baseline, snapshot.applied)
                         # A delayed reprobe can expose another display during validation.
                         if self._observed(cleared=True) == snapshot.applied:
-                            self.require_override(None)
-                            self.send(snapshot.applied)
+                            self.replay(snapshot.applied, expected=None, active=snapshot.applied)
                     raise
             if verify_property and snapshot.previous != snapshot.original and actual != snapshot.original:
                 # A different override was staged but inactive before the trial.
@@ -700,8 +761,9 @@ class _Endpoint:
                     self.send(None)
                     self.activate(snapshot.original, prior=actual, override=None)
                 finally:
-                    if self._observed(cleared=True) in (actual, snapshot.original) and self.read() is None:
-                        self.send(snapshot.previous)
+                    visible = self._observed(cleared=True)
+                    if visible is not None and visible in (actual, snapshot.original) and self.read() is None:
+                        self.replay(snapshot.previous, expected=None, active=visible)
                 restored = True
             # A retry can find both properties restored even though the
             # earlier scan failed. A manual live undo still requests one.
@@ -709,9 +771,11 @@ class _Endpoint:
             replay_active = snapshot.previous == snapshot.original and (not rollback or actual != snapshot.original)
             if verify_property and replay_active and not restored:
                 self.check_force()
-                self.require_override(current)
         if not restored:
-            self.send(snapshot.previous)
+            if snapshot.previous is None:
+                self.send(None)
+            else:
+                self.replay(snapshot.previous, expected=current, active=actual)
         if verify_property:
             if snapshot.previous in (None, snapshot.original):
                 self.activate(
@@ -721,10 +785,11 @@ class _Endpoint:
 
 
 @contextmanager
-def _locked(connector: str, drm_base: str, debug_base: str) -> Iterator[_Endpoint]:
+def _locked(connector: str, drm_base: str, debug_base: str, *, read_only: bool = False) -> Iterator[_Endpoint]:
     path = _override_path(connector, debug_base)
     identity = _node(path)
-    flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY if read_only else os.O_RDWR
+    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
         _lock(fd)
@@ -745,7 +810,7 @@ def _protected(
 ) -> Iterator[Callable[[], None]]:
     """Arm compensation before the first command and retain it through trial I/O."""
     changed = snapshots.copy() if already_written else []
-    pending: OverrideSnapshot | None = None
+    pending: tuple[OverrideSnapshot, bytes] | None = None
     committed = False
     retained = not trial
 
@@ -759,8 +824,8 @@ def _protected(
         if not already_written:
             for snapshot in snapshots:
                 target = devices[snapshot.connector]
-                if target.current() != snapshot.original or target.read() != snapshot.previous:
-                    raise ValueError(f"Display or override changed during preparation for {target.connector}")
+                if len(snapshots) > 1:
+                    target.check_prepared(snapshot)
                 command = snapshot.previous != (snapshot.applied or None)
                 if command or ((trial or snapshot.activate) and snapshot.original != snapshot.applied):
                     changed.append(snapshot)
@@ -769,14 +834,16 @@ def _protected(
                     # A current cap can hide both the original capabilities and a
                     # monitor swap. Prove the saved baseline on the live connector
                     # before sending the replacement, under this same lock.
-                    pending = snapshot
+                    pending = snapshot, b""
                     target.send(None)
                     target.activate(snapshot.baseline, prior=visible, override=None)
                     visible = snapshot.baseline
-                    if target.current() != visible or target.read() is not None:
+                    current = target.property_before_write(snapshot.applied)
+                    target.check_force()
+                    if current != visible or target.read() is not None:
                         raise ValueError(f"The original display changed before applying to {target.connector}")
                 if command:
-                    pending = snapshot
+                    pending = snapshot, snapshot.applied
                     target.send(snapshot.applied or None)
                     pending = None
                 if snapshot.activate:
@@ -797,14 +864,15 @@ def _protected(
                 try:
                     devices[prior.connector].restore(
                         prior,
-                        failed_write=prior is pending,
+                        failed_write=pending[1] if pending is not None and prior is pending[0] else None,
                         rollback=True,
                         require_active=trial and bool(prior.applied),
                     )
                 except BaseException as exc:
                     failures[prior.connector] = f"{prior.connector} ({exc}), backup {prior.backup_path}"
-            if trial and changed and len(snapshots) > 1:
-                # A GPU reprobe can update other connectors, including unchanged ones.
+            # A single compensated target was verified by restore(). A scan can
+            # affect other connectors, even when every override already matched.
+            if trial and (not changed or len(snapshots) > 1):
                 for prior in snapshots:
                     if prior.connector not in failures:
                         try:
@@ -824,7 +892,6 @@ def _operation(
     backup_dir: str | None,
     drm_base: str,
     debug_base: str,
-    expected_override: bytes | None = None,
     expected_baseline: bytes | None = None,
     trial: bool = False,
     activate: bool = False,
@@ -839,12 +906,21 @@ def _operation(
         validate_driver_capacity(edit.connector, edit.candidate, drm_base=drm_base)
     with ExitStack() as locks:
         devices = {name: locks.enter_context(_locked(name, drm_base, debug_base)) for name in sorted(connectors)}
+        if len(edits) > 1:
+            # Reject stale group reviews before creating even the first backup.
+            for edit in edits:
+                if edit.expected_override is not None:
+                    devices[edit.connector].require_override(edit.expected_override or None)
         snapshots = [
             devices[edit.connector].prepare(
-                edit.candidate, edit.original, backup_dir, activate, expected_override, expected_baseline,
+                edit.candidate, edit.original, backup_dir, activate, edit.expected_override, expected_baseline,
             )
             for edit in edits
         ]
+        # Verify every member before the first command. Groups repeat this at
+        # each target because a peer's scan can change its state.
+        for snapshot in snapshots:
+            devices[snapshot.connector].check_prepared(snapshot)
         with _protected(devices, snapshots, trial=trial) as keep:
             yield snapshots, keep
 
@@ -881,11 +957,10 @@ def write_edid_to_drm(
     _validate_input(data)
     require_root("write_edid_to_drm")
     with _operation(
-        [DisplayEdit(connector, expected_original, data)],
+        [DisplayEdit(connector, expected_original, data, expected_override)],
         backup_dir=backup_dir,
         drm_base=drm_base,
         debug_base=debug_base,
-        expected_override=expected_override,
         expected_baseline=expected_baseline,
         activate=activate,
     ) as (snapshots, _):
@@ -903,9 +978,11 @@ def write_trial(
     drm_base: str = _DRM,
     debug_base: str = _DEBUG,
     expected_original: bytes | None = None,
+    expected_override: bytes | None = None,
 ) -> Iterator[tuple[OverrideSnapshot, Callable[[], None]]]:
     """Keep one lock from preflight through the final readback or verified undo.
 
+    Use expected_override=b"" to require an empty slot. None omits that assertion.
     Each live write requests a guarded mode scan. Even staging-only trials
     can be kept only when the DRM property matches at confirmation and exit.
     Prompt output, input and all messages that may fail belong inside the context.
@@ -915,7 +992,7 @@ def write_trial(
     _validate_input(data)
     require_root("write_trial")
     with _operation(
-        [DisplayEdit(connector, expected_original, data)],
+        [DisplayEdit(connector, expected_original, data, expected_override)],
         backup_dir=backup_dir,
         drm_base=drm_base,
         debug_base=debug_base,
@@ -944,7 +1021,8 @@ def _release_disconnected_override(
         endpoint.check_force()
         if _read_file(status, 64) != b"disconnected\n" or _node(status, "DRM status") != identity:
             return False
-        # Never request a mode scan here or replay a payload onto a new display.
+        # A writer outside the lock can stage a new payload during either read.
+        endpoint.require_override(installed)
         endpoint.send(None)
         return True
 
@@ -1031,6 +1109,43 @@ def write_edid_to_connectors(
         return dict.fromkeys(names, f"Aborted: {exc}")
 
 
+def _check_restore_options(snapshot: OverrideSnapshot, activate: bool) -> None:
+    if type(activate) is not bool or (activate and not snapshot.applied):
+        raise ValueError("activate must be boolean and applies only to a saved override write")
+    _validate_snapshot(snapshot)
+
+
+def review_restore_override(
+    snapshot: OverrideSnapshot,
+    *,
+    activate: bool = False,
+    drm_base: str = _DRM,
+    debug_base: str = _DEBUG,
+) -> OverrideStatus:
+    """Check a saved undo against the live connector without opening any file for writing."""
+    _check_restore_options(snapshot, activate)
+    connector = snapshot.connector
+    with _locked(connector, drm_base, debug_base, read_only=True) as target:
+        if snapshot.endpoint != target.identity:
+            raise ValueError(f"The original endpoint changed for {connector}")
+        current = override_status(connector, drm_base=drm_base, debug_base=debug_base)
+        if not current.connected:
+            raise ValueError(f"Connector {connector} is not connected")
+        _check_restore_slot(snapshot, current.override)
+        _check_restore_display(snapshot, current.original)
+        verify = activate or snapshot.activate
+        if verify:
+            target.check_force()
+        if snapshot.previous is not None and (verify or current.override != snapshot.previous):
+            validate_connector_candidate(
+                connector, snapshot.baseline or snapshot.original, snapshot.previous, drm_base=drm_base,
+            )
+        if target.current() != current.original:
+            raise ValueError(f"The DRM property changed while reviewing {connector}")
+        target.require_override(current.override)
+        return current
+
+
 def restore_override(
     snapshot: OverrideSnapshot,
     *,
@@ -1038,16 +1153,17 @@ def restore_override(
     activate: bool = False,
     drm_base: str = _DRM,
     debug_base: str = _DEBUG,
+    reviewed: OverrideStatus | None = None,
 ) -> None:
-    """Restore the exact saved override or issue the kernel reset command for absence."""
+    """Restore the saved slot. A supplied review also pins the backup pair and both live readbacks."""
     _require_confirm(confirm)
     validate_connector(snapshot.connector)
     require_root("restore_override")
-    if type(activate) is not bool or (activate and not snapshot.applied):
-        raise ValueError("activate must be boolean and applies only to a saved override write")
-    _validate_snapshot(snapshot)
+    _check_restore_options(snapshot, activate)
     with _locked(snapshot.connector, drm_base, debug_base) as target:
-        target.restore(snapshot, require_active=activate)
+        if reviewed is not None and load_override_snapshot(snapshot.backup_path) != snapshot:
+            raise ValueError("The reviewed override backup changed. Repeat the dry run.")
+        target.restore(snapshot, require_active=activate, reviewed=reviewed)
 
 
 @contextmanager

@@ -50,7 +50,7 @@ namespaces = false
 [tool.setuptools.package-data]
 edid_wizard = ["py.typed", "data/*.svg"]
 "edid_wizard.web" = [
-    "templates/**/*.html", "static/**/*.js", "static/**/*.css", "static/**/*.json",
+    "templates/**/*.html", "static/**/*.js", "static/**/*.css", "static/strings.json",
 ]
 
 [project.scripts]

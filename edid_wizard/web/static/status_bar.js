@@ -35,6 +35,7 @@
         else if (status?.error) label = "status_fetch_failed";
         else if (status?.state_label === "access_limited") label = "access_limited";
         else if (status?.service_reload_id || status?.issues?.length) label = "mismatch_needs_investigation";
+        else if (status?.state_label === "oneshot_consumed") label = "oneshot_consumed";
         else if (status?.pending_confirmation) label = verified(status) ? "trial_ready" : "trial_waiting";
         else if (status?.installation_id && saved !== loaded) label = "persisted_drifted_from_loaded";
         else if (status?.installation_id) label = verified(status)
@@ -78,7 +79,10 @@
         root.dataset.stateLabel = summary.label;
         byId("status-summary-headline").textContent = strings?.[summary.label]?.headline || "Display status";
         byId("status-summary-body").textContent = summary.body;
-        const waiting = owners.filter(name => records.get(name)?.service_reload_id || records.get(name)?.pending_confirmation).length;
+        const waiting = owners.filter(name => {
+            const record = records.get(name);
+            return record?.transaction_pending || record?.service_reload_id || record?.pending_confirmation;
+        }).length;
         byId("status-manage-btn").textContent = waiting ? waiting + " pending · Manage" :
             (owners.length ? "Installations (" + owners.length + ")" : "Installations");
         document.dispatchEvent(new CustomEvent("edid-installations-change"));
@@ -131,7 +135,8 @@
             if (name !== connector) latest.set(name, await statusFor(name));
             if (epoch !== generation) return false;
         }
-        if (connector && (latest.get(connector).service_reload_id || latest.get(connector).installation_id)
+        const selected = latest.get(connector);
+        if (connector && (selected.transaction_pending || selected.service_reload_id || selected.installation_id)
             && !names.includes(connector)) {
             names = [...names, connector];
         }

@@ -119,6 +119,39 @@ def test_monitor_inf_indexed_override_and_real_cru_delreg():
     assert import_edid("\r\n".join(rows).encode("utf-16")) == raw
 
 
+@pytest.mark.parametrize("directives_first", [True, False])
+def test_inf_directives_determine_section_roles_regardless_of_names_and_order(directives_first):
+    raw = _doc()
+    directives = (
+        b"[Monitor.Install.HW]\r\ndElReG = Other,\\ ; cleanup\r\n DEL_CURRENT_REG\r\n"
+        b'AddReg = DPMS, "Panel,Data;1", Monitor.DelReg\r\n'
+    )
+    entries = (
+        b"[del_current_reg]\r\nHKR,EDID_OVERRIDE\r\n"
+        b"[Panel,DATA;1]\r\nHKR,EDID_OVERRIDE,0,1," + raw.hex(",").encode() + b"\r\n"
+    )
+    for rows in (entries, entries.replace(b"[Panel,DATA;1]", b"[Monitor.DelReg]")):
+        wire = directives + rows if directives_first else rows + directives
+        assert import_edid(wire) == import_edid(wire, "inf") == raw
+
+
+@pytest.mark.parametrize("header", [
+    b"[Monitor.Install.HW]\nDelReg=Monitor.DelReg\n[Monitor.DelReg]",
+    b"[Monitor.Install.HW]\nAddReg=Other\n[Unreferenced]",
+    b"[Monitor.Install.HW]\nAddReg=Data\nDelReg=Extra,DATA\n[Data]",
+    b"[Monitor.Install.HW]\nAddReg=Data\n[Data]\nHKR,EDID_OVERRIDE",
+    b"[Monitor.DelReg]",
+    b"[NotDelReg]\nHKR,EDID_OVERRIDE\n[Data]",
+    b"[Monitor.Install.HW]\nAddReg=Data,\n[Data]",
+    b'[Monitor.Install.HW]\nAddReg="Data\n[Data]',
+])
+def test_inf_rejects_misplaced_overrides_and_ambiguous_section_references(header):
+    wire = header + b"\nHKR,EDID_OVERRIDE,0,1," + _doc().hex(",").encode()
+    for fmt in ("auto", "inf"):
+        with pytest.raises(ValueError):
+            import_edid(wire, fmt)
+
+
 @pytest.mark.parametrize("problem", ["duplicate", "missing", "oversized", "bad-flag", "two-models", "extra"])
 def test_refuse_ambiguous_inf(problem):
     inf = export_edid(_doc(_cta()), "inf")

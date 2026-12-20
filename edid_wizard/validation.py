@@ -127,7 +127,7 @@ def link_limits(edid: EdidData) -> LinkLimits:
     hdmi = vendor.get("hdmi", b"").ljust(8, b"\0")
     forum = vendor.get("forum", b"").ljust(13, b"\0")
     amd = _parse_amd_vsdb(vendor["amd"]) if "amd" in vendor else None
-    hf = _parse_hf_vsdb(vendor["forum"]) if "forum" in vendor else None
+    hf = _parse_hf_vsdb(vendor["forum"], require_v1=True) if "forum" in vendor else None
     frl = hf.max_frl_rate if hf else 0
     dsc_frl = hf.dsc_frl_rate if hf else 0
     if hf and (issues := forum_selector_issues(hf)):
@@ -256,7 +256,7 @@ def hdmi_vrr_ceiling(link: LinkLimits, signals: Iterable[Signal], *, by_mode: bo
 
 def _check_link(
     original: LinkLimits, final: LinkLimits, old: tuple[Signal, ...], new: tuple[Signal, ...],
-    prior: set[Signal], inferred: set[Signal],
+    old_extra: set[Signal], new_extra: set[Signal],
 ) -> None:
     # Check the completed document across every CTA collection. An inconsistent
     # original must remain readable so the editor can repair the bad limits.
@@ -290,7 +290,7 @@ def _check_link(
             return hdmi_vrr_ceiling(link, chain(modes, extra), by_mode=True)
         return link.vrr_max
 
-    # Inferred DRM modes can widen the effective range on Linux. They cannot
+    # DRM aliases and inferred modes can widen the Linux range. They cannot
     # establish display support for a higher explicitly advertised ceiling.
     new_max = vrr_max(final, new)
     old_max = vrr_max(original, old)
@@ -300,9 +300,9 @@ def _check_link(
         ("HDMI VRR", final.vrr_min, new_max, original.vrr_min, old_max),
         ("AMD FreeSync", final.amd_min, final.amd_max, original.amd_min, original.amd_max),
     ]
-    if prior or inferred:
-        intervals.append(("HDMI VRR", final.vrr_min, vrr_max(final, new, inferred),
-                          original.vrr_min, vrr_max(original, old, prior)))
+    if old_extra or new_extra:
+        intervals.append(("HDMI VRR", final.vrr_min, vrr_max(final, new, new_extra),
+                          original.vrr_min, vrr_max(original, old, old_extra)))
     for label, lo, hi, before_lo, before_hi in intervals:
         if (lo, hi) == (before_lo, before_hi) or not (lo or hi):
             continue
@@ -665,9 +665,14 @@ def _only_420(signal: Signal, restricted: dict[Signal, set[int]]) -> bool:
     )
 
 
+def _ordered_inferred(signals: set[Signal]) -> list[Signal]:
+    """Use the full clock and geometry to break ties in rounded refresh labels."""
+    return sorted(signals, key=lambda s: (s.label, s.pixel_clock_khz, s.h_total, s.v_total, s.sync))
+
+
 def _check_range_claims(
     before: EdidData, after: EdidData, old: Inventory, new: Inventory, known: dict[Signal, float],
-    *, added_aliases: list[Signal], recheck_inferred: bool,
+    *, added_aliases: list[Signal], new_projection: bool, recheck_inferred: bool,
 ) -> tuple[set[Signal], set[Signal]]:
     """Check range authority and supply implicit signals for the same checks as listed ones."""
     continuous = bool(after.raw[24] & 1)
@@ -685,7 +690,10 @@ def _check_range_claims(
     additions.update(dict.fromkeys(added_aliases))
     changed = (before.base.display_range_limits != after.base.display_range_limits
                or _range_records(before) != _range_records(after))
-    if not changed and not additions and not (continuous and (old.modes != new.modes or recheck_inferred)):
+    # A previously hidden timing can be listed on a discrete display. Check
+    # any declared limits for ambiguity without requiring a range to exist.
+    if (not changed and not additions and not new_projection
+            and not (continuous and (old.modes != new.modes or recheck_inferred))):
         return set(), set()  # Preserve an untouched manufacturer quirk.
     original = checked_display_range(before)
     final = checked_display_range(after)
@@ -698,7 +706,7 @@ def _check_range_claims(
         else:
             _check_formula(original, final, continuous)
     prior, inferred = drm_inferred_modes(before, old), drm_inferred_modes(after, new)
-    additions.update(dict.fromkeys(s for s in sorted(inferred - prior, key=lambda s: s.label) if not _listed(s, known)))
+    additions.update(dict.fromkeys(s for s in _ordered_inferred(inferred - prior) if not _listed(s, known)))
     spans = timing_ranges(before)
     for signal in additions:
         if original is None and not spans:
@@ -849,6 +857,29 @@ def _can_retain_dsc(s: Signal, link: LinkLimits, *, only_420: bool) -> bool:
     return False
 
 
+def _check_declared_range(s: Signal, limits: DisplayRangeLimits, known: set[Signal], revision: int) -> None:
+    context = f"Timing {s.label}"
+    max_h = float(limits.max_h_rate_khz)
+    max_v = float(limits.max_v_rate_hz)
+    # EDID 1.3 saturates at 255. Only extend a saturated field to the
+    # maximum actually demonstrated by this display's own known timings.
+    if revision < 4 and max_h == 255:
+        max_h = max([max_h, *(v.h_rate_khz for v in known)])
+    if revision < 4 and max_v == 255:
+        max_v = max([max_v, *(v.ceiling_hz for v in known)])
+    if s.floor_hz < limits.min_v_rate_hz or s.ceiling_hz > max_v:
+        raise ValueError(f"{context} outside vertical range {limits.min_v_rate_hz}–{max_v:g} Hz")
+    if limits.max_pixel_clock_mhz and s.pixel_clock_khz > limits.max_pixel_clock_mhz * 1000:
+        raise ValueError(f"{context} exceeds the {limits.max_pixel_clock_mhz:g} MHz pixel clock limit")
+    width = _implicit.cvt_width(limits)
+    if width and s.width > width:
+        raise ValueError(f"{context} exceeds the {width} pixel CVT active width")
+    if s.h_rate_khz and not limits.min_h_rate_khz <= s.h_rate_khz <= max_h:
+        raise ValueError(f"{context} outside horizontal range {limits.min_h_rate_khz}–{max_h:g} kHz")
+    if not s.pixel_clock_khz:
+        raise ValueError(f"{context} lacks verified blanking and clock information")
+
+
 def _check_signal(
     s: Signal, limits: DisplayRangeLimits | None, link: LinkLimits, known: set[Signal],
     *, only_420: bool, revision: int, static_range: bool,
@@ -862,25 +893,7 @@ def _check_signal(
                 or s.pixel_clock_khz > max(v.pixel_clock_khz for v in known)):
             raise ValueError(f"{context} exceeds the modes of a display with no declared range")
     elif limits:
-        max_h = float(limits.max_h_rate_khz)
-        max_v = float(limits.max_v_rate_hz)
-        # EDID 1.3 saturates at 255. Only extend a saturated field to the
-        # maximum actually demonstrated by this display's own known timings.
-        if revision < 4 and max_h == 255:
-            max_h = max([max_h, *(v.h_rate_khz for v in known)])
-        if revision < 4 and max_v == 255:
-            max_v = max([max_v, *(v.ceiling_hz for v in known)])
-        if s.floor_hz < limits.min_v_rate_hz or s.ceiling_hz > max_v:
-            raise ValueError(f"{context} outside vertical range {limits.min_v_rate_hz}–{max_v:g} Hz")
-        if limits.max_pixel_clock_mhz and s.pixel_clock_khz > limits.max_pixel_clock_mhz * 1000:
-            raise ValueError(f"{context} exceeds the {limits.max_pixel_clock_mhz:g} MHz pixel clock limit")
-        width = _implicit.cvt_width(limits)
-        if width and s.width > width:
-            raise ValueError(f"{context} exceeds the {width} pixel CVT active width")
-        if s.h_rate_khz and not limits.min_h_rate_khz <= s.h_rate_khz <= max_h:
-            raise ValueError(f"{context} outside horizontal range {limits.min_h_rate_khz}–{max_h:g} kHz")
-        if not s.pixel_clock_khz:
-            raise ValueError(f"{context} lacks verified blanking and clock information")
+        _check_declared_range(s, limits, known, revision)
     if not _fits_link(s, link, only_420=only_420):
         raise ValueError(f"{context} exceeds the uncompressed HDMI link budget")
 
@@ -1024,6 +1037,25 @@ def _drm_420_routes(document: EdidData, modes: Inventory) -> set[int]:
     return allowed
 
 
+def _drm_unusable_vics(
+    visible: Iterable[tuple[Mode, Signal]], limits: LinkLimits, routes: set[int],
+) -> set[int]:
+    """Check the Linux 4:2:0 route for each picture aspect that needs it."""
+    missing: set[int] = set()
+    for mode, signal in visible:
+        if not _hdmi_420_timing(signal) or _hdmi_path(signal, limits, half=False):
+            continue
+        # Equal timing geometry can carry different VICs (118 and 120).
+        # Without a signalled aspect DRM matches the first eligible VIC.
+        if mode.source.endswith(("VIC", "4:2:0 only")) and not mode.source.endswith("HDMI VIC"):
+            vic = mode.code
+        else:
+            vic = _DRM_420_MATCH.get((_transport_key(signal), 1_000_000_000 // signal.pixel_clock_khz))
+        if vic is not None and (vic not in routes or not _hdmi_path(signal, limits, half=True)):
+            missing.add(vic)
+    return missing
+
+
 def _drm_link_excess(
     visible: Iterable[tuple[Mode, Signal]], limits: LinkLimits, inferred: set[Signal],
 ) -> set[tuple[Signal, bool]]:
@@ -1048,11 +1080,11 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
         raise ValueError("Display information (DI-EXT) differs from the original display")
     original_spans = timing_ranges(before)
     final_spans = timing_ranges(after)
-    check_declarations(before, after)
+    check_declarations(before, after, activation=activation)
     if Counter(new.reserved_stereo.values()) - Counter(old.reserved_stereo.values()):
         raise ValueError("Reserved DisplayID timing stereo code")
     if Counter(new.misplaced.values()) - Counter(old.misplaced.values()):
-        raise ValueError("Cannot change a DisplayID timing in an unsupported carrier layout")
+        raise ValueError("Cannot change a timing in an unsupported carrier layout")
     unsupported = _unmatched_adaptive(after, new)
     if unsupported and (added := unsupported - _unmatched_adaptive(before, old)):
         maximum, _ = min(added)
@@ -1071,6 +1103,7 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
     added_aliases: list[Signal] = []
     prior: set[Signal] = set()
     inferred: set[Signal] = set()
+    newly_visible: set[Signal] = set()
     prior_half = {m.code for m in old.supported() if m.source.endswith("4:2:0 only")}
     for mode in new.modes:
         half = mode.source.endswith("4:2:0 only")
@@ -1092,11 +1125,32 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
                     "without a matching signal in the original display"
                 )
             signals[claim, half] = _listed(claim, rates)
+
+    def check_extension_limits(signal: Signal) -> None:
+        if original_info:
+            check_displayinfo_timing(signal, before)
+        if final_info and final_info != original_info:
+            check_displayinfo_timing(signal, after)
+        check_displayid_timing(signal, original_spans)
+        if final_spans != original_spans:
+            check_displayid_timing(signal, final_spans)
+
+    def outside_range(signal: Signal) -> bool:
+        # Surface a lower companion for comparison only when a limit is
+        # crossed. An inherited discrepancy is handled by the comparison.
+        try:
+            check_extension_limits(signal)
+        except ValueError:
+            return True
+        return False
+
     # Compare both inventories against the same floors. An unchanged range
     # must also cover any newly exposed lower clock.
     scan_limits = new_range or old_range
-    old_visible = list(drm_mode_projections(before, old, scan_limits=scan_limits))
-    new_visible = list(drm_mode_projections(after, new, scan_limits=scan_limits))
+    extra_limits = outside_range if activation and (original_info or original_spans or final_spans) else None
+    old_visible = list(drm_mode_projections(before, old, scan_limits=scan_limits, outside_range=extra_limits))
+    new_visible = list(drm_mode_projections(after, new, scan_limits=scan_limits, outside_range=extra_limits))
+    old_wires: set[Signal] = {_wire_signal(s) for _, s in old_visible} if activation else set()
     retained = {(s, m.source.endswith("4:2:0 only")) for m, s in old_visible if s != m.signal}
     for mode, alias in new_visible:
         if alias == mode.signal:
@@ -1104,24 +1158,42 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
         # An unchanged interpretation cannot authorize a new explicit timing.
         # A retained pair may have been suppressed by a since-removed DTD.
         half = mode.source.endswith("4:2:0 only")
-        existing = ((alias, False) in retained or (alias, half) in retained
-                    or _listed(alias, listed if half else old_full)
-                    or (mode.source == "DTD" and _retained_vic_partner(before, old, mode.signal, alias)))
+        retained_alias = (alias, False) in retained or (alias, half) in retained
+        if not retained_alias and mode.source == "DTD" and _retained_vic_partner(before, old, mode.signal, alias):
+            # VIC 2/3 already provides 27.027 MHz even when only its DTD
+            # encoding needs a separate projection for the faster clock.
+            old_wires.add(_wire_signal(alias))
+            retained_alias = True
+        existing = retained_alias or _listed(alias, listed if half else old_full)
         signals.setdefault((alias, half), existing)
         if not existing:
             added_aliases.append(alias)
     if activation:
+        # A listed timing may have been skipped or suppressed by DRM. Compare
+        # actual wire signals across carriers, including range-based modes
+        # that become explicit when this edit switches off inference.
+        newly_visible = {s for _, s in new_visible if _wire_signal(s) not in old_wires}
         prior, inferred = _check_range_claims(
-            before, after, old, new, listed, added_aliases=added_aliases,
+            before, after, old, new, listed, added_aliases=added_aliases, new_projection=bool(newly_visible),
             recheck_inferred=old_link != new_link or original_spans != final_spans,
         )
-        for signal in sorted(inferred, key=lambda s: s.label):
+        if prior:
+            old_wires.update(_wire_signal(s) for s in prior)
+            newly_visible = {s for s in newly_visible if _wire_signal(s) not in old_wires}
+        for signal in _ordered_inferred(inferred):
+            if _wire_signal(signal) not in old_wires:
+                newly_visible.add(signal)
             # A prior Linux inference must not authorize a newly listed timing.
             signals.setdefault((signal, False), signal in prior or _listed(signal, old_full))
     old_paths = _hdmi_transport_signals(before, old, old_link)
     new_paths = _hdmi_transport_signals(after, new, new_link)
+    old_extra, new_extra = prior, inferred
+    if activation and new_link.vrr_min and not new_link.vrr_max:
+        # Switching to a mode-dependent maximum also exposes unchanged aliases.
+        old_extra = prior | {s for s, _ in retained}
+        new_extra = inferred | {s for m, s in new_visible if s != m.signal}
     _check_link(old_link, new_link, old_paths if old_link.vrr_min else (),
-                new_paths if new_link.vrr_min else (), prior, inferred)
+                new_paths if new_link.vrr_min else (), old_extra, new_extra)
     if new_link.hdmi:
         mandatory, packed = _hdmi_stereo(after, new, new_visible)
         if mandatory or packed:
@@ -1138,26 +1210,23 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
                 ):
                     raise ValueError("HDMI 3D frame packing exceeds the edited HDMI link budget")
     for (signal, half), existing in signals.items():
+        # Re-encoding a 4:2:0-only VIC as a DTD or DisplayID timing
+        # must not turn its half-rate transport into a full-rate claim.
+        if not existing and not half and _only_420(signal, restricted):
+            raise ValueError(f"Original display advertises {signal.label} only in 4:2:0")
+        if not existing or signal in newly_visible:
+            check_extension_limits(signal)
+        elif final_spans != original_spans:
+            check_displayid_timing(signal, final_spans, previous=original_spans)
         if not existing:
-            # Re-encoding a 4:2:0-only VIC as a DTD or DisplayID timing
-            # must not turn its half-rate transport into a full-rate claim.
-            if not half and _only_420(signal, restricted):
-                raise ValueError(f"Original display advertises {signal.label} only in 4:2:0")
-            if original_info:
-                check_displayinfo_timing(signal, before)
-            if final_info and final_info != original_info:
-                check_displayinfo_timing(signal, after)
-            check_displayid_timing(signal, original_spans)
-            if final_spans != original_spans:
-                check_displayid_timing(signal, final_spans)
             _check_signal(signal, old_range, old_link, known, only_420=half, revision=before.base.edid_revision,
                           static_range=bool(original_spans))
             if old_link != new_link or old_range != new_range:
                 _check_signal(signal, new_range or old_range, new_link, known,
                               only_420=half, revision=after.base.edid_revision, static_range=bool(original_spans))
             continue
-        if final_spans != original_spans:
-            check_displayid_timing(signal, final_spans, previous=original_spans)
+        if signal in newly_visible and old_range:
+            _check_declared_range(signal, old_range, known, before.base.edid_revision)
         if old_range and new_range and old_range != new_range:
             _check_edited_range(signal, old_range, new_range)
         if not (old_link.hdmi or old_link.forum_present):
@@ -1203,22 +1272,16 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
                 if half and (signal, False) in previous:
                     continue
                 raise ValueError(f"New Linux timing {signal.label} exceeds the uncompressed HDMI link budget")
-            # Linux parse_cta_y420cmdb uses the last map and the first 64
-            # ordinary SVDs. An EDID-order map can stay valid across a move.
+            # A new VIC may need a route even when the map did not change.
+            # Preserve an inherited shortfall only for the same Linux VIC.
             if old_link.hdmi and new_link.hdmi:
-                lost_vics = _drm_420_routes(before, old) - _drm_420_routes(after, new)
-                # A visible detailed timing can outlive the matching SVD. A
-                # 4:2:0 flag in a skipped CTA timing cannot replace the map.
-                for mode, signal in new_visible:
-                    if not lost_vics or not _hdmi_420_timing(signal):
-                        continue
-                    if mode.source.endswith(("VIC", "4:2:0 only")) and not mode.source.endswith("HDMI VIC"):
-                        vic = mode.code
-                    else:
-                        vic = _DRM_420_MATCH.get((_transport_key(signal), 1_000_000_000 // signal.pixel_clock_khz))
-                    if (vic in lost_vics and _hdmi_path(signal, old_link, half=True)
-                            and not _hdmi_path(signal, new_link, half=False)):
-                        raise ValueError(f"Linux loses the only usable HDMI transport for CTA VIC {vic}")
+                missing = _drm_unusable_vics(new_visible, new_link, _drm_420_routes(after, new))
+                if missing:
+                    routes = _drm_420_routes(before, old)
+                    if added_vics := missing - _drm_unusable_vics(old_visible, old_link, routes):
+                        vic = min(added_vics)
+                        reason = "loses the only" if vic in routes else "has no"
+                        raise ValueError(f"Linux {reason} usable HDMI transport for CTA VIC {vic}")
 
 
 def validate_draft(candidate: bytes) -> None:

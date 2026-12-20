@@ -119,7 +119,12 @@ class TestEdidDataFields:
 
     def test_standard_timing_fields(self):
         fields = {f.name for f in dataclasses.fields(StandardTiming)}
-        assert fields == {"h_active", "aspect_ratio", "refresh_rate"}
+        assert fields == {"h_active", "aspect_ratio", "refresh_rate", "offset"}
+        assert StandardTiming.__match_args__ == ("h_active", "aspect_ratio", "refresh_rate")
+        timing = StandardTiming(1280, "16:9", 60)
+        assert timing.offset is None
+        placed = dataclasses.replace(timing, offset=44)
+        assert placed.offset == 44 and placed == timing and repr(placed) == repr(timing)
 
     def test_display_range_limits_fields(self):
         fields = {f.name for f in dataclasses.fields(DisplayRangeLimits)}

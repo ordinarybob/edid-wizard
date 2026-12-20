@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, TypedDict
 
 from flask import abort
 
@@ -18,6 +18,44 @@ from ..persist._state import admin_cli
 from ._http import digest, failure
 
 _FINAL = ("kept", "reverted", "failed", "rollback_failed")
+
+
+class _Target(TypedDict):
+    connector: str
+    sha256: str
+    backup_path: str | None
+    recovery_command: str | None
+    recovery_preview_command: str | None
+
+
+def _observe(target: _Target) -> dict[str, Any]:
+    """Compare both live readbacks with this trial, without claiming ownership of a matching override."""
+    connector, expected = target["connector"], target["sha256"]
+    row = {"connector": connector, "sha256": expected}
+    try:
+        current = system.override_status(connector, allow_empty=True)
+    except (OSError, ValueError):
+        return {
+            **row, "activation": "unavailable", "connected": None, "edid_sha256": None, "override_sha256": None,
+        }
+    reported = digest(current.original) if current.connected and current.original else None
+    staged = digest(current.override) if current.override is not None else None
+    if current.connection_unknown:
+        activation = "connection_unknown"
+    elif not current.connected:
+        activation = "disconnected"
+    elif current.activation_issue is not None or reported is None:
+        activation = "unavailable"
+    elif staged == expected:
+        activation = "active" if current.active else "staged"
+    elif reported == expected:
+        activation = "conflict"
+    else:
+        activation = "absent" if staged is None else "different"
+    return {
+        **row, "activation": activation, "connected": None if current.connection_unknown else current.connected,
+        "edid_sha256": reported, "override_sha256": staged, "activation_issue": current.activation_issue,
+    }
 
 
 @contextmanager
@@ -40,10 +78,10 @@ class Trial:
         self.session_id = session_id
         self.connectors = frozenset(edit.connector for edit in edits)
         self.trial_id = secrets.token_urlsafe(24)
-        self._targets: list[dict[str, str | None]] = [
+        self._targets: list[_Target] = [
             {
                 "connector": edit.connector, "sha256": digest(edit.candidate),
-                "backup_path": None, "recovery_command": None,
+                "backup_path": None, "recovery_command": None, "recovery_preview_command": None,
             }
             for edit in edits
         ]
@@ -63,7 +101,9 @@ class Trial:
         for target, snapshot in zip(self._targets, snapshots, strict=True):
             backup = str(snapshot.backup_path)
             target["backup_path"] = backup
-            target["recovery_command"] = shlex.join(["sudo", admin_cli(), "restore-override", backup, "--confirm"])
+            command = ["sudo", admin_cli(), "restore-override", backup]
+            target["recovery_command"] = shlex.join([*command, "--confirm"])
+            target["recovery_preview_command"] = shlex.join([*command, "--dry-run"])
         return True
 
     def run(self, edits: list[system.DisplayEdit]) -> None:
@@ -118,6 +158,11 @@ class Trial:
             return self._state in _FINAL
 
     def result(self, decision: str = "status", *, wait_start: bool = False) -> tuple[dict[str, Any], int]:
+        if decision == "observe":
+            # Final targets cannot change. Read them outside the worker lock and never during history polling.
+            if not self.finished:
+                abort(409, "Wait until this trial finishes before checking the display.")
+            return {"trial_id": self.trial_id, "observations": [_observe(t) for t in self._targets]}, 200
         with self._lock:
             if wait_start:
                 self._lock.wait_for(lambda: self._state != "starting")
@@ -128,7 +173,10 @@ class Trial:
                 self._lock.notify_all()
                 self._lock.wait_for(lambda: self._state in _FINAL)
             pending = self._state == "pending"
-            active = self._state in ("pending", "kept")
+            kept = self._state == "kept"
+            # Only the Keep response has just verified the final readback.
+            active = pending or (kept and decision == "keep")
+            activation = "not_checked" if kept else self._state
             seconds = max(0, math.ceil(self._deadline - time.monotonic())) if pending else 0
             targets = [target.copy() for target in self._targets]
             return {
@@ -136,7 +184,7 @@ class Trial:
                 **(targets[0] if len(targets) == 1 else {"targets": targets}),
                 "state": self._state, "timeout_seconds": self.timeout, "seconds_remaining": seconds,
                 "pending_confirmation": pending,
-                "apply_verified": active, "activation": "active" if active else self._state,
+                "verified_at_keep": kept, "apply_verified": active, "activation": "active" if active else activation,
                 **self._error,
             }, self._status
 

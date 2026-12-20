@@ -197,6 +197,27 @@ def test_type10_rb2_promotes_row_and_keeps_minimum_across_edits():
     assert set_displayid_formula(reset, 10, 1, min_vblank_us=300).raw == changed.raw
 
 
+def test_type10_plan_distinguishes_a_displayid_descriptor_from_its_nested_cta_copy():
+    from edid_wizard.editor import OperationError, edit_document
+
+    # The eighth byte selects 300 µs blanking in DisplayID. CTA only permits six or seven bytes.
+    timing = bytes.fromhex("02 7f07 3704 3b 00 01")
+    collection = _record(0x81, bytes.fromhex("ea 2a 20") + timing)
+    source = _did(_record(0x2A, timing, 0x20), collection).raw
+    native = {"type": "set_displayid_formula", "extension": 1,
+              "params": {"timing_type": 10, "record_index": 0, "index": 0, "refresh_hz": 120}}
+    changed = bytes.fromhex("02 7f07 3704 77 00 01")
+    assert edit_document(source, [native]).raw == source[:128] + _section(_record(0x2A, changed, 0x20), collection)
+
+    nested = {"type": "set_cta_type10", "extension": 1, "collection": 1,
+              "params": {"record_index": 0, "index": 0, "refresh_hz": 120}}
+    with pytest.raises(OperationError, match="Unsupported revision or flags in CTA timing block") as failure:
+        edit_document(source, [native, nested])
+    assert failure.value.index == 2
+    with pytest.raises(OperationError, match="not a CTA collection"):
+        edit_document(source, [dict(nested, collection=0)])
+
+
 @pytest.mark.parametrize(("method", "extra", "last"), [
     (0, 0, 1), (1, 0, 1), (10, 0, 1), (2, 4, 1), (2, 32, 1), (2, 0, 2),
 ])

@@ -3,6 +3,7 @@
 import pytest
 
 from edid_wizard.diagnostics import drm_mode_projections, drm_mode_signal, observations
+from edid_wizard.editor import inspect_document
 from edid_wizard.layout import checksum_block, cta_descriptors, cta_records, vtb_sections
 from edid_wizard.modifier.base import (
     set_base_features,
@@ -19,6 +20,7 @@ from edid_wizard.modifier.dtd import (
     remove_detailed_timing,
     set_detailed_timing,
 )
+from edid_wizard.modifier.lists import edit_list
 from edid_wizard.parser import parse_edid
 from edid_wizard.signals import inventory, standard_signal
 from edid_wizard.validation import validate_candidate, validate_draft, validate_export
@@ -163,6 +165,27 @@ def test_established_iii_additional_standards_and_cvt_slots(lg_g4):
         set_monitor_name(edid, "Name", create=True)
     cleared = set_established_timings_iii(edid, [])
     assert cleared.raw[72:90] == _DUMMY and cleared.raw[90:126] == edid.raw[90:126]
+
+
+def test_vtb_single_cvt_preserves_bytes_and_capacity_across_list_resets(lg_g4):
+    def free(doc):
+        return inspect_document(doc)["extensions"][0]["free"]
+
+    panel = _base(lg_g4, _extension(bytes.fromhex("10 01 00 01 00 7f 14 29")))
+    source = set_standard_timings(panel, [(1280 + 8 * i, "16:9", 60) for i in range(8)])
+    assert free(source) == 119
+
+    standard = set_standard_timings(source, [(1920, "16:9", 60)], target="vtb")
+    assert standard.extension(1).raw[:10] == bytes.fromhex("10 01 00 01 01 7f 14 29 d1 c0")
+    assert free(standard) == 117
+    both = move_detailed_timing(standard, 0, 0, destination_target="vtb", copy=True)
+    assert both.extension(1).raw[23:28] == bytes.fromhex("7f 14 29 d1 c0")
+    assert free(both) == 99
+
+    reset = edit_list(both, "detailed", "reset", block=1, source=source.raw)
+    assert reset.raw == standard.raw and free(reset) == 117
+    restored = edit_list(reset, "standard", "reset", block=1, source=source.raw)
+    assert restored.raw == source.raw and free(restored) == 119
 
 
 def test_vtb_sections_move_copy_and_edit_do_not_reencode_neighbor_lists(lg_g4):

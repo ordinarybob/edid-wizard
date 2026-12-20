@@ -7,10 +7,11 @@ import gzip
 import json
 import lzma
 import os
+import stat
 import subprocess
 import sys
 from contextlib import nullcontext
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 import pytest
@@ -341,36 +342,63 @@ def test_grub_shared_recovery_and_removal_retry(tmp_path: Path, kind) -> None:
     original = b"GRUB_DEFAULT=0\n"
     default.write_bytes(original)
     backend = kind(grub_default_path=str(default), grub_d_dir=str(tmp_path / "grub.d"))
-    with patch.object(boot, "_run", side_effect=_ok):
+    menu = Path(backend.grub_cfg_path)
+    script = backend._grub_d_recovery_path()
+
+    def generate(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
+        args = " ".join(boot._extract_managed_args(default.read_text()))
+        sections = [("10_linux", args)]
+        if script.exists():
+            sections.append((script.name, ""))
+        menu.write_bytes("".join(
+            f"### BEGIN /etc/grub.d/{name} ###\nmenuentry '{name}' {{\n"
+            f" linux /vmlinuz root=local {options}\n initrd /initrd\n}}\n### END /etc/grub.d/{name} ###\n"
+            for name, options in sections
+        ).encode())
+        return _ok(cmd)
+
+    with patch.object(boot, "_run", side_effect=generate):
         backend.add_kernel_arg(DP)
         backend.add_kernel_arg(HDMI)
         backend.install_recovery_entry(PREFIX)
         assert default.read_text().count(PREFIX) == 1
         backend.remove_kernel_arg(DP)
         backend.remove_recovery_entry()
-        assert backend._grub_d_recovery_path().exists()
+        assert backend.has_recovery_entry()
         assert HDMI in default.read_text()
     with patch.object(boot, "_run", side_effect=PermissionError), pytest.raises(BootloaderInvocationError):
         backend.remove_kernel_arg(HDMI)
     assert HDMI in default.read_text()
-    with patch.object(boot, "_run", side_effect=_ok):
+    with patch.object(boot, "_run", side_effect=generate):
         backend.remove_kernel_arg(HDMI)
         backend.remove_recovery_entry()
     assert not backend._grub_d_recovery_path().exists()
     assert default.read_bytes() == original
 
 
-def _record(name: str, data: bytes) -> bytes:
+def _record(name: str, data: bytes, *, mode: int = 0o100644) -> bytes:
     raw = name.encode() + b"\0"
-    fields = (1, 0o100644, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(raw), 0)
+    fields = (1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(raw), 0)
     body = b"070701" + b"".join(f"{v:08x}".encode() for v in fields) + raw
     return body + bytes(-len(body) % 4) + data + bytes(-len(data) % 4)
 
 
-def _archive(content: bytes | None) -> bytes:
+def _parents(name: str) -> bytes:
+    return b"".join(
+        _record(str(parent), b"", mode=0o040755) for parent in reversed(PurePosixPath(name).parents) if parent.parts
+    )
+
+
+def _firmware_record(name: str, data: bytes) -> bytes:
+    return _parents(name) + _record(name, data)
+
+
+def _archive(content: bytes | None, *, merged: bool = True) -> bytes:
     body = _record("init", b"valid")
+    if merged:
+        body += _record("lib", b"usr/lib", mode=0o120777)
     if content is not None:
-        body += _record("usr" + FILE, content)
+        body += _firmware_record("usr" + FILE if merged else FILE.lstrip("/"), content)
     return body + _record("TRAILER!!!", b"")
 
 
@@ -408,6 +436,64 @@ def test_same_inode_size_and_timestamp_do_not_reuse_old_firmware(tmp_path: Path)
         assert backend.verify_firmware_file(FILE) is None
         image.write_bytes(_archive(b"A" * 512))
         assert backend.verify_firmware_file(FILE) is True
+
+
+@pytest.mark.parametrize(("name", "target"), [
+    ("lib", b"usr/lib"),
+    ("./lib", b"/usr/lib"),
+    ("lib", b"./usr/lib/"),
+    ("lib", b"usr/lib\0"),
+    ("lib/firmware", b"../usr/lib/firmware"),
+    ("/lib/firmware", b"/usr/lib/firmware"),
+])
+def test_merged_usr_firmware_needs_an_archive_link(tmp_path: Path, name: str, target: bytes) -> None:
+    backend = images.DracutBackend(conf_d=str(tmp_path / "conf"))
+    image = tmp_path / "initramfs-6.img"
+    assert backend.bind_images((image,))
+    payload = b"A" * 128
+    link = _parents(name.lstrip("/")) + _record(name, target, mode=0o120777)
+    body = _firmware_record("usr" + FILE, payload) + _archive(None, merged=False)
+    with patch.object(Path, "read_bytes", return_value=payload):
+        for contents in (link + gzip.compress(body), gzip.compress(body + link)):
+            image.write_bytes(contents)
+            assert backend.verify_firmware_file(FILE) is True
+
+
+def test_unreachable_usr_firmware_is_neither_verified_nor_assumed_absent(tmp_path: Path) -> None:
+    backend = images.DracutBackend(conf_d=str(tmp_path / "conf"))
+    image = tmp_path / "initramfs-6.img"
+    assert backend.bind_images((image,))
+    payload = b"A" * 128
+    body = _firmware_record("usr" + FILE, payload) + _archive(None, merged=False)
+    link = _record("lib", b"usr/lib", mode=0o120777)
+    with patch.object(Path, "read_bytes", return_value=payload):
+        for contents in (
+            body,
+            _record("lib", b"usr/lib") + body,
+            _record("lib", b"", mode=0o040755) + body,
+            _record("lib", b"usr/lib64", mode=0o120777) + body,
+            _record("lib", b"", mode=0o040755) + _record("lib/firmware", b"usr/lib/firmware", mode=0o120777) + body,
+            link + body + _record("lib", b"elsewhere", mode=0o120777),
+            link + _record("usr" + FILE, payload) + _parents("usr" + FILE) + _archive(None, merged=False),
+        ):
+            image.write_bytes(contents)
+            assert backend.verify_firmware_file(FILE) is None
+        # With two independent trees, only /lib is on the kernel search path.
+        image.write_bytes(_firmware_record("usr" + FILE, b"B" * 128) + _archive(payload, merged=False))
+        assert backend.verify_firmware_file(FILE) is True
+
+
+def test_reviewed_image_releases_recheck_boot_inputs(tmp_path: Path) -> None:
+    loader, entry = _backend(tmp_path, "linux /vmlinuz-6\ninitrd /initramfs-6.img\noptions ro\n")
+    (tmp_path / "vmlinuz-6").write_bytes(b"test kernel")
+    image = tmp_path / "initramfs-6.img"
+    image.write_bytes(_archive(None))
+    builder = images.select_image_backend(loader, [images.DracutBackend(conf_d=str(tmp_path / "conf"))])
+    assert builder.target_image_releases() == ((image, "6"),)
+    (tmp_path / "vmlinuz-7").write_bytes(b"next kernel")
+    entry.write_bytes(entry.read_bytes().replace(b"vmlinuz-6", b"vmlinuz-7"))
+    with pytest.raises(InitramfsRegenerateError, match="changed"):
+        builder.target_image_releases()
 
 
 def test_regeneration_rollback_restores_inputs_and_output(tmp_path: Path) -> None:
@@ -556,9 +642,13 @@ def test_bound_builder_reports_every_target_kernel_and_forgets_stale_results(tmp
         backend.target_kernel_releases()
     assert backend.bind_images(selected)
     assert backend.target_kernel_releases() == (first, other)
+    outputs = (*selected, fallback) if kind == "mkinitcpio" else selected
+    assert backend.target_image_releases() == tuple((p, other if p == outputs[-1] else first) for p in outputs)
     assert not backend.bind_images((tmp_path / "unknown.img",))
     with pytest.raises(NoSupportedInitramfsError):
         backend.target_kernel_releases()
+    with pytest.raises(NoSupportedInitramfsError):
+        backend.target_image_releases()
 
 
 @pytest.mark.parametrize("error", ["", "missing", "no-signature", "pointer", "non-release", "unterminated"])
@@ -618,19 +708,20 @@ def test_image_shadow_cannot_verify_a_different_edid(tmp_path: Path, prefix: str
     expected = b"A" * 512
     filename = f"{root}/firmware/{prefix}/edid/{Path(FILE).name}"
     image = tmp_path / "initramfs-6.img"
-    image.write_bytes(_archive(expected))
+    archive = _archive(expected, merged=root == "usr/lib")
+    image.write_bytes(archive)
     builder = images.DracutBackend(conf_d=str(tmp_path / "dracut"))
     assert builder.bind_images((image,))
     with patch.object(Path, "read_bytes", return_value=expected):
         for data, verdict in ((expected, True), (b"B" * 512, None)):
-            other = _record(filename, data)
-            for contents in (other + _archive(expected), _archive(expected) + other):
+            other = _firmware_record(filename, data)
+            for contents in (other + archive, archive + other):
                 image.write_bytes(gzip.compress(contents))
                 assert builder.verify_firmware_file(FILE) is verdict
         # An unmanaged copy cannot satisfy verification if the managed file was omitted.
-        image.write_bytes(_record(filename, expected) + _archive(None))
+        image.write_bytes(_firmware_record(filename, expected) + _archive(None, merged=root == "usr/lib"))
         assert builder.verify_firmware_file(FILE) is False
-        image.write_bytes(_record(filename.replace(prefix + "/", "updates/16/"), b"B" * 512) + _archive(expected))
+        image.write_bytes(_firmware_record(filename.replace(prefix + "/", "updates/16/"), b"B" * 512) + archive)
         assert builder.verify_firmware_file(FILE) is True
 
 
@@ -639,6 +730,7 @@ def test_firmware_preflight_checks_every_selected_release_before_install(tmp_pat
     from edid_wizard.persist.firmware import _check_search_order
 
     monkeypatch.setattr("edid_wizard.persist._kernel._ROOT", clean_kernel(tmp_path / "kernel"))
+    monkeypatch.setattr("edid_wizard.persist._kernel._running_release", lambda: "6.1.20")
     path = tmp_path / "edid" / Path(FILE).name
     other = tmp_path / "updates/6.1.2/edid" / path.name
     other.parent.mkdir(parents=True)
@@ -646,6 +738,9 @@ def test_firmware_preflight_checks_every_selected_release_before_install(tmp_pat
     _check_search_order(path, ("6.1.20",))
     with pytest.raises(PersistError, match="takes precedence"):
         _check_search_order(path, ("6.1.20", "6.1.2"))
+    monkeypatch.setattr("edid_wizard.persist._kernel._running_release", lambda: "6.1.2")
+    with pytest.raises(PersistError, match="takes precedence"):
+        _check_search_order(path, ("6.1.20",))
     with patch.object(Path, "lstat", side_effect=PermissionError), pytest.raises(PersistError, match="Cannot check"):
         _check_search_order(path, ("6.1.2",))
     assert other.read_bytes() == b"unmanaged" and not path.exists()
@@ -670,6 +765,31 @@ def test_equal_size_rollback_corruption_prevents_regeneration(tmp_path: Path, mo
     run.assert_not_called()
     assert image.read_bytes() == original
     assert list(tmp_path.iterdir()) == [image]
+
+
+def test_rollback_copy_must_keep_the_original_group_before_publication(tmp_path: Path, monkeypatch) -> None:
+    entry = tmp_path / "entry.conf"
+    initial = b"options quiet\n"
+    entry.write_bytes(initial)
+    # Model a boot volume where the existing entry belongs to a different group
+    # and the volume refuses to give a new file that group. Never change an owner.
+    real_stat = Path.lstat
+    original = entry.lstat()
+    details = list(original)
+    details[stat.ST_GID] = original.st_gid + 1
+    foreign = os.stat_result(details)
+    monkeypatch.setattr(Path, "lstat", lambda path: foreign if path == entry else real_stat(path))
+    transaction = files.BootFiles()
+    with (
+        patch.object(os, "fchown", side_effect=PermissionError("cannot preserve group"), create=True) as chown,
+        patch.object(files, "atomic_write") as publish,
+        pytest.raises(PermissionError, match="cannot preserve group"),
+    ):
+        transaction.write(entry, f"options quiet {DP}\n")
+    assert chown.call_count == 1 and chown.call_args.args[1:] == (original.st_uid, foreign.st_gid)
+    publish.assert_not_called()
+    assert not transaction.saved and entry.read_bytes() == initial
+    assert list(tmp_path.iterdir()) == [entry]
 
 
 def test_changed_source_during_backup_prevents_boot_edit(tmp_path: Path, monkeypatch) -> None:
@@ -760,7 +880,7 @@ def test_crc_image_requires_an_intact_unambiguous_firmware_member_and_init(tmp_p
     payload = b"A" * 256
     record = _record("usr" + FILE, payload)
     crc = b"070702" + record[6:102] + f"{sum(payload):08x}".encode() + record[110:]
-    init = _record("init", b"program")
+    init = _record("init", b"program") + _record("lib", b"usr/lib", mode=0o120777) + _parents("usr" + FILE)
     end = _record("TRAILER!!!", b"")
     with patch.object(Path, "read_bytes", return_value=payload):
         image.write_bytes(gzip.compress(init + crc + end))

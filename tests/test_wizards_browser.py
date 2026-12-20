@@ -106,7 +106,33 @@ def test_cap_shows_distinct_hdmi_and_freesync_limits(display_page):  # noqa: F81
     assert summary.locator("details li").count() == 3
     assert "HDMI VRR · 40 Hz to 120 Hz" in summary.inner_text()
     assert "AMD FreeSync · 40 Hz to 143 Hz" in summary.inner_text()
+    inherited = p.locator("#wiz-review .workspace-review details", has_text="Warnings from the original")
+    assert not inherited.evaluate("el => el.open")
+    inherited.locator("summary").click()
+    assert "sRGB flag is clear" in inherited.inner_text()
     _commit(model)
+
+
+def test_vrr_review_separates_new_driver_advice_from_inherited_warnings(display_page):  # noqa: F811
+    from edid_wizard.parser._common import SRGB_CHROMATICITY
+    from tests.test_signal_limits_checks import block, edid, limits
+
+    source = bytearray(edid(continuous=True, interface=0x85, span=limits(low=51, high=144)))
+    source[25:35] = SRGB_CHROMATICITY
+    display_page.upload(block(bytes(source[:127])))
+    page = _launch(display_page, "fix-vrr-range")
+    page.locator("#wiz-vrr-min").fill("51")
+    page.locator("#wiz-vrr-max").fill("61")
+    _review(display_page)
+    panel = page.locator("#wiz-review")
+    added = panel.locator(".workspace-review details", has_text="New warnings")
+    inherited = panel.locator(".workspace-review details", has_text="Warnings from the original")
+    assert added.evaluate("el => el.open") and not inherited.evaluate("el => el.open")
+    assert "Intel i915" in added.inner_text() and panel.text_content().count("Intel i915") == 1
+    assert "sRGB flag is clear" not in added.text_content()
+    inherited.locator("summary").click()
+    assert "sRGB flag is clear" in inherited.inner_text() and "Intel i915" not in inherited.inner_text()
+    _commit(display_page)
 
 
 @pytest.mark.parametrize("feature", ["cinema_vrr", "qms"])
@@ -126,7 +152,10 @@ def test_disable_hdmi_feature_without_numeric_range(display_page, feature):  # n
     assert p.locator("#wiz-vrr-action").input_value() == "off"
     assert p.locator("#wiz-vrr-min").is_hidden() and p.locator("#wiz-vrr-max").is_hidden()
     assert _review(model) == [{"type": "set_vrr_goal", "params": {"min_hz": 0, "max_hz": 0}}]
-    assert "Variable refresh disabled" in p.locator(".wiz-summary").inner_text()
+    summary = p.locator(".wiz-summary").inner_text()
+    assert "Variable refresh disabled" in summary
+    assert "clears Cinema VRR, Negative M VRR, QMS and both QMS TFR flags" in summary
+    assert "M Delta and FVA stay unchanged" in summary
     _commit(model)
     _launch(model, "fix-vrr-range")
     assert p.locator("#wiz-next").is_hidden()
@@ -166,6 +195,80 @@ def test_hdr_edits_only_selected_values_and_never_guesses_brightness(display_pag
     assert p.locator("#wiz-hdr-max_frame_avg_luminance").input_value() == "400"
     _review(model)
     _commit(model)
+
+
+@pytest.mark.parametrize(("original", "changes", "expected"), [
+    ("e5 06 05 01 80 01", {"max_luminance_cd_m2": 50, "min_luminance_cd_m2": 0.51}, "e6 06 05 01 01 01 ff"),
+    ("e5 06 05 01 80 81", {"eotf_hlg": True}, "e5 06 0d 01 80 81"),
+], ids=["same-encoded-peak", "inherited-higher-average"])
+def test_hdr_quick_fix_preserves_untouched_frame_average(display_page, original, changes, expected):  # noqa: F811
+    from tests.test_base_extensions import _declaration_source
+    from tests.test_cta_records import _cta
+
+    source = _declaration_source(_cta("41 10 " + original))
+    display_page.upload(source)
+    page = _launch(display_page, "fix-hdr")
+    if "eotf_hlg" in changes:
+        page.locator("#wiz-hdr-eotf_hlg").check()
+    else:
+        page.locator("#wiz-hdr-max_luminance").fill("50")
+        page.locator("#wiz-hdr-min_luminance").fill("0.51")
+    assert _review(display_page) == [
+        {"type": "set_hdr_static", "extension": 1, "params": {"record_index": 1, **changes}},
+    ]
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == source.hex()
+    _commit(display_page)
+    result = _declaration_source(_cta("41 10 " + expected))
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == result.hex()
+
+
+def test_depth_keeps_explicit_removal_for_unknown_dolby_vision_at_twelve_bpc(display_page):  # noqa: F811
+    from tests.test_cru_interchange_parity import _edid
+    from tests.test_video_references import _cta
+
+    def document(vision):
+        # Surround the video profile with a TV timing, static HDR and a separate Dolby audio record.
+        return _edid(_cta("41 10 " + vision + " e3 06 05 01 e6 11 46d000 00 00"))
+
+    model = display_page
+    model.upload(document("eb 01 46d000 20 0a 10 00 00 00 00"))
+    page = _launch(model, "limit-color-depth")
+    depth = page.locator("#wiz-max-bpc")
+    remove = page.locator("#wiz-remove-dolby")
+    note = page.locator("#wiz-remove-dolby-note")
+    assert "Required below 12 bpc" in note.inner_text()
+    depth.select_option("8")
+    remove.check()
+    depth.select_option("12")
+    assert not remove.is_checked()
+    page.locator("#wiz-cancel").click()
+    page.locator("#wizard-dialog").wait_for(state="hidden")
+
+    original = document("eb 01 46d000 60 0a 10 00 00 00 00")
+    model.upload(original)
+    page.wait_for_function("hex => EDIDWIZ.workspace.snapshot()?.data.edid_hex === hex", arg=original.hex())
+    _launch(model, "limit-color-depth")
+    assert "Required at every depth" in note.inner_text()
+    depth.select_option("12")
+    assert not remove.is_checked()
+    page.locator("#wiz-next").click()
+    page.locator("#wiz-error", has_text="Dolby Vision").wait_for()
+    assert model.bodies("/api/modify")[-1]["modifications"][0]["params"]["remove_dolby_vision"] is False
+    assert page.locator("#wiz-review").is_hidden()
+
+    depth.select_option("8")
+    remove.check()
+    depth.select_option("12")
+    assert remove.is_checked()
+    with page.expect_response("**/api/modify") as response:
+        (operation,) = _review(model)
+    assert operation == {"type": "limit_color_depth", "params": {"max_bpc": 12, "remove_dolby_vision": True}}
+    assert "Dolby Vision removed" in page.locator(".wiz-summary").inner_text()
+    reviewed = response.value.json()
+    assert reviewed["review"]["valid_export"] and reviewed["edid_hex"] == document("").hex()
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == original.hex()
+    _commit(model)
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == reviewed["edid_hex"]
 
 
 def test_depth_requires_dolby_consent_and_vrr_can_be_disabled(display_page):  # noqa: F811
@@ -309,6 +412,8 @@ def test_manual_displayid_target_and_full_list_refusal(display_page):  # noqa: F
     assert p.locator("#wiz-refresh").is_hidden()
     p.locator("#wiz-pixel-clock").fill("148500")
     for axis, porch, sync, total in [("h", 88, 44, 2200), ("v", 4, 5, 1125)]:
+        assert p.locator(f"#wiz-{axis}-shape").input_value() == "back_porch"
+        p.locator(f"#wiz-{axis}-shape").select_option("total")
         for key, number in [("front", porch), ("sync", sync), ("size", total)]:
             p.locator(f"#wiz-{axis}-{key}").fill(str(number))
         p.locator(f"#wiz-{axis}-sign").select_option("+")

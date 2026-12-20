@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import astuple
 from typing import Literal
 
 from .._capabilities import _Claims
@@ -21,7 +22,7 @@ from ..layout import (
     vtb_sections,
 )
 from ..modes import CTA_MODES
-from ..parser import OUI_HDMI, EdidData, parse_edid
+from ..parser import OUI_HDMI, DisplayIdBlock, EdidData, parse_edid
 from ..signals import HDMI_VICS, hdmi_codes, video_code
 from . import dtd
 from ._common import rebind, rebind_replacement, rebuild_base_edid, replace_extension
@@ -40,7 +41,7 @@ from ._descriptors import (
 from ._displayid_section import _Section
 from ._positions import ResetOrigin, relink, restored_positions
 from .blocks import _has_audio, _prepare_conversion, _reindex_conversion, edit_record
-from .displayid import _recalculate_displayid_checksums
+from .displayid import _convert_timing_record, _recalculate_displayid_checksums, set_displayid_parameters
 from .transfer import copy_extension
 
 _BASE_LISTS = {"additional": 0xFA, "established-iii": 0xF7, "cvt": 0xF8}
@@ -280,10 +281,83 @@ def _records(
     return result
 
 
+def _convert_displayid(
+    edid: EdidData, block: int, *, to_v2: bool, panel_features: int | None,
+    native_pixels: list[int] | None, confirmed_native_rgbw: list[float] | None,
+) -> EdidData:
+    """Keep all physical timing and CTA positions. Never promote a continuation to a primary."""
+    raw = edid.extension(block).raw
+    if raw[:3] != bytes([0x70, 0x12 if to_v2 else 0x20, 121]) or raw[4]:
+        raise ValueError("Choose a full DisplayID 1.2 or 2.0 section of the opposite version with count zero")
+    if sum(e.tag == 0x70 for e in edid.extensions) != 1:
+        raise ValueError("Conversion requires one DisplayID section to preserve order and primary declarations")
+    section = _Section(edid.with_extension(block))
+    decoded = section.edid.displayid
+    if not decoded or any(child.error for child in decoded.nested_cta_records):
+        raise ValueError("Repair unreadable DisplayID or embedded CTA data before converting")
+    records = [_convert_timing_record(row, to_v2) for row in section.records]
+    if not decoded.timings or records[0].tag == 0x81 or not decoded.timings[0].preferred:
+        raise ValueError("The first DisplayID record must start with an explicitly preferred detailed timing")
+    if raw[3] == 1:
+        if any(value is not None for value in (panel_features, native_pixels, confirmed_native_rgbw)):
+            raise ValueError("DisplayID test equipment cannot use generic display parameters")
+        use = 1
+    elif to_v2 and not raw[3]:
+        use = 2
+    else:
+        raise ValueError("Cannot retain this DisplayID product type or primary use case in the other version")
+    # The payload occupies exactly the same slots. Only the clock units and tags change.
+    header = bytes([0x70, 0x20 if to_v2 else 0x12, 121, use, 0])
+    updated = pack_displayid(header + raw[5:], (r.wire for r in records))
+    reverse = (_convert_timing_record(r, not to_v2).wire for r in displayid_records(updated))
+    if pack_displayid(raw, reverse) != raw:
+        raise ValueError("Cannot reconstruct the original DisplayID section exactly")
+    result = replace_extension(edid, block, updated)
+    if use == 1:
+        return result
+
+    # A generic 2.x display needs a 21h record. An EDID sRGB flag alone
+    # does not establish the panel's native primaries or white point.
+    first = decoded.timings[0]
+    if (not isinstance(native_pixels, list) or native_pixels != [first.h_active, first.v_active]
+            or any(type(pixel) is not int for pixel in native_pixels)):
+        raise ValueError("Confirm the first preferred timing's native pixel counts for the generic display")
+    colors = edid.base.chromaticity
+    if (not colors or not isinstance(confirmed_native_rgbw, list)
+            or tuple(confirmed_native_rgbw) != astuple(colors)):
+        raise ValueError("Confirm the exact base EDID RGBW coordinates as native for the generic display")
+    points = list(zip(confirmed_native_rgbw[::2], confirmed_native_rgbw[1::2], strict=True))
+    if any(x <= 0 or y <= 0 or x + y > 1 for x, y in points) or len(set(points)) != 4:
+        raise ValueError("A complete set of valid base EDID RGBW coordinates is required")
+    if type(panel_features) is not int or panel_features & ~0x87:
+        raise ValueError("Specify only the scan orientation and integrated speaker status in panel_features")
+    # A paste or whole-list reset can retire the implicit selection. Bind only
+    # this edit to the requested block, then restore any selected CTA collection.
+    configured = set_displayid_parameters(
+        result.with_extension(block), create=True, h_pixel_count=native_pixels[0], v_pixel_count=native_pixels[1],
+        chromaticity=confirmed_native_rgbw, feature_bits=panel_features,
+    )
+    return rebind(result, configured)
+
+
 def _reset_type(edid: EdidData, block: int, saved: EdidData, source_block: int) -> EdidData:
     """Undo an exact carrier change with the current siblings' DTD positions."""
     original = saved.extension(source_block)
-    if {edid.extension(block).tag, original.tag} == {2, 0x10}:
+    current = edid.extension(block)
+    if (isinstance(current.decoded, DisplayIdBlock) and current.raw[1] == 0x20 and current.raw[3] == 2
+            and original.raw[:4] == bytes.fromhex("70 12 79 00") and current.decoded.display_params):
+        # A 1.x reset must never discard unrelated panel metadata. Replaying
+        # the upgrade from the saved section must reconstruct every current byte.
+        params = current.decoded.display_params
+        restored = replace_extension(edid, block, original.raw)
+        replay = _convert_displayid(
+            restored, block, to_v2=True, panel_features=params.feature_bits,
+            native_pixels=[params.h_pixel_count, params.v_pixel_count], confirmed_native_rgbw=list(params.chromaticity),
+        )
+        if replay.raw != edid.raw:
+            raise ValueError("Cannot reset this version change without losing other DisplayID edits")
+        return restored
+    if {current.tag, original.tag} == {2, 0x10}:
         try:
             candidate = _prepare_conversion(edid, block, "cta" if original.tag == 2 else "vtb")
         except ValueError:
@@ -352,15 +426,25 @@ def _convert_video(
 
 def edit_list(
     edid: EdidData, group: str,
-    action: Literal["clear", "reset", "keep-first", "to-cta", "to-vtb", "to-y420", "to-video"], *,
+    action: Literal[
+        "clear", "reset", "keep-first", "to-cta", "to-vtb", "to-displayid-1", "to-displayid-2", "to-y420", "to-video"
+    ], *,
     block: int = 0, source: bytes | None = None, collection_index: int | None = None,
     index: int | None = None, source_block: int | None = None,
+    panel_features: int | None = None, native_pixels: list[int] | None = None,
+    confirmed_native_rgbw: list[float] | None = None,
 ) -> EdidData:
     """Clear, reset or convert a list, or keep the preferred base timing.
 
     Reset the property group with the zero-based slot of a missing monitor
     name, text serial or frequency limits descriptor in the opened original.
     The extension group converts a detailed-timing-only CTA or VTB in place.
+    For a single DisplayID 1.2 section with unspecified use, to-displayid-2
+    declares a generic display. Supply native_pixels [width, height] matching
+    its first preferred timing, confirmed_native_rgbw matching the eight base
+    EDID xy values, and panel_features (scan code 0–7 plus 128 if speakers
+    are not integrated). Reset restores the exact original. Test equipment
+    retains its use in either direction without panel inputs.
     The video group converts a CTA record at index to 4:2:0 only (to-y420)
     or back (to-video). Use collection_index for a CTA record inside DisplayID.
     Block is the current physical index. For a moved extension supply its original
@@ -369,10 +453,13 @@ def edit_list(
     validate_complete_edid(edid.raw)
     integer("block", block, 0, len(edid.extensions))
     convert_video = action in ("to-y420", "to-video")
+    convert_displayid = action in ("to-displayid-1", "to-displayid-2")
     if not isinstance(group, str) or (
-        not convert_video and action not in ("clear", "reset", "keep-first", "to-cta", "to-vtb")
+        not (convert_video or convert_displayid) and action not in ("clear", "reset", "keep-first", "to-cta", "to-vtb")
     ):
         raise ValueError("Select a list and a valid action")
+    if not convert_displayid and any(v is not None for v in (panel_features, native_pixels, confirmed_native_rgbw)):
+        raise ValueError("Panel inputs require a DisplayID version conversion")
     if collection_index is not None and not convert_video:
         raise ValueError("collection_index requires a TV resolution list conversion")
     if action == "keep-first" and (group != "detailed" or block):
@@ -406,6 +493,13 @@ def edit_list(
         if group != "video" or not block or index is None:
             raise ValueError("Conversion must target one TV resolution list by block and record index")
         result = _convert_video(edid, block, index, collection_index, restricted=action == "to-y420")
+    elif convert_displayid:
+        if group != "extension" or not block:
+            raise ValueError("Conversion must target one extension")
+        result = _convert_displayid(
+            edid, block, to_v2=action == "to-displayid-2", panel_features=panel_features,
+            native_pixels=native_pixels, confirmed_native_rgbw=confirmed_native_rgbw,
+        )
     elif action in ("to-cta", "to-vtb"):
         if group != "extension" or not block:
             raise ValueError("Conversion must target one extension")

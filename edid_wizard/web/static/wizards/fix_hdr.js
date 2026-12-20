@@ -120,9 +120,6 @@ window.registerWizard({
                         const key = channels[i][0] + "_cd_m2";
                         if (value !== hdr?.[key]) params[key] = value;
                     });
-                    const peak = params.max_luminance_cd_m2 ?? hdr?.max_luminance_cd_m2;
-                    const average = params.max_frame_avg_luminance_cd_m2 ?? hdr?.max_frame_avg_luminance_cd_m2;
-                    if (peak && average && average > peak) invalid(inputs[1], "The frame average exceeds the peak.");
                 } else if (mode.value === "codes") {
                     const values = codes.map(read);
                     if (values[1] === undefined && values[2] !== undefined) {

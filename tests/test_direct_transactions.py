@@ -142,6 +142,34 @@ def test_empty_edid_status_rechecks_both_endpoints(device, monkeypatch, change):
     assert changed and not device.commands and not device.backup.exists()
 
 
+@pytest.mark.parametrize("connected", [True, False])
+@pytest.mark.parametrize("initial", ["empty", "matching"])
+def test_status_rechecks_slot_after_second_display_read(device, monkeypatch, connected, initial):
+    status = device.drm / DP / "status"
+    if not connected:
+        status.write_bytes(b"disconnected\n")
+    slot = device.node()
+    if initial == "matching":
+        slot.write_bytes(device.original)
+    read = system._read_file
+    checked_slot = False
+
+    def stage(path, limit):
+        nonlocal checked_slot
+        data = read(path, limit)
+        if path == slot:
+            checked_slot = True
+        elif checked_slot and path == status:
+            slot.write_bytes(device.previous)
+        return data
+
+    monkeypatch.setattr(system, "_read_file", stage)
+    with pytest.raises(ValueError, match="Override changed"):
+        system.override_status(DP, **device.options)
+    assert slot.read_bytes() == device.previous
+    assert not device.commands and not device.backup.exists()
+
+
 @pytest.mark.parametrize("fault", ["malformed", "missing", "read", "slot"])
 def test_empty_edid_status_does_not_hide_other_failures(device, monkeypatch, fault):
     active = device.drm / DP / "edid"

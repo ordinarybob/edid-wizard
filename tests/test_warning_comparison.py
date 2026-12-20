@@ -1,10 +1,16 @@
 """A review distinguishes new problems from relocated or reduced existing ones."""
 
+import json
+from unittest.mock import Mock
+
 import pytest
 
+from edid_wizard import system
+from edid_wizard.cli import main
 from edid_wizard.diagnostics import observations
 from edid_wizard.editor import edit_document, review_document
 from edid_wizard.layout import checksum_block
+from edid_wizard.modifier import set_vrr_goal
 from edid_wizard.parser import parse_edid
 from tests.test_cru_legacy import _source
 from tests.test_delivery import _display
@@ -152,3 +158,94 @@ def test_first_large_vic_advice_follows_explicit_links_across_collections(video,
     assert any("VFPDB" in w and "NVRDB" in w for w in new)
     existing, _ = _check(neither, native_only)
     assert any("first regular CTA VIC 100" in w for w in existing)
+
+
+@pytest.mark.parametrize("scope", ["original", "connector"])
+@pytest.mark.parametrize("kind", ["displayport", "freesync", "inferred", "relocated"])
+def test_validate_with_baseline_uses_the_same_warnings_as_edit_review(
+    scope, kind, lg_g4_raw, monkeypatch, tmp_path, capsys,
+):
+    from tests.test_goal_integrity import _amd, _dp
+    from tests.test_signal_limits_checks import HDMI, cta, edid, limits
+
+    if kind == "displayport":
+        before = edid(continuous=True, interface=0x85, span=limits(low=51, high=144))
+        after = edid(continuous=True, interface=0x85, span=limits(low=51, high=61))
+        expected = "Intel i915"
+    elif kind == "freesync":
+        before = edid(cta(HDMI + " " + _amd().hex()), interface=0x82)
+        after = set_vrr_goal(parse_edid(before), 50, 60).raw
+        expected = "FreeSync over HDMI"
+    elif kind == "inferred":
+        before = _dp(parse_edid(lg_g4_raw)).raw
+        after = set_vrr_goal(parse_edid(before), 0, 0).raw
+        expected = "Linux infers"
+    else:
+        before = lg_g4_raw
+        after = edit_document(before, [{"type": "cap_refresh", "params": {"max_hz": 100}}]).raw
+        expected = None
+
+    original = tmp_path / "original.bin"
+    candidate = tmp_path / "candidate.bin"
+    original.write_bytes(before)
+    candidate.write_bytes(after)
+    read = Mock(return_value=before)
+    monkeypatch.setattr(system, "read_edid_from_drm", read)
+    port = "card0-DP-1"
+    target = port if scope == "connector" else str(original)
+    args = ["validate", str(candidate), "--" + scope, target]
+    assert main([*args, "--json"]) == 0
+    if scope == "connector":
+        read.assert_called_once_with(port)
+    else:
+        read.assert_not_called()
+    report = json.loads(capsys.readouterr().out)
+    assert report["scope"] == scope and report["target"] == target
+    assert report["ok"] and not report["issues"]
+    review = review_document(before, after)
+    for key in ("warnings", "existing_warnings", "new_warnings"):
+        assert report[key] == review[key]
+    if expected:
+        assert any(expected in note for note in report["new_warnings"])
+    else:
+        assert report["new_warnings"] == []
+        assert any("byte 50 sets speaker bit 6" in note for note in report["existing_warnings"])
+
+    assert main(args) == 0
+    text = capsys.readouterr().out
+    assert text.startswith("PASS - ") and repr(target) in text.splitlines()[0]
+    assert ("current DRM connector" if scope == "connector" else "supplied original") in text
+    for note in report["existing_warnings"]:
+        assert f"Existing warning: {note}" in text
+    for note in report["new_warnings"]:
+        assert f"New warning: {note}" in text
+
+
+def test_connector_rejection_keeps_export_advice_and_target(monkeypatch, tmp_path, capsys):
+    from tests.test_signal_limits_checks import edid, limits
+
+    before = edid(continuous=True, interface=0x85, span=limits(low=51, high=144))
+    edited = bytearray(edid(continuous=True, interface=0x85, span=limits(low=51, high=61)))
+    edited[12] ^= 1  # An offline serial edit disallows activation.
+    after = checksum_block(edited)
+    review = review_document(before, after)
+    assert review["valid_export"] and not review["can_activate"]
+    assert "serial" in review["activation_errors"][0]
+    advice, = [w for w in review["new_warnings"] if "Intel i915" in w and "amdgpu" in w]
+
+    candidate = tmp_path / "candidate.bin"
+    candidate.write_bytes(after)
+    port = "card0-DP-1"
+    monkeypatch.setattr(system, "read_edid_from_drm", lambda connector: before)
+    args = ["validate", str(candidate), "--connector", port]
+    assert main([*args, "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert not report["ok"] and report["target"] == port
+    assert report["issues"] == review["activation_errors"]
+    for key in ("warnings", "existing_warnings", "new_warnings"):
+        assert report[key] == review[key]
+
+    assert main(args) == 1
+    text = capsys.readouterr().out
+    assert text.startswith("FAIL - ") and port in text.splitlines()[0]
+    assert report["issues"][0] in text and f"New warning: {advice}" in text

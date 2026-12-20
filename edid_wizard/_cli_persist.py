@@ -11,13 +11,25 @@ from pathlib import Path
 from typing import Any
 
 from . import persist, system
-from ._cli_common import EX_GENERIC, EX_OK, UsageError, command, emit, json_requested, logger, preview, preview_exit
-from ._cli_linux import digest, reviewed_displays
+from ._cli_common import (
+    EX_GENERIC,
+    EX_OK,
+    UsageError,
+    command,
+    emit,
+    json_requested,
+    logger,
+    preview,
+    preview_exit,
+    review_hint,
+    review_request,
+)
+from ._cli_linux import reviewed_displays
 from ._errors import PersistError
 from ._naming import validate_connector
 from .interchange import load_edid
 from .persist._paths import Paths
-from .persist._state import admin_cli, validate_delivery
+from .persist._state import admin_cli, digest, validate_delivery
 
 _INSTALLATION_ID = re.compile("[0-9a-f]{32}")
 
@@ -54,12 +66,14 @@ def _flags(method: str, grace: bool, oneshot: bool, rehearse: bool, dry_run: boo
 def cmd_persist(args: argparse.Namespace) -> int:
     connector = args.connector
     validate_connector(connector)
-    dry = preview(args)
+    dry, key = review_request(args)
     method = args.method
     grace = bool(getattr(args, "grace", False))
     oneshot = bool(getattr(args, "oneshot", False))
     rehearse = bool(getattr(args, "rehearse", False))
     _flags(method, grace, oneshot, rehearse, getattr(args, "dry_run", False))
+    if rehearse and key is not None:
+        raise UsageError("--review-sha256 cannot be combined with --rehearse")
     previous_id = getattr(args, "previous_installation_id", None)
     if previous_id is not None:
         if dry or rehearse or oneshot:
@@ -83,6 +97,7 @@ def cmd_persist(args: argparse.Namespace) -> int:
         owner = validate_delivery(connector, actual, candidate)
         method, loader, image, recovery = persist.preflight_install(connector, method)
         _flags(method, grace, oneshot, rehearse, dry)
+        previous = previous_id
         if dry:
             previous = persist.preflight_candidate(
                 connector, candidate, method, grace=grace, oneshot=oneshot, expected_original=actual,
@@ -90,9 +105,22 @@ def cmd_persist(args: argparse.Namespace) -> int:
             )
             if owner and previous != owner:
                 raise PersistError("The active installation changed. Read the connector again.")
+        # An empty owner pins a first install. The installer verifies it under lock.
+        expected = previous or ""
+        if owner and owner != expected:
+            raise UsageError("Review the active installation again and supply its --previous-installation-id")
+        if dry or key is not None:
+            active, proposed = digest(actual), digest(candidate)
+            plan = persist.installation_review(
+                connector, actual, candidate, previous=expected, method=method, grace=grace, oneshot=oneshot,
+                loader=loader, image=image, recovery=recovery,
+            )
+            if key is not None and key != plan.sha256:
+                raise UsageError("The reviewed EDIDs, boot targets or delivery options changed. Repeat the dry run.")
+        if dry:
             _preview_line(f"Dry run for {connector}. Method: {method}. No files will be written.")
-            _preview_line(f"Active SHA-256: {digest(actual)}")
-            _preview_line(f"Proposed SHA-256: {digest(candidate)}")
+            _preview_line(f"Active SHA-256: {active}")
+            _preview_line(f"Proposed SHA-256: {proposed}")
             if previous:
                 _preview_line(f"Replaces installation {previous}.")
                 _preview_line(f"To replace it, include --previous-installation-id {previous} with --confirm.")
@@ -101,30 +129,29 @@ def cmd_persist(args: argparse.Namespace) -> int:
                         "If the prior override masks the saved EDID, the service may clear it to verify the original."
                     )
             _preview_line("Installation will recheck ownership and save a backup. Planned paths:")
-            for path in persist.planned_paths(connector, method, grace=grace, oneshot=oneshot):
+            for path in plan.paths:
                 _preview_line(f"  {path}")
             if method == "firmware":
                 _preview_line(f"Bootloader: {type(loader).__name__}. Image builder: {type(image).__name__}.")
-                _preview_line(f"Add {persist.get_firmware_kernel_param(connector)} and rebuild the boot image.")
+                for selection in plan.boot_targets:
+                    _preview_line(selection)
+                _preview_line(f"Add {plan.parameter} and rebuild the boot image.")
                 _preview_line(f"Recovery entry supported: {recovery}")
             elif method == "systemd":
                 _preview_line("Reload systemd and enable the override service.")
             else:
                 _preview_line("Reload udev rules.")
             if oneshot:
-                _preview_line("Apply now and require verified readback before confirmation on this boot.")
+                _preview_line("With --confirm, persist starts a udev trial now and requires verified readback.")
+                _preview_line("Only the separate confirm command on this boot keeps the rule for later boots.")
             if grace:
                 roots = Paths()
                 _preview_line(persist.render_grace_unit(
                     connector, firmware_dir=roots.firmware, edid_dir=roots.overrides, rules_dir=roots.rules,
                 ))
                 _preview_line("Enable recovery on the next boot after an unconfirmed test boot.")
+            _preview_line(review_hint(plan.sha256))
             return preview_exit(args)
-        # Pin even a vacant connector. The display can remain unchanged while
-        # another installation is staged between review and confirmation.
-        expected = previous_id or ""
-        if owner and owner != expected:
-            raise UsageError("Review the active installation again and supply its --previous-installation-id")
         if method == "firmware":
             result = persist.install_firmware_edid(
                 connector, candidate, confirm=True, expected_original=actual, install_grace=grace,
@@ -143,6 +170,7 @@ def cmd_persist(args: argparse.Namespace) -> int:
         else:
             raise ValueError(f"Unknown selected method: {method}")
 
+    _check_installations([connector], [result], oneshot=oneshot, rehearse=rehearse)
     return _print_installation(
         connector, result, None if rehearse else source, grace=grace, oneshot=oneshot,
         encoding=getattr(args, "input_format", "auto"),
@@ -162,14 +190,9 @@ def _group_owners(entries: list[list[str]]) -> dict[str, str]:
 
 
 def _group_review_key(args: argparse.Namespace, operation: str) -> str | None:
-    key = args.review_sha256
-    if preview(args):
-        if key is not None:
-            raise UsageError("Use --review-sha256 only with --confirm after the group dry run")
-        return None
-    if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
-        raise UsageError("Supply the --review-sha256 from the group dry run")
-    system.require_root(operation)
+    dry, key = review_request(args, required=True)
+    if not dry:
+        system.require_root(operation)
     return key
 
 
@@ -224,7 +247,16 @@ def cmd_persist_group(args: argparse.Namespace) -> int:
         return preview_exit(args)
     if key != review:
         raise UsageError("The reviewed group no longer matches. Repeat the dry run and check every display.")
-    results = persist.install_group(edits, confirm=True, previous_ids=previous_ids, review_sha256=review, **options)
+    connectors = [edit.connector for edit in edits]
+    try:
+        results = persist.install_group(edits, confirm=True, previous_ids=previous_ids, review_sha256=review, **options)
+    except (ValueError, OSError, PersistError, subprocess.SubprocessError, OverflowError):
+        # The command handler needs the original exception for the exit status and rollback warning.
+        if removals:
+            logger.error("%s", _installation_recovery(connectors, removals))
+        raise
+    # A partial group response must not offer confirmation or removal for an earlier member.
+    _check_installations(connectors, results, removals=removals)
     for (name, _, candidate), result in zip(args.display, results, strict=True):
         _print_installation(name, result, Path(candidate).absolute(), grace=True)
     if removals:
@@ -232,13 +264,56 @@ def cmd_persist_group(args: argparse.Namespace) -> int:
     return EX_OK
 
 
+def _installation_recovery(
+    connectors: list[str], removals: list[tuple[str, str]] | None, *, listed: bool = False,
+) -> str:
+    details = [] if listed else [f"Requested installations on {', '.join(connectors)}."]
+    for connector, identifier in removals or ():
+        details.append(f"Check the requested removal of installation {identifier} on {connector}.")
+    target = f" {connectors[0]}" if len(connectors) == 1 and not removals else ""
+    details.append(f"Before continuing, run sudo {admin_cli()} persist-status{target}")
+    return "\n".join(details)
+
+
+def _check_installations(
+    connectors: list[str], results: list[persist.InstallResult], *, oneshot: bool = False, rehearse: bool = False,
+    removals: list[tuple[str, str]] | None = None,
+) -> None:
+    # Only edits return installation results. Recovery must cover every requested removal too.
+    complete = len(results) == len(connectors)
+    if not complete:
+        problem = "Incomplete group response. Check every connector."
+    elif any(not r.success or not _INSTALLATION_ID.fullmatch(r.installation_id or "") for r in results):
+        problem = "Installation was not verified."
+    elif oneshot and not results[0].apply_verified:
+        problem = "Current-boot application was not verified."
+    elif not rehearse and any(not r.backup_path for r in results):
+        problem = "The installer did not report a recovery backup."
+    else:
+        return
+
+    details = [problem]
+    group = len(connectors) != 1 or bool(removals)
+    for index, result in enumerate(results):
+        # A short response cannot reliably associate a backup with a particular display.
+        if complete and group:
+            details.append(f"Display {connectors[index]}")
+        details.extend(result.errors)
+        if result.rolled_back:
+            details.append("The installer reported a rollback.")
+        if result.installation_id:
+            details.append(f"Reported installation ID: {result.installation_id}")
+        if result.backup_path:
+            details.append(f"Backup: {result.backup_path}")
+    details.append(_installation_recovery(connectors, removals, listed=complete))
+    raise PersistError("\n".join(details))
+
+
 def _print_installation(
     connector: str, result: persist.InstallResult, source: Path | None, *,
     grace: bool, oneshot: bool = False, encoding: str = "auto",
 ) -> int:
     rehearse = source is None
-    if not result.success or not result.installation_id:
-        raise PersistError("Installation was not verified. " + " ".join(result.errors))
     identifier = result.installation_id
     print(f"Installed {result.method} for {connector}. Installation ID: {identifier}")
     print(f"Configuration: {result.activation}")
@@ -252,9 +327,7 @@ def _print_installation(
     if rehearse:
         print("Recovery rehearsal armed. No EDID was installed.")
     elif oneshot:
-        if not result.apply_verified:
-            raise PersistError("Current-boot application was not verified. Check persist-status before continuing.")
-        print("One-shot EDID verified on this boot. Reboot without confirming to end the trial.")
+        print("One-shot EDID verified on this boot. There is no countdown.")
     else:
         print("Configuration saved. Reboot to test the active EDID.")
     if source is not None:
@@ -264,6 +337,9 @@ def _print_installation(
         print("Confirm on the first test boot. Otherwise the service attempts recovery on the next boot.")
         print("If recovery fails, check persist-status before using the removal command above.")
     if grace or oneshot:
+        if oneshot:
+            print("For this boot only, reboot without confirming. Then remove the used trial with unpersist.")
+            print("To keep the udev rule for later display events and boots, run confirm before rebooting.")
         print(f"After checking the picture: sudo {cli} confirm {connector} {suffix} --confirm")
     return EX_OK
 
@@ -280,6 +356,8 @@ def cmd_confirm(args: argparse.Namespace) -> int:
     if not keep(args.connector, confirm=True, expected_installation_id=identifier):
         raise PersistError(f"No pending trial for {args.connector}")
     print(f"Confirmed {args.connector} installation {identifier}.")
+    if oneshot:
+        print("The udev rule can now apply the override again on later display events and boots.")
     return EX_OK
 
 
@@ -379,6 +457,12 @@ def cmd_retry_service_reload(args: argparse.Namespace) -> int:
     return EX_OK
 
 
+_CONSUMED_ONESHOT = (
+    "This one-shot trial has already run and cannot apply again. "
+    "Remove the installation with unpersist before starting a new trial."
+)
+
+
 @command
 def cmd_verify(args: argparse.Namespace) -> int:
     connector = args.connector
@@ -394,7 +478,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if status["effective_hex"] != expected.hex():
         issues.append("Active EDID does not match the expected file")
     if not status["apply_verified"]:
-        issues.append("Application on this boot was not verified")
+        consumed = status.get("state_label") == "oneshot_consumed"
+        issues.append(_CONSUMED_ONESHOT if consumed else "Application on this boot was not verified")
     if json_requested(args):
         emit({
             "connector": connector, "installation_id": status["installation_id"],
@@ -416,7 +501,9 @@ def _public_status(connector: str) -> dict[str, Any]:
     entry["connector"] = connector
     entry["recommended_method"] = None
     entry["recommendation_error"] = None
-    if not entry["effective_sha256"]:
+    if entry.get("state_label") == "oneshot_consumed":
+        entry["recommendation_error"] = _CONSUMED_ONESHOT
+    elif not entry["effective_sha256"]:
         entry["recommendation_error"] = "No current EDID is available on this connector."
     elif not entry.get("installed_method") and entry.get("issues"):
         entry["recommendation_error"] = (

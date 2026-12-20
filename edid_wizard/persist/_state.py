@@ -9,6 +9,7 @@ import re
 import shutil
 import sys
 import uuid
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,6 @@ from .._naming import validate_connector
 from ._io import Transaction, encode_json, pending_group, regular_file
 from ._kernel import running_firmware_mapping, running_firmware_override
 from ._paths import GRACE_STATE_DIR, Paths
-from ._reload import service_reload_id
 from ._safety import _validate_edid_data
 
 _MAX_RECORD_BYTES = 128 * 1024
@@ -30,8 +30,8 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _check_firmware_display(connector: str, reported: bytes, *, preview: bool = False) -> None:
-    """A debugfs override takes precedence over firmware, even with identical bytes."""
+def _check_firmware_display(connector: str, reported: bytes, *, preview: bool = False) -> bytes | None:
+    """Return b"" for an observed empty slot, or None when debugfs is unavailable."""
     from . import detect_lockdown_mode, read_edid_from_drm
 
     try:
@@ -45,16 +45,20 @@ def _check_firmware_display(connector: str, reported: bytes, *, preview: bool = 
                     raise
             elif detect_lockdown_mode() not in {"integrity", "confidentiality"}:
                 raise
+        slot = None
         unchanged = system.connector_connected(connector) and read_edid_from_drm(connector) == reported
     else:
+        # A debugfs override takes precedence over firmware, even with identical bytes.
         if observed.override is not None:
             raise ConfirmGateError(
                 f"A separate debugfs override takes precedence over firmware on {connector}. "
                 "Undo the temporary override first, then read the display again."
             )
+        slot = b""
         unchanged = observed.connected and observed.original == reported
     if not unchanged:
         raise ConfirmGateError(f"The connected display changed during the firmware check for {connector}")
+    return slot
 
 
 def _check_running_mapping(connector: str, *, required: bool = False) -> None:
@@ -250,17 +254,20 @@ class Installation:
         return backup
 
     def recovery_data(self) -> dict[str, Any]:
-        """A pending replacement also needs the archive of the owner it can restore."""
+        return self.recovery_generation()[0]
+
+    def recovery_generation(self) -> tuple[dict[str, Any], Installation | None]:
+        """Validate the archive and return the exact predecessor a trial would restore."""
         backup = self._read_backup()
         if not self.grace or self.rehearsal:
-            return backup
+            return backup, None
         try:
             files = backup["files"]
             primary = self.primary
             if files[str(self.record)] is None:
                 if any(files[str(path)] is not None for path in primary):
                     raise ValueError("Saved installation files have no prior owner")
-                return backup  # No predecessor on a first installation.
+                return backup, None  # No predecessor on a first installation.
 
             # Older archives pin only the original EDID. Check the actual files
             # that recovery would publish before allowing the trial to run.
@@ -291,7 +298,7 @@ class Installation:
             if isinstance(exc.__cause__, PermissionError):
                 raise  # Status distinguishes insufficient access from a damaged backup.
             raise PersistError(f"Cannot verify prior installation backup for {self.connector}: {exc}") from exc
-        return backup
+        return backup, prior
 
     def baseline(self) -> bytes:
         return bytes.fromhex(self.recovery_data()["original"])
@@ -375,18 +382,16 @@ def _decode_installation(connector: str, path: Path, data: bytes) -> Installatio
         raise PersistError(f"Invalid installation record {path}. No method was inferred.") from exc
 
 
-def list_installations(*, state_dir: str = GRACE_STATE_DIR) -> list[str]:
-    """Discover recorded owners and recoverable reloads, even for unplugged displays."""
+def _state_entries(state_dir: str) -> Iterator[tuple[str, str, Path]]:
+    """Scan bounded, connector-specific names. Group membership comes from its own journal."""
     root = Path(state_dir)
     if root.is_symlink():
         raise PersistError("The installation state directory must not be a link")
     try:
         entries = os.scandir(root)
     except FileNotFoundError:
-        return []
-    names: set[str] = set()
+        return
     with entries:
-        names.update(pending_group(Paths(state=state_dir)))
         for index, entry in enumerate(entries):
             if index >= _MAX_STATE_ENTRIES:
                 raise PersistError("Too many entries in the installation state directory")
@@ -400,11 +405,27 @@ def list_installations(*, state_dir: str = GRACE_STATE_DIR) -> list[str]:
                 validate_connector(connector)
             except ValueError:
                 continue
-            if prefix == "transaction":
-                if service_reload_id(connector, state_dir=state_dir):
-                    names.add(connector)
-            elif read_installation(connector, state_dir) is not None:
-                names.add(connector)
+            path = root / entry.name
+            if prefix == "transaction" and regular_file(path) is None:
+                continue
+            yield prefix, connector, path
+
+
+def iter_journals(state_dir: str) -> Iterator[tuple[str, Path]]:
+    """Yield connector journals even when their contents are incomplete or unreadable."""
+    for kind, connector, path in _state_entries(state_dir):
+        if kind == "transaction":
+            yield connector, path
+
+
+def list_installations(*, state_dir: str = GRACE_STATE_DIR) -> list[str]:
+    """Include interrupted operations even before an owner exists or after the GPU is detached."""
+    names = set()
+    for kind, connector, _ in _state_entries(state_dir):
+        # The filename identifies a blocked port. Only status can offer a verified reload.
+        if kind == "transaction" or read_installation(connector, state_dir) is not None:
+            names.add(connector)
+    names.update(pending_group(Paths(state=state_dir)))
     return sorted(names)
 
 
@@ -448,10 +469,20 @@ def validate_delivery(connector: str, active: bytes, candidate: bytes) -> str | 
     return None
 
 
+@dataclass(frozen=True)
+class DisplayBaseline:
+    """Keep the original capabilities, visible EDID and observed slot distinct."""
+
+    original: bytes
+    active: bytes
+    # b"" means verified empty. None means no debugfs observation was required or permitted.
+    override: bytes | None
+
+
 def validate_baseline(
     connector: str, candidate: bytes, expected: bytes | None, previous: Installation | None,
     *, method: str, grace: bool,
-) -> bytes:
+) -> DisplayBaseline:
     from . import read_edid_from_drm
 
     if not system.connector_connected(connector):
@@ -465,11 +496,11 @@ def validate_baseline(
     original = previous.baseline() if previous else actual
     if previous and digest(actual) not in (previous.original_sha256, previous.sha256):
         raise ValueError("This connector no longer reports the original or installed display EDID")
-    prior = None
+    prior = slot = None
     if method == "firmware":
         # Only an unprivileged preview may defer a restricted observation.
         # The installer requires root and repeats this check under its lock.
-        _check_firmware_display(connector, actual, preview=hasattr(os, "geteuid") and os.geteuid() != 0)
+        slot = _check_firmware_display(connector, actual, preview=hasattr(os, "geteuid") and os.geteuid() != 0)
         if previous and actual != original:
             _check_running_mapping(connector)
     else:
@@ -503,6 +534,7 @@ def validate_baseline(
                     "The installed override is no longer active. Reconnect and read the display again."
                 )
             prior = observed.override
+            slot = prior or b""
     # A live replacement may need immediate undo. Grace can also restore a
     # disk-only generation on a later boot, including a firmware image.
     if previous and grace and prior is None:
@@ -510,7 +542,7 @@ def validate_baseline(
     if prior is not None:
         system.validate_connector_candidate(connector, original, prior)
     system.validate_connector_candidate(connector, original, candidate)
-    return original
+    return DisplayBaseline(original, actual, slot)
 
 
 def check_unmanaged_firmware(connector: str) -> None:
@@ -536,6 +568,14 @@ def reject_conflicts(connector: str, roots: Paths, previous: Installation | None
     if any(regular_file(p) is not None for p in grace):
         raise ValueError(f"grace install pending for {connector}. Confirm or remove it first.")
     if any(regular_file(p) is not None for p in trial):
+        from .oneshot import confirmed_oneshot
+
+        if previous and previous.oneshot and confirmed_oneshot(previous):
+            raise ValueError(
+                f"The udev one-shot on {connector} is already confirmed. Remove it before installing another override. "
+                f"Preview removal with sudo {admin_cli()} unpersist {connector} "
+                f"--installation-id {previous.installation_id} --dry-run"
+            )
         raise ValueError(f"udev oneshot install pending for {connector}. Confirm or remove it first.")
     if previous:
         previous.check_files()

@@ -22,7 +22,7 @@ from ..parser.displayid import (
     displayid_timing_issue,
 )
 from ..parser.models import EdidData
-from ..signals import displayid_signals
+from ..signals import displayid_signals, displayid_slots
 from ._common import rebind, replace_extension
 from ._displayid_compact import move_displayid_descriptor as move_displayid_descriptor
 from ._displayid_compact import remove_displayid_descriptor as remove_displayid_descriptor
@@ -72,6 +72,32 @@ def _blank(name: str, short: int | None, full: int | None) -> int | None:
     return short if short is not None else full
 
 
+def _timing_clock(pixel_clock_khz: int, type7: bool) -> bytes:
+    step = 1 if type7 else 10
+    _integer("pixel_clock_khz", pixel_clock_khz, step, (1 << 24) * step)
+    if pixel_clock_khz % step:
+        raise ValueError("pixel_clock_khz must be a multiple of 10 for Type I")
+    return (pixel_clock_khz // step - 1).to_bytes(3, "little")
+
+
+def _convert_timing_record(record: Record, to_v2: bool) -> Record:
+    """Type I and VII share bytes 3–19 only for this subset of revisions and flags."""
+    flags = record.revision or 0
+    if record.tag == 0x81 and not flags:
+        return record
+    if record.tag != (3 if to_v2 else 0x22) or flags not in (0, 1):
+        raise ValueError(f"Cannot convert DisplayID tag 0x{record.tag:02X} with flags 0x{flags:02X}")
+    data = bytearray()
+    for raw in displayid_slots(record.tag, flags, record.payload):
+        t = decode_displayid_timing(raw, type7=not to_v2, flags=flags)
+        if t.interlaced or t.stereo or t.aspect_code > 8:
+            raise ValueError("Conversion requires progressive, non-stereo timings with a valid aspect code")
+        if max(t.h_active + t.h_blank, t.v_active + t.v_blank) > 65535:
+            raise ValueError("DisplayID timing totals exceed the Linux DRM limit")
+        data.extend(_timing_clock(t.pixel_clock_khz, to_v2) + raw[3:])
+    return replace(record, tag=0x22 if to_v2 else 3, payload=bytes(data))
+
+
 def _detailed(
     raw: bytes, *, type7: bool, flags: int, pixel_clock_khz: int | None, h_active: int | None,
     h_blank: int | None, h_front_porch: int | None, h_sync_width: int | None, h_sync_positive: bool | None,
@@ -81,11 +107,7 @@ def _detailed(
 ) -> bytes:
     data = bytearray(raw)
     if pixel_clock_khz is not None:
-        step = 1 if type7 else 10
-        _integer("pixel_clock_khz", pixel_clock_khz, step, (1 << 24) * step)
-        if pixel_clock_khz % step:
-            raise ValueError("pixel_clock_khz must be a multiple of 10 for Type I")
-        data[:3] = (pixel_clock_khz // step - 1).to_bytes(3, "little")
+        data[:3] = _timing_clock(pixel_clock_khz, type7)
     for offset, name, value in (
         (4, "h_active", h_active), (6, "h_blank", h_blank),
         (8, "h_front_porch", h_front_porch), (10, "h_sync_width", h_sync_width),

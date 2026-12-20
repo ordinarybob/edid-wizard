@@ -70,6 +70,10 @@ window.registerWizard({
                 const updated = adaptiveRefresh(result).entries;
                 add(parent, "strong", updated.length ? "Resulting variable refresh" : "Variable refresh disabled in this EDID");
                 if (updated.length) list(parent, updated);
+                if (action.value === "off" && ui.ctaGroups(doc).some(({rows}) =>
+                    rows.some(({decoded}) => decoded?.vrr_enabled || decoded?.cinema_vrr || decoded?.qms))) {
+                    add(parent, "p", window.TOOLTIPS.vrr_min.impact);
+                }
                 add(parent, "p", "Fixed video timings remain listed.");
             },
         };

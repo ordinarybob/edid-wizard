@@ -552,6 +552,27 @@ class TestModifyVrr:
         assert modified.cta.hf_vsdb.vrr_min_hz == 48
         assert modified.cta.hf_vsdb.vrr_max_hz == 120
 
+    @pytest.mark.parametrize("scdb", [False, True])
+    def test_modify_vrr_max_infers_minimum_only_from_a_known_forum_version(self, scdb, tmp_path, capsys):
+        from edid_wizard import cli, modifier
+        from tests.test_hdmi_scrambling import _forum_v2, _sink
+
+        supported = modifier.set_vrr_range(_sink(scdb=scdb, vic=63), 40, 120)
+        unknown = _forum_v2(supported)
+        source, output = tmp_path / "input.bin", tmp_path / "draft.bin"
+        args = ["modify", str(source), "-o", str(output), "--vrr-max", "100", "--draft", "--confirm", "--json"]
+        source.write_bytes(unknown.raw)
+        assert cli.main(args) == 1
+        assert "Unsupported HDMI Forum version 2" in json.loads(capsys.readouterr().out)["error"]
+        assert not output.exists() and source.read_bytes() == unknown.raw
+
+        source.write_bytes(supported.raw)
+        assert cli.main(args) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["written"] and result["draft"]
+        forum = parse_edid(output.read_bytes()).cta.hf_vsdb
+        assert (forum.vrr_min_hz, forum.vrr_max_hz) == (40, 100)
+
     def test_modify_vrr_min_only(self, tmp_path, capsys):
         args = _modify_args(tmp_path, vrr_min=48, dry_run=True)
         result = cmd_modify(args)

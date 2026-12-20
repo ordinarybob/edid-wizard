@@ -153,6 +153,11 @@
         address: "Physical address (A.B.C.D)", dmt_codes: "DMT resolutions", timing_type: "Timing type",
     };
     const labelOf = key => labels[key] || pretty(key);
+    const dscToggleHelp = "Turning off DSC 1.2 clears its format flags, DSC FRL rate, slice count and chunk size. "
+        + "QMS and the main link rate stay unchanged unless edited separately. "
+        + "For checked export with DSC on, both FRL rates and the slice count must be nonzero.";
+    const dscRateHelp = "With DSC on, both FRL rates must be nonzero. DSC FRL cannot exceed the main link rate. "
+        + "Turn off DSC 1.2 before choosing No FRL.";
     const explain = {
         set_displayid_interface: "Use comma-separated color depths in bits per component. Removing every value clears that list.",
         set_displayid_range: "DisplayID 2.x uses absolute dynamic limits of 0–255 Hz and 0–1023 Hz. Use positive rates for 1.x.",
@@ -163,18 +168,30 @@
         set_display_transfer: "Supply 8, 16 or 32 increasing sample values ending with 1023.",
         set_display_device: "Native width and height are the exact 16-bit values stored by the display. Set both bit depths and the aspect ratio when adding a record.",
         set_hdr10_plus: "These are encoded luminance indices. Use the values specified by the display manufacturer.",
+        set_dolby_vision: "For a new or replacement record, enter the complete payload starting with 46 D0 00. " +
+            "Versions 0 and 2 use PQ codes. Version 1 stores luminance directly.",
         set_standard_timings: "Rows are stored in order. Width must be divisible by 8. The base block has eight slots.",
         set_cvt_timings: "Enter an even number of active lines. Standard rates are 50, 60, 75 or 85 Hz. " +
             "Leave them blank for 60 Hz reduced blanking alone.",
         set_display_range_limits: "The range describes the display. Changing a limit does not remove a resolution.",
-        set_vrr_range: "A maximum of 0 follows the active video mode. A minimum and maximum of 0 disable VRR.",
+        set_vrr_range: window.TOOLTIPS.vrr_max.description + " " + window.TOOLTIPS.vrr_max.impact,
+        set_vrr_goal: "Set both rates to 0 to disable variable refresh. " + window.TOOLTIPS.vrr_min.impact,
         set_dsc_max_chunk_bytes: "Enter 1 to 64 KiB. Zero resets an existing code to 1 KiB with DSC enabled and leaves a missing field absent.",
-        set_dsc_max_slices: "Slice count and clock limit are encoded together. The labels use Linux DRM units.",
+        set_dsc_1p2: dscToggleHelp,
+        set_hdmi_forum_features: dscToggleHelp,
+        set_hdmi_latency: "Select Unknown latency to clear a time, or No to mark it unsupported. " +
+            "Leave the corresponding time blank in either case. A time of 0 ms means no delay.",
+        set_max_frl_rate: dscRateHelp,
+        set_dsc_frl_rate: dscRateHelp,
+        set_dsc_max_slices: "Each code sets the slice count and clock limit. With DSC on, choose a nonzero slice count "
+            + "for checked export. Unspecified means zero.",
         set_y420_capability_map: "Positions count regular TV resolutions across all sections. An empty list with All enabled selects every position.",
         set_y420_video_modes: "Use decimal VICs 1–127 or 193–219. Mark native codes 1–64 in the separate list. "
             + "Codes 0, 128 and 220–255 require an offline draft.",
-        set_hdmi_vics: "Enter up to seven different decimal codes. Codes 1–4 need matching CTA modes. "
-            + "Codes 0 and 5–255 require an offline draft.",
+        set_hdmi_vics: "Choose up to seven different resolutions or edit the full list of decimal codes. "
+            + "Codes 1–4 need matching CTA modes. Codes 0 and 5–255 require an offline draft.",
+        set_hdmi_tmds_clock: "Use 0–340 MHz in 5 MHz steps. For an offline draft, allow unassigned codes up to 1275 MHz.",
+        set_max_tmds_character_rate: "Use 0 or 345–600 MHz in 5 MHz steps. For an offline draft, allow unassigned codes up to 1275 MHz.",
         set_video_preferences: "Use VICs or references 129–144 for DTDs, 145–160 for Type VII/X, 161–175 for format rates, or 254 for Type VIII.",
         set_native_video_resolution: "Select an existing video reference. Supply both physical dimensions to define a size.",
         set_video_formats: "Pick a resolution ID and its frame rates. Each row is encoded as a Video Format Descriptor.",
@@ -438,6 +455,10 @@
         const empty = required ? "Choose…" : "Leave unchanged";
         if (kind === "bool" || items) {
             const values = items || [[true, "Yes"], [false, "No"]];
+            if (operation === "set_speaker_locations" && name === "speaker_id" && seeded &&
+                !Object.hasOwn(catalog.speaker_ids, initial)) {
+                values.push([initial, initial + " · Reserved (keep this row unchanged)"]);
+            }
             control = choices([["", empty], ...values], seeded ? initial : "");
         } else if (["set_localized_strings","add_localized_table"].includes(operation) &&
                    ["manufacturer","model","serial"].includes(name)) {
@@ -445,7 +466,7 @@
         } else if (kind === "hex") {
             control = node("textarea", {rows:2, spellcheck:false, placeholder:"Hexadecimal bytes", value:initial ?? ""});
         } else {
-            const mode = kind === "float" ? "decimal" : kind === "int" ? "numeric" : "text";
+            const mode = kind === "float" ? "decimal" : kind === "int" && name !== "product_code" ? "numeric" : "text";
             control = node("input", {
                 type:"text", inputMode:mode, autocomplete:"off", spellcheck:false,
                 placeholder: cvtRates ? "50, 60, 75, 85" : numberLists[name] || (required ? "" : "Leave unchanged"),
@@ -458,6 +479,8 @@
         const el = labelled(label + (required && !schema.nullable && !cvtRates ? " *" : ""), control);
         if (kind === "hex" || kind === "list") el.classList.add("ew-wide");
         if (kind === "list") el.append(node("small", {}, "Separate values with commas."));
+        if (name === "product_code") el.append(node("small", {},
+            "Use decimal or prefix a hexadecimal ID with 0x. For CRU product ID 1234, enter 0x1234 or 4660."));
         const originalInput = control.value;
         const read = () => {
             const str = control.value;
@@ -468,6 +491,7 @@
                 if (required) invalid(control, label + " is required.");
                 return undefined;
             }
+            if (name === "product_code" && /^0x[\da-f]{1,4}$/i.test(str.trim())) return Number(str.trim());
             if (kind === "bool") return str === "true";
             if (kind === "enum" && schema.choices.every(Number.isInteger)) return numeric(control,true,label);
             if (kind === "int" || kind === "float") return numeric(control,kind === "int",label);
@@ -483,6 +507,81 @@
             return str;
         };
         return {el, read, control};
+    }
+
+    function hdmiVicRows(catalog, field) {
+        // The existing decimal field owns the list and the reviewed operation.
+        const input = field.control;
+        input.placeholder = "1, 2, 3";
+        const group = node("fieldset", {class:"ew-list"});
+        field.el.before(group);
+        const picker = choices(Object.entries(catalog.hdmi_vics).map(([code, vic]) => {
+            const mode = catalog.cta_modes[vic];
+            const size = mode.width + " × " + mode.height + (mode.interlaced ? "i " : "p ");
+            return [code, "HDMI " + code + " · " + size + mode.refresh_hz + " Hz · CTA " + vic];
+        }));
+        const other = node("optgroup", {label:"Other codes · offline draft only"});
+        for (let code = 0; code <= 255; code++) {
+            if (!Object.hasOwn(catalog.hdmi_vics, code)) other.append(option(code, code + " · Offline draft only"));
+        }
+        picker.append(other);
+
+        function update(values, focus) {
+            input.value = values.join(", ");
+            input.dispatchEvent(new Event("input", {bubbles:true}));
+            group.querySelectorAll("select")[focus]?.focus();
+        }
+        function render() {
+            const tokens = input.value.trim() ? input.value.split(",").map(s => s.trim()) : [];
+            if (tokens.length > 7 || tokens.some(s => !/^\d+$/.test(s) || Number(s) > 255)) {
+                group.replaceChildren(hint("Finish the list below using up to seven codes from 0 to 255."));
+                return;
+            }
+            const values = tokens.map(Number);
+            group.replaceChildren(node("legend", {}, "HDMI resolutions · " + values.length + " of 7"));
+            function menu(index) {
+                const add = index === values.length;
+                const select = picker.cloneNode(true);
+                if (add) select.prepend(option("", "+ Add HDMI resolution…"));
+                select.setAttribute("aria-label", add ? "Add HDMI resolution" : "HDMI resolution " + (index + 1));
+                select.value = add ? "" : String(values[index]);
+                for (const code of values) {
+                    if (code !== values[index]) select.querySelector('option[value="' + code + '"]').disabled = true;
+                }
+                select.addEventListener("change", () => {
+                    if (select.value === "") return;
+                    values[index] = Number(select.value);
+                    update(values, index);
+                });
+                return select;
+            }
+            values.forEach((code, i) => {
+                const move = to => {
+                    values[i] = values[to];
+                    values[to] = code;
+                    update(values, to);
+                };
+                const up = button("↑", () => move(i - 1), "ew-button ew-arrow");
+                const down = button("↓", () => move(i + 1), "ew-button ew-arrow");
+                const remove = button("Remove", () => {
+                    values.splice(i, 1);
+                    update(values, i);
+                });
+                up.disabled = i === 0;
+                down.disabled = i === values.length - 1;
+                const label = "HDMI resolution " + (i + 1);
+                up.setAttribute("aria-label", "Move " + label + " up");
+                down.setAttribute("aria-label", "Move " + label + " down");
+                remove.setAttribute("aria-label", "Remove " + label);
+                const actions = node("div", {class:"ew-inline"}, up, down, remove);
+                group.append(node("div", {class:"ew-row"}, menu(i), actions));
+            });
+            const add = menu(values.length);
+            add.disabled = values.length === 7;
+            group.append(add);
+        }
+        input.addEventListener("input", render);
+        render();
     }
 
     function timingCodes(ctx, parts) {
@@ -570,17 +669,60 @@
         }};
     }
 
+    // CRU 1.5.3 AudioFormatClass.cpp, Formats and constructor. DRA has no named preset.
+    const cruExtensionRates = {4:31, 5:31, 6:31, 8:31, 10:31, 11:127, 12:86, 13:127, 14:127, 15:31};
+    // Keep CRU's control order even when the catalog arrives with alphabetized keys.
+    const cruAudioFeatures = {
+        frame_length_960:true, frame_length_1024:true, system_h:false, explicit_mps:false,
+        low_complexity:true, baseline:true,
+    };
+    function fillAudioDefaults(catalog, parts, options, mask) {
+        const fill = (part, value) => {
+            if (part.el.hidden || part.control.disabled) return;
+            part.control.value = String(value);
+            part.control.dispatchEvent(new Event("input", {bubbles:true}));
+        };
+        fill(parts.sample_rates_khz, catalog.sample_rates.filter((_, bit) => mask & (1 << bit)).join(", "));
+        fill(parts.channels, 8);
+        fill(parts.bit_depths, "16, 20, 24");
+        fill(parts.max_bitrate_kbps, 640);
+        fill(parts.profile, 0);
+        fill(parts.level, 0);
+        fill(parts.format_flags, 0);
+        for (const [key, part] of options) {
+            if (Object.hasOwn(cruAudioFeatures, key)) fill(part, cruAudioFeatures[key]);
+        }
+    }
+
     function audioControls(ctx, parts, el) {
         const current = ctx.current || {};
         const flags = node("fieldset", {class:"ew-fields"});
         let options, lastCode, lastExt;
         const rawFlags = parts.format_flags.control;
         const format = parts.format_code, extension = parts.format_code_extension;
-        format.el.after(extension.el);
+        const featureOrder = Object.keys(cruAudioFeatures);
+        el.append(format.el, extension.el);
+        let defaults, note, rateMask;
+        if (ctx.operation === "add_audio_format") {
+            defaults = button("Use CRU defaults", () => fillAudioDefaults(ctx.catalog, parts, options, rateMask));
+            note = node("small");
+            el.append(node("div", {class:"ew-inline ew-wide"}, defaults, note));
+        }
+        el.append(parts.channels.el, parts.level.el, parts.sample_rates_khz.el, parts.bit_depths.el,
+            parts.max_bitrate_kbps.el, parts.format_flags.el, parts.profile.el, flags);
+        if (parts.position) el.append(parts.position.el);
         const update = () => {
             const code = Number(format.control.value || current.format_code);
             const ext = code === 15 ? Number(extension.control.value || current.format_code_extension) : null;
             if (code === lastCode && ext === lastExt) return;
+            if (defaults) {
+                rateMask = code === 15 ? cruExtensionRates[ext] : code >= 1 && code <= 14 ? 127 : 0;
+                defaults.disabled = !rateMask;
+                note.textContent = ext === 7 ? "CRU has no DRA preset." :
+                    !rateMask ? "Choose an audio format first." :
+                    code === 1 || ext === 13 ? "Eight-channel LPCM requires a speaker allocation." :
+                    "Check that your display or receiver supports these settings.";
+            }
             // The same numeric bits can mean unrelated features in another codec.
             if (lastCode !== undefined) rawFlags.value = "";
             lastCode = code;
@@ -588,6 +730,7 @@
             rawFlags.placeholder = code === current.format_code && ext === current.format_code_extension &&
                 current.format_flags != null ? "Current " + current.format_flags : "Default 0";
             const keys = Object.keys(ctx.catalog.audio_codec_flags[ext] || {});
+            keys.sort((a, b) => featureOrder.indexOf(a) - featureOrder.indexOf(b));
             extension.el.hidden = code !== 15;
             parts.channels.el.hidden = [11,12,14].includes(ext);
             parts.level.el.hidden = ext !== 11;
@@ -608,7 +751,6 @@
         };
         format.control.addEventListener("change", update);
         extension.control.addEventListener("change", update);
-        el.append(flags);
         update();
         parts.codec_flags = {el:flags, read:() => {
             const values = options.map(([key,part]) => [key,part.read()]).filter(([,value]) => value !== undefined);
@@ -755,9 +897,12 @@
             if (["dfp_compatible","default_gtf"].includes(name) && doc.base.edid_revision >= 4) continue;
             if (name === "gamma_unspecified" && operation === "set_base_features" && doc.base.edid_revision < 3) continue;
             if (name === "clear_luminance" && ctx.ext?.decoded?.version_major === 1) continue;
+            if (operation === "set_hdmi_latency" && name === "unknown") continue;
             if (!field.required) optional = true;
             const start = initial[name] ?? (field.required ? current[name] : undefined);
             const part = generator(name, field, ctx, start);
+            if (operation === "set_hdmi_latency" && name.endsWith("_supported"))
+                part.control.append(option("unknown", "Unknown latency"));
             const value = current[name] ?? field.default;
             if (!field.required && start == null && value != null && typeof value !== "object") {
                 const label = current[name] == null ? "Default " : "Current ";
@@ -770,7 +915,37 @@
             el.append(part.el);
             parts[name] = part;
         }
-        if (operation === "set_hdmi_vics") parts.vics.control.placeholder = "1, 2, 3";
+        if (operation === "set_hdmi_vics") hdmiVicRows(catalog, parts.vics);
+        if (operation === "set_dolby_vision") {
+            const payload = parts.payload.control;
+            const flags = [parts.global_dimming, parts.yuv422_12bit].map(({control}) => {
+                const option = control.options[0];
+                return {option, original:option.text};
+            });
+            const targets = [parts.target_min_pq, parts.target_max_pq].map(({el,control}) =>
+                ({el, control, original:control.placeholder}));
+            const update = () => {
+                // A complete replacement determines the layout, even when the original was version 1.
+                const hex = payload.value.replace(/\s+/g,"");
+                const bytes = hex.length / 2;
+                const version = parseInt(hex.slice(6,8),16) >> 5;
+                const pq = hex ? /^46d000(?:[\da-f]{2})+$/i.test(hex) &&
+                    (version === 0 && bytes === 20 || version === 2 && bytes >= 10 && bytes <= 30) :
+                    current.version === 0 || current.version === 2;
+                const source = hex ? "Use payload value" : "";
+                for (const {option,original} of flags) option.text = source || original;
+                for (const {el,control,original} of targets) {
+                    control.placeholder = source || original;
+                    el.hidden = control.disabled = !pq;
+                    if (!pq) {
+                        control.value = "";
+                        control.removeAttribute("aria-invalid");
+                    }
+                }
+            };
+            payload.addEventListener("input", update);
+            update();
+        }
         if (videoSlot(operation)) {
             const select = parts.vic.control;
             const notice = hint("Choose a defined VIC before normal export or device use.");
@@ -853,6 +1028,10 @@
                     if (name === "channels" && operation === "add_audio_format") params.channels = null;
                     continue;
                 }
+                if (operation === "set_hdmi_latency" && name.endsWith("_supported") && part.control.value === "unknown") {
+                    (params.unknown ??= []).push(name.replace(/_supported$/, ""));
+                    continue;
+                }
                 const value = part.read();
                 if (value !== undefined) params[name] = value;
             }
@@ -872,10 +1051,13 @@
         method.dataset.field="method";
         const scan = choices([["p","Progressive"],["i","Interlaced"]], t?.interlaced ? "i" : "p");
         scan.dataset.field="scan";
+        // Paste keeps the receiving dialog's rate source and reinitializes
+        // its frequencies at the destination's clock precision.
+        const editRate = (t?.timing_type === 7) === type7 ? t?.edit_refresh_hz : t?.other_step_refresh_hz;
         const rateSource = choices([
             ["refresh_hz","Vertical rate (Hz)"], ["pixel_clock_khz","Pixel clock (kHz)"],
             ["h_rate_khz","Horizontal rate (kHz)"],
-        ], t ? "pixel_clock_khz" : "refresh_hz");
+        ], ctx.rateDriver ?? (t && editRate == null ? "pixel_clock_khz" : "refresh_hz"));
         const input = (name, label, value, integer = true) => {
             const control = node("input", {type:"text", inputMode:integer ? "numeric" : "decimal",
                 value:value ?? "", autocomplete:"off", spellcheck:false});
@@ -887,10 +1069,11 @@
         // CRU DetailedResolutionClass::Paste rounds a copied clock up to the destination tick.
         const clock = copiedTiming && !type7 ? Math.ceil(t.pixel_clock_khz / 10) * 10 : t?.pixel_clock_khz;
         const rates = {
-            refresh_hz: input("refresh_hz","Vertical rate (Hz)",t ? rateInput(t.refresh_rate) : "",false),
+            refresh_hz: input("refresh_hz","Vertical rate (Hz)",
+                editRate ?? (t ? rateInput(t.refresh_rate) : ""),false),
             pixel_clock_khz: input("pixel_clock_khz",labelOf("pixel_clock_khz"),clock),
             h_rate_khz: input("h_rate_khz","Horizontal rate (kHz)",
-                t ? rateInput(t.pixel_clock_khz/(t.h_active+(t.h_blanking ?? t.h_blank))) : "",false),
+                t ? Math.floor(clock * 1000 / (t.h_active + (t.h_blanking ?? t.h_blank))) / 1000 : "",false),
         };
         const ratesLabel = labelled("Calculate from", rateSource);
         const clockMode = choices([["keep","Keep entered pixel clock"],["adjust","Trim clock to target refresh"]]);
@@ -923,9 +1106,11 @@
             const sign = choices([["","Choose…"],["+","Positive"],["-","Negative"]],
                 polarity == null ? "" : polarity ? "+" : "-");
             sign.dataset.field=axis+"_sync_positive";
-            const unit = choices([["total","Total"],["blanking","Blanking"],["back_porch","Back porch"]],"total");
+            const unit = choices([["total","Total"],["blanking","Blanking"],["back_porch","Back porch"]],
+                ctx.constraints?.[i] ?? "back_porch");
             unit.dataset.field=axis+"_constraint";
-            const amount = input(axis+"_total","Total",t ? Number(count.control.value)+blank : null);
+            const amount = input(axis+"_"+unit.value, unit.selectedOptions[0].text,
+                t ? blank + axisOffset(unit.value, Number(count.control.value), front, sync) : null);
             timingUnit(unit, amount.control, count.control, f.control, s.control, () => {
                 amount.el.querySelector("span").textContent = unit.selectedOptions[0].text;
                 amount.control.setAttribute("aria-label",unit.selectedOptions[0].text);
@@ -1000,33 +1185,40 @@
                 (scan.value === "i" && !did && manual.includes(method.value) ?
                     "Use even vertical front porch and sync counts, and an odd vertical total. " : "") +
                 (solve ? "The pixel clock and vertical rate determine the vertical total. " : "") +
-                (direct && t && !copiedTiming && source === "pixel_clock_khz" ?
-                    "Changing scan keeps the vertical rate until you edit the clock or choose a rate source. " : "") +
                 "Clock steps are " + (type7 ? "1" : "10") +
                 " kHz. Review the encoded timing before accepting.";
         };
         list?.control.addEventListener("change",update);
         update();
         fields.append(info);
+        const scanNotice = node("p", {class:"ew-wide workspace-warning", role:"status", hidden:true});
+        h.el.after(scanNotice);
         const transition = timingTransition({
-            method, driver:rateSource, width:w.control, height:h.control, scan, axes, update,
+            method, driver:rateSource, clockMode, width:w.control, height:h.control, scan, axes, update,
+            scanNotice, target:() => fixed.target,
             rates:Object.fromEntries(Object.entries(rates).map(([key, field])=>[key, field.control])),
-            initial:copiedTiming ? null : t,
-            dependencies:[clockMode, reduced, exactSync, list?.control].filter(Boolean),
+            initial:copiedTiming ? {
+                ...t, pixel_clock_khz:clock, edit_refresh_hz:editRate,
+                v_front_porch:alignFront ? t.v_front_porch - 1 : t.v_front_porch,
+            } : t,
+            dependencies:[reduced, exactSync],
         });
         const lockTiming = flag => { method.disabled = rateSource.disabled = scan.disabled = flag; };
-        return {el:fields, transition, lockTiming, read:() => {
+        const timingConstraints = () => axes.map(axis => axis.style.value);
+        return {el:fields, transition, lockTiming, rateSource, timingConstraints, read:() => {
             const params = {...fixed,...list?.read(),method:method.value,
                 width:w.read(),height:h.read(),interlaced:scan.value==="i"};
             const solve = method.value === "manual-vtotal";
-            const source = method.value === "manual" ? rateSource.value : "refresh_hz";
+            const source = method.value === "manual" ? transition.manualSource() : "refresh_hz";
             if (source === "refresh_hz") params.refresh_hz = rates.refresh_hz.read();
             if (manual.includes(method.value)) {
                 params.manual = {};
                 axes.forEach(axis => axis.read(params.manual,solve));
                 if (source !== "refresh_hz") params.manual[source] = rates[source].read();
-                if (solve) params.manual.pixel_clock_khz = rates.pixel_clock_khz.read();
-                if (solve && clockMode.value === "adjust") params.manual.adjust_pixel_clock = true;
+                if (solve) {
+                    params.manual.pixel_clock_khz = rates.pixel_clock_khz.read();
+                    params.manual.adjust_pixel_clock = clockMode.value === "adjust";
+                }
             }
             if (!exactLabel.hidden && exactSync.value) params.polarity = [...exactSync.value].map(v=>v==="+");
             if (!optimized.hidden && reduced.checked) params.video_optimized = true;
@@ -1057,13 +1249,17 @@
     // Rate inputs round up to the next clock tick. Rounding the displayed rate
     // up as well can add a tick or shorten a calculated vertical total.
     const rateInput = value => Math.floor(value * 1e8) / 1e8;
+    function axisOffset(unit, active, front, sync) {
+        return unit === "total" ? active : unit === "back_porch" ? -front - sync : 0;
+    }
+
     function timingUnit(style, size, count, front, sync, label) {
         let previous = style.value;
         style.addEventListener("change", () => {
             if (size.value.trim() || size.validity.badInput) {
                 const read = el => /^\d+$/.test(el.value.trim()) ? Number(el.value) : NaN;
-                const offsets = {total:read(count), blanking:0, back_porch:-read(front)-read(sync)};
-                const value = read(size) - offsets[previous] + offsets[style.value];
+                const offset = unit => axisOffset(unit, read(count), read(front), read(sync));
+                const value = read(size) - offset(previous) + offset(style.value);
                 if (!Number.isSafeInteger(value) || value < 0) {
                     style.value = previous;
                     size.setCustomValidity("Complete the dimensions and porches before changing this unit.");
@@ -1096,15 +1292,27 @@
         return t;
     }
 
-    // CRU DetailedResolutionClass::UpdateInterlaced and UpdateInterlacedRate.
-    // This form already uses full-frame heights, including for ultrawide DTDs.
-    function scanParameters(p, t, interlaced, keepRate) {
+    // CRU DetailedResolutionClass::UpdateInterlaced treats odd or very wide
+    // progressive DTDs as field-sized. DisplayID always uses frame dimensions.
+    function interlacedHeight(target, width, height) {
+        if (!["base", "cta", "vtb"].includes(target) || !Number.isSafeInteger(height) || height <= 0) return height;
+        const wide = width >= 2 * height && height !== 480 && height !== 576;
+        return height % 2 || wide ? 2 * height : height;
+    }
+
+    function scanParameters(p, t, interlaced, nextHeight, paired) {
         const manual = p.manual;
-        const height = t.frame_v_active ?? t.v_active;
-        let front = t.frame_v_front_porch ?? t.v_front_porch;
-        let sync = t.frame_v_sync_width ?? t.v_sync_width;
-        let back = (t.frame_v_blanking ?? t.v_blank) - front - sync;
-        if (height === 1080 && front === 4 && sync === (interlaced ? 5 : 10) && back === (interlaced ? 36 : 31)) {
+        const geometry = paired ?? t;
+        const height = geometry.frame_v_active ?? geometry.v_active;
+        let front = geometry.frame_v_front_porch ?? geometry.v_front_porch;
+        let sync = geometry.frame_v_sync_width ?? geometry.v_sync_width;
+        let back = (geometry.frame_v_blanking ?? geometry.v_blank) - front - sync;
+        if (paired) {
+            // A frequency change leaves the opposite scan's porches intact, even in QFT.
+            nextHeight = height;
+        } else if (height === 1080 && front === 4 && sync === (interlaced ? 5 : 10) && back === (interlaced ? 36 : 31)) {
+            // This exact 1080-line porch pattern takes precedence over the width rule.
+            nextHeight = height;
             sync = interlaced ? 10 : 5;
             back = interlaced ? 31 : 36;
         } else if (interlaced) {
@@ -1119,67 +1327,112 @@
             back = (back - 1) / 2;
         }
         p.interlaced = interlaced;
+        p.height = nextHeight;
+        if (!manual) return;
         manual.v_front_porch = front;
         manual.v_sync_width = sync;
-        if ("v_total" in manual) manual.v_total = height + front + sync + back;
+        if ("v_total" in manual) manual.v_total = nextHeight + front + sync + back;
         if ("v_blanking" in manual) manual.v_blanking = front + sync + back;
         if ("v_back_porch" in manual) manual.v_back_porch = back;
-        // A newly opened CRU timing holds its vertical frequency. Explicitly
-        // chosen horizontal or pixel-clock inputs keep driving the signal.
-        if (keepRate && p.method === "manual" && "pixel_clock_khz" in manual) {
-            p.refresh_hz = rateInput(t.refresh_rate);
-            delete manual.pixel_clock_khz;
-        }
-        if (interlaced && p.refresh_hz < 45) p.refresh_hz *= 2;
     }
 
     // Read the previous calculation before switching its inputs. The caller
     // checks that the form and document still match before accepting a result.
-    function timingTransition({method, driver, width, height, scan, rates, axes, update,
-                               ready = () => true, initial = null, dependencies = []}) {
+    function timingTransition({method, driver, clockMode, width, height, scan, scanNotice, target, rates, axes, update,
+                               initial = null, dependencies = []}) {
         const readScan = () => scan.type === "checkbox" ? scan.checked : scan.value === "i";
         const setScan = value => {
             if (scan.type === "checkbox") scan.checked = value;
             else scan.value = value ? "i" : "p";
         };
         let mode = method.value, source = driver.value, current = initial;
-        let started = Boolean(initial), keepRate = Boolean(initial), interlaced = readScan(), alternate = null;
-        const controls = [width, height, ...Object.values(rates), ...dependencies];
-        for (const {front,sync,sign,size} of axes) controls.push(front, sync, sign, size);
+        let started = Boolean(initial), interlaced = readScan(), alternate = null;
+        // A geometry edit rebuilds the progressive timing from the full interlaced height.
+        let doubledFrom = null;
+        // CRU uses one frequency choice across manual and QFT. A horizontal
+        // source keeps the clock in QFT until a different choice is made.
+        const syncClockMode = () => {
+            clockMode.value = source === "refresh_hz" ? "adjust" : "keep";
+        };
+        syncClockMode();
+        clockMode.addEventListener("change", () => {
+            driver.value = source = clockMode.value === "adjust" ? "refresh_hz" : "pixel_clock_khz";
+        });
+        const frequencies = Object.values(rates);
+        const dimensions = [width, height, ...axes.flatMap(a => [a.front, a.sync, a.size])];
+        const controls = [...dimensions, clockMode, ...frequencies, ...dependencies];
+        // CRU updates the opposite scan's geometry and frequency separately.
+        // Keep the exact clock only for a round trip with no signal edits.
+        const pairedGeometry = () => alternate && {height:alternate.height, signal:alternate.signal};
         for (const control of controls) control.addEventListener("input", () => {
-            current = alternate = null;
+            current = null;
+            if (frequencies.includes(control) || control === clockMode) alternate = pairedGeometry();
+            else if (dimensions.includes(control) && interlaced === readScan() &&
+                     alternate?.activeRate === rates.refresh_hz.value) {
+                alternate = {rate:alternate.rate, activeRate:alternate.activeRate};
+            } else alternate = null;
+            if (control === height || interlaced !== readScan()) doubledFrom = null;
+            if (control === height || control === width) {
+                scanNotice.hidden = true;
+                scanNotice.textContent = "";
+            }
             interlaced = readScan();
-            if (control === rates.pixel_clock_khz) keepRate = false;
         });
         const vertical = axes[1];
-        vertical.style.addEventListener("change", () => { alternate = null; });
-        const swapped = [vertical.front, vertical.sync, vertical.size, ...Object.values(rates)];
-        const capture = () => ({current, values:swapped.map(el=>el.value)});
+        const swapped = [vertical.front, vertical.sync, vertical.size, ...frequencies];
+        const offset = unit => axisOffset(unit, Number(height.value), vertical.front.value, vertical.sync.value);
+        const capture = () => ({current, signal:current, height:height.value, rate:rates.refresh_hz.value,
+            unit:vertical.style.value, values:swapped.map(el=>el.value)});
 
-        return event => {
+        const transition = event => {
             const switching = event.target === scan;
             if (!switching && event.target !== method && event.target !== driver) return;
             const next = method.value, selected = driver.value, requested = readScan();
             if (next === mode && selected === source && requested === interlaced) return;
-            if (switching && requested && Number(height.value) % 2 === 1) {
+            const lines = Number(height.value);
+            const nextHeight = alternate?.height ? Number(alternate.height) :
+                switching && requested ? interlacedHeight(target(), Number(width.value), lines) : lines;
+            if (switching && requested && nextHeight % 2 === 1) {
                 setScan(interlaced);
                 throw new Error("Interlaced scanning requires an even full-frame height.");
             }
             const direct = mode === "manual", solve = mode === "manual-vtotal";
             const toManual = next === "manual" || next === "manual-vtotal";
-            const needsSignal = switching ? direct || solve :
+            // A wide 1080-line preset also needs its current porches to identify the exception.
+            const check1080 = requested && lines === 1080 && nextHeight !== lines;
+            const needsSignal = switching ? direct || solve || check1080 :
                 direct ? !current && (toManual || source !== "refresh_hz") : toManual;
             const previous = switching && capture();
+            const nextRate = rate => alternate?.rate ? Number(alternate.rate) :
+                requested && rate < 45 ? rate * 2 : rate;
             const finish = () => {
-                if (event.target === driver) keepRate = false;
-                alternate = previous;
+                if (switching) {
+                    previous.activeRate = rates.refresh_hz.value;
+                    const result = Number(height.value);
+                    const retained = !requested && doubledFrom !== null && result === 2 * doubledFrom;
+                    scanNotice.hidden = result === lines && !retained;
+                    if (retained) scanNotice.textContent =
+                        "Progressive scan keeps the doubled full-frame height of " + result +
+                        " lines. Set Height to " + doubledFrom + " to restore the previous line count.";
+                    else if (!scanNotice.hidden) scanNotice.textContent =
+                        "The scan change sets the full-frame height from " + previous.height + " to " + height.value +
+                        " lines. Check the resolution before applying.";
+                    doubledFrom = requested && lines > 0 && result === 2 * lines ? lines : null;
+                }
+                alternate = switching ? previous : next === mode ? pairedGeometry() : null;
                 setScan(interlaced = requested);
                 method.value = mode = next;
                 driver.value = source = selected;
+                syncClockMode();
                 update();
             };
-            if (switching && alternate) {
+            if (switching && alternate?.values) {
+                height.value = alternate.height;
                 swapped.forEach((el,i)=>{ el.value = alternate.values[i]; });
+                if (vertical.size.value && alternate.unit !== vertical.style.value) {
+                    const blank = Number(vertical.size.value) - offset(alternate.unit);
+                    vertical.size.value = blank + offset(vertical.style.value);
+                }
                 current = alternate.current;
                 return finish();
             }
@@ -1190,12 +1443,16 @@
                 required.push(a.front, a.sync, a.sign);
                 if (!solve || a.axis === "h") required.push(a.size);
             }
-            if (!needsSignal || !ready() || (!started && required.some(el=>!el.value && !el.validity.badInput))) {
+            if (!needsSignal || (!started && required.some(el=>!el.value && !el.validity.badInput))) {
                 if (!direct || next !== "manual") current = null;
+                if (switching && !check1080 && nextHeight !== lines && Number.isSafeInteger(nextHeight))
+                    height.value = nextHeight;
                 const rate = Number(rates.refresh_hz.value);
-                if (switching && requested && !direct && rate > 0 && rate < 45) rates.refresh_hz.value = rate * 2;
+                if (switching && !direct && rate > 0) rates.refresh_hz.value = nextRate(rate);
                 return finish();
             }
+            // Collect the old mode first. Missing placement or invalid inputs must
+            // leave that mode selected, without revealing stale manual values.
             setScan(interlaced);
             method.value = mode;
             driver.value = source;
@@ -1203,22 +1460,32 @@
                 if (switching) {
                     const before = current || await calculateTiming(operation);
                     check();
-                    scanParameters(operation.params, before, requested, keepRate);
+                    if (direct && current && source !== "pixel_clock_khz") {
+                        delete operation.params.manual.pixel_clock_khz;
+                        if (source === "refresh_hz") operation.params.refresh_hz = Number(rates.refresh_hz.value);
+                        else operation.params.manual.h_rate_khz = Number(rates.h_rate_khz.value);
+                    }
+                    previous.signal = before;
+                    if (operation.params.refresh_hz != null)
+                        operation.params.refresh_hz = nextRate(operation.params.refresh_hz);
+                    scanParameters(operation.params, before, requested, nextHeight, alternate?.signal);
                 }
                 const t = await calculateTiming(operation);
                 return () => {
                     const ht = t.h_active + (t.h_blanking ?? t.h_blank);
+                    const vt = t.frame_v_total ?? (t.v_active + t.v_blank);
+                    const p = operation.params;
                     width.value = t.h_active;
                     height.value = t.frame_v_active ?? t.v_active;
-                    rates.pixel_clock_khz.value = t.pixel_clock_khz;
-                    rates.h_rate_khz.value = rateInput(t.pixel_clock_khz / ht);
-                    rates.refresh_hz.value = rateInput(t.refresh_rate);
-                    if (switching) {
-                        const p = operation.params;
-                        if (solve || source === "refresh_hz") rates.refresh_hz.value = p.refresh_hz;
-                        if (solve) rates.pixel_clock_khz.value = p.manual.pixel_clock_khz;
-                        if (direct && source === "h_rate_khz") rates.h_rate_khz.value = p.manual.h_rate_khz;
-                    }
+                    rates.pixel_clock_khz.value = switching && solve ? p.manual.pixel_clock_khz : t.pixel_clock_khz;
+                    // CRU retains a requested rate and truncates derived rates to three decimals.
+                    // Direct VESA formulas can intentionally encode a different video rate.
+                    const vesa = ["cvt","cvt-rb","cvt-rb2","gtf"].includes(mode);
+                    const holdTarget = switching || next === "manual-vtotal" || (source === "refresh_hz" && !vesa);
+                    const actual = Math.floor(t.pixel_clock_khz * (t.interlaced ? 2e6 : 1e6) / (ht * vt)) / 1000;
+                    rates.refresh_hz.value = holdTarget && p.refresh_hz != null ? p.refresh_hz :
+                        vesa ? rateInput(t.refresh_rate) : actual;
+                    rates.h_rate_khz.value = p.manual?.h_rate_khz ?? Math.floor(t.pixel_clock_khz * 1000 / ht) / 1000;
                     for (const {axis,front,sync,sign,size,style} of axes) {
                         const v = axis === "v";
                         const count = Number((v ? height : width).value);
@@ -1226,8 +1493,7 @@
                         front.value = v ? t.frame_v_front_porch ?? t.v_front_porch : t.h_front_porch;
                         sync.value = v ? t.frame_v_sync_width ?? t.v_sync_width : t.h_sync_width;
                         sign.value = t[axis+"_sync_positive"] ? "+" : "-";
-                        const offsets = {total:count, blanking:0, back_porch:-front.value-sync.value};
-                        size.value = blank + offsets[style.value];
+                        size.value = blank + axisOffset(style.value, count, front.value, sync.value);
                     }
                     current = t;
                     started = true;
@@ -1235,6 +1501,10 @@
                 };
             };
         };
+        // A millihertz can span multiple ticks. Opening a signal or selecting
+        // a different driver alone keeps the exact tick until an input changes.
+        transition.manualSource = () => current ? "pixel_clock_khz" : source;
+        return transition;
     }
 
     function planForm() {
@@ -1255,6 +1525,7 @@
     }
 
     shell.editorFields = Object.freeze({node,button,choices,option,hint,labelled,title,pretty,labelOf,pictureAspects,audioName,
+        audioRateMask: extension => cruExtensionRates[extension] ?? 127,
         otherVideoModes, videoParams,
         timingUnit, timingTransition, encodedTiming,
         listDestination,

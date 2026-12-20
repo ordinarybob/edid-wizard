@@ -97,6 +97,17 @@ class TestValidateFrlRate:
         assert "exceeds display's current max (5)" in warnings[0]
         assert "Display Protection" in warnings[0]
 
+    @pytest.mark.parametrize("scdb", [False, True])
+    def test_unknown_forum_version_cannot_supply_an_frl_limit(self, scdb):
+        from tests.test_hdmi_scrambling import _forum_v2, _sink
+
+        supported = _sink(scdb=scdb, frl=3)
+        unknown = _forum_v2(supported)
+        assert validate_frl_rate(supported, 3) == []
+        assert "exceeds display's current max (3)" in validate_frl_rate(supported, 5)[0]
+        for proposed in (3, 5):
+            assert validate_frl_rate(unknown, proposed) == ["Unsupported HDMI Forum version 2"]
+
     def test_no_hdmi14_warning_at_340(self, lg_g4):
         warnings = validate_frl_rate(lg_g4, 3)
         assert not any("HDMI 1.4" in w for w in warnings)

@@ -13,6 +13,7 @@
         return node;
     };
     const cancel = {label: "Cancel", value: null};
+    const resetNotice = "Only the original blocks used for Reset have changed. The EDID bytes are unchanged.";
     const checkingInstallation = "Installation status is still being checked. Try again in a moment.";
     const descriptions = {
         auto: "Check the available methods and show which one Linux can use.",
@@ -20,9 +21,11 @@
         systemd: "Enable a service to load the override at startup.",
         udev: "Load a device rule for connector events. A one-shot trial also applies the EDID now.",
     };
+    const oneShotChoice = "Check the picture. To let udev apply the override again on later display events and boots, " +
+        "choose Keep installation and confirm before rebooting. Otherwise the trial ends at reboot.";
     const trialHints = {
         grace: "Check the picture on the first boot that runs the recovery service. Unless you keep the trial then, the service tries to restore the previous setup on a later boot.",
-        oneshot: "Apply now with udev. Check the picture and keep the trial on this boot. There is no countdown.",
+        oneshot: "Installing starts the trial now. There is no countdown. " + oneShotChoice,
         permanent: "Save without automatic recovery. Manual removal will not restore an earlier installation.",
     };
     let active = 1;
@@ -88,7 +91,8 @@
                 return "Could not check this display’s installation. Refresh its status and try again.";
             if (record.transaction_pending) return record.issues.join(" ") || "Resolve the pending operation first.";
             if (record?.service_reload_id) return "Finish service recovery before installing another override.";
-            if (record?.pending_confirmation) return "Keep or remove the existing installation trial before installing again.";
+            if (record.state_label === "oneshot_consumed") return recoveryText(record);
+            if (record.pending_confirmation) return "Keep or remove the existing installation trial before installing again.";
             if (!record?.installation_id && record?.issues?.length) return record.issues.join(" ");
         }
         return "";
@@ -116,7 +120,7 @@
     function render() {
         const snapshot = w().snapshot();
         const pending = w().hasPending();
-        const changed = Boolean(snapshot?.data.review.changed);
+        const edited = w().hasEdits();
         const loading = working ? "Finish the current action first." : "";
         const reason = hardwareReason(snapshot);
         const installReason = hardwareReason(snapshot, true);
@@ -133,19 +137,22 @@
         }
         get("guided-note-1").textContent = snapshot ? (owner || "File open") : "";
         if (snapshot) {
-            get("guided-note-3").textContent = pending ? "Pending edits" : (changed ? "Edited copy" : "Unchanged");
+            get("guided-note-3").textContent = pending ? "Pending edits" : (edited ? "Edited copy" : "Unchanged");
             get("guided-note-4").textContent = replacementFor(snapshot) ? "Replace installation" :
                 reason ? "File options" : installReason ? "Check installation" : "Ready for review";
-            get("guided-review-text").textContent = pending ? "Preview your pending edits before applying them in this browser." :
-                (changed ? "Compare all changes with the original EDID. The display has not been changed by editing." :
-                    "There are no changes yet. Review the original display information or choose a setting.");
+            const review = get("guided-review-text");
+            if (pending) review.textContent = "Preview your pending edits before applying them in this browser.";
+            else if (snapshot.data.review.changed)
+                review.textContent = "Compare all changes with the original EDID. The display has not been changed by editing.";
+            else review.textContent = edited ? resetNotice :
+                "There are no changes yet. Review the original display information or choose a setting.";
         }
         for (const card of document.querySelectorAll("#guided-home [data-wizard-id]")) {
             card.disabled = !snapshot || working;
         }
         blocked("guided-expert-btn", loading);
         blocked("guided-preview-btn", loading || !snapshot);
-        blocked("guided-reset-btn", loading || (!pending && !changed ? "No edits to reset." : ""));
+        blocked("guided-reset-btn", loading || (!edited ? "No edits to reset." : ""));
         blocked("guided-export-btn", loading || !snapshot);
         blocked("guided-trial-btn", loading || reason);
         blocked("guided-persist-btn", loading || installReason);
@@ -211,6 +218,7 @@
         const content = await compareOriginal(reference);
         const choice = await w().dialog({
             title: "Changes from the original EDID", content, wide: true,
+            message: !reference.data.review.changed && w().hasEdits() ? resetNotice : "",
             actions: [{label: "Close", value: null}, {label: "Export or apply options", value: "options"}],
         });
         if (choice === "options") {
@@ -223,7 +231,7 @@
         show("guided-step1-error", "");
         try {
             const opened = await w().replaceSource(action);
-            if (opened) openStep(opened.data.review.changed ? 3 : 2, true);
+            if (opened) openStep(w().hasEdits() ? 3 : 2, true);
         } catch (error) {
             show("guided-step1-error", error.message);
             openStep(1, true);
@@ -285,6 +293,8 @@
         return {method: method.value, grace: mode.value === "grace", oneshot: mode.value === "oneshot"};
     }
 
+    const validDigest = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+
     function commandHelp(connector, options, identifier = "", canKeep = false) {
         const details = element("details", null, "guided-command");
         details.append(element("summary", "Terminal instructions for an administrator"));
@@ -297,21 +307,39 @@
         }
         if (!status().validConnector(connector)) return details;
         command("persist-status " + connector);
-        if (options && /^[0-9a-f]{64}$/.test(options.recovery)) {
+        if (validDigest(options?.recovery)) {
             command("retry-service-reload " + connector + " --recovery-id " + options.recovery + " --dry-run");
         } else if (identifier && /^[0-9a-f]{32}$/.test(identifier)) {
             const target = connector + " --installation-id " + identifier;
             if (canKeep) {
-                details.append(element("p", "After checking the picture, keep this verified trial with this command."));
+                details.append(element("p",
+                    "To keep the installation for later boots, check the picture and run this command."));
                 command("confirm " + target + " --confirm");
             }
             details.append(element("p", "To remove this installation, preview the changes first."));
             command("unpersist " + target + " --dry-run");
         } else if (options && Object.hasOwn(descriptions, options.method)) {
-            details.append(element("p", "Export this exact copy as edid-modified.bin, then run the check in its folder."));
+            const {review, previousId} = options;
+            if (!review.valid_export) {
+                details.append(element("p", "Only an offline draft can be exported. Keep it offline. " +
+                    "The browser can review this replacement against the saved original."));
+                return details;
+            }
+            if (!validDigest(review.sha256)) return details;
+            details.append(element("p", "Export Binary (.bin) with Save an offline draft unchecked. " +
+                "Run this check in the download folder, using the actual filename if it changed."));
             command("persist " + connector + " edid-modified.bin --method " + options.method +
                 (options.grace ? " --grace" : options.oneshot ? " --oneshot" : "") + " --dry-run");
-            details.append(element("p", "For a replacement only, include --previous-installation-id and the ID shown by the dry run when you confirm."));
+            details.append(element("p", "Stop unless the dry run’s Proposed SHA-256 matches this EDID."),
+                element("p", review.sha256, "workspace-digest"),
+                element("p", previousId ? "Stop unless the dry run replaces installation " + previousId + "." :
+                    "Stop if the dry run would replace an installation."),
+                element("p", "Check the connector, method and files. To proceed, replace --dry-run with " +
+                    "--review-sha256 DIGEST --confirm" + (previousId ? " --previous-installation-id " + previousId : "") +
+                    ". Use the review digest printed by the terminal dry run for DIGEST."));
+            if (options.oneshot) details.append(element("p", "Here --confirm starts the trial. " +
+                "Only the separate confirm command on this boot keeps the udev rule for later boots."));
+            return details;
         } else {
             return details;
         }
@@ -365,7 +393,10 @@
         if (!record.pending_confirmation) return status().verified(record) ?
             "Linux reports the installed EDID. No confirmation is pending." :
             "Saved. The EDID reported by Linux could not be verified against this installation.";
-        if (status().verified(record)) return "Linux reports the installed EDID. Keep it only after checking the picture.";
+        if (status().verified(record)) return "Linux reports the installed EDID. " +
+            (record.udev_oneshot ? oneShotChoice : "Keep it only after checking the picture.");
+        if (record.state_label === "oneshot_consumed")
+            return "This one-shot trial has already run and cannot apply again. Remove the installation before trying again.";
         if (record.udev_oneshot) return "One-shot application has not been verified on this boot.";
         return record.trial_boot_id ? "A trial boot was recorded. The installed EDID has not been verified." :
             "Restart for the trial, check the picture, then return here during that boot.";
@@ -636,6 +667,9 @@
         assertCurrent(reference);
         const packet = await w().delivery(replacement?.installation_id);
         assertCurrent(reference, packet, previous);
+        const installationHelp = choice => commandHelp(connector, choice && {
+            ...choice, review: reference.data.review, previousId: previous.installation_id,
+        });
         let attempted = false;
         let resolved = options;
         try {
@@ -647,7 +681,12 @@
             }
             if (plan.dry_run !== true || plan.connector !== connector || !["firmware", "systemd", "udev"].includes(plan.method) ||
                 (options.method !== "auto" && plan.method !== options.method) || plan.oneshot !== options.oneshot ||
-                plan.grace !== options.grace || !Array.isArray(plan.planned_paths) || !plan.planned_paths.length) {
+                plan.grace !== options.grace || !validDigest(plan.review_sha256) ||
+                ![plan.planned_paths, plan.boot_targets].every(list => Array.isArray(list) &&
+                    list.every(path => typeof path === "string" && path.trim())) ||
+                !plan.planned_paths.length || (plan.method === "firmware"
+                    ? !plan.boot_targets.length || typeof plan.recovery_entry !== "boolean"
+                    : plan.boot_targets.length !== 0)) {
                 throw new Error("The installation check did not match this request. Review the display again.");
             }
             resolved = {...options, method: plan.method};
@@ -657,15 +696,19 @@
                 pairs([["Target", connector], ["Method", resolved.method], ["EDID SHA-256", reference.data.review.sha256],
                     ["Replaces installation", plan.previous_installation_id],
                     ["Bootloader recovery support", plan.method === "firmware" ? (plan.recovery_entry ? "Yes" : "No") : ""]]));
-            const paths = element("ul", null, "guided-paths");
             if (plan.previous_installation_id && resolved.method !== "firmware") {
                 content.append(element("p", "If the prior override masks the saved EDID, the service may clear it " +
                     "to verify the original before applying this replacement."));
             }
-            for (const path of plan.planned_paths) paths.append(element("li", path));
-            content.append(element("h3", "Planned files"), paths,
+            for (const [title, entries] of [["Planned files", plan.planned_paths], ["Boot targets", plan.boot_targets]]) {
+                if (!entries.length) continue;
+                const paths = element("ul", null, "guided-paths");
+                for (const path of entries) paths.append(element("li", path));
+                content.append(element("h3", title), paths);
+            }
+            content.append(
                 element("p", "Linux assigns the backup location during installation. Check the saved status before restarting."),
-                commandHelp(connector, resolved), await compareOriginal(reference, check.signal));
+                installationHelp(resolved), await compareOriginal(reference, check.signal));
             assertCurrent(reference, packet, previous);
             const choice = await w().dialog({
                 title: "Review installation for " + connector, content, wide: true, signal: check.signal,
@@ -679,7 +722,7 @@
             show("guided-feedback", "Installing on " + connector + "…");
             w().notify("Installing on " + connector + "…");
             const result = await post("/api/persist", {...packet, ...resolved, connector, confirm: true,
-                previous_installation_id: plan.previous_installation_id});
+                previous_installation_id: plan.previous_installation_id, review_sha256: plan.review_sha256});
             if (result.success !== true || !result.installation_id || result.method !== resolved.method ||
                 result.connector !== connector || result.dry_run !== false) {
                 throw new Error("The installation response was incomplete. Check the current status.");
@@ -726,7 +769,7 @@
                     details.append(element("p", "Firmware cannot run a one-shot trial. The command below previews a trial with recovery after a restart."));
                 }
             }
-            details.append(commandHelp(connector, hint));
+            details.append(installationHelp(hint));
             await w().dialog({title: attempted ? "Installation needs attention" : "Installation check failed",
                 message: error.message, content: details, error: true});
         }
@@ -852,7 +895,7 @@
             if (snapshot.origin.connector && !w().readyForDevice()) {
                 if (active !== 5) openStep(1);
             } else {
-                openStep(snapshot.data.review.changed ? 3 : 2);
+                openStep(w().hasEdits() ? 3 : 2);
             }
         }
         lastRevision = snapshot?.revision ?? null;
@@ -892,7 +935,7 @@
             click(id, "Checking the installation…", installation);
         }
         get("status-manage-btn").addEventListener("click", () => {
-            w().setMode("quick");
+            if (!w().setMode("quick")) return;
             openStep(5, true);
             if (!status().loading()) status().refresh();
         });

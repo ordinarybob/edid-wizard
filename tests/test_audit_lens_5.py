@@ -96,25 +96,55 @@ def discover(lab, tmp_path, monkeypatch):
     directory = tmp_path / "loader" / "entries"
     directory.mkdir(parents=True)
     first = directory / "original.conf"
-    first.write_bytes(b"linux /vmlinuz\ninitrd /initramfs-6.img\noptions root=a ro\n")
-    (tmp_path / "vmlinuz").write_bytes(b"test kernel")
-    (tmp_path / "initramfs-6.img").write_bytes(b"original")
+    release, = lab.image.releases
+    kernel = tmp_path / f"vmlinuz-{release}"
+    initrd = tmp_path / f"initramfs-{release}.img"
+    first.write_bytes(f"linux /{kernel.name}\ninitrd /{initrd.name}\noptions root=a ro\n".encode())
+    kernel.write_bytes(b"test kernel")
+    initrd.write_bytes(b"original")
+    lab.boot_plan = [f"Kernel {kernel} with initramfs {initrd}", f"Rebuild {initrd} for Linux {release}"]
     lab.default = first
     lab.regular = first
     lab.systemd_boot = True
-    lab.targets = []
 
-    class Builder(Image, images._ImageBackend):
+    def image_path(path):
+        # Only the hook contents and archive names use the kernel's canonical path.
+        return f"/lib/firmware/edid/{Path(path).name}"
+
+    class Builder(images.DracutBackend):
         @classmethod
         def probe(cls):
             return True
 
         def __init__(self):
-            self.__dict__ = lab.image.__dict__
+            super().__init__(conf_d=str(tmp_path / "dracut.conf.d"))
+            self.regenerate = lab.image.regenerate
 
-        def bind_images(self, targets):
-            lab.targets.append(targets)
-            return True
+        @contextmanager
+        def transaction(self, path):
+            # Keep Dracut's rollback copies of existing hooks armed through commit.
+            # The simulated builder reads only the temporary payloads.
+            with lab.image.transaction(path), super().transaction(image_path(path)):
+                self.previous_images = lab.image.images.copy()
+                yield
+
+        def register_firmware_file(self, path):
+            super().register_firmware_file(image_path(path))
+            lab.image.register_firmware_file(path)
+
+        def unregister_firmware_file(self, path):
+            super().unregister_firmware_file(image_path(path))
+            lab.image.unregister_firmware_file(path)
+
+        def is_firmware_file_registered(self, path):
+            return super().is_firmware_file_registered(image_path(path))
+
+        def verify_firmware_file(self, path, *, preserve=None):
+            if preserve is not None:
+                for peer, data in self.previous_images.items():
+                    if peer != path and preserve(image_path(peer)) and lab.image.images.get(peer) != data:
+                        raise InitramfsRegenerateError(f"Regeneration lost or changed {peer}")
+            return lab.image.verify_firmware_file(path)
 
     def bootctl(cmd, context):
         if cmd == ["bootctl", "--print-boot-path"]:
@@ -164,9 +194,9 @@ def test_rediscover_original_loader_or_leave_installation_intact(discover, tmp_p
     # A new default carries a machine ID where the original entry identified
     # the same installation by root alone. It has a different boot image.
     lab.default = lab.regular.with_name("new.conf")
-    replacement = b"machine-id local\nlinux /new\ninitrd /initramfs-7.img\noptions root=a ro\n"
+    replacement = b"machine-id local\nlinux /vmlinuz-7\ninitrd /initramfs-7.img\noptions root=a ro\n"
     lab.default.write_bytes(replacement)
-    (tmp_path / "new").write_bytes(b"replacement kernel")
+    (tmp_path / "vmlinuz-7").write_bytes(b"replacement kernel")
     (tmp_path / "initramfs-7.img").write_bytes(b"new")
     with pytest.raises(PersistError):
         lab.remove("firmware")
@@ -229,7 +259,7 @@ def test_seven_byte_staging_failure_preserves_original(tmp_path, monkeypatch, ca
 @pytest.mark.parametrize("error", [PermissionError("denied"), InitramfsRegenerateError("failed"), ValueError("bad")])
 def test_failure_after_boot_edit_restores_every_connector_and_is_retryable(discover, tmp_path, error):
     lab = discover
-    lab.regular.write_bytes(b'linux /vmlinuz\ninitrd /initramfs-6.img\noptions root=a test="two  words"\n')
+    lab.regular.write_bytes(lab.regular.read_bytes().replace(b"options root=a ro", b'options root=a test="two  words"'))
     saved = lab.install("firmware", display_variant())
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and not p.name.startswith(".")}
     lab.image.fail = error
@@ -350,6 +380,7 @@ def test_explicit_firmware_uses_real_plan_or_fails_before_publication(discover, 
     assert main([*args, "--dry-run"]) == 0
     preview = capsys.readouterr().out
     assert "SystemdBootBackend" in preview and "Builder" in preview and "grubby" not in preview
+    assert all(label in preview for label in lab.boot_plan)
     assert not lab.roots.record(PORT).exists() and not lab.image.registered
     with monkeypatch.context() as unavailable:
         unavailable.setattr(cascade, "_INITRAMFS_BACKEND_CASCADE", ())
@@ -425,6 +456,7 @@ def test_privilege_denial_after_registration_restores_boot_state_and_allows_revi
     assert client.post("/api/persist", json=payload).status_code == 409
     result = client.post("/api/persist", json=request())
     assert result.status_code == 200 and result.json["method"] == "firmware"
+    assert result.json["boot_targets"] == lab.boot_plan
     cleanup = {"connector": PORT, "installation_id": result.json["installation_id"], "confirm": True}
     monkeypatch.setattr(persist, "auto_select_method", lambda *a: pytest.fail("Guessed a removal method"))
     assert client.post("/api/unpersist", json=cleanup).status_code == 200
@@ -456,7 +488,7 @@ def test_local_status_uses_owned_payload_and_actual_rule(lab, method, once):
     assert status["backup_verified"] is True
     assert status["persisted_hex"] == data.hex() and status["persisted_hex_source"] == "override_file"
     assert status["effective_hex"] == DISPLAY.hex() and not status["apply_verified"]
-    assert status["state_label"] == "persisted_pending_reboot"
+    assert status["state_label"] == ("oneshot_consumed" if once else "persisted_pending_reboot")
     assert status["udev_oneshot"] == once and status["pending_confirmation"] == once
     if method == "udev":
         assert status["udev_rule_path"] == str(record.primary[1])
@@ -520,6 +552,53 @@ def test_grace_refuses_early_keep_and_distinguishes_cleanup_from_clean_boot(lab,
     clean = lab.status()
     assert clean["effective_hex"] == DISPLAY.hex() and clean["persisted_hex"] is None
     assert not clean["issues"] and not clean["firmware_kernel_arg_current_boot"]
+
+
+@pytest.mark.parametrize("change", ["loader", "path", "recovery"])
+def test_firmware_confirmation_rechecks_bls_after_grace_retirement(discover, monkeypatch, change):
+    lab = discover
+    if os.name != "posix":
+        monkeypatch.setattr(grace, "render_grace_unit", lambda *a, **kw: "isolated unit")
+    trial = lab.install("firmware", display_variant(), install_grace=True)
+    assert lab.reboot(trial) == "record-test-boot"
+    lab.active = display_variant()
+    current = "root=a ro " + persist.get_firmware_kernel_param(PORT)
+    monkeypatch.setattr("edid_wizard.persist.status.open", lambda *a, **kw: io.StringIO(current))
+    assert lab.status()["apply_verified"]
+    options = dict(confirm=True, state_dir=lab.roots.state, expected_installation_id=trial.installation_id)
+    unit = lab.roots.grace_files(PORT)[-1]
+    sibling = lab.regular.with_name("original-edid-recovery.conf")
+    regular, recovery = lab.regular.read_bytes(), sibling.read_bytes()
+    saved = {p: p.read_bytes() for p in [*lab.roots.grace_files(PORT), lab.roots.record(PORT), trial.backup_path]}
+
+    def change_selection(args, **kwargs):
+        result = lab.services.dispatch(args, **kwargs)
+        if args == ["systemctl", "is-enabled", unit.name] and not unit.exists():
+            if change == "loader":
+                lab.systemd_boot = False
+            elif change == "path":
+                lab.regular.write_bytes(regular.replace(b"options ", b"options firmware_class.path=/alt ", 1))
+            else:
+                sibling.unlink()
+        return result
+
+    lab.services.run.side_effect = change_selection
+    with pytest.raises(persist.ConfirmGateError, match="Cannot confirm firmware selection"):
+        persist.confirm_grace(PORT, **options)
+    assert all(p.read_bytes() == data for p, data in saved.items())
+    assert unit.name in lab.services.enabled and not lab.roots.journal(PORT).exists()
+    if change == "loader":
+        assert not lab.systemd_boot
+        lab.systemd_boot = True
+    elif change == "path":
+        assert b"firmware_class.path=/alt" in lab.regular.read_bytes()
+        lab.regular.write_bytes(regular)
+    else:
+        assert not sibling.exists()
+        sibling.write_bytes(recovery)
+    lab.services.run.side_effect = lab.services.dispatch
+    assert persist.confirm_grace(PORT, **options)
+    assert unit.name not in lab.services.enabled and lab.image.regenerate_calls == 1
 
 
 def test_conflicting_root_parameters_cannot_select_another_installation(discover):

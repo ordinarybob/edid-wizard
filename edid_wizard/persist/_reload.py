@@ -5,14 +5,44 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import stat
 from pathlib import Path
+from typing import Any
 
 from .._errors import ConfirmGateError, PersistError
 from .._naming import validate_connector
 from ..backup import _read_file
-from ._io import command, connector_lock, encode_json, regular_file, remove_file, service_enabled
+from ._io import Snapshot, command, connector_lock, encode_json, regular_file, remove_file, service_enabled
 from ._paths import GRACE_STATE_DIR, Paths
+
+
+def _backups_match(connector: str, roots: Paths, journal: dict[str, Any]) -> bool:
+    """Check only archives derived from the restored owner and its validated predecessor."""
+    from ._state import _decode_installation
+
+    path = roots.record(connector)
+    saved = journal["files"][str(path)]
+    if saved is None:
+        return "reload_backups" not in journal
+    owner = _decode_installation(connector, path, bytes.fromhex(saved["data"]))
+    if owner.method != journal["method"] or owner.roots != roots:
+        return False
+    if owner.rehearsal:
+        return "reload_backups" not in journal
+
+    _, previous = owner.recovery_generation()
+    generations = (owner, previous) if previous else (owner,)
+    if "reload_backups" not in journal:
+        # Older journals only have the archive digests checked by recovery_generation().
+        # An owner pinning just the original EDID cannot authenticate the saved files.
+        return all(isinstance(item.artifacts.get(str(item.backup)), str) for item in generations)
+
+    current = {}
+    for item in generations:
+        snapshot = Snapshot.capture(item.backup)
+        if snapshot is None:
+            return False
+        current[str(item.backup)] = snapshot.fingerprint()
+    return encode_json(current) == encode_json(journal["reload_backups"])
 
 
 def _pending(connector: str, state_dir: str) -> tuple[str, dict[str, bool], frozenset[str]] | None:
@@ -53,19 +83,25 @@ def _pending(connector: str, state_dir: str) -> tuple[str, dict[str, bool], froz
                 match = re.fullmatch(re.escape(connector) + r"-([0-9a-f]{32})\.json", path.name)
                 if before is not None or not match or path != roots.backup(connector, match[1]):
                     return None
-            info = regular_file(path)
             if before is None:
-                if info is not None:
+                if regular_file(path) is not None:
                     return None
-            elif (
-                info is None or not isinstance(before, dict) or stat.S_IMODE(info.st_mode) != before["mode"]
-                or not isinstance(before["data"], str)
-                or _read_file(path, len(before["data"]) // 2).hex() != before["data"]
+                continue
+            # Older journals can prove absence, but bytes and mode alone cannot
+            # establish who controls a restored unit, helper or owner record.
+            if not isinstance(before, dict) or not isinstance(before["data"], str) or "fingerprint" not in before:
+                return None
+            restored = Snapshot.capture(path, limit=len(before["data"]) // 2)
+            if (
+                restored is None or restored.mode != before["mode"] or restored.data.hex() != before["data"]
+                or encode_json(restored.fingerprint()) != encode_json(before["fingerprint"])
             ):
                 return None
+        if not _backups_match(connector, roots, journal):
+            return None
         absent = frozenset(unit.name for unit in units if str(unit) in files and files[str(unit)] is None)
         return identifier, services, absent
-    except (OSError, KeyError, ValueError, TypeError, RecursionError):
+    except (OSError, KeyError, ValueError, TypeError, RecursionError, PersistError):
         return None
 
 
@@ -91,7 +127,10 @@ def retry_service_reload(
     with connector_lock(connector, roots, allow_pending=True):
         pending = _pending(connector, state_dir)
         if not pending or pending[0] != expected_recovery_id:
-            raise ConfirmGateError("No matching service reload is pending. Refresh persist-status.")
+            raise ConfirmGateError(
+                "No matching service reload is pending. Refresh persist-status. If the journal remains without "
+                "a reload ID, preserve it and verify file ownership and service state before manual recovery."
+            )
         command("systemctl", "daemon-reload")
         for name, enabled in pending[1].items():
             retired = not enabled and name in pending[2]

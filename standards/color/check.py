@@ -133,6 +133,13 @@ def check_coordinates():
     assert len({colors[x] for x in ("P3DCI", "P3D65", "P3D60")}) == 3 and len(entries) == 8
     marked = edit.set_base_features(parse_edid(file()), srgb_default=True)
     assert marked.raw == file(features=6)
+    # PNG Third Edition Table 17 stores the white point first, then RGB, in units of 0.00001.
+    srgb = coordinates["sRGB"]
+    assert tuple(x * 100000 for x in srgb[-2:] + srgb[:-2]) == (
+        31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000,
+    )
+    # PNG gAMA represents the reciprocal approximation. EDID stores display gamma minus one.
+    assert round(Fraction(100 * 100000, 45455)) == 100 + marked.base.raw[23]
     assert not edit.set_chromaticity(marked, white_y=0.351).base.raw[24] & 4
     assert not edit.set_base_features(marked, gamma=2.4).base.raw[24] & 4
     reject(edit.set_base_features, parse_edid(file(coords=colors["P3D65"][0])), srgb_default=True)
@@ -229,22 +236,38 @@ def check_h273_signals():
         (9, 14, 0): ("bt2020_rgb", "BT.2020 RGB", "e3058000"),
         (9, 14, 9): ("bt2020_ycc", "BT.2020 YCC", "e3054000"),
         (9, 14, 10): ("bt2020_cycc", "BT.2020 cYCC", "e3052000"),
+        # ITU-T H Supplement 19 Table 7 gives the five narrow-range HDR systems below.
+        (9, 16, 9): ("bt2020_ycc", "BT.2020 YCC", "e3054000 e3060401"),
+        (9, 18, 9): ("bt2020_ycc", "BT.2020 YCC", "e3054000 e3060801"),
+        (9, 16, 0): ("bt2020_rgb", "BT.2020 RGB", "e3058000 e3060401"),
+        (9, 18, 0): ("bt2020_rgb", "BT.2020 RGB", "e3058000 e3060801"),
         (9, 16, 14): ("ictcp", "ICtCp", "e3050040 e3060401"),
+        # H.273 also defines HLG with ICtCp.
         (9, 18, 14): ("ictcp", "ICtCp", "e3050040 e3060801"),
     }
     source = parse_edid(file(cta()))
+    hdr_signals = {}
     for signal, (field, label, wire) in examples.items():
-        _, transfer, matrix = signal
+        transfer = signal[1]
         encoded = file(cta(bytes.fromhex(wire)))
         parsed = parse_edid(encoded)
         assert format_colorimetry(parsed) == {"Colorimetry": label}, signal
         out = edit.set_colorimetry(source, **{field: True})
-        if matrix == 14:
-            assert format_hdr(parsed)["HDR Static EOTF"] == {16: "PQ", 18: "HLG"}[transfer]
+        if transfer in (16, 18):
+            eotf = format_hdr(parsed)["HDR Static EOTF"]
+            assert eotf == {16: "PQ", 18: "HLG"}[transfer], signal
+            hdr_signals[signal] = label, eotf
             out = edit.set_hdr_static(out, eotf_pq=transfer == 16, eotf_hlg=transfer == 18, metadata_type1=True)
         else:
             assert not format_hdr(parsed), signal
         assert out.raw == encoded, signal
+
+    # PNG §11.3.2.6 examples 1–2 use full range. Only the first three cICP fields
+    # are shared with the narrow-range RGB entries in H Supplement 19 Table 7.
+    for cicp, expected in (("09 10 00 01", "PQ"), ("09 12 00 01", "HLG")):
+        primaries, transfer, matrix, full_range = bytes.fromhex(cicp)
+        assert full_range == 1 and matrix == 0
+        assert hdr_signals[primaries, transfer, matrix] == ("BT.2020 RGB", expected)
 
 
 def check_dependencies():
@@ -440,5 +463,5 @@ if __name__ == "__main__":
     check_pq()
     check_displayid()
     print("color: 8 RGBW sets, EDID 1.3/1.4 and DisplayID 2.x gamma, CTA flags, 255 luminance codes, "
-          "4096 PQ levels, 7 H.273 signal examples, "
+          "4096 PQ levels, 11 H.273 signal examples, "
           "256 DisplayID combinations, native depth and cross-section dependencies passed")

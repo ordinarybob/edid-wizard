@@ -176,7 +176,21 @@ def check_forum():
     fields = read("bits")
     assert len(fields) == len({r["field"] for r in fields}) == 28
     assert len({(r["payload_index"], r["bit"]) for r in fields}) == 28
-    for prefix in (VSDB, SCDB):
+    for tag, prefix in ((3, VSDB), (7, SCDB)):
+        # Keep the carrier and high-rate body fixed while varying only the version.
+        for version in (0, 1, 2, 255):
+            raw = prefix[:3] + bytes([version]) + HIGH
+            sample = parse_edid(document(cta(record(LEGACY), record(raw, tag))))
+            hf = sample.cta.hf_vsdb
+            assert (hf.is_scdb, hf.version, hf.raw_payload) == (tag == 7, version, raw)
+            if version == 1:
+                limits = link_limits(sample)
+                assert not hf.issues and (limits.forum_mhz, limits.scdc, limits.frl) == (600, True, 6)
+            else:
+                issue = f"Unsupported HDMI Forum version {version}"
+                assert issue in hf.issues
+                rejects(issue, link_limits, sample)
+
         initial = parse_edid(document(cta(record(LEGACY), TAIL)))
         new = hdmi.add_hdmi_forum(initial, scdb=prefix == SCDB)
         assert new.raw == document(cta(record(LEGACY), forum(prefix, bytes(3)), TAIL))

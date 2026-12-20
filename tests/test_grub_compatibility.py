@@ -278,11 +278,17 @@ def test_grub_shared_alias_survives_add_and_removal(loader: Adapter) -> None:
     cfg = Path(loader.grub_cfg_path)
     script = loader._grub_d_recovery_path()
     script.write_bytes(boot._render_grub_d_recovery_script("drm.edid_firmware=").encode())
+    script.chmod(0o755)
 
     def generate(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
         (mapping,) = boot._extract_managed_args(defaults.read_text())
         effective = mapping.replace("edid-firmware", "edid_firmware")
-        cfg.write_bytes(_menu().replace(KEY, f"'{effective}' '--' init-note=keep").encode())
+        regular = _menu().replace(KEY, f"'{effective}' '--' init-note=keep")
+        recovery = "".join(_entry(release, "advanced") for release in (NEW, OLD))
+        recovery = recovery.replace(KEY, "'--' init-note=keep").replace("gnulinux-", "edid-wizard-gnulinux-")
+        cfg.write_bytes((
+            regular + f"### BEGIN /etc/grub.d/{script.name} ###\n{recovery}### END /etc/grub.d/{script.name} ###\n"
+        ).encode())
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     generate([])
@@ -294,6 +300,7 @@ def test_grub_shared_alias_survives_add_and_removal(loader: Adapter) -> None:
         loader.remove_kernel_arg(KEY)
         loader.remove_recovery_entry()
         assert loader.has_kernel_arg(KEY) is False and loader.has_kernel_arg(alias)
+        assert loader.has_recovery_entry()
         assert run.call_count == 2
     assert defaults.read_bytes() == original and script.exists()
 

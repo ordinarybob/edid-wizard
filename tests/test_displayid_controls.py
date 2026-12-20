@@ -174,6 +174,19 @@ def test_malformed_or_future_interfaces_are_never_reinterpreted(tag, payload, fl
         set_displayid_interface(doc, record_index=0, rgb=[10])
 
 
+def test_misplaced_legacy_interface_does_not_shadow_modern_color_features():
+    legacy = _record(0x0F, _IF1)
+    modern = _record(0x26, _IF2)
+    doc = _did(legacy, modern)
+    assert any("another DisplayID version" in warning for warning in doc.displayid.parse_warnings)
+    interface, = doc.displayid.interfaces
+    assert interface is doc.displayid.interface_features
+    assert (interface.record_index, interface.color_eotf_flags) == (1, 0x54)
+    changed = set_displayid_interface(doc, color_eotf_flags=0x14)
+    expected = _record(0x26, _IF2[:6] + b"\x14" + _IF2[7:])
+    assert changed.displayid.raw == _section(legacy, expected)
+
+
 def test_legacy_range_units_dimensions_and_capability_bits():
     params = dict(
         min_clock_khz=10, max_clock_khz=148500, min_hz=48, max_hz=120,

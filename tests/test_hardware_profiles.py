@@ -230,19 +230,19 @@ def test_hdmi_audio_raw_reserved_fields_only_allowed_in_drafts_or_unchanged(lg_g
 
 
 @pytest.mark.parametrize("nested", [False, True])
-@pytest.mark.parametrize("previous,target,reason", [
-    ("79 04 24", "79 44 24", "sample rate"),
-    ("78 04 60", "78 05 60", "sample rate"),
-    ("78 04 5a", "7e 04 5a", "level"),
-    ("78 04 5a", "78 04 5e", "Reserved flag"),
-    ("79 04 78", "79 04 79", "Reserved flag"),
+@pytest.mark.parametrize("previous,target,reason,change", [
+    ("79 04 24", "79 44 24", "sample rate", {"sample_rates_khz": [48, 192]}),
+    ("78 04 60", "78 05 60", "sample rate", {"sample_rates_khz": [32, 48]}),
+    ("78 04 5a", "7e 04 5a", "level", {"level": 6}),
+    ("78 04 5a", "78 04 5e", "Reserved flag", {"format_flags": 6}),
+    ("79 04 78", "79 04 79", "Reserved flag", {"format_flags": 1}),
     # Even reducing an existing profile must not retain the illegal field in a new SAD.
-    ("78 24 22", "78 20 22", "sample rate"),
-    ("78 05 60", "78 01 60", "sample rate"),
-    ("7f 04 59", "7e 04 59", "level"),
-    ("79 06 21", "79 04 21", "Reserved flag"),
+    ("78 24 22", "78 20 22", "sample rate", {"sample_rates_khz": [176.4]}),
+    ("78 05 60", "78 01 60", "sample rate", {"sample_rates_khz": [32]}),
+    ("7f 04 59", "7e 04 59", "level", {"level": 6}),
+    ("79 06 21", "79 04 21", "Reserved flag", {"sample_rates_khz": [48]}),
 ])
-def test_cta_coding_extension_limits_apply_to_raw_and_typed_edits(lg_g4, nested, previous, target, reason):
+def test_cta_coding_extension_limits_apply_to_raw_and_typed_edits(lg_g4, nested, previous, target, reason, change):
     source = _edid(lg_g4, "23 " + previous, nested=nested)
     edited = _edid(lg_g4, "23 " + target, nested=nested)
     validated_document(edited.raw, draft=True)
@@ -250,8 +250,9 @@ def test_cta_coding_extension_limits_apply_to_raw_and_typed_edits(lg_g4, nested,
         validate(source.raw, source.raw)
         with pytest.raises(ValueError, match=reason):
             validate(source.raw, edited.raw)
+    assert set_audio_format(edited, 0).raw == edited.raw
     with pytest.raises(ValueError, match=reason):
-        set_audio_format(edited, 0)
+        set_audio_format(source, 0, **change)
 
 
 @pytest.mark.parametrize("nested", [False, True])

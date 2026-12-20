@@ -71,6 +71,13 @@ def test_full_vic_retains_its_fractional_dtd_clock_pair(vic, target):
     (mode, alias), = drm_mode_aliases(candidate, inventory(candidate))
     assert (mode.signal.pixel_clock_khz, alias.pixel_clock_khz, alias.hz) == (27000, 27027, 60)
     validate_candidate(original.raw, candidate.raw)
+    # Both VIC clocks were already below the unchanged horizontal minimum.
+    # Encoding the 27,000 kHz DTD exposes its 27,027 kHz partner to DRM.
+    assert mode.signal.h_rate_khz < alias.h_rate_khz < 32
+    validate_candidate(
+        set_display_range_limits(original, min_h_rate_khz=32).raw,
+        set_display_range_limits(candidate, min_h_rate_khz=32).raw,
+    )
     # An adjacent explicit clock is a new signal, even if DRM snaps it to the partner.
     changed = set_detailed_timing(candidate, int(target == "base"), target=target, pixel_clock_khz=27030)
     with pytest.raises(ValueError, match="absent from the original discrete display modes"):

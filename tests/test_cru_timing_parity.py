@@ -232,7 +232,10 @@ def test_manual_rate_drivers_and_qft_carry_the_edited_signal(display_page, clock
     expert.set_field(page, "pixel_clock_khz", 297010)
     expert.set_field(page, "adjust_pixel_clock", clock_mode)
     expert.set_field(page, "method", "manual")
+    assert value("v_back_porch") == "1161"
+    expert.set_field(page, "v_constraint", "total")
     assert value("v_total") == "2250"
+    assert driver.input_value() == ("refresh_hz" if clock_mode == "adjust" else "pixel_clock_khz")
     driver.select_option("pixel_clock_khz")
     assert value("pixel_clock_khz") == encoded
     assert "2200 × 2250 total" in expert.review(page)
@@ -257,6 +260,9 @@ def test_switch_from_preset_keeps_calculated_geometry_and_clock(display_page, wi
         method.select_option("automatic-hdtv")
         method.select_option("manual")
         page.locator("#wiz-h-size:visible").wait_for()
+        assert page.locator("#wiz-h-shape").input_value() == "back_porch"
+        assert page.locator("#wiz-h-size").input_value() == "220"
+        page.locator("#wiz-h-shape").select_option("total")
         assert page.locator("#wiz-h-size").input_value() == "1650"
         page.locator("#wiz-h-shape").select_option("back_porch")
         assert page.locator("#wiz-h-size").input_value() == "220"
@@ -272,6 +278,7 @@ def test_switch_from_preset_keeps_calculated_geometry_and_clock(display_page, wi
         for name, value in (("width", 1280), ("height", 720), ("refresh_hz", 60)):
             expert.set_field(page, name, value)
         expert.set_field(page, "method", "manual")
+        dialog.get_by_label("Calculate from").select_option("pixel_clock_khz")
         dialog.locator("[data-field=pixel_clock_khz]:visible").wait_for()
         assert dialog.locator("[data-field=pixel_clock_khz]").input_value() == "74250"
         assert "1650 × 750 total" in expert.review(page)
@@ -285,6 +292,7 @@ def test_invalid_or_late_calculation_cannot_discard_the_edited_rate(display_page
 
     page, dialog, original = _open_cta_timing(display_page)
     driver = dialog.get_by_label("Calculate from")
+    driver.select_option("pixel_clock_khz")
     pixel = dialog.locator("[data-field=pixel_clock_khz]")
     error = dialog.locator(".ew-error:visible")
     for value, reason in (("bad", "whole number"), ("148501", "multiple of 10")):
@@ -336,6 +344,7 @@ def test_scan_change_honors_explicit_clock_and_new_porch_edits(display_page):
     from tests import test_organizer_browser as expert
 
     page, dialog, original = _open_cta_timing(display_page)
+    dialog.get_by_label("Calculate from").select_option("pixel_clock_khz")
     for name, value in (("pixel_clock_khz", 148890), ("h_front_porch", 92), ("v_front_porch", 6),
                         ("v_sync_width", 4), ("v_constraint", "back_porch"), ("v_back_porch", 38)):
         expert.set_field(page, name, value)
@@ -355,11 +364,13 @@ def test_impossible_scan_change_keeps_the_previous_form(display_page):
     from tests import test_organizer_browser as expert
 
     page, dialog, original = _open_cta_timing(display_page)
+    expert.set_field(page, "v_constraint", "total")
     expert.set_field(page, "height", 1081)
-    expert.set_field(page, "scan", "i")
-    dialog.locator(".ew-error:visible", has_text="even full-frame height").wait_for()
-    assert dialog.locator("[data-field=height]").input_value() == "1081"
-    assert dialog.locator("[data-field=scan]").input_value() == "p"
+    for scan, height, total in (("i", 2162, 2251), ("p", 1081, 1125)):
+        expert.set_field(page, "scan", scan)
+        dialog.locator("[data-field=scan]:enabled").wait_for()
+        assert dialog.locator("[data-field=height]").input_value() == str(height)
+        assert dialog.locator("[data-field=v_total]").input_value() == str(total)
     dialog.get_by_role("button", name="Reset", exact=True).click()
     display_page.failures["/api/modify"] = (400, {"error": "Timing refused"})
     expert.set_field(page, "scan", "i")
@@ -381,6 +392,7 @@ def test_guided_manual_scan_converts_a_low_frame_rate_and_back(display_page):
     page.locator("#wiz-method").select_option("automatic-hdtv")
     page.locator("#wiz-method").select_option("manual")
     page.locator("#wiz-v-size:visible").wait_for()
+    page.locator("#wiz-v-shape").select_option("total")
     page.locator("#wiz-refresh").fill("30")
     for fields, sync in (("60", "10"), ("30", "5")):
         page.locator("#wiz-interlaced").click()
@@ -427,13 +439,13 @@ def test_qft_browser_review_and_export_match_example(display_page, lg_g4_raw, wi
         page.locator("#wiz-timing-action").select_option("append")
         page.locator("#wiz-method").select_option("manual-vtotal")
         page.locator(".wiz-chip").first.click()
-        for key, value in (("h-front", 88), ("h-sync", 44), ("h-size", 2200), ("v-front", 4),
+        assert page.locator("#wiz-h-shape").input_value() == "back_porch"
+        for key, value in (("h-front", 88), ("h-sync", 44), ("h-size", 148), ("v-front", 4),
                            ("v-sync", 5), ("pixel-clock", 297010)):
             page.locator("#wiz-" + key).fill(str(value))
         for axis in ("h", "v"):
             page.locator(f"#wiz-{axis}-sign").select_option("+")
-        assert page.locator("#wiz-clock-mode").input_value() == "keep"
-        page.locator("#wiz-clock-mode").select_option("adjust")
+        assert page.locator("#wiz-clock-mode").input_value() == "adjust"
         guided._review(display_page)
         assert "297000 kHz" in page.locator(".wiz-summary").inner_text()
         guided._commit(display_page)
@@ -442,9 +454,12 @@ def test_qft_browser_review_and_export_match_example(display_page, lg_g4_raw, wi
         expert.control(page, "program_timing").first.click()
         expert.set_field(page, "method", "manual-vtotal")
         for key, value in (("width", 1920), ("height", 1080), ("refresh_hz", 60), ("pixel_clock_khz", 297010),
-                           ("h_front_porch", 88), ("h_sync_width", 44), ("h_total", 2200), ("h_sync_positive", "+"),
+                           ("h_front_porch", 88), ("h_sync_width", 44), ("h_back_porch", 148), ("h_sync_positive", "+"),
                            ("v_front_porch", 4), ("v_sync_width", 5), ("v_sync_positive", "+")):
             expert.set_field(page, key, value)
+        assert "60.000 Hz" in expert.review(page)
+        expert.dialog(page).get_by_role("button", name="Back", exact=True).click()
+        expert.set_field(page, "adjust_pixel_clock", "keep")
         assert "60.002 Hz" in expert.review(page)
         expert.dialog(page).get_by_role("button", name="Back", exact=True).click()
         expert.set_field(page, "adjust_pixel_clock", "adjust")

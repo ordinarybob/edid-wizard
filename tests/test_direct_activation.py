@@ -1,6 +1,7 @@
 """Live DRM confirmation on temporary sysfs/debugfs endpoints with independent properties."""
 
 import os
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,7 +9,8 @@ import pytest
 
 from edid_wizard import system
 from edid_wizard.backup import list_backups
-from tests.test_direct_transactions import DP, HDMI, Device
+from edid_wizard.modifier import add_extension
+from tests.test_direct_transactions import DP, HDMI, Device, _change
 
 
 @pytest.fixture
@@ -132,6 +134,49 @@ def immediate(live, monkeypatch):
     return live
 
 
+@pytest.mark.parametrize("change", ["force", "slot"])
+def test_active_replacement_rechecks_force_then_ownership_after_backup(immediate, monkeypatch, change):
+    device = immediate.device
+    device.node().write_bytes(device.previous)
+    immediate.active.write_bytes(device.previous)
+    read = system._read_file
+
+    def drift(path, limit):
+        data = read(path, limit)
+        if change == "force" and path.name.endswith(".override.json"):
+            immediate.force.write_bytes(b"on\n")
+        if change == "slot" and path == immediate.force and device.backup.exists():
+            device.node().write_bytes(device.original)
+        return data
+
+    monkeypatch.setattr(system, "_read_file", drift)
+    with pytest.raises(ValueError, match="forced" if change == "force" else "changed during preparation"):
+        device.apply(activate=True)
+    assert immediate.active.read_bytes() == device.previous
+    assert device.node().read_bytes() == (device.previous if change == "force" else device.original)
+    assert not device.commands and not immediate.notices
+
+
+def test_force_change_after_baseline_scan_blocks_replacement_and_unsafe_replay(live, monkeypatch):
+    device = live.device
+    device.node().write_bytes(device.previous)
+    live.active.write_bytes(device.previous)
+    detect = system._Endpoint.detect
+
+    def force_after_scan(target, expected):
+        detect(target, expected)
+        if expected is None:
+            live.force.write_bytes(b"on\n")
+
+    monkeypatch.setattr(system._Endpoint, "detect", force_after_scan)
+    with pytest.raises(system.OverrideRollbackError, match="forced") as caught:
+        device.apply(activate=True, expected_override=device.previous, expected_baseline=device.original)
+    assert device.commands == [b"reset"] and live.notices == [DP]
+    assert live.active.read_bytes() == device.original and not device.node().read_bytes()
+    saved, = caught.value.snapshots
+    assert system.load_override_snapshot(saved.backup_path) == saved and str(saved.backup_path) in str(caught.value)
+
+
 @pytest.mark.parametrize("prior", [False, True], ids=["native", "active-override"])
 def test_immediate_echo_still_probes_each_changed_live_payload_once(immediate, prior):
     device = immediate.device
@@ -198,6 +243,135 @@ def prior_active(immediate):
     snapshot = device.apply(activate=True)
     assert immediate.notices == [DP] and device.commands == [device.candidate]
     return system.load_override_snapshot(snapshot.backup_path)
+
+
+@pytest.mark.parametrize("phase", ["review", "restore"])
+def test_restore_refuses_property_adoption_during_previous_override_validation(live, monkeypatch, phase):
+    device = live.device
+    device.node().write_bytes(device.previous)
+    saved = device.apply()
+    options = dict(device.options, activate=True)
+    reviewed = system.review_restore_override(saved, **options) if phase == "restore" else None
+    validate = system.validate_candidate
+
+    def adopt(original, candidate):
+        validate(original, candidate)
+        if candidate == device.previous:
+            # An independent scan publishes the staged override without changing the slot.
+            live.active.write_bytes(device.candidate)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(system, "validate_candidate", adopt)
+        if reviewed is None:
+            with pytest.raises(ValueError, match="DRM property changed while reviewing"):
+                system.review_restore_override(saved, **options)
+        else:
+            with pytest.raises(ValueError, match="reviewed DRM property changed"):
+                system.restore_override(saved, confirm=True, reviewed=reviewed, **options)
+    assert device.commands == [device.candidate] and not live.notices
+    assert live.active.read_bytes() == device.node().read_bytes() == device.candidate
+
+    recovered = system.load_override_snapshot(saved.backup_path)
+    assert recovered == saved
+    fresh = system.review_restore_override(recovered, **options)
+    system.restore_override(recovered, confirm=True, reviewed=fresh, **options)
+    assert device.commands == [device.candidate, b"reset", device.previous] and live.notices == [DP]
+    assert live.active.read_bytes() == device.original and device.node().read_bytes() == device.previous
+
+
+def test_reviewed_restore_refuses_a_valid_replacement_backup(immediate, prior_active, tmp_path):
+    device = immediate.device
+    # Review an exported copy, keeping the original recovery pair available for retry.
+    path = tmp_path / prior_active.backup_path.name
+    record = path.with_suffix(".override.json")
+    path.write_bytes(prior_active.backup_path.read_bytes())
+    record.write_bytes(prior_active.backup_path.with_suffix(".override.json").read_bytes())
+    saved = system.load_override_snapshot(path)
+    reviewed = system.review_restore_override(saved, **device.options)
+
+    # A different, internally consistent generation would clear the slot instead of replaying the old override.
+    replacement = replace(saved, original=device.original, previous=None)
+    path.write_bytes(replacement.original)
+    record.write_bytes(system._metadata(replacement))
+    assert system.load_override_snapshot(path) == replacement
+    with pytest.raises(ValueError, match="reviewed override backup changed"):
+        system.restore_override(saved, confirm=True, reviewed=reviewed, **device.options)
+    assert system.load_override_snapshot(path) == replacement
+    assert device.commands == [device.candidate] and immediate.notices == [DP]
+    assert immediate.active.read_bytes() == device.node().read_bytes() == device.candidate
+
+    recovered = system.load_override_snapshot(prior_active.backup_path)
+    assert recovered == prior_active
+    fresh = system.review_restore_override(recovered, **device.options)
+    system.restore_override(recovered, confirm=True, reviewed=fresh, **device.options)
+    assert device.commands == [device.candidate, device.previous] and immediate.notices == [DP, DP]
+    assert immediate.active.read_bytes() == device.node().read_bytes() == device.previous
+
+
+@pytest.fixture
+def driver_lookup(live, lg_g4, monkeypatch):
+    """Use a 17-block EDID so the real capacity check needs the card's bound driver."""
+    device = live.device
+    for _ in range(13):
+        lg_g4 = add_extension(lg_g4, "cta")
+    assert len(lg_g4.raw) == 2176
+    lookup = SimpleNamespace(payload=lg_g4.raw, foreign=_change(device.original, index=12), swap_after=None)
+    readlink = Path.readlink
+
+    def driver(path):
+        if path != device.drm / "card0/device/driver":
+            return readlink(path)
+        if device.backup.exists() and device.commands == lookup.swap_after:
+            live.active.write_bytes(lookup.foreign)
+        return Path("../../../bus/pci/drivers/i915")
+
+    monkeypatch.setattr(Path, "readlink", driver)
+    return lookup
+
+
+@pytest.mark.parametrize("after_reset", [False, True])
+def test_driver_lookup_rechecks_display_before_applying_override(live, driver_lookup, after_reset):
+    device = live.device
+    device.candidate = driver_lookup.payload
+    driver_lookup.swap_after = [b"reset"] if after_reset else []
+    if after_reset:
+        device.node().write_bytes(device.previous)
+        live.active.write_bytes(device.previous)
+        with pytest.raises(system.OverrideRollbackError, match="connected display changed"):
+            device.apply(activate=True, expected_override=device.previous, expected_baseline=device.original)
+    else:
+        with pytest.raises(ValueError, match="Display changed during preparation"):
+            device.apply()
+    assert device.commands == ([b"reset"] if after_reset else [])
+    assert live.notices == ([DP] if after_reset else [])
+    assert live.active.read_bytes() == driver_lookup.foreign and not device.node().read_bytes()
+    [(name, path)] = list_backups(str(device.backup))
+    saved = system.load_override_snapshot(path)
+    assert name == DP and saved.original == (device.previous if after_reset else device.original)
+    assert saved.baseline == (device.original if after_reset else None)
+
+
+@pytest.mark.parametrize("activate", [False, True], ids=["staged", "live"])
+def test_reviewed_restore_rechecks_display_after_final_driver_lookup(live, driver_lookup, monkeypatch, activate):
+    device = live.device
+    device.node().write_bytes(driver_lookup.payload)
+    saved = device.apply(activate=activate)
+    reviewed = system.review_restore_override(saved, **device.options)
+    check_display = system._check_restore_display
+
+    def checked(snapshot, actual):
+        check_display(snapshot, actual)
+        # The previous EDID has passed validation. Only the final replay lookup remains.
+        driver_lookup.swap_after = [device.candidate, b"reset"] if activate else [device.candidate]
+
+    monkeypatch.setattr(system, "_check_restore_display", checked)
+    with pytest.raises(ValueError, match="DRM property changed before replay"):
+        system.restore_override(saved, confirm=True, reviewed=reviewed, **device.options)
+    assert device.commands == ([device.candidate, b"reset"] if activate else [device.candidate])
+    assert live.notices == ([DP, DP] if activate else [])
+    assert device.node().read_bytes() == (b"" if activate else device.candidate)
+    assert live.active.read_bytes() == driver_lookup.foreign
+    assert system.load_override_snapshot(saved.backup_path) == saved
 
 
 @pytest.mark.parametrize("failure", ["denied", "short"])
@@ -664,6 +838,32 @@ def test_trial_preserves_an_override_staged_during_the_final_property_read(live,
     assert device.commands == [device.candidate] and device.node().read_bytes() == device.previous
     assert live.active.read_bytes() == device.candidate
     assert str(saved.backup_path) in str(caught.value) and system.load_override_snapshot(saved.backup_path) == saved
+
+
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("drift", ["disconnect", "edid", "slot"])
+def test_unconfirmed_matching_trial_verifies_every_target_without_rewriting(live, group, drift):
+    device = live.device
+    names = [HDMI, DP] if group else [DP]
+    for name in names:
+        device.node(name).write_bytes(device.original)
+    if group:
+        edits = [system.DisplayEdit(name, device.original, device.original) for name in names]
+        trial = system.write_group_trial(edits, confirm=True, **device.options)
+    else:
+        trial = system.write_trial(DP, device.original, confirm=True, activate=True, **device.options)
+    with pytest.raises(system.OverrideRollbackError, match=DP) as caught, trial:
+        if drift == "disconnect":
+            live.status.write_bytes(b"disconnected\n")
+        elif drift == "edid":
+            live.active.write_bytes(device.previous)
+        else:
+            device.node().write_bytes(device.previous)
+    assert not device.commands and live.notices == names
+    assert device.node().read_bytes() == (device.previous if drift == "slot" else device.original)
+    saved = caught.value.snapshots[-1]
+    assert saved.connector == DP and str(saved.backup_path) in str(caught.value)
+    assert system.load_override_snapshot(saved.backup_path) == saved
 
 
 @pytest.mark.parametrize("unchanged", [False, True])

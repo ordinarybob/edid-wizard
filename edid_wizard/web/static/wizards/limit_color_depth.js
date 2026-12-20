@@ -14,6 +14,7 @@ window.registerWizard({
         const records = data => ctaGroups(data).flatMap(g => g.rows.map(r => r.decoded).filter(Boolean));
         const base422 = data => data.base.edid_revision === 4 && data.base.features.color_type.includes("4:2:2");
         const cta422 = ext => ext.tag === 2 && ext.decoded?.ycbcr422;
+        const isDolbyVision = block => block.profile !== undefined && block.version !== undefined;
         function describe(data) {
             const report = [];
             const depth = data.base.features.video_input.bit_depth;
@@ -30,7 +31,7 @@ window.registerWizard({
                     const values = [10, 12, 16].filter(n => block[key + (suffix === "bit" ? n * 3 : n) + suffix]);
                     if (values.length) report.push(name + " · " + values.join(", ") + " bpc");
                 }
-                if ("profile" in block && "version" in block) report.push("Dolby Vision");
+                if (isDolbyVision(block)) report.push("Dolby Vision");
             }
             for (const ext of data.extensions) {
                 const block = ext.decoded;
@@ -76,14 +77,17 @@ window.registerWizard({
             ? add(box, "p", "Below 12 bpc, the base and CTA 4:2:2 flags are removed because they allow "
                 + "12-bit samples independently of Deep Color. DisplayID lists 4:2:2 depths separately.", "wiz-help")
             : null;
-        const dolby = detected.includes("Dolby Vision")
+        const profiles = records(doc).filter(isDolbyVision);
+        const requiresRemoval = profiles.some(block => !block.profile || block.issues?.length);
+        const dolby = profiles.length
             ? check(box, "remove-dolby", "Remove Dolby Vision from this EDID", false,
-                {note: "Required below 12 bpc. Other HDR metadata stays intact."})
+                {note: requiresRemoval ? "Required at every depth because this Dolby Vision layout cannot be verified."
+                    : "Required below 12 bpc. Other HDR metadata stays intact."})
             : null;
         depth.addEventListener("change", () => {
             const allows12 = Number(depth.value) >= 12;
             if (note) note.hidden = allows12;
-            if (dolby && allows12) dolby.checked = false;
+            if (dolby && allows12 && !requiresRemoval) dolby.checked = false;
         });
         return {
             collect() {

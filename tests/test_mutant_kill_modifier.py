@@ -3539,14 +3539,15 @@ class TestSetDsc1p2ByteLevel:
         _, after = _hf_payload_bytes(result)
         assert before[10] & 0x7F == after[10] & 0x7F
 
-    def test_only_byte10_changes(self, edid):
+    def test_disable_changes_only_dsc_fields(self, edid):
         _, before = _hf_payload_bytes(edid)
-        result = set_dsc_1p2(edid, not bool(before[10] & 0x80))
+        result = set_dsc_1p2(edid, False)
         _, after = _hf_payload_bytes(result)
-        for i in range(len(before)):
-            if i == 10:
-                continue
-            assert before[i] == after[i]
+        expected = before.copy()
+        expected[10] &= 0x30  # Keep both QMS flags.
+        expected[11] = 0
+        expected[12] &= 0xC0
+        assert after == expected
 
 
 class TestSetHdmiTmdsClockByteLevel:

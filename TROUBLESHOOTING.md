@@ -39,7 +39,16 @@ If `clear-override` saved a prior override, first check that the same display is
 
 ```bash
 read -r -p "Full backup .bin path: " snapshot
-sudo "$ew" restore-override "$snapshot" --confirm
+sudo "$ew" restore-override "$snapshot" --dry-run
+```
+
+Confirm the connector, the active EDID and the staged override. Check what the backup will restore. A previous override can differ from the original EDID, and an empty previous slot calls for clearing the trial override. If the display, slot or backup pair has changed unexpectedly, stop and inspect the current state. In the browser, **Trial history → Check current state** compares each connector with the trial you selected.
+
+To proceed, paste the review digest from this preview. A changed plan requires a fresh preview. If the operation calls for `--activate`, include it in both commands.
+
+```bash
+read -r -p "Recovery review SHA-256 " review
+sudo "$ew" restore-override "$snapshot" --review-sha256 "$review" --confirm
 sudo "$ew" override-status "$port"
 ```
 
@@ -67,7 +76,7 @@ For a plain EDID backup, `edid-wizard restore backup.bin -o recovered.bin --conf
 
 If the group record remains, keep `transaction-group.json` private and in place. It blocks new group operations and prevents startup application, removal, confirmation and automatic recovery for affected members. If another process changed a file, recovery preserves that change and can leave its service disabled. Save the reported service and backup paths. Before rebooting, have an administrator compare the recorded files and service settings with the actual files and enabled units for each member. Do not delete the record to unblock the ports.
 
-**Next-boot installations** have separate installation IDs. Open **Installations** or check `persist-status` for every connector. Match each ID and backup path before using its removal command. Removing one installation leaves the others in place. For a set of managed systemd installations, [review all selected removals together](QUICKSTART.md#remove-several-systemd-installations), even with displays unplugged.
+**Next-boot installations** have separate installation IDs. Open **Quick fix → Check or undo an installation** or check `persist-status` for every connector. Match each ID and backup path before using its removal command. Removing one installation leaves the others in place. For a set of managed systemd installations, [review all selected removals together](QUICKSTART.md#remove-several-systemd-installations), even with displays unplugged.
 
 **Temporary group trials** use the override snapshots.
 
@@ -113,7 +122,13 @@ Remove the [installation](QUICKSTART.md#remove-an-installation) and [undo tempor
 
 **Keep the same display connected throughout a trial and undo.** Starting a direct trial over an active override saves the EDID Linux is already reporting. Undo can replay that earlier override. The saved bytes and port name cannot identify a different panel hidden by the trial. For a clean test, undo the earlier override first and verify the original EDID.
 
-When the udev helper sees a definite disconnect, it can clear its own override without scanning the port. The installation stays in place. On reconnect, an empty EDID or a mismatch with the saved original blocks a new write. Check `override-status` and `persist-status`. If the original display is back and readable, reconnect it to request another event. An unconfirmed one-shot trial cannot apply a second time.
+When the udev helper sees a definite disconnect, it can clear its own override without scanning the port. The installation stays in place. On reconnect, an empty EDID or a mismatch with the saved original blocks a new write. Check `override-status` and `persist-status`. An ordinary or confirmed udev rule can try again when the original display reconnects.
+
+## A one-shot trial did not return
+
+An unconfirmed [one-shot udev trial](QUICKSTART.md#try-udev-on-this-boot) applies once. A disconnect can end it before reboot. If `persist-status --json` shows `oneshot_consumed`, [remove that installation](QUICKSTART.md#remove-an-installation) by its saved ID. Reconnecting or rebooting cannot restart it.
+
+For this boot only, run `verify` and reboot without running `confirm`. The installation record remains. Match its ID and remove it before trying again. To keep the rule for future boots, [confirm it separately](QUICKSTART.md#verify-and-keep) while the live override still verifies on the installation boot.
 
 ## The previous installation cannot be verified
 
@@ -121,11 +136,17 @@ If a boot trial reports a damaged backup or changed permissions, keep the curren
 
 For a device-event installation, the saved helper must be readable and executable by its owner. Group or other users must not have write access. If a managed file’s permissions changed, automatic recovery can stop to preserve that change. Compare the reported path with a trusted copy before restoring its settings. Do not guess a permission mode or edit the archived record.
 
+If another service or rule would also write to the connector, recovery can stop before restoring the previous installation. Preserve the trial record and both backups. Have an administrator identify which configuration owns the connector and resolve the conflict before retrying recovery.
+
 Check `persist-status` again before continuing. [Removing the current installation](QUICKSTART.md#remove-an-installation) discards the pending replacement and leaves the saved copies available. Removal does not reinstall the previous generation. Check the active override separately.
 
 ## A service reload failed during rollback
 
-Run `sudo "$ew" persist-status "$port" --json`. Under `connectors`, a nonempty `service_reload_id` means the previous files match the recovery record and only the systemd reload needs a retry. `retry-service-reload` cannot clear an [interrupted group operation](#undo-a-group-trial). Copy the reload ID into `recovery` and preview the operation.
+Run `sudo "$ew" persist-status "$port" --json`. Under `connectors`, look for `service_reload_id` and read `issues`. A nonempty ID means the restored files passed the recovery checks. `retry-service-reload` cannot clear an [interrupted group operation](#undo-a-group-trial).
+
+**If a reload journal remains but no ID is offered**, preserve the journal, installation record and backup archives in place. Older journals can prove a file was absent, but may lack the numeric owner and group IDs (UID and GID) needed to verify a restored file. Have an administrator independently verify the expected owners, groups, permissions, file contents, archive integrity and systemd service state before manual recovery. Do not edit the journal or reuse an old ID.
+
+If an ID is offered, copy it into `recovery` and preview the operation.
 
 ```bash
 read -r -p "Service reload ID from persist-status: " recovery
@@ -157,12 +178,13 @@ If a replacement reveals a different display after clearing an old override, the
 
 - **Installation backup changed or missing.** Keep the original archive for each installation ID at its recorded path. Restore the exact archive from a trusted copy before retrying. An archive from another installation can contain a different prior service or override even when both saved the same original EDID.
 - **Missing executable or import.** Use the [root-owned installation](INSTALL.md#administrator-installation) and its full path. Do not pass a user checkout through `sudo PYTHONPATH`.
+- **No supported bootloader.** Check the [loader identity and boot targets](INSTALL.md#linux-integration-requirements). An EFI or `bootctl` report naming another loader can rule out GRUB even when `update-grub` is installed. If neither source identifies the loader, the wizard can still check a GRUB configuration. Verify which menu and kernel you boot before relying on that configuration.
 - **Unknown kernel support.** The firmware method checks each selected image’s kernel. Provide a matching distribution kernel configuration or headers. A running kernel’s module parameter cannot prove another installed kernel supports the feature.
 - **The installer cannot check DRM firmware settings.** A first installation needs a readable, complete kernel command line. A restricted view of /proc may hide this file. Run the check on the Linux host that drives the display. Do not substitute an empty file.
 - **A first installation reports an EDID firmware file.** Check `/proc/cmdline` and `/sys/module/drm/parameters/edid_firmware`. The first records boot settings and the second shows the current selection. Clearing the setting after boot can leave the old EDID cached. Linux can match `DP-1` to `DP-10` or use a shared fallback. Boot without the mapping for this port, read the display again and compare it with your saved original.
 - **Firmware and active bytes disagree.** Check `firmware_runtime_mapping` in `persist-status`. A value of `false` means the running DRM parameter does not select the expected file. A null value means the app could not observe that mapping or it did not apply. A separate debugfs override can also mask the firmware, even when both contain identical bytes. Restore a temporary override through its original recovery method, then check the display again. A higher-priority firmware file can affect the next boot. Verify the paths named in the diagnostic before proceeding.
 - **Ambiguous connector.** The kernel firmware selector uses the connector suffix. Two cards with the same suffix or overlapping names can match. Use a supported per-card method or leave the override offline.
-- **Wrong trial boot or ID.** A next-boot trial must be confirmed on its recorded test boot. A udev one-shot must be confirmed on its installation boot. Check the current record and expected bytes. An obsolete ID cannot authorize a different installation.
+- **Wrong trial boot or ID.** A next-boot trial must be confirmed on its recorded test boot. A one-shot udev rule can be kept only on its installation boot. Check the current record and expected bytes. An obsolete ID cannot authorize a different installation.
 - **Invalid trial boot evidence.** Before the first restart the trial boot ID is absent. A damaged ID or one that repeats the installation boot leaves recovery unverified. Keep the installation record and backups. Check `persist-status` and the recovery service log from a working console before retrying. Do not invent a replacement ID.
 - **Incomplete transaction or changed files.** Preserve the error output, original backup and recovery paths. Check `/var/lib/edid-wizard` and the paths reported by `persist-status`. Do not delete journals or overwrite unmanaged files to bypass an ownership check. An administrator should reconcile the recorded state and actual files before retrying.
 

@@ -131,8 +131,8 @@ window.registerWizard({
             const sizing = add(box, "div", null, "wiz-grid");
             const style = select(sizing, axis + "-shape", "Specify", [
                 ["total", "Total"], ["blanking", "Blanking"], ["back_porch", "Back porch"],
-            ]);
-            const size = numeric(sizing, axis + "-size", "Total (" + units + ")", {min: 0});
+            ], {value: "back_porch"});
+            const size = numeric(sizing, axis + "-size", "Back porch (" + units + ")", {min: 0});
             window.EDIDWIZ.editorFields.timingUnit(style, size, axis === "h" ? width : height, front, sync, () => {
                 size.labels[0].textContent = style.selectedOptions[0].textContent + " (" + units + ")";
             });
@@ -163,11 +163,15 @@ window.registerWizard({
             note.hidden = !solve;
             axes[1].sizing.hidden = solve;
         }
+        const scanNotice = add(settings, "p", null, "wiz-warning");
+        scanNotice.setAttribute("role", "status");
+        scanNotice.hidden = true;
         const transition = window.EDIDWIZ.editorFields.timingTransition({
-            method, driver, width, height, scan:interlaced, axes, update:showMethod,
-            dependencies:[section, action, clockMode, optimized, polarity],
+            method, driver, clockMode, width, height, scan:interlaced, axes, update:showMethod,
+            scanNotice, target:() => sections[section.value]?.target,
+            // A destination may change clock precision. Placement within it cannot.
+            dependencies:[section, optimized, polarity],
             rates:{refresh_hz:hz, h_rate_khz:horizontal, pixel_clock_khz:pixel},
-            ready:() => Boolean(section.value && action.value),
         });
         section.addEventListener("change", showMethod);
         showMethod();
@@ -187,7 +191,8 @@ window.registerWizard({
                     const [kind, index] = action.value.split("-");
                     params[kind === "replace" ? "replace_index" : "position"] = Number(index);
                 }
-                if (!hz.disabled) {
+                const source = method.value === "manual" ? transition.manualSource() : "refresh_hz";
+                if (source === "refresh_hz") {
                     params.refresh_hz = read(hz);
                     if (!params.refresh_hz) invalid(hz, "Enter a positive refresh rate.");
                 }
@@ -202,9 +207,9 @@ window.registerWizard({
                 }
                 if (!manual.hidden) {
                     const values = {};
-                    if (!pixel.disabled) values.pixel_clock_khz = read(pixel);
-                    if (!clockMode.disabled && clockMode.value === "adjust") values.adjust_pixel_clock = true;
-                    if (!horizontal.disabled) values.h_rate_khz = read(horizontal);
+                    if (source === "pixel_clock_khz" || method.value === "manual-vtotal") values.pixel_clock_khz = read(pixel);
+                    if (!clockMode.disabled) values.adjust_pixel_clock = clockMode.value === "adjust";
+                    if (source === "h_rate_khz") values.h_rate_khz = read(horizontal);
                     for (const {axis, front, sync, sign, sizing, size, style} of axes) {
                         values[axis + "_front_porch"] = read(front);
                         values[axis + "_sync_width"] = read(sync);

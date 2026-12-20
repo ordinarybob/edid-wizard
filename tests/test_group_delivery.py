@@ -107,6 +107,60 @@ def test_group_shared_decision_and_ordered_recovery(client, group, live, decisio
         assert client.post("/api/write", json={**entry, "confirm": True}).status_code == 409
 
 
+def test_trial_history_after_replacement_and_external_restore(client, group, live, monkeypatch):
+    device = live.device
+    monkeypatch.setattr(system, "override_status", partial(system.override_status, **device.options))
+    first = client.post("/api/write-group", json=group).json
+    assert _decide(client, first, "keep").json["state"] == "kept"
+    original_history = _decide(client, first, "status").json
+    assert all(t["recovery_preview_command"].endswith("--dry-run") for t in first["targets"])
+
+    def observe(trial):
+        writes, scans = device.commands.copy(), live.notices.copy()
+        result = _decide(client, trial, "observe")
+        assert result.status_code == 200 and result.json["trial_id"] == trial["trial_id"]
+        assert writes == device.commands and scans == live.notices
+        return result.json["observations"]
+
+    assert [row["activation"] for row in observe(first)] == ["active", "active"]
+    replacement = {**_review(client, DP, device.previous), "confirm": True}
+    second = client.post("/api/write", json=replacement).json
+    assert _decide(client, second, "keep").json["state"] == "kept"
+    hdmi, dp = observe(first)
+    assert hdmi["connector"] == HDMI and hdmi["activation"] == "active"
+    assert dp["connector"] == DP and dp["activation"] == "different"
+    assert dp["edid_sha256"] == dp["override_sha256"] == second["sha256"]
+    assert observe(second)[0]["activation"] == "active"
+
+    system.restore_override(system.load_override_snapshot(second["backup_path"]), confirm=True, **device.options)
+    assert observe(second)[0]["activation"] == "different"
+    assert observe(first)[1]["activation"] == "active"
+    dp_backup = system.load_override_snapshot(first["targets"][1]["backup_path"])
+    system.restore_override(dp_backup, confirm=True, **device.options)
+    assert observe(first)[1]["activation"] == "absent"
+    device.node(DP).unlink()
+    assert [row["activation"] for row in observe(first)] == ["active", "unavailable"]
+    assert client.get("/api/trials").json["trials"][1] == original_history
+    assert original_history["verified_at_keep"] and original_history["activation"] == "not_checked"
+
+
+def test_trial_observation_distinguishes_unknown_connection_from_disconnect(client, group, live, monkeypatch):
+    device = live.device
+    monkeypatch.setattr(system, "override_status", partial(system.override_status, **device.options))
+    trial = client.post("/api/write-group", json=group).json
+    assert _decide(client, trial, "keep").json["state"] == "kept"
+    # Both cached EDIDs still match. Neither can establish a current connection.
+    (device.drm / HDMI / "status").write_bytes(b"unknown\n")
+    (device.drm / DP / "status").write_bytes(b"disconnected\n")
+    writes, scans = device.commands.copy(), live.notices.copy()
+    hdmi, dp = _decide(client, trial, "observe").json["observations"]
+    assert hdmi["activation"] == "connection_unknown" and hdmi["connected"] is None
+    assert dp["activation"] == "disconnected" and dp["connected"] is False
+    for row in (hdmi, dp):
+        assert row["edid_sha256"] is None and row["override_sha256"] == row["sha256"]
+    assert device.commands == writes and live.notices == scans
+
+
 def test_group_rejects_invalid_request_or_binding_without_consuming_valid_tickets(client, group, live):
     first, last = group["displays"]
     invalid = _review(client, DP, _change(live.device.original, index=12))

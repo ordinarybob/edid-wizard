@@ -2,6 +2,7 @@
 
 import pytest
 
+from edid_wizard.editor import OperationError, edit_document
 from edid_wizard.layout import checksum_block, cta_records, encode_cta, pack_cta
 from edid_wizard.modifier import hdmi
 from edid_wizard.modifier._cta_video import add_video_mode, remove_video_mode
@@ -71,6 +72,68 @@ def test_latency_sentinels_and_duration(simple):
     assert cleared.cta.hdmi_vsdb.raw_payload[-2:] == bytes([0, 251])
     with pytest.raises(ValueError, match="unsupported"):
         hdmi.set_hdmi_latency(simple, audio_ms=4, audio_supported=False)
+
+
+@pytest.mark.parametrize(("unknown", "expected"), [
+    (["video", "interlaced_audio"], "00 fb ff 00"),
+    (["interlaced_video"], "01 fb 00 1a"),
+    (["audio"], "01 00 ff 1a"),
+    (["video", "audio", "interlaced_video", "interlaced_audio"], "00 00 00 00"),
+])
+def test_unknown_latency_changes_only_named_slots(lg_g4, unknown, expected):
+    def panel(codes):
+        # Keep content flags, a two-entry HDMI VIC list, opaque bytes and a neighboring record.
+        payload = _HDMI + bytes.fromhex("00 44 ec " + codes + " 10 40 04 01 ca fe")
+        return document(lg_g4, cta(_VIDEO, encode_cta(3, payload), _TAIL))
+
+    source = panel("01 fb ff 1a")  # 0 ms, 500 ms, unsupported, 50 ms
+    assert hdmi.set_hdmi_latency(source, video_supported=True, audio_supported=True).raw == source.raw
+    result = hdmi.set_hdmi_latency(source, unknown=unknown)
+    assert result.raw == panel(expected).raw
+    for name in unknown:
+        assert getattr(result.cta.hdmi_vsdb, name + "_supported") is None
+        assert getattr(result.cta.hdmi_vsdb, name + "_latency_ms") is None
+    assert hdmi.set_hdmi_latency(result, unknown=unknown).raw == result.raw
+
+
+def test_unknown_latency_plan_creates_only_required_pairs(simple):
+    def planned(source, params):
+        plan = [{"type": "set_hdmi_latency", "extension": 1, "params": {"record_index": 1, **params}}]
+        return edit_document(source.raw, plan)
+
+    def expected(suffix):
+        return cta(_VIDEO, encode_cta(3, _HDMI + bytes.fromhex("00 00 " + suffix)), _TAIL)
+
+    progressive = planned(simple, {"unknown": ["video"]})
+    assert progressive.cta.raw == expected("80 00 00")
+    both = planned(simple, {"unknown": ["interlaced_video"]})
+    assert both.cta.raw == expected("c0 00 00 00 00")
+    mixed = planned(both, {
+        "unknown": ["video", "interlaced_audio"], "audio_ms": 0, "interlaced_video_supported": False,
+    })
+    assert mixed.cta.raw == expected("c0 00 01 ff 00")
+    shorter = planned(mixed, {"unknown": ["audio"], "include_interlaced": False})
+    assert shorter.raw == progressive.raw
+
+
+@pytest.mark.parametrize("params", [
+    {"unknown": "video"}, {"unknown": [1]}, {"unknown": ["video_ms"]},
+    {"unknown": ["audio", "video", "audio"]},
+    {"unknown": ["video"], "video_ms": 0},
+    {"unknown": ["interlaced_audio"], "interlaced_audio_supported": True},
+    {"unknown": ["audio"], "audio_supported": False},
+    {"unknown": ["audio"], "include": False},
+    {"unknown": ["interlaced_video"], "include_interlaced": False},
+])
+def test_unknown_latency_rejects_invalid_names_conflicts_and_removed_pairs(simple, params):
+    with pytest.raises(ValueError):
+        hdmi.set_hdmi_latency(simple, **params)
+    with pytest.raises(OperationError) as error:
+        edit_document(simple.raw, [
+            {"type": "set_hdmi_latency", "params": {"video_ms": 20}},
+            {"type": "set_hdmi_latency", "params": params},
+        ])
+    assert error.value.index == 2
 
 
 @pytest.mark.parametrize("bad", ["00 00 40", "00 00 80 01", "00 00 20 00", "00 00 20 00 40 01"])

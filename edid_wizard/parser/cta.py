@@ -227,6 +227,11 @@ def _parse_3d_from_hdmi_vsdb(
     return structures
 
 
+def forum_version_issue(version: int) -> str | None:
+    """Only version 1 defines the Forum fields used by editing and link checks."""
+    return None if version == 1 else f"Unsupported HDMI Forum version {version}"
+
+
 def forum_selector_issues(hf: HfVsdb) -> list[str]:
     """Distinguish reserved FRL rates from slices outside the generic DRM table."""
     issues = []
@@ -239,8 +244,8 @@ def forum_selector_issues(hf: HfVsdb) -> list[str]:
     return issues
 
 
-def _parse_hf_vsdb(payload: bytes) -> HfVsdb:
-    """Read both Forum representations including legal seven-byte variants."""
+def _parse_hf_vsdb(payload: bytes, *, require_v1: bool = False) -> HfVsdb:
+    """Inspect either Forum layout. Require known field positions for edits and link limits."""
     if len(payload) < 3:
         raise ValueError("HF-VSDB payload too short for OUI")
     scdb = payload[0] == 0x79
@@ -273,8 +278,10 @@ def _parse_hf_vsdb(payload: bytes) -> HfVsdb:
             setattr(result, key, bool(payload[offset] & mask))
     if scdb and payload[1:3] != b"\0\0":
         result.issues.append("HDMI Forum SCDB reserved bytes are nonzero")
-    if result.version != 1:
-        result.issues.append(f"Unsupported HDMI Forum version {result.version}")
+    if issue := forum_version_issue(result.version):
+        if require_v1:
+            raise ValueError(issue)
+        result.issues.append(issue)
     if rate and not 340 < rate <= 600:
         result.issues.append(f"HDMI Forum TMDS character rate {rate} MHz outside 345–600 MHz")
     if not result.scdc_present:
@@ -292,6 +299,24 @@ def _parse_hf_vsdb(payload: bytes) -> HfVsdb:
         result.issues.append(f"FRL selector {frl} requires at least {minimum} MHz TMDS, got {rate} MHz")
     if result.dsc_frl_rate > frl:
         result.issues.append("DSC FRL rate exceeds the HDMI Forum FRL rate")
+    # HDMI 2.1 §10.3.2, pp. 348–350. The two QMS flags in byte 11 are independent.
+    # Keep these as declaration issues so an inherited defect can be inspected or repaired.
+    if result.dsc_1p2:
+        if not frl:
+            result.issues.append("DSC 1.2 requires a nonzero HDMI Forum FRL rate")
+        if not result.dsc_frl_rate:
+            result.issues.append("DSC 1.2 requires a nonzero DSC FRL rate")
+        if not selector:
+            result.issues.append("DSC 1.2 requires a nonzero slice selector")
+    else:
+        if len(payload) >= 11 and payload[10] & 0x4F:
+            result.issues.append("DSC format flags require DSC 1.2")
+        if result.dsc_frl_rate:
+            result.issues.append(f"DSC FRL rate {result.dsc_frl_rate} requires DSC 1.2")
+        if selector:
+            result.issues.append(f"DSC 1.2 is disabled but the slice selector is {selector}")
+        if chunk:
+            result.issues.append(f"DSC chunk code {chunk} requires DSC 1.2")
     if (lo or hi) and not result.vrr_enabled:
         result.issues.append("Linux HDMI VRR requires a minimum of 1–48 Hz and a maximum of zero or at least 100 Hz")
     if len(payload) == 9 and payload[8] & 192:

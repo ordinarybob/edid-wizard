@@ -2,19 +2,31 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from itertools import groupby
 
-from ..layout import Record, collections, displayid_records, encode_cta, encode_displayid, pack_displayid
+from ..layout import (
+    Record,
+    checksum_block,
+    collections,
+    cta_descriptors,
+    cta_start,
+    displayid_records,
+    encode_cta,
+    encode_displayid,
+    pack_displayid,
+)
 from ..parser import ESTABLISHED_TIMINGS, EdidData
+from ..parser.base import _descriptor_issues, parse_cvt_timing
 from ..parser.models import CvtTiming, StandardTiming, VtbBlock
 from ..signals import Inventory, Mode, detailed_signal, displayid_signals, displayid_slots, video_code
 from ..video_formats import _first_descriptor, cap_video_formats
 from ._common import replace_extension
 from ._cta_records import rewrite_collections
 from ._cta_timings import _type8_first
-from ._cta_video import remap_vfd_references, remap_video_references, remap_vtdb_references
+from ._cta_video import check_video_links, remap_vfd_references, remap_video_references, remap_vtdb_references
 from .base import (
+    _cvt_code,
     set_cvt_timings,
     set_established_timings,
     set_established_timings_iii,
@@ -68,13 +80,10 @@ def _detailed(edid: EdidData, removed: set[Mode]) -> EdidData:
     return _remap(edid, order) if changed else edid
 
 
-def _cvt(
-    edid: EdidData, before: Inventory, rows: list[CvtTiming], removed: set[Mode], block: int | None = None,
-) -> EdidData:
+def _cvt_entries(
+    rows: Iterable[CvtTiming], modes: Iterable[Mode], removed: set[Mode],
+) -> list[tuple[int, str, int, list[int], bool]]:
     retained = []
-    changed = False
-    family = "VTB CVT" if block else "CVT"
-    modes = (m for m in before.modes if m.source == family and m.block == (block or 0))
     # Each three-byte code can advertise both 60 Hz and reduced-blanking
     # 60 Hz. Filter their calculated clocks independently.
     groups = groupby(modes, key=lambda m: (m.record, m.slot // 8))
@@ -83,12 +92,63 @@ def _cvt(
         rates = [r for bit, r in enumerate((85, 75, 60, 50), 1) if bit in keep][::-1]
         reduced = 0 in keep
         available = rates + ([60] if reduced else [])
-        changed |= rates != t.rates or reduced != t.reduced_blanking
         if available:
             preferred = t.preferred_rate if t.preferred_rate in available else max(available)
             retained.append((t.v_active, t.aspect_ratio, preferred, rates, reduced))
-    if changed:
-        return set_cvt_timings(edid, retained, target="vtb" if block else "base", extension_index=block)
+    return retained
+
+
+def _cvt(
+    edid: EdidData, before: Inventory, rows: list[CvtTiming], removed: set[Mode], block: int | None = None,
+) -> EdidData:
+    family = "VTB CVT" if block else "CVT"
+    modes = [m for m in before.modes if m.source == family and m.block == (block or 0)]
+    if removed.isdisjoint(modes):
+        return edid
+    retained = _cvt_entries(rows, modes, removed)
+    return set_cvt_timings(edid, retained, target="vtb" if block else "base", extension_index=block)
+
+
+def _filter_descriptor(row: bytes, modes: list[Mode], removed: set[Mode]) -> bytes:
+    kept = [m.slot for m in modes if m not in removed]
+    if not kept:
+        return b""
+    if row[3] == 0xFA:
+        pairs = b"".join(row[5 + 2*i:7 + 2*i] for i in kept)
+        return row[:5] + pairs.ljust(12, b"\1") + b"\n"
+    if row[3] == 0xF7:
+        flags = bytearray(12)
+        for bit in kept:
+            flags[bit // 8] |= 128 >> (bit % 8)
+        return row[:6] + flags
+    timings = [t for i in range(6, 18, 3) if (t := parse_cvt_timing(row[i:i + 3])) is not None]
+    codes = b"".join(_cvt_code(entry, False) for entry in _cvt_entries(timings, modes, removed))
+    return row[:6] + codes.ljust(12, b"\0")
+
+
+def _cta_timing_lists(edid: EdidData, before: Inventory, removed: set[Mode]) -> EdidData:
+    # CTA-861-I A.2.11.1 permits VESA display descriptors after the DTDs.
+    # Group by physical slot before any DTD removals can change those positions.
+    slots: dict[int, dict[int, list[Mode]]] = {}
+    for m in before.modes:
+        if m.block and m.source in ("Additional standard", "Established III", "CVT"):
+            slots.setdefault(m.block, {}).setdefault(m.record, []).append(m)
+    for index, records in slots.items():
+        raw = edid.extension(index).raw
+        rows = list(cta_descriptors(raw))
+        for pos, modes in records.items():
+            if removed.isdisjoint(modes):
+                continue
+            if raw[1] not in (1, 2, 3):
+                raise ValueError(f"Unsupported CTA revision {raw[1]}")
+            if issue := next(_descriptor_issues(rows[pos], edid.base.edid_revision, edid.base.raw[24]), None):
+                raise ValueError(f"CTA extension {index}, descriptor {pos}: {issue}")
+            rows[pos] = _filter_descriptor(rows[pos], modes, removed)
+        # Preserve the header, all data blocks and reserved bytes, including
+        # legacy CTA revisions. Only the unused descriptor tail is zero-filled.
+        block = checksum_block((raw[:cta_start(raw)] + b"".join(rows)).ljust(128, b"\0"))
+        if block != raw:
+            edid = replace_extension(edid, index, block)
     return edid
 
 
@@ -198,6 +258,8 @@ def _cta(edid: EdidData, cap: int, removed: set[int]) -> EdidData:
     first, updated = _first_descriptor(edid), _first_descriptor(result)
     if first and updated != first:
         result = remap_vfd_references(result, drop_all=updated is None or first.rid != updated.rid)
+    if None in svds:
+        check_video_links(edid, result, removed=removed)
     return result
 
 
@@ -231,6 +293,7 @@ def filter_timings(edid: EdidData, before: Inventory, cap: int, removed: set[Mod
     if selected != codes:
         edid = set_established_timings_iii(edid, selected)
     edid = _standard(edid, before, removed)
+    edid = _cta_timing_lists(edid, before, removed)
     edid = _detailed(edid, removed)
     edid = _cta(edid, cap, vics)
     return rewrite_displayid(edid, lambda r: _did_payload(

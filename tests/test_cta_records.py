@@ -12,6 +12,7 @@ from edid_wizard.layout import (
     encode_displayid,
     pack_displayid,
 )
+from edid_wizard.modifier import cap_refresh
 from edid_wizard.modifier.cta import (
     add_audio_format,
     add_video_mode,
@@ -43,7 +44,7 @@ from edid_wizard.modifier.cta import (
 )
 from edid_wizard.parser import parse_cta_block, parse_edid
 from edid_wizard.signals import hdmi_codes, inventory
-from edid_wizard.validation import validate_candidate, validate_export
+from edid_wizard.validation import validate_candidate, validate_draft, validate_export
 
 _TEXT = b"\0\0\0\xfe\0" + b"Test monitor\n"
 
@@ -64,10 +65,10 @@ def _nested(data):
     return pack_displayid(b"\x70\x20\0\x02" + bytes(124), [encode_displayid(0x81, 0, bytes.fromhex(data))])
 
 
-def _synthetic(*blocks):
+def _synthetic(*blocks, interface=0x80):
     base = bytearray(128)
     base[:10] = bytes.fromhex("00 ff ff ff ff ff ff 00 04 43")
-    base[16:21] = bytes([1, 33, 1, 4, 128])
+    base[16:21] = bytes([1, 33, 1, 4, interface])
     base[35] = 0x20  # 640x480 at 60 Hz
     base[38:54] = b"\x01\x01" * 8
     base[54:126] = (b"\0\0\0\x10" + bytes(14)) * 4
@@ -304,9 +305,52 @@ def test_linux_uses_last_420_map_and_only_the_first_64_regular_video_slots():
         assert _Claims.read(doc).drm_half == expected
 
 
+def _hdmi_3d_modes(prefix, data):
+    return _cta(prefix + " 03 0c 00 10 00 00 44 20 " + data)
+
+
+@pytest.mark.parametrize(("wire", "data"), [("6c", "c0 02 00 40"), ("6d", "c0 03 00 40 00")])
+def test_truncated_hdmi_3d_mask_cannot_consume_the_next_video_block(wire, data):
+    # Both lengths are correct. Structure_ALL is complete but the two-byte mask is not.
+    def panel(header, stereo):
+        return _synthetic(_hdmi_3d_modes("41 10 " + header, stereo + " 41 1f"))
+
+    valid = panel("6e", "c0 04 00 40 00 01")
+    validate_draft(valid.raw)
+    assert valid.cta.cta_3d_structures[0].vic_index == 0
+    malformed = panel(wire, data)
+    cta = malformed.cta
+    assert "HDMI VSDB 3D_MASK truncated" in cta.parse_warnings
+    assert cta.hdmi_vsdb.three_d_structures_all == 0x40 and cta.hdmi_vsdb.three_d_mask is None
+    assert not cta.cta_3d_structures and [v.vic for v in cta.video_data_block] == [16, 31]
+    with pytest.raises(ValueError, match="3D_MASK truncated"):
+        validate_draft(malformed.raw)
+    for check in (validate_export, validate_candidate):
+        with pytest.raises(ValueError, match="3D_MASK truncated"):
+            check(valid.raw, malformed.raw)
+
+
+def test_hdmi_3d_reorder_must_keep_cta_before_displayid():
+    # Both maps count DisplayID and the side-by-side entry stays on VIC 16.
+    # HDMI 2.1b A2 §10.3.11 still requires the physical CTA to come first.
+    other = _nested("41 1f")
+    original = _synthetic(
+        checksum_block(b"\xf0\x02\x70" + bytes(125)), _hdmi_3d_modes("41 10 6c", "80 02 08 60"), other,
+    )
+    reordered = _synthetic(
+        checksum_block(b"\xf0\x70\x02" + bytes(125)), other, _hdmi_3d_modes("41 10 6c", "80 02 18 60"),
+    )
+    validate_draft(reordered.raw)
+    for check in (validate_export, validate_candidate):
+        with pytest.raises(ValueError, match="must follow all CTA"):
+            check(original.raw, reordered.raw)
+
+
 def test_linux_3d_indices_follow_physical_then_embedded_video():
-    def modes(prefix, data):
-        return _cta(prefix + " 03 0c 00 10 00 00 44 20 " + data)
+    # A DisplayPort input can expose the same numbered HDMI VSDB entries.
+    # Linux visits physical CTA slots before the embedded video list.
+    def panel(*blocks):
+        return _synthetic(*blocks, interface=0x85)
 
     other = _nested("41 1f")
     for wire, moved in (
@@ -315,9 +359,9 @@ def test_linux_3d_indices_follow_physical_then_embedded_video():
         ("6c", ("80 02 08 10", "80 02 18 10")),  # side by side, individual
         ("6e", ("c0 04 01 00 00 01", "c0 04 01 00 00 02")),  # side by side, masked
     ):
-        original = _synthetic(modes("41 10 " + wire, moved[0]), other)
-        direct = _synthetic(modes("42 1f 10 " + wire, moved[1]))
-        reordered = _synthetic(other, modes("41 10 " + wire, moved[1]))
+        original = panel(_hdmi_3d_modes("41 10 " + wire, moved[0]), other)
+        direct = panel(_hdmi_3d_modes("42 1f 10 " + wire, moved[1]))
+        reordered = panel(other, _hdmi_3d_modes("41 10 " + wire, moved[1]))
         assert _Claims.read(original).stereo == _Claims.read(reordered).stereo
         validate_candidate(original.raw, direct.raw)
         with pytest.raises(ValueError, match="Linux DRM.*HDMI 3D"):
@@ -325,10 +369,34 @@ def test_linux_3d_indices_follow_physical_then_embedded_video():
         validate_candidate(reordered.raw, reordered.raw)
         validate_candidate(reordered.raw, original.raw)
     # Linux skips individual side-by-side entries with this detail.
-    original = _synthetic(modes("41 10 6c", "80 02 08 60"), other)
-    reordered = _synthetic(other, modes("41 10 6c", "80 02 18 60"))
+    original = panel(_hdmi_3d_modes("41 10 6c", "80 02 08 60"), other)
+    reordered = panel(other, _hdmi_3d_modes("41 10 6c", "80 02 18 60"))
     assert not _Claims.read(reordered).drm_stereo
     validate_candidate(original.raw, reordered.raw)
+
+
+@pytest.mark.parametrize(("wire", "data", "all_slots"), [
+    ("6b", "80 01 f6", False),           # Individual top-and-bottom entry at index 15.
+    ("6e", "c0 04 00 40 80 00", False),  # Structure_ALL with only mask bit 15.
+    ("6c", "a0 02 00 40", True),         # An unmasked structure still stops at index 15.
+])
+def test_linux_hdmi_3d_stops_at_slot_15_in_physical_cta_order(wire, data, all_slots):
+    # drm_edid.c:do_hdmi_vsdb_modes walks 16 slots, physical CTA before embedded CTA.
+    # In file order the leading embedded VIC 31 puts both swapped entries beyond the limit.
+    def panel(tail):
+        video = "51 " + bytes(range(1, 16)).hex() + " " + tail
+        direct = _hdmi_3d_modes(video + " " + wire, data)
+        return _synthetic(_nested("41 1f"), direct, interface=0x85)
+
+    original, swapped = panel("10 11"), panel("11 10")
+    before, after = _Claims.read(original), _Claims.read(swapped)
+    assert before.stereo == after.stereo
+    common = {(vic, 6, 0) for vic in range(1, 16)} if all_slots else set()
+    assert before.drm_stereo == common | {(16, 6, 0)}
+    assert after.drm_stereo == common | {(17, 6, 0)}
+    validate_export(original.raw, swapped.raw)
+    with pytest.raises(ValueError, match="Linux DRM.*HDMI 3D"):
+        validate_candidate(original.raw, swapped.raw)
 
 
 @pytest.mark.parametrize("link", ["e2 0f 02", "6b 03 0c 00 10 00 00 44 20 80 01 10"], ids=["420", "3d"])
@@ -474,6 +542,24 @@ def test_clearing_records_cannot_drop_another_linux_link():
         edit_list(source, "records", "clear", block=2)
     # The owner may still clear the map explicitly.
     assert edit_list(source, "records", "clear", block=1).extension(2).raw == source.extension(2).raw
+
+
+@pytest.mark.parametrize(("bitmap", "linux_vic"), [("02", 97), ("01", 118)], ids=["loss", "gain"])
+def test_refresh_cap_cannot_redirect_linux_420_map(bitmap, linux_vic):
+    # EDID lists 97 then 118. Linux reads the physical CTA first, reversing the slots.
+    source = _synthetic(_nested("41 61 e2 0f " + bitmap), _cta("41 76"))
+    assert _Claims.read(source).drm_half == {linux_vic}
+    with pytest.raises(ValueError, match="redirect the 4:2:0 capability map"):
+        cap_refresh(source, 60)
+
+
+@pytest.mark.parametrize(("records", "expected"), [
+    ("42 76 61 e2 0f 02", "41 61 e2 0f 01"),  # Retain the link to 97 in its new slot.
+    ("42 75 76 e2 0f 03", ""),  # Both mapped VICs exceed the cap. The base timing remains.
+])
+def test_refresh_cap_preserves_only_surviving_420_links(records, expected):
+    source = _synthetic(_cta(records))
+    assert cap_refresh(source, 60).raw == _synthetic(_cta(expected)).raw
 
 
 def test_video_move_cannot_lose_linux_slot_64():
@@ -909,7 +995,6 @@ def test_registered_cta_timing_edits_share_the_wire_contract(lg_g4):
 @pytest.mark.parametrize("embedded", [False, True], ids=["physical", "embedded"])
 def test_new_or_selected_tv_list_keeps_global_map_stereo_and_named_references(embedded):
     from edid_wizard.editor import edit_document
-    from edid_wizard.validation import validate_draft
     from tests.test_displayid_records import _record, _section
 
     def panel(rows, mask, stereo):

@@ -1,0 +1,78 @@
+"""Same-codec edits retain inherited CTA audio bits in physical and embedded records."""
+
+import pytest
+
+from edid_wizard.modifier.cta import set_audio_format
+from edid_wizard.validation import validate_candidate, validate_draft, validate_export
+from tests.test_cta_auxiliary import _edid
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("before,fields,after", [
+    ("09 04 81", {"sample_rates_khz": [44.1]}, "09 02 81"),  # LPCM
+    ("89 84 f9", {"bit_depths": [24]}, "89 84 fc"),
+    ("91 84 50", {"max_bitrate_kbps": 384}, "91 84 30"),  # AC-3
+    ("d1 84 03", {"format_flags": 128}, "d1 84 80"),  # Enhanced AC-3
+    ("f1 84 e5", {"profile": 1}, "f1 84 e1"),  # WMA Pro
+    ("f9 84 26", {"codec_flags": {"frame_length_960": False}}, "f9 84 24"),  # HE AAC
+    ("fb 84 59", {"level": 1}, "f9 84 59"),  # MPEG-H 3D
+    ("fc 84 60", {"sample_rates_khz": [44.1]}, "fc 82 60"),  # AC-4
+    ("7b 04 70", {"format_flags": 2}, "7b 04 72"),  # Auro-Cx
+])
+def test_same_codec_preserves_unchanged_bits_and_neighboring_records(lg_g4, nested, before, fields, after):
+    def panel(sad):
+        return _edid(lg_g4, f"23 09 07 01 64 56 34 12 ab 23 {sad} 41 10", nested=nested)
+
+    source = panel(before)
+    assert set_audio_format(source, 0, record_index=2).raw == source.raw
+    edited = set_audio_format(source, 0, record_index=2, **fields)
+    assert edited.raw == panel(after).raw
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("before,fields,after", [
+    ("89 84 f9", {"format_code": 14, "profile": 1}, "71 04 01"),
+    ("ff 84 60", {"format_code_extension": 14}, "78 04 70"),
+    ("f8 84 69", {"channels": 2}, "79 04 69"),  # LPCM 3D channel bits must clear.
+])
+def test_codec_switches_and_lpcm_3d_use_the_new_encoding(lg_g4, nested, before, fields, after):
+    source = _edid(lg_g4, "83 01 00 00 23 " + before, nested=nested)
+    edited = set_audio_format(source, 0, **fields)
+    assert edited.raw == _edid(lg_g4, "83 01 00 00 23 " + after, nested=nested).raw
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_edited_descriptor_with_reserved_bits_stays_draft_only(lg_g4, nested):
+    source = _edid(lg_g4, "23 09 06 81", nested=nested)
+    edited = set_audio_format(source, 0, sample_rates_khz=[48])
+    assert edited.raw == _edid(lg_g4, "23 09 04 81", nested=nested).raw
+    validate_draft(edited.raw)
+    for validate in (validate_export, validate_candidate):
+        validate(source.raw, source.raw)
+        with pytest.raises(ValueError, match="Reserved CTA audio"):
+            validate(source.raw, edited.raw)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_typed_audio_edit_cannot_add_reserved_flags(lg_g4, nested):
+    source = _edid(lg_g4, "23 f9 84 26", nested=nested)
+    with pytest.raises(ValueError, match="Reserved flag"):
+        set_audio_format(source, 0, format_flags=7)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_he_aac_keeps_an_inherited_reserved_flag_only_on_an_exact_replay(lg_g4, nested):
+    source = _edid(lg_g4, "23 79 04 23", nested=nested)
+    assert set_audio_format(source, 0).raw == source.raw
+    assert set_audio_format(source, 0, sample_rates_khz=[48], format_flags=3).raw == source.raw
+    assert set_audio_format(source, 0, codec_flags={"frame_length_960": True}).raw == source.raw
+    with pytest.raises(ValueError, match="Reserved flag"):
+        set_audio_format(source, 0, codec_flags={"frame_length_960": False})
+    with pytest.raises(ValueError, match="Reserved flag"):
+        set_audio_format(source, 0, sample_rates_khz=[44.1])
+    repaired = set_audio_format(source, 0, format_flags=2)
+    assert repaired.raw == _edid(lg_g4, "23 79 04 22", nested=nested).raw
+    for validate in (validate_export, validate_candidate):
+        validate(source.raw, source.raw)
+        with pytest.raises(ValueError, match="Reserved flag"):
+            validate(repaired.raw, source.raw)

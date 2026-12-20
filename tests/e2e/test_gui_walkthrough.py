@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
@@ -97,7 +98,8 @@ def test_expert_remove_buttons_under_csp(display_page, selector, operation):
     assert page.evaluate("violations") == []
 
 
-def test_persistence_refusal_is_real_and_never_installs(display_page, monkeypatch):
+@pytest.mark.parametrize("method", ["systemd", "firmware"])
+def test_persistence_refusal_is_real_and_never_installs(display_page, monkeypatch, method):
     from edid_wizard import persist, system
 
     def deny(action):
@@ -110,7 +112,11 @@ def test_persistence_refusal_is_real_and_never_installs(display_page, monkeypatc
     monkeypatch.setattr(browser_workspace, "DOCUMENT", browser_workspace.DOCUMENT | {"/api/persist"})
     monkeypatch.setattr(system, "require_root", deny)
     monkeypatch.setattr(system, "read_edid_from_drm", lambda connector: DISPLAY)
-    monkeypatch.setattr(persist, "preflight_install", lambda *_: ("systemd", None, None, False))
+    loader = image = None
+    if method == "firmware":
+        loader = object()
+        image = SimpleNamespace(target_image_releases=lambda: (("/boot/test.img", "6.1"),))
+    monkeypatch.setattr(persist, "preflight_install", lambda *_: (method, loader, image, False))
     monkeypatch.setattr(persist, "preflight_candidate", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(persist, "planned_paths", lambda *_args, **_kwargs: ["/simulated/service"])
     for name in ("install_firmware_edid", "install_udev_override", "install_systemd_override"):
@@ -129,13 +135,22 @@ def test_persistence_refusal_is_real_and_never_installs(display_page, monkeypatc
     with page.expect_response("**/api/persist") as preflight:
         page.locator("#persist-check").click()
     assert preflight.value.status == 200
-    assert preflight.value.json()["planned_paths"] == ["/simulated/service"]
+    review = preflight.value.json()
+    assert review["planned_paths"] == ["/simulated/service"] and review["recovery_entry"] is False
+    page.locator("#persist-confirm").wait_for()
+    if method == "firmware":
+        assert review["boot_targets"] == ["Rebuild /boot/test.img for Linux 6.1"]
+        assert review["boot_targets"][0] in page.locator("#modal-body").inner_text()
+        assert page.locator('#modal-body dt:has-text("Bootloader recovery support") + dd').inner_text() == "No"
+    else:
+        assert review["boot_targets"] == []
     with page.expect_response("**/api/persist") as refused:
         page.locator("#persist-confirm").click()
     assert refused.value.status == 403 and refused.value.json()["needs_sudo"] is True
     plan, sent = display_page.bodies("/api/persist")
     assert plan["dry_run"] and sent["confirm"]
-    assert sent["method"] == "systemd" and plan["connector"] == sent["connector"] == PORT
+    assert sent["review_sha256"] == review["review_sha256"] and len(sent["review_sha256"]) == 64
+    assert sent["method"] == method and plan["connector"] == sent["connector"] == PORT
     assert sent["review_token"] == plan["review_token"] and sent["edid_hex"] == plan["edid_hex"]
     alert = page.get_by_role("alertdialog")
     alert.wait_for()

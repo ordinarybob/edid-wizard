@@ -93,6 +93,7 @@ from .cascade import (
     _status_probe_err,
     auto_select_method,
     firmware_backends,
+    installation_review,
     preflight_candidate,
     preflight_install,
 )
@@ -178,6 +179,7 @@ __all__ = [
     "_status_construct_err",
     "_status_probe_err",
     "auto_select_method",
+    "installation_review",
     "preflight_candidate",
     "preflight_install",
     # firmware

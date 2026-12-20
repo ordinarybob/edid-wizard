@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, Response, g, jsonify, render_template, request, session
+from flask import Flask, Response, abort, g, jsonify, render_template, request, session
 
 from .. import editor, interchange, system
 from .._errors import PersistError
@@ -383,6 +383,8 @@ def _edit_request() -> dict[str, Any]:
 def _upload(*, context: str | None) -> tuple[bytes, str]:
     expected = {"file", context} if context else {"file"}
     if set(request.files) != expected or any(len(request.files.getlist(key)) != 1 for key in expected):
+        if context == "complete":
+            raise ValueError("Supply one complete EDID and one original display read")
         if context == "inf_extension":
             raise ValueError("Supply one INF file and one target document")
         if context == "copy_extensions":
@@ -515,7 +517,7 @@ def create_app() -> Flask:
         inspect = request.path == "/api/parse"
         if inspect and request.is_json:
             return jsonify(document(parse_edid(hex_data(body("edid_hex"), "edid_hex"))))
-        contexts = () if inspect else ("defaults", "inf_extension", "copy_extensions")
+        contexts = () if inspect else ("defaults", "inf_extension", "copy_extensions", "complete")
         context = next((key for key in contexts if key in request.files), None)
         data, fmt = _upload(context=context)
         if context:
@@ -531,19 +533,30 @@ def create_app() -> Flask:
                 donor = interchange.inf_extension_source(hex_data(target, "edid_hex"), data, target["index"])
                 # Only a source for copy_extension. Never issue an origin or a review for a synthetic EDID.
                 return jsonify(source=donor.hex())
-            # Resolve against the authenticated original, never a pending edit or a fresh device read.
+            # Keep the authenticated original as the baseline, including when checking a fresh read.
             account = fields(packet, ("original_hex", "origin"))
             original = hex_data(account, "original_hex")
             connector = reviews.verify(account, original)["connector"]
-            if context == "copy_extensions":
-                raw, indices = interchange.copy_indexed_extensions(original, data, fmt)
-                key = "copied_blocks"
+            if context == "complete":
+                if not connector:
+                    raise ValueError("Read the intended display before comparing a complete EDID")
+                raw = interchange.import_edid(data, fmt)
+                try:
+                    current = read_edid_from_drm(connector)
+                except (OSError, ValueError):
+                    abort(409, f"Cannot verify {connector}. Check the connection and read the display again.")
+                if current != original:
+                    abort(409, f"The EDID on {connector} changed. Read the display again before comparing this file.")
+                positions: dict[str, tuple[int, ...]] = {}
+            elif context == "copy_extensions":
+                raw, indices, relinked = interchange.review_indexed_extensions(original, data, fmt)
+                positions = {"copied_blocks": indices, "relinked_blocks": relinked}
             else:
                 raw, indices = interchange.resolve_defaults(original, data, fmt)
-                key = "restored_blocks"
+                positions = {"restored_blocks": indices}
             resolved = parse_edid(raw)
             result = document(resolved, original=original, connector=connector)
-            result[key] = indices
+            result.update(positions)
             result["diff"] = compare_documents(parse_edid(original), resolved)
             return jsonify(result)
         # Passive inspection can preserve extension errors. Ordinary imports remain strict.
@@ -638,8 +651,8 @@ def create_app() -> Flask:
     @app.post("/api/trial")
     def api_trial() -> tuple[Response, int]:
         data = body("trial_id", "decision")
-        if not isinstance(data["trial_id"], str) or data["decision"] not in ("keep", "undo", "status"):
-            raise ValueError("Specify the trial_id and a decision of keep, undo or status")
+        if not isinstance(data["trial_id"], str) or data["decision"] not in ("keep", "undo", "status", "observe"):
+            raise ValueError("Specify the trial_id and a decision of keep, undo, status or observe")
         return _trial_response(trials.lookup(owner(), data["trial_id"]), data["decision"])
 
     return app

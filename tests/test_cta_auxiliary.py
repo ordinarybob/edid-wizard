@@ -226,6 +226,47 @@ def test_product_information_allows_repairs_and_only_first_controls_name(lg_g4):
                 check(good.raw, bad.raw)
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["cta", "embedded"])
+def test_cid_cannot_delegate_to_an_inherited_truncated_pidb(lg_g4, nested):
+    from edid_wizard.modifier.base import set_manufacturer_id
+    from edid_wizard.validation import validate_export
+
+    original = _edid(lg_g4, "41 01 e3 21 56 34", nested=nested)
+    assert original.product_information.identifier is None
+    delegated = set_manufacturer_id(original, "CID")
+    with pytest.raises(ValueError, match="CID requires"):
+        validate_export(original.raw, delegated.raw)
+
+
+@pytest.mark.parametrize("pidb", [
+    "e5 21 00 00 00 00",  # Three zero octets and version zero are present.
+    "e6 21 56 34 12 00 80",  # An inherited invalid name leaves the identifier readable.
+    "e7 21 56 34 12 01 fe ff",  # A future version leaves the rest of the payload opaque.
+])
+def test_cid_uses_the_identifier_independently_of_the_product_name(lg_g4, pidb):
+    from edid_wizard.modifier.base import set_manufacturer_id
+    from edid_wizard.validation import validate_export
+
+    original = _edid(lg_g4, "41 01 " + pidb)
+    validate_export(original.raw, set_manufacturer_id(original, "CID").raw)
+
+
+def test_cid_with_truncated_pidb_needs_the_displayid_identity(lg_g4):
+    from edid_wizard.modifier.base import set_manufacturer_id
+    from edid_wizard.modifier.displayid import set_displayid_product_identity
+    from edid_wizard.validation import validate_candidate, validate_export
+
+    source = _edid(lg_g4, "41 01 e3 21 56 34", nested=True)
+    missing = set_manufacturer_id(source, "CID")
+    identified = set_displayid_product_identity(
+        missing.with_extension(1), create=True, manufacturer="12-34-56", product_code=1,
+    )
+    validate_export(source.raw, identified.raw)
+    for check in validate_export, validate_candidate:
+        with pytest.raises(ValueError, match="CID requires"):
+            check(identified.raw, missing.raw)
+
+
 def test_cid_requires_an_extended_manufacturer_id(lg_g4):
     from edid_wizard.modifier.base import set_manufacturer_id
     from edid_wizard.validation import validate_candidate, validate_export

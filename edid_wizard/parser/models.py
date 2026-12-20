@@ -165,6 +165,8 @@ class StandardTiming:
     h_active: int  # horizontal active pixels
     aspect_ratio: str  # "1:1" replaces "16:10" before EDID 1.3
     refresh_rate: int  # vertical frequency in Hz
+    # Byte position is inspection metadata. Keep the three public positional fields.
+    offset: int | None = field(default=None, compare=False, repr=False, kw_only=True)
 
     @property
     def v_active(self) -> int:

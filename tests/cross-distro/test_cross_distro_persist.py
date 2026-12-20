@@ -8,7 +8,9 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -31,7 +33,19 @@ MATRIX = [
 ]
 
 
-def checked(*cmd: str, timeout: int = 1200) -> str:
+def progress(message: str) -> None:
+    # Only the verification harness passes this descriptor. A lost progress
+    # stream must never prevent cleanup of the disposable container and image.
+    if fd := os.environ.get("EDID_WIZARD_PROGRESS_FD"):
+        with suppress(OSError, ValueError):
+            os.write(int(fd), f"Podman {message}\n".encode())
+
+
+def checked(*cmd: str, timeout: float = 1200, cleanup: bool = False) -> str:
+    if not cleanup and (deadline := os.environ.get("EDID_WIZARD_DISTRO_DEADLINE")):
+        timeout = min(timeout, float(deadline) - time.monotonic())
+        if timeout <= 0:
+            pytest.fail("Distribution probe deadline reached")
     result = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
     if result.returncode != 0:
         pytest.fail(f"{cmd} exited with {result.returncode}\n" + (result.stdout + result.stderr)[-6000:])
@@ -44,6 +58,7 @@ def context(tmp_path_factory):
         pytest.skip("Requires explicit opt-in. Run bash scripts/test-cross-distro on a Podman host.")
     if not shutil.which("podman"):
         pytest.fail("The requested distribution suite requires Podman")
+    progress("checking the engine and preparing the wheel")
     checked("podman", "info", timeout=60)
     root = tmp_path_factory.mktemp("edid-distro")
     source = root / "source"
@@ -57,7 +72,7 @@ def context(tmp_path_factory):
     return folder
 
 
-def check_result(text: str, builder: str) -> None:
+def check_result(text: str, builder: str) -> str:
     report = json.loads(text.splitlines()[-1])
     assert report["version"] == __version__ and report["builder"] == builder
     if builder == "unsupported":
@@ -70,6 +85,7 @@ def check_result(text: str, builder: str) -> None:
         assert report["result"] == "image-verified-and-removed" and report["release"]
         data = cap_refresh(parse_edid(FIXTURE.read_bytes()), 100).raw
         assert report["sha256"] == hashlib.sha256(data).hexdigest()
+    return report["result"]
 
 
 @pytest.mark.parametrize(("distro", "builder"), MATRIX)
@@ -77,8 +93,10 @@ def test_disposable_install_and_removal(context, distro, builder):
     name = "edid-wizard-test-" + uuid.uuid4().hex
     tag = "localhost/" + name
     recipe = HERE / "dockerfiles" / (distro + ".Dockerfile")
-    checked("podman", "build", "--force-rm", "--layers=false", "--tag", tag, "--file", str(recipe), str(context))
     try:
+        progress(f"{distro} building")
+        checked("podman", "build", "--force-rm", "--layers=false", "--tag", tag, "--file", str(recipe), str(context))
+        progress(f"{distro} running {builder}")
         report = checked(
             "podman",
             "run",
@@ -96,9 +114,11 @@ def test_disposable_install_and_removal(context, distro, builder):
             builder,
             "/probe/display.bin",
         )
-        check_result(report, builder)
+        outcome = check_result(report, builder)
     finally:
+        progress(f"{distro} cleaning up")
         try:
-            checked("podman", "rm", "--force", "--ignore", name, timeout=60)
+            checked("podman", "rm", "--force", "--ignore", name, timeout=20, cleanup=True)
         finally:
-            checked("podman", "rmi", tag, timeout=120)
+            checked("podman", "rmi", "--ignore", tag, timeout=40, cleanup=True)
+    progress(f"{distro} passed ({outcome})")

@@ -72,6 +72,8 @@ def test_udev_disconnect_releases_owned_slot_and_rechecks_native_display(deliver
     assert lab.apply(owner) is (mode != "consumed")
     if mode == "consumed":
         assert device.commands == [payload, b"reset"]
+        report = lab.status(loaded_hex=device.original.hex())
+        assert report["state_label"] == "oneshot_consumed" and not report["apply_verified"]
     else:
         assert device.commands == [payload, b"reset", device.candidate]
         assert live.notices == [PORT, PORT]
@@ -86,7 +88,7 @@ def test_udev_release_needs_unambiguous_disconnection(live, status):
     assert not device.commands and not live.notices and device.node().read_bytes() == device.candidate
 
 
-@pytest.mark.parametrize("change", ["reconnect", "rebind", "force", "foreign", "late-reconnect"])
+@pytest.mark.parametrize("change", ["reconnect", "rebind", "force", "foreign", "late-reconnect", "late-foreign"])
 def test_udev_release_rechecks_status_force_and_slot(live, monkeypatch, change):
     device = live.device
     live.status.write_bytes(b"disconnected\n")
@@ -95,7 +97,7 @@ def test_udev_release_rechecks_status_force_and_slot(live, monkeypatch, change):
 
     def changed(path, limit):
         data = read(path, limit)
-        if path == (device.node() if change == "late-reconnect" else live.status):
+        if path == {"late-reconnect": device.node(), "late-foreign": live.force}.get(change, live.status):
             monkeypatch.setattr(system, "_read_file", read)
             if change in {"reconnect", "late-reconnect"}:
                 live.status.write_bytes(b"connected\n")
@@ -115,7 +117,7 @@ def test_udev_release_rechecks_status_force_and_slot(live, monkeypatch, change):
         with pytest.raises(ValueError, match="forced|newer override"):
             release()
     assert not device.commands and not live.notices
-    assert device.node().read_bytes() == (device.previous if change == "foreign" else device.candidate)
+    assert device.node().read_bytes() == (device.previous if change.endswith("foreign") else device.candidate)
 
 
 def test_redirected_connector_does_not_authorize_writes(live):

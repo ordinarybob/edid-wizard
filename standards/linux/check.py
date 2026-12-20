@@ -5,7 +5,8 @@ import csv
 import os
 import sys
 import tempfile
-from pathlib import Path
+from itertools import pairwise
+from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -128,44 +129,79 @@ def amd_capacity():
             raise AssertionError("amdgpu accepted 17 blocks despite its 2048-byte buffer")
 
 
-def record(name, data):
+def record(name, data, *, mode=0o100644):
     name = name.encode() + b"\0"
-    fields = [1, 0o100644, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name), 0]
+    fields = [1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name), 0]
     body = b"070701" + b"".join(f"{v:08x}".encode() for v in fields) + name
     return body + bytes(-len(body) % 4) + data + bytes(-len(data) % 4)
+
+
+def firmware_archive(filename, entries):
+    # Linux needs each parent before its children and a link from /lib to the merged /usr tree.
+    body = record("init", b"init", mode=0o100755) + record("lib", b"usr/lib", mode=0o120777)
+    directories = set()
+    for prefix, data in entries:
+        path = PurePosixPath("usr/lib/firmware", prefix, filename)
+        for parent in reversed(path.parents):
+            if parent.parts and parent not in directories:
+                body += record(str(parent), b"", mode=0o040755)
+                directories.add(parent)
+        body += record(str(path), data)
+    return body + record("TRAILER!!!", b"")
 
 
 def firmware_paths():
     filename = "edid/card0-HDMI-A-1.bin"
     target = "/lib/firmware/" + filename
-    data = b"a" * 128
-    with tempfile.TemporaryDirectory() as directory, patch.object(_kernel, "_ROOT", Path(directory)):
+    data, other = b"a" * 128, b"b" * 128
+    priority = ("updates/6.12", "updates", "6.12")
+    with (
+        tempfile.TemporaryDirectory() as directory,
+        patch.object(_kernel, "_ROOT", Path(directory)),
+        patch.object(_kernel, "_running_release", return_value="6.13"),
+    ):
         root = Path(directory)
         image = root / "initramfs-6.12.img"
-        main = record("init", b"init") + record("usr" + target, data) + record("TRAILER!!!", b"")
-        image.write_bytes(main)
         builder = DracutBackend(conf_d=directory)
         assert builder.bind_images((image,))
-        for prefix in ("updates/6.12", "updates", "6.12", "updates/6.120", "6.120"):
-            override = record(f"lib/firmware/{prefix}/{filename}", b"b" * 128)
-            image.write_bytes(override + main)
+
+        def verify(*copies):
+            image.write_bytes(firmware_archive(filename, (("", data), *copies)))
             with patch.object(Path, "read_bytes", return_value=data):
-                outcome = builder.verify_firmware_file(target)
-            if prefix.endswith("6.120"):
-                assert outcome is True
-            else:
-                assert outcome is None
-                file = root / prefix / filename
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_bytes(data)
+                return builder.verify_firmware_file(target)
+
+        assert verify() is True
+        for prefix in (*priority, "updates/6.120", "6.120"):
+            # An unreadable archive also returns None. Prove the same layout works with matching bytes.
+            assert verify((prefix, data)) is True, prefix
+            expected = None if prefix in priority else True
+            assert verify((prefix, other)) is expected, prefix
+            file = root / prefix / filename
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+            if prefix in priority:
                 rejects(firmware._check_search_order, root / filename, ("6.12",))
-                file.unlink()
+            else:
+                firmware._check_search_order(root / filename, ("6.12",))
+            file.unlink()
+        for higher, lower in pairwise(priority):
+            for first, second in ((higher, lower), (lower, higher)):
+                for winner, loser, expected in ((data, other, True), (other, data, None)):
+                    copies = [(prefix, winner if prefix == higher else loser) for prefix in (first, second)]
+                    assert verify(*copies) is expected, (first, second, winner)
+
+        # The running kernel and the selected next boot can search different release directories.
+        running = root / "updates/6.13" / filename
+        running.parent.mkdir(parents=True)
+        running.write_bytes(other)
+        rejects(firmware._check_search_order, root / filename, ("6.12",))
         param = root / "sys/module/firmware_class/parameters/path"
         param.parent.mkdir(parents=True)
         param.write_bytes(os.fsencode(root) + b"\n")
         (root / filename).parent.mkdir(exist_ok=True)
         (root / filename).write_bytes(data)
         firmware._check_search_order(root / filename, ("6.12",))
+        running.unlink()
         custom = root / "custom"
         param.write_bytes(os.fsencode(custom) + b"\n\n")
         (custom / filename).parent.mkdir(parents=True)

@@ -25,6 +25,7 @@ from ..layout import (
     requires_basic_audio,
 )
 from ..parser import CtaBlock, EdidData, parse_edid
+from ..parser.displayid import displayid_version_issue
 from ..parser.localized import validate_localized
 from ._common import rebind, replace_extension
 from ._cta_records import enable_basic_audio
@@ -217,6 +218,11 @@ def _insert_slot(blocks: list[bytes], block: bytes) -> int:
 
 def paste_block(edid: EdidData, block: bytes, index: int | None) -> EdidData:
     """Insert one localized extension. Its references belong to the donor."""
+    return paste_block_with_index(edid, block, index)[0]
+
+
+def paste_block_with_index(edid: EdidData, block: bytes, index: int | None) -> tuple[EdidData, int]:
+    """Return the physical destination even if insertion also introduces a block map."""
     data = _content(edid)
     slot = _slot(edid, index) if index is not None else _insert_slot(data, block)
     if index is None:
@@ -232,7 +238,9 @@ def paste_block(edid: EdidData, block: bytes, index: int | None) -> EdidData:
     elif result.extension(index).raw != edid.extension(index).raw:
         origins[slot] = None
     # Pasting over a block retires its selection but retains its reset destination.
-    return rebind(edid, result, origins=origins, keep_positions=index is not None)
+    bound = rebind(edid, result, origins=origins, keep_positions=index is not None)
+    destination = [e.index for e in result.extensions if e.tag != 0xF0][slot]
+    return bound, destination
 
 
 def _prepare_conversion(edid: EdidData, index: int, kind: str) -> EdidData:
@@ -288,6 +296,8 @@ def add_extension(
         if kind == "vtb" and edid.base.edid_revision < 3:
             raise ValueError("VTB-EXT requires EDID 1.3 or newer")
         block = _new_block(kind, data)
+    if block[0] == 0x70 and (issue := displayid_version_issue(block[1])):
+        raise ValueError(issue)
     at = _slot(edid, before) if before is not None else _insert_slot(data, block)
     data.insert(at, block)
     origins = _origins(edid)

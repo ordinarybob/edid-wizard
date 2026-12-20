@@ -11,10 +11,10 @@ from __future__ import annotations
 import gzip
 import mmap
 import os
+import platform
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from platform import release as _running_release
 
 from .._bootloader_backends import _effective_mappings, _selected_mapping
 from .._errors import NoSupportedInitramfsError, PersistError
@@ -23,6 +23,7 @@ from .._naming import extract_connector_suffix
 
 _ROOT = Path("/")
 _OPTION = "CONFIG_DRM_LOAD_EDID_FIRMWARE"
+_running_release = platform.release
 
 
 def _module_parameter(module: str, name: str) -> str | None:

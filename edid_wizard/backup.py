@@ -15,23 +15,37 @@ __all__ = ["create_backup", "list_backups", "restore_backup"]
 
 _STAMP = re.compile(r"_\d{8}_\d{6}(?:_\d{6}(?:_\d+)?)?\Z")
 _MAX_EDID = 256 * 128
+FILE_BACKUP_DIR = "~/.edid-wizard/backups/"
 
 
-def _directory(name: str) -> Path:
+def _directory(name: str, *, create: bool) -> Path:
     if not name:
         raise ValueError("A backup directory is required")
     directory = Path(name).expanduser().absolute()
     if ".." in directory.parts:
         raise ValueError("Backup directory contains a parent traversal")
-    # Reject redirection before creating any missing parents. Sync the new
-    # directory entries too, so a new backup tree survives a crash.
+    # Inspect every existing component without following links. Only the
+    # actual backup may create missing parents and sync their entries.
     for part in (*reversed(directory.parents), directory):
-        if part.is_symlink():
-            raise ValueError(f"Refusing symbolic link in backup directory {part}")
-        if not part.is_dir():
+        try:
+            mode = part.lstat().st_mode
+        except FileNotFoundError:
+            if not create:
+                break
             part.mkdir(mode=0o700, exist_ok=True)
             sync_directory(part.parent)
-    return directory.resolve(strict=True)
+            mode = part.lstat().st_mode
+        except PermissionError:
+            # An unprivileged preview cannot inspect a private backup tree.
+            # The writer repeats every check with its own credentials.
+            if create:
+                raise
+            break
+        if stat.S_ISLNK(mode):
+            raise ValueError(f"Refusing symbolic link in backup directory {part}")
+        if not stat.S_ISDIR(mode):
+            raise NotADirectoryError(f"Backup path component is not a directory: {part}")
+    return directory.resolve(strict=True) if create else directory
 
 
 def _read_file(path: Path, limit: int) -> bytes:
@@ -54,7 +68,7 @@ def _read_file(path: Path, limit: int) -> bytes:
 def create_backup(
     edid_data: bytes,
     connector_name: str,
-    backup_dir: str = "~/.edid-wizard/backups/",
+    backup_dir: str = FILE_BACKUP_DIR,
 ) -> Path:
     """Save one validated EDID. A label may also be the stem of an offline input file."""
     validate_complete_edid(edid_data)
@@ -65,7 +79,7 @@ def create_backup(
         or re.search(r"[/\\:\x00-\x1f\x7f]", connector_name)
     ):
         raise ValueError("Invalid backup name. Use a filename stem without path components.")
-    directory = _directory(backup_dir)
+    directory = _directory(backup_dir, create=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     prefix = f"{connector_name}_{stamp}"
     index = 0
@@ -81,7 +95,7 @@ def create_backup(
 
 
 def list_backups(
-    backup_dir: str = "~/.edid-wizard/backups/",
+    backup_dir: str = FILE_BACKUP_DIR,
 ) -> list[tuple[str, Path]]:
     """List regular EDID files, including both second and microsecond timestamps."""
     directory = Path(backup_dir).expanduser()

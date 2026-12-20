@@ -3,10 +3,11 @@ include INSTALL.md STANDARDS.md
 include governance_check.py cr_parallel.py cosmic-ray.toml
 include fixtures/lg-g4-oled.bin fixtures/lg-g4-oled.decode.txt
 include examples/edid-wizard.desktop
-include examples/*.json
+include examples/add-timing.json examples/limit-refresh.json examples/limit-vrr.json examples/vertical-total.json
 include scripts/test-*
 recursive-include tests *.py *.Dockerfile
-recursive-include standards *.csv *.json *.md *.py
+include standards/fingerprints.json standards/identity/registries.json
+recursive-include standards *.csv *.md *.py
 prune tests/cross-distro/_artifacts
 prune tests/e2e/_screenshots
 prune govcheck

@@ -14,6 +14,7 @@ if not (ROOT / "edid_wizard/parser/displayid.py").is_file():
 sys.path.insert(0, str(ROOT))
 from edid_wizard import modifier as edit
 from edid_wizard.diagnostics import observations
+from edid_wizard.format import format_displayid
 from edid_wizard.layout import Record
 from edid_wizard.parser import parse_edid
 from edid_wizard.parser.displayid import parse_displayid_block, validate_displayid_record
@@ -87,6 +88,45 @@ def headers():
     raw[2] = 122
     raw[127] = checksum(raw[:127])[0]
     reject(parse_displayid_block, bytes(raw))
+
+
+def legacy_compatibility():
+    from edid_wizard.signals import inventory
+
+    # A preferred base DTD and an independent, unmarked 1.x Type I descriptor.
+    timing = bytes.fromhex("013a00 04 7f07 1701 5780 2b00 3704 2c00 0380 0400")
+    unmarked = record(3, timing)
+    marked = record(3, timing[:3] + b"\x84" + timing[4:])
+    for use in range(7):
+        first = did(unmarked, version=0x12, use=use)
+        for last in (unmarked, marked):
+            raw = edid(first, did(last, version=0x12, use=0))
+            doc = parse_edid(raw)
+            names = [format_displayid(doc.with_extension(i))["DID Product Type Name"] for i in (1, 2)]
+            assert (names[0] == "Extension section") == (use == 0)
+            assert names[1] == "Extension section"
+            notes = [w for w in observations(doc) if "DisplayID 1.x" in w]
+            assert sum("product type 0" in w for w in notes) == (use == 0)
+            assert sum("preferred timing" in w for w in notes) == (last == unmarked)
+            assert all("edid-decode" in w for w in notes)
+            assert doc.raw == raw == validated_document(raw).raw
+    codes = parse_edid(edid(did(record(6, b"\x52", 1), version=0x12, use=3)))
+    assert not any("preferred timing" in w for w in observations(codes))
+
+    # DisplayPort 1.2 Table 13-4, pp. 501–502. DisplayID 1.1 descriptor byte 3.
+    for tag, template in ((3, timing), (4, bytes.fromhex("013a00 0c ef44a4 3704 2c34"))):
+        for stereo in range(4):
+            for preferred in (False, True):
+                data = bytearray(template)
+                data[3] |= (preferred << 7) | (stereo << 5)
+                doc = parse_edid(edid(did(record(tag, bytes(data)), version=0x11, use=3)))
+                detail, = [*doc.displayid.timings, *doc.displayid.enumerated_timings]
+                assert detail.preferred is preferred and detail.stereo == stereo
+                modes = inventory(doc)
+                mode, = [m for m in modes.modes if m.block == 1]
+                assert mode.displayid_stereo == stereo
+                assert any("reserved stereo code" in w for w in doc.parse_warnings) == (stereo == 3)
+                assert (mode in modes.supported()) == (stereo != 3)
 
 
 def order():
@@ -182,6 +222,9 @@ def timings():
             assert mode.h_blank == expected[2] - expected[0]
             assert mode.min_vblank_us == {6: 460, 7: 705, 8: 300}[len(raw)]
             assert mode.early_vsync == bool(raw[0] & 8)
+            if len(raw) == 8:
+                # This vector interprets byte 6 bits 1:0 as the high refresh bits.
+                assert mode.nominal_hz == signal.nominal_hz == 320
         if tag not in (7, 8):
             shorter = did(record(tag, raw[:-1], flags), version=version)
             assert parse_displayid_block(shorter).parse_warnings, case["case"]
@@ -738,7 +781,7 @@ def catalogue():
 
 
 if __name__ == "__main__":
-    for function in (headers, order, identity, timings, blanking, nesting, revisions, adaptive,
+    for function in (headers, legacy_compatibility, order, identity, timings, blanking, nesting, revisions, adaptive,
                      stereo_methods, stereo_delivery, tile_caps, metadata, interface_and_range,
                      retained_420, luminance, catalogue):
         function()

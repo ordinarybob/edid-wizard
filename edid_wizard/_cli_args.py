@@ -17,6 +17,18 @@ class _Parser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
 
 
+class _ReviewDigest(argparse.Action):
+    """An extra digest must never silently supersede the reviewed one."""
+
+    def __call__(
+        self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+        values: object, option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            raise argparse.ArgumentError(self, "Supply a single review digest")
+        setattr(namespace, self.dest, values)
+
+
 class _SharedLocation(argparse.Action):
     """Legacy modifiers all use one physical destination, independent of flag order."""
 
@@ -73,7 +85,8 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
     )
     base_g.add_argument(
         "--serial", type=int, default=None, metavar="N",
-        help="Set serial number (0-4294967295)",
+        help="Set only the numeric EDID serial (0-4294967295). "
+             "Serial text descriptors and extension identifiers stay unchanged.",
     )
     base_g.add_argument(
         "--monitor-name", type=str, default=None, metavar="STR",
@@ -291,7 +304,10 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
         help="Back up input EDID before writing (requires --confirm)",
     )
     safety_g.add_argument("--backup-dir", help="Destination directory for --backup")
-    safety_g.add_argument("--draft", action="store_true", help="Export an offline design outside the display limits")
+    safety_g.add_argument(
+        "--draft", action="store_true",
+        help="Save an offline draft. The result is ineligible for activation even if ordinary export would pass.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -360,11 +376,16 @@ def build_parser() -> argparse.ArgumentParser:
     _input(diff)
     _json(diff)
 
-    validate = sub.add_parser("validate", help="Check an EDID and optionally compare it with a trusted baseline")
+    validate = sub.add_parser(
+        "validate", help="Check file export rules or compatibility with a connected display",
+        description="By default, the file is its own baseline for export checks. "
+                    "Supply an original or connector to distinguish new warnings from existing ones. "
+                    "A pass does not certify standards compliance or a visible picture.",
+    )
     validate.add_argument("file")
     source = validate.add_mutually_exclusive_group()
-    source.add_argument("--original", help="Also evaluate limits from the original display EDID file")
-    source.add_argument("--connector", help="Also check compatibility with a current DRM display")
+    source.add_argument("--original", help="Check file export against the supplied original without reading a device")
+    source.add_argument("--connector", help="Read the current DRM display and check activation limits without writing")
     _input(validate)
     _json(validate)
 
@@ -422,7 +443,9 @@ def build_parser() -> argparse.ArgumentParser:
     remove_group.add_argument("--dry-run", action="store_true", help="Review the installations and print their digest")
     remove_group.add_argument("--confirm", action="store_true", help="Remove the reviewed installations together")
     for reviewed in (boot_group, remove_group):
-        reviewed.add_argument("--review-sha256", metavar="DIGEST", help="Group digest from the dry run")
+        reviewed.add_argument(
+            "--review-sha256", metavar="DIGEST", action=_ReviewDigest, help="Required group digest from the dry run",
+        )
     group.add_argument("--grace", type=int, default=30, metavar="SECONDS", help="Time to confirm all displays (30s)")
     group.add_argument("--confirm-word", default="KEEP", help="Trial confirmation word (default KEEP)")
     group.add_argument("--backup-dir", help="Directory for per-display backups and override snapshots")
@@ -433,14 +456,20 @@ def build_parser() -> argparse.ArgumentParser:
     _confirm(clear)
     undo = sub.add_parser(
         "restore-override", help="Recheck and restore a saved override, or clear it if none was set",
-        description="Undoing a live write rescans modes when restoring a previously active override. "
+        description="Use --dry-run to compare the backup with the current DRM property and override slot. "
+                    "Undoing a live write rescans modes when restoring a previously active override. "
                     "Repeating that undo scans again without rewriting matching bytes.",
     )
     undo.add_argument("snapshot", help="Backup .bin path with its matching .override.json file")
     undo.add_argument(
         "--activate", action="store_true", help="Use live undo for a staged write and verify the previous DRM EDID",
     )
-    _confirm(undo)
+    _confirm(undo, preview=True)
+    _json(undo)
+    undo.add_argument(
+        "--review-sha256", metavar="DIGEST", action=_ReviewDigest,
+        help="With --confirm, require the same backup, connector, DRM property, override and options as the dry run",
+    )
     current = sub.add_parser("override-status", help="Check whether a staged override matches the active DRM property")
     current.add_argument("connector")
     _json(current)
@@ -465,11 +494,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     install.add_argument("--grace", action="store_true", help="Arm a trial for the next boot")
     install.add_argument("--rehearse", action="store_true", help="Exercise recovery without installing EDID bytes")
-    install.add_argument("--oneshot", action="store_true", help="Apply a verified udev trial on this boot")
+    install.add_argument(
+        "--oneshot", action="store_true",
+        help="Start a udev trial now. Use the separate confirm command on this boot to keep the rule for later boots",
+    )
     _input(install)
     _confirm(install, preview=True)
+    for target in (write, group, install):
+        target.add_argument(
+            "--review-sha256", metavar="DIGEST", action=_ReviewDigest,
+            help="With --confirm, require the same connectors, decoded EDIDs and delivery options as the dry run",
+        )
 
-    keep = sub.add_parser("confirm", help="Keep a verified one-shot or trial boot by its installation ID")
+    keep = sub.add_parser(
+        "confirm", help="Keep a verified one-shot or trial boot by its installation ID",
+        description="Check the picture first. Confirming a udev one-shot on this boot lets the rule apply again "
+                    "on later display events and boots. Confirming a next-boot trial ends automatic recovery.",
+    )
     keep.add_argument("connector")
     _identifier(keep)
     _confirm(keep)

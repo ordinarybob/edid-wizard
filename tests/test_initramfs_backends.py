@@ -948,6 +948,76 @@ class TestProtocolConformance:
 _FW_PATH = "/lib/firmware/edid/card0-HDMI-A-1.bin"
 
 
+@pytest.mark.parametrize("problem", ["missing-parent", "missing-init", "directory-link", "parent-component"])
+def test_unusable_initramfs_cannot_verify_firmware_or_prove_absence(tmp_path: Path, problem: str) -> None:
+    from tests.persist_lab import DISPLAY
+    from tests.test_boot_transactions import FILE, _archive, _parents, _record
+
+    output = tmp_path / "initramfs-6.img"
+    output.write_bytes(_archive(DISPLAY, merged=False))
+    backend = DracutBackend(conf_d=str(tmp_path / "dracut"))
+    assert backend.bind_images((output,))
+    name = FILE.lstrip("/")
+    init = _record("init", b"valid", mode=0o100755)
+    parents = _parents(name)
+    if problem == "missing-parent":
+        parents = _record("lib", b"", mode=0o040755) + _record("lib/firmware/edid", b"", mode=0o040755)
+    elif problem == "missing-init":
+        init = b""
+    elif problem == "directory-link":
+        name = "usr/" + name
+        parents = _parents(name) + _parents("lib/firmware/edid")
+        parents += _record("lib/firmware/edid", b"../../usr/lib/firmware/edid", mode=0o120777)
+    else:
+        name = name.replace("/edid/", "/edid/../edid/")
+    damaged = init + parents + _record(name, DISPLAY) + _record("TRAILER!!!", b"")
+
+    with patch.object(Path, "read_bytes", return_value=DISPLAY):
+        assert backend.verify_firmware_file(FILE) is True
+        assert backend.verify_firmware_file(_FW_PATH) is False
+        output.write_bytes(damaged)
+        assert backend.verify_firmware_file(FILE) is None
+        assert backend.verify_firmware_file(_FW_PATH) is None
+
+
+def test_dracut_rechecks_registration_before_rebuilding_image(tmp_path: Path) -> None:
+    from edid_wizard.persist import firmware
+    from tests.persist_lab import DISPLAY
+    from tests.test_boot_transactions import DP, FILE, PREFIX, _archive, _backend
+
+    loader, entry = _backend(tmp_path, f"linux /vmlinuz-6\ninitrd /initramfs-6.img\noptions ro {DP}\n")
+    (tmp_path / "vmlinuz-6").write_bytes(b"test kernel")
+    output = tmp_path / "initramfs-6.img"
+    output.write_bytes(_archive(DISPLAY))
+    dracut = DracutBackend(conf_d=str(tmp_path / "dracut"))
+    builder = images.select_image_backend(loader, [dracut])
+    loader.install_recovery_entry(PREFIX)
+    builder.register_firmware_file(FILE)
+    target = firmware.FirmwareTarget(loader, builder, DP, FILE)
+    before = entry.read_bytes(), output.read_bytes()
+    hook, _ = dracut._hook(FILE)
+    external = b"# managed separately\n"
+    inspect = builder.is_firmware_file_registered
+
+    def replace_after_read(path: str) -> bool:
+        found = inspect(path)
+        if path == FILE and found:
+            hook.write_bytes(external)
+        return found
+
+    with (
+        patch.object(builder, "is_firmware_file_registered", side_effect=replace_after_read),
+        patch.object(images, "_run") as build,
+        pytest.raises(InitramfsRegenerateError, match="registration changed before building") as exc,
+        target.transaction(),
+    ):
+        target.install()
+    assert FILE in str(exc.value)
+    build.assert_not_called()
+    assert hook.read_bytes() == external and not builder.is_firmware_file_registered(FILE)
+    assert (entry.read_bytes(), output.read_bytes()) == before
+
+
 class TestDracutIsFirmwareFileRegistered:
     def test_foreign_hook_is_neither_recognized_nor_overwritten(self, tmp_path: Path) -> None:
         backend = DracutBackend(conf_d=str(tmp_path))

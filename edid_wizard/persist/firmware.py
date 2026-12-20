@@ -2,26 +2,51 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .._bootloader_backends import BootloaderBackend, has_stored_kernel_arg
+from .._bootloader_backends import (
+    BootloaderBackend,
+    expected_firmware_mappings,
+    has_stored_kernel_arg,
+    verify_firmware_mappings,
+)
 from .._errors import BootloaderInvocationError, InitramfsRegenerateError, PersistError
 from .._initramfs_backends import (
     InitramfsBackend,
+    default_search_releases,
     firmware_search_prefixes,
+    remember_firmware_registrations,
     require_matching_loader,
     verify_regenerated_firmware,
 )
 from .._naming import extract_connector_suffix, validate_connector
+from ..backup import _read_file
+from . import _kernel
 from ._io import Transaction, remove_file
 from ._kernel import custom_firmware_directory
 from ._paths import FIRMWARE_DIR, GRACE_SCRIPT_DIR, GRACE_STATE_DIR, SERVICE_DIR, Paths
 from ._result import InstallResult
-from ._state import Installation
+from ._state import Installation, iter_journals
+
+
+def _check_firmware_journals(state_dir: str) -> None:
+    """A first install can have a mapping and registration before it publishes an owner."""
+    for connector, path in iter_journals(state_dir):
+        try:
+            entry = json.loads(_read_file(path, 2 * 1024 * 1024))
+            if entry["connector"] != connector or entry["method"] not in {"firmware", "systemd", "udev"}:
+                raise ValueError("Unknown transaction identity")
+        except FileNotFoundError:
+            continue  # A concurrent local transaction completed during discovery.
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+            raise PersistError(f"Cannot determine whether a firmware transaction is pending at {path}") from exc
+        if entry["method"] == "firmware":
+            raise PersistError(f"Incomplete firmware transaction for {connector}. Recovery record: {path}")
 
 
 def check_firmware_selector(connector: str) -> None:
@@ -40,16 +65,22 @@ def check_firmware_selector(connector: str) -> None:
         raise ValueError(f"Ambiguous firmware selector {suffix} also matches {', '.join(collisions)}")
 
 
-def _check_search_order(target: Path, releases: tuple[str, ...]) -> None:
+def _check_search_order(
+    target: Path, releases: tuple[str, ...], image: InitramfsBackend | None = None,
+) -> None:
     """Guard against a different EDID being selected when DRM probes after switch_root."""
     if target.parent.name != "edid":
         return
     root = target.parent.parent
+    releases = default_search_releases(image, releases)
     locations = []
     try:
+        # The running parameter can differ from every selected next-boot entry.
         custom = custom_firmware_directory()
-        if custom is not None and custom.resolve() != root.resolve():
-            locations.append(custom)
+        if custom is None or custom.resolve() != root.resolve():
+            if custom is not None:
+                locations.append(custom)
+            releases = (*releases, _kernel._running_release())
     except (OSError, RuntimeError) as error:
         raise PersistError("Cannot check the running firmware_class.path") from error
     locations.extend(root / part for release in releases for part in firmware_search_prefixes(release))
@@ -77,10 +108,19 @@ class FirmwareTarget:
     def resolve(
         cls, record: Installation, bootloader: BootloaderBackend | None, initramfs: InitramfsBackend | None,
     ) -> FirmwareTarget:
-        from . import firmware_backends
-
         if (bootloader is None) != (initramfs is None):
             raise ValueError("Pass both firmware backends together or neither")
+        # Preview is advisory. Every writer repeats discovery under the shared firmware lock.
+        _check_firmware_journals(record.roots.state)
+        return cls._select(record, bootloader, initramfs)
+
+    @classmethod
+    def _select(
+        cls, record: Installation, bootloader: BootloaderBackend | None, initramfs: InitramfsBackend | None,
+    ) -> FirmwareTarget:
+        """Bind a writer or recheck the boot selection inside a locked confirmation."""
+        from . import firmware_backends
+
         if bootloader is None or initramfs is None:
             bootloader, initramfs = firmware_backends(
                 bootloader_name=record.bootloader, initramfs_name=record.initramfs,
@@ -89,14 +129,15 @@ class FirmwareTarget:
         if (record.bootloader or record.initramfs) and names != (record.bootloader, record.initramfs):
             raise PersistError("The original bootloader and image builder are required")
         require_matching_loader(bootloader, initramfs)
-        record.bootloader, record.initramfs = names
+        if not record.bootloader:
+            record.bootloader, record.initramfs = names
         return cls(bootloader, initramfs, get_firmware_kernel_param(record.connector), str(record.primary[0]))
 
     def preflight(self, *, replacing: bool) -> None:
         from . import require_firmware_support
 
         releases = require_firmware_support(self.image)
-        _check_search_order(Path(self.path), releases)
+        _check_search_order(Path(self.path), releases, self.image)
         self.loader.preflight(self.arg)
         existing = self.loader.has_kernel_arg(self.arg)
         registered = self.image.is_firmware_file_registered(self.path)
@@ -123,26 +164,57 @@ class FirmwareTarget:
             return False
         return self.loader.has_kernel_arg(arg) is not False
 
-    def verify(self, *, present: bool) -> None:
+    def verify(self, *, present: bool, peers: tuple[str, ...] = (), shared_recovery: bool = False) -> None:
+        def preserve(path: str) -> bool:
+            # A mapping can name a manual file whose stem is not a connector.
+            return path in peers or self._other_firmware(path)
+
         mapped = self.loader.has_kernel_arg(self.arg) if present else has_stored_kernel_arg(self.loader, self.arg)
         if mapped is not present:
             raise BootloaderInvocationError(f"Could not verify bootloader mapping for {self.arg}")
         if self.image.is_firmware_file_registered(self.path) is not present:
             raise InitramfsRegenerateError(f"Could not verify image registration for {self.path}")
-        if verify_regenerated_firmware(self.image, self.path, self._other_firmware) is not present:
+        if verify_regenerated_firmware(self.image, self.path, preserve) is not present:
             raise InitramfsRegenerateError(f"Could not verify generated image contents for {self.path}")
         if present:
-            _check_search_order(Path(self.path), self.image.target_kernel_releases())
+            _check_search_order(Path(self.path), self.image.target_kernel_releases(), self.image)
+        if (
+            (present or shared_recovery) and self.loader.supports_recovery_entry
+            and not self.loader.has_recovery_entry()
+        ):
+            raise BootloaderInvocationError("Recovery entry did not verify")
+
+    @contextmanager
+    def _regenerating(self, *, present: bool) -> Iterator[None]:
+        # Capture peers before changing either adapter. A builder can alter
+        # the loader or a registration even when every image still looks right.
+        expected = expected_firmware_mappings(self.loader, self.arg, remove=not present)
+        peers = expected.peer_paths if expected is not None else ()
+        registered = tuple(path for path in peers if self.image.is_firmware_file_registered(path))
+        # A replacement may reuse its unchanged hook without writing it.
+        existing = (self.path,) if present and self.image.is_firmware_file_registered(self.path) else ()
+        remember_firmware_registrations(self.image, registered + existing)
+        yield
+        # An injected adapter can expose recovery without enumerating mappings.
+        kept_recovery = (
+            expected is None and not present and self.loader.supports_recovery_entry
+            and self.loader.has_recovery_entry()
+        )
+        self.image.regenerate()
+        surviving = verify_firmware_mappings(self.loader, expected)
+        for path in registered:
+            if not self.image.is_firmware_file_registered(path):
+                raise InitramfsRegenerateError(f"Regeneration lost firmware registration for {path}")
+        self.verify(present=present, peers=peers, shared_recovery=surviving or kept_recovery)
 
     def install(self) -> None:
-        self.loader.add_kernel_arg(self.arg)
-        self.image.register_firmware_file(self.path)
-        if self.loader.supports_recovery_entry:
-            self.loader.install_recovery_entry("drm.edid_firmware=")
-            if not self.loader.has_recovery_entry():
-                raise BootloaderInvocationError("Recovery entry did not verify")
-        self.image.regenerate()
-        self.verify(present=True)
+        with self._regenerating(present=True):
+            self.loader.add_kernel_arg(self.arg)
+            self.image.register_firmware_file(self.path)
+            if self.loader.supports_recovery_entry:
+                self.loader.install_recovery_entry("drm.edid_firmware=")
+                if not self.loader.has_recovery_entry():
+                    raise BootloaderInvocationError("Recovery entry did not verify")
 
     def remove(self, *, transaction: Transaction | None = None) -> None:
         # Discovery is repeated for each operation. A newly selected installation
@@ -151,17 +223,16 @@ class FirmwareTarget:
             raise BootloaderInvocationError(
                 f"Cannot verify the original boot mapping for {self.arg}. Check the default boot entry before removal."
             )
-        self.loader.remove_kernel_arg(self.arg)
-        if self.loader.supports_recovery_entry:
-            # The adapter keeps shared recovery assets until the last managed mapping is gone.
-            self.loader.remove_recovery_entry()
-        self.image.unregister_firmware_file(self.path)
-        if transaction is None:
-            remove_file(Path(self.path))
-        else:
-            transaction.consume(Path(self.path))
-        self.image.regenerate()
-        self.verify(present=False)
+        with self._regenerating(present=False):
+            self.loader.remove_kernel_arg(self.arg)
+            if self.loader.supports_recovery_entry:
+                # The adapter keeps shared recovery assets until the last managed mapping is gone.
+                self.loader.remove_recovery_entry()
+            self.image.unregister_firmware_file(self.path)
+            if transaction is None:
+                remove_file(Path(self.path))
+            else:
+                transaction.consume(Path(self.path))
 
 
 def install_firmware_edid(

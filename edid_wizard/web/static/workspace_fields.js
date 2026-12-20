@@ -62,7 +62,7 @@
         let activeForm = null;
         let submitting = false;
         let videoModes = [];
-        const changed = input => values.has(input) && values.get(input) !== fingerprint(input);
+        const changed = input => values.has(input) && !input.disabled && values.get(input) !== fingerprint(input);
 
         function bind(input, value) {
             if (input.type === "checkbox") input.checked = !!value;
@@ -82,7 +82,10 @@
                 if (!modified.length) return null;
                 const params = {...defaults};
                 for (const {input, key, kind} of modified) {
-                    if (kind === "gamma" && input.value === "" && !input.validity.badInput) params.gamma_unspecified = true;
+                    const cleared = input.value === "" && !input.validity.badInput;
+                    if (name === "set_hdmi_latency" && cleared) {
+                        (params.unknown ??= []).push(key.replace(/_ms$/, ""));
+                    } else if (kind === "gamma" && cleared) params.gamma_unspecified = true;
                     else params[key] = get(input, kind === "gamma" ? "float" : kind);
                 }
                 if (transform) transform(params);
@@ -117,6 +120,15 @@
             });
         }
 
+        function bindDescriptor(base, tag, name, entries, defaults = {}) {
+            const warning = api.baseDescriptorConflict(base, tag);
+            if (!warning) return bindOperation(name, entries, null, defaults);
+            // Show the parser's first value, but leave these controls disabled and out of the edit plan.
+            for (const [id, , value] of entries) field(id).value = value ?? "";
+            field(entries[0][0]).closest(".mod-field").before(
+                ui.node("p", warning, "workspace-warning mod-record-choice"));
+        }
+
         function baseFields(base) {
             for (const section of ["base-identity", "established-timings", "standard-timings", "detailed-timings"]) {
                 field(section).hidden = false;
@@ -124,7 +136,7 @@
             bindOperation("set_manufacturer_id", [["manufacturer-id", "manufacturer_id", base.manufacturer_id]]);
             bindOperation("set_model_code", [["model-code", "model_code", base.model_code]]);
             bindOperation("set_serial_number", [["serial-number", "serial", base.serial_number]]);
-            bindOperation("set_monitor_name", [["monitor-name", "name", base.monitor_name]], null,
+            bindDescriptor(base, 0xfc, "set_monitor_name", [["monitor-name", "name", base.monitor_name]],
                 base.monitor_name == null ? {create: true} : {});
             const features = base.features;
             if (features) {
@@ -150,7 +162,7 @@
                 const clock = field("max-pixel-clock");
                 clock.min = clock.step = range.timing_support === 4 ? "0.25" : "10";
                 entries.push(["max-pixel-clock", "max_pixel_clock_mhz", range.max_pixel_clock_mhz, "float"]);
-                bindOperation("set_display_range_limits", entries);
+                bindDescriptor(base, 0xfd, "set_display_range_limits", entries);
             }
             if (base.chromaticity) {
                 field("chromaticity").hidden = false;
@@ -171,10 +183,52 @@
             standardTimings(base);
         }
 
+        function singleRecord(cta, anchor, matches) {
+            // Setters count every matching physical record, including malformed ones.
+            if (cta.records.filter(matches).length < 2) return true;
+            const group = field(anchor).closest(".mod-sub-section, .mod-section-body");
+            const note = ui.node("p", "Multiple records match these settings. " +
+                "Open Extensions and choose Edit on the intended record.", "workspace-warning mod-record-choice");
+            group.querySelector(".mod-sub-title, .section-explainer").after(note);
+            return false;
+        }
+
+        function updateDsc(toggle) {
+            const wasEnabled = values.get(toggle);
+            if (wasEnabled === false && selected.cta.hf_vsdb.dsc_max_chunk_code === 0) {
+                // The same stored zero means 1 KiB with DSC on. Move the unchanged
+                // value with the toggle without overwriting a manually edited size.
+                const chunk = field("dsc-chunk-bytes");
+                const baseline = toggle.checked ? "1" : "0";
+                if (!changed(chunk)) chunk.value = baseline;
+                values.set(chunk, baseline);
+            }
+            // Only an explicit switch off clears the transport fields. An existing
+            // DSC-off record can still be edited as a separate offline draft.
+            if (!wasEnabled) return;
+            if (!toggle.checked && !selected.dscDraft) {
+                selected.dscDraft = new Map();
+                for (const id of ["dsc-max-slices", "dsc-chunk-bytes", "dsc-frl-rate"]) {
+                    const input = field(id);
+                    selected.dscDraft.set(input, input.value);
+                    input.disabled = true;
+                    input.value = values.get(input) === "" ? "" : "0";
+                    input.removeAttribute("aria-invalid");
+                }
+            } else if (toggle.checked && selected.dscDraft) {
+                for (const [input, value] of selected.dscDraft) {
+                    input.disabled = false;
+                    input.value = value;
+                    if (!input.validity.valid) input.setAttribute("aria-invalid", "true");
+                }
+                delete selected.dscDraft;
+            }
+        }
+
         function hdmiFields(cta, index) {
             const forum = cta.hf_vsdb;
-            if (forum) {
-                field("hf-vsdb").hidden = false;
+            if (forum?.version === 1) field("hf-vsdb").hidden = false;
+            if (forum?.version === 1 && singleRecord(cta, "frl-rate", api.isForumRecord)) {
                 bindOperation("set_max_frl_rate", [["frl-rate", "new_frl_rate", forum.max_frl_rate]], index);
                 bindOperation("set_vrr_range", [
                     ["vrr-min", "min_hz", forum.vrr_min_hz], ["vrr-max", "max_hz", forum.vrr_max_hz],
@@ -191,6 +245,7 @@
             const hdmi = cta.hdmi_vsdb;
             if (!hdmi) return;
             field("hdmi-vsdb").hidden = false;
+            if (!singleRecord(cta, "hdmi-address", r => r.tag === 3 && r.payload.startsWith("030c00"))) return;
             bindOperation("set_hdmi_physical_address", [["hdmi-address", "address", hdmi.source_physical_address]], index);
             bindOperation("set_hdmi_tmds_clock", [["hdmi-tmds-clock", "clock_mhz", hdmi.max_tmds_clock_mhz]], index);
             bindOperation("set_hdmi_deep_color", ["dc_30bit", "dc_36bit", "dc_48bit", "dc_y444"]
@@ -208,12 +263,12 @@
         function capabilities(cta, index) {
             field("capabilities").hidden = false;
             const speakers = cta.speaker_allocation;
-            if (speakers) {
+            if (speakers && singleRecord(cta, "speakers", r => r.tag === 4)) {
                 bindOperation("set_speaker_allocation", ["fl_fr", "lfe", "fc", "bl_br", "bc", "flc_frc", "rlc_rrc"]
                     .map(key => ["spk-" + key.replaceAll("_", "-"), key, speakers[key]]), index);
             }
             const hdr = cta.hdr_static;
-            if (hdr) {
+            if (hdr && singleRecord(cta, "hdr", r => r.tag === 7 && r.payload.startsWith("06"))) {
                 bindOperation("set_hdr_static", [
                     ...["sdr", "hdr", "pq", "hlg"].map(key => ["hdr-" + key, "eotf_" + key, hdr["eotf_" + key]]),
                     ["hdr-metadata-type1", "metadata_type1", hdr.static_metadata_type1],
@@ -221,21 +276,26 @@
                     ["hdr-max-avg-lum", "max_frame_avg_luminance_cd_m2", hdr.max_frame_avg_luminance_cd_m2, "float"],
                     ["hdr-min-lum", "min_luminance_cd_m2", hdr.min_luminance_cd_m2, "float"],
                 ], index, {}, params => {
+                    const low = params.min_luminance_cd_m2;
+                    if (low == null) return;
                     const peak = params.max_luminance_cd_m2 ?? hdr.max_luminance_cd_m2;
-                    if (params.min_luminance_cd_m2 != null && (!peak || params.min_luminance_cd_m2 <= 0)) {
+                    if (!peak || low <= 0) {
                         fail(field("hdr-min-lum"), "Enter a positive minimum and specify peak luminance.");
                     }
-                    if (params.min_luminance_cd_m2 != null && params.min_luminance_cd_m2 > peak / 100) {
-                        fail(field("hdr-min-lum"), "Minimum luminance cannot exceed 1% of the peak.");
+                    // A new peak can round up by one CTA code (50 cd/m² maps to code 1).
+                    // Reject only impossible values here. The server checks the exact encoded peak.
+                    const upperPeak = params.max_luminance_cd_m2 == null ? peak : peak * 2 ** (1 / 32);
+                    if (low > upperPeak / 100) {
+                        fail(field("hdr-min-lum"), "Minimum luminance cannot exceed 1% of the encoded peak.");
                     }
                 });
             }
-            if (cta.colorimetry) {
+            if (cta.colorimetry && singleRecord(cta, "colorimetry", r => r.tag === 7 && r.payload.startsWith("05"))) {
                 bindOperation("set_colorimetry", ["bt2020_rgb", "bt2020_ycc", "dci_p3"]
                     .map(key => ["color-" + key.replace("_", "-"), key, cta.colorimetry[key]]), index);
             }
             const vc = cta.video_capability;
-            if (vc) {
+            if (vc && singleRecord(cta, "vc-ce", r => r.tag === 7 && r.payload.startsWith("00"))) {
                 bindOperation("set_video_capability", [
                     ...["ce", "it", "pt"].map(key => ["vc-" + key, key + "_overunderscan", vc[key + "_overunderscan"]]),
                     ["vc-qs", "qs", vc.selectable_rgb_quantization], ["vc-qy", "qy", vc.selectable_ycc_quantization],
@@ -367,11 +427,12 @@
         const rates = field("add-audio-form").querySelector("[data-rate]").closest(".mod-checkbox-group");
         const depths = field("audio-bit-depths-group");
         const audioErrors = new Map([[rates, "Select a sample rate."], [depths, "Select an LPCM depth."]]);
+        let lastAudioCodec;
 
         function clearAudioErrors(reset = false) {
             for (const [group, message] of audioErrors) {
                 if (!group.hasAttribute("aria-invalid")) continue;
-                if (!reset && !group.hidden && !group.querySelector(":checked")) continue;
+                if (!reset && !group.hidden && !group.querySelector(":enabled:checked")) continue;
                 group.removeAttribute("aria-invalid");
                 // A later display or service warning may already have replaced this message.
                 if (document.getElementById("warning-text").textContent === message) notify("");
@@ -385,12 +446,25 @@
             const channel = field("audio-channels");
             channel.disabled = [11, 12, 14].includes(ext);
             channel.max = ext === 13 ? "32" : "8";
-            field("audio-flags").max = ext ? "7" : "255";
+            const flags = field("audio-flags");
+            const codec = `${code}/${ext}`;
+            if (codec !== lastAudioCodec) {
+                flags.value = "";
+                flags.removeAttribute("aria-invalid");
+                lastAudioCodec = codec;
+            }
+            flags.max = ext ? "7" : "255";
+            // Keep the user's checked rates for a switch back, but submit only this codec's rates.
+            const mask = api.editorFields.audioRateMask(ext);
+            list("[data-rate]", rates).forEach((input, bit) => {
+                input.disabled = !(mask & (1 << bit));
+                input.closest("label").hidden = input.disabled;
+            });
             const visible = {
                 "bit-depths": pcm,
                 bitrate: code >= 2 && code <= 8,
                 profile: code === 14,
-                flags: !pcm && [9, 10, 11, 12, 13, 15].includes(code),
+                flags: !pcm && ext !== 15 && [9, 10, 11, 12, 13, 15].includes(code),
                 level: ext === 11,
                 fce: code === 15,
             };
@@ -410,9 +484,9 @@
                 ...selected.destination.read(),
                 format_code: code,
                 channels: channel.disabled ? null : numeric(channel),
-                sample_rates_khz: list("[data-rate]:checked", group).map(input => Number(input.dataset.rate)),
+                sample_rates_khz: list("[data-rate]:enabled:checked", group).map(input => Number(input.dataset.rate)),
             };
-            if (!params.sample_rates_khz.length) fail(rates.querySelector("input"), audioErrors.get(rates), rates);
+            if (!params.sample_rates_khz.length) fail(rates.querySelector("input:enabled"), audioErrors.get(rates), rates);
             if (!depths.hidden) {
                 params.bit_depths = list("[data-bd]:checked", group).map(input => Number(input.dataset.bd));
                 if (!params.bit_depths.length) fail(depths.querySelector("input"), audioErrors.get(depths), depths);
@@ -519,6 +593,7 @@
             selected = null;
             sections.clear();
             values.clear();
+            for (const note of list(".mod-record-choice")) note.remove();
             for (const id of ["dtd-list", "video-list", "audio-list"]) field(id).replaceChildren();
             document.getElementById("displayid-timing-list").replaceChildren();
             for (const element of list("input,select")) {
@@ -588,6 +663,7 @@
                     e.target.removeAttribute("aria-invalid");
                     if (!e.target.validity.valid) e.target.setAttribute("aria-invalid", "true");
                     if (e.target.matches("[data-rate], [data-bd]")) clearAudioErrors();
+                    if (e.target === field("dsc-1p2")) updateDsc(e.target);
                     edited();
                 });
             }
@@ -606,6 +682,6 @@
             field("audio-format").addEventListener("change", audioOptions);
             field("audio-format-ext").addEventListener("change", audioOptions);
         }
-        return {init, collapse, populate, collect, hasPending};
+        return {init, collapse, populate, collect, hasPending, hasOpenEntry: () => Boolean(activeForm)};
     };
 })();

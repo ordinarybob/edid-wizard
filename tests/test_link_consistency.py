@@ -8,6 +8,7 @@ from edid_wizard import cli
 from edid_wizard.diagnostics import drm_mode_aliases, drm_mode_signal
 from edid_wizard.editor import review_document
 from edid_wizard.layout import checksum_block
+from edid_wizard.modifier.blocks import set_extension_override
 from edid_wizard.signals import inventory
 from edid_wizard.validation import drm_inferred_modes, validate_candidate, validate_draft, validate_export
 from tests.persist_lab import DISPLAY
@@ -64,7 +65,10 @@ def _type_vii_carriers(clock):
     timing[3] &= 0x7F  # No optional 4:2:0 support.
     embedded = _cta(hdmi + " f6 22 02 " + timing.hex())
     native = _section(_record(0x22, bytes(timing), 2))
-    return _synthetic(embedded), _synthetic(_cta(hdmi), native), _synthetic(embedded, native)
+    # Keep both multi-block documents enumerated so only visibility and bandwidth differ.
+    moved = set_extension_override(_synthetic(_cta(hdmi), native), True)
+    both = set_extension_override(_synthetic(embedded, native), True)
+    return _synthetic(embedded), moved, both
 
 
 def test_newly_visible_type_vii_checks_hdmi_budget_only_for_activation():

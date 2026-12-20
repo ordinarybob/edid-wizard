@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..parser import EdidData
+from ..parser.cta import forum_version_issue
 from . import (
     add_audio_format,
     add_detailed_timing,
@@ -246,6 +247,8 @@ def _cli_vrr(args: Any, edid: EdidData) -> dict[str, Any] | None:
     if edid.cta is None or edid.cta.hf_vsdb is None:
         raise ValueError("VRR requires HF-VSDB in EDID")
     hf = edid.cta.hf_vsdb
+    if issue := forum_version_issue(hf.version):
+        raise ValueError(issue)
     return {
         "min_hz": args.vrr_min if args.vrr_min is not None else hf.vrr_min_hz,
         "max_hz": args.vrr_max if args.vrr_max is not None else hf.vrr_max_hz,

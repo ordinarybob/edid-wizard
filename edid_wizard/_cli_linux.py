@@ -3,21 +3,51 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
+import os
 import shlex
 import sys
 from collections.abc import Collection
+from dataclasses import replace
 
 from . import system
-from ._cli_common import EX_GENERIC, EX_OK, UsageError, command, emit, json_requested, logger, preview, preview_exit
-from ._cli_files import save_copy
+from ._cli_common import (
+    EX_GENERIC,
+    EX_OK,
+    UsageError,
+    check_review,
+    command,
+    emit,
+    json_requested,
+    logger,
+    preview,
+    preview_exit,
+    review_hint,
+    review_request,
+)
+from ._cli_files import backup_location, save_copy
 from ._naming import validate_connector
 from .interchange import load_edid
-from .persist._state import admin_cli
+from .persist._state import admin_cli, digest
 
 
-def digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def _review_override(connector: str, original: bytes, *, dry_run: bool) -> bytes:
+    """Review the independent override slot. An empty expectation must survive the locked recheck."""
+    try:
+        current = system.override_status(connector)
+    except PermissionError:
+        if not dry_run or not hasattr(os, "geteuid") or os.geteuid() == 0:
+            raise
+        print(f"{connector} override unreadable. This review requires an empty override slot.")
+        print("To replace an existing override, repeat --dry-run as administrator.")
+        return b""
+    if not current.connected or current.original != original:
+        raise ValueError(f"The display changed while reviewing the override on {connector}. Read it again.")
+    if current.activation_issue:
+        raise ValueError(f"Cannot safely restore the existing override on {connector}. {current.activation_issue}")
+    if dry_run:
+        previous = f"SHA-256 {digest(current.override)}" if current.override else "empty"
+        print(f"{connector} existing override: {previous}")
+    return current.override or b""
 
 
 def _recovery(snapshot: system.OverrideSnapshot) -> None:
@@ -31,7 +61,10 @@ def _recovery(snapshot: system.OverrideSnapshot) -> None:
             return
         print("Restore the prior override only after Linux reports a readable EDID for the same display.")
         print(f"Check with sudo {admin_cli()} override-status {snapshot.connector}")
-    print(f"To undo: sudo {admin_cli()} restore-override {shlex.quote(str(snapshot.backup_path))} --confirm")
+    command = f"sudo {admin_cli()} restore-override {shlex.quote(str(snapshot.backup_path))}"
+    print(f"Preview recovery with {command} --dry-run")
+    print("To require that exact preview, add --review-sha256 and its digest to the undo command.")
+    print(f"To undo: {command} --confirm")
 
 
 @command
@@ -51,7 +84,7 @@ def cmd_read(args: argparse.Namespace) -> int:
 def cmd_write(args: argparse.Namespace) -> int:
     connector = args.connector
     validate_connector(connector)
-    dry_run = preview(args)
+    dry_run, key = review_request(args)
     stage = getattr(args, "stage", False)
     seconds = getattr(args, "grace", None)
     word = getattr(args, "confirm_word", None)
@@ -69,25 +102,38 @@ def cmd_write(args: argparse.Namespace) -> int:
     candidate = load_edid(args.input, getattr(args, "input_format", "auto"))
     actual = system.read_edid_from_drm(connector)
     system.validate_connector_candidate(connector, actual, candidate)
+    directory = getattr(args, "backup_dir", None)
+    backup = backup_location(directory, default=system._DEFAULT_BACKUP_DIR)
+    expected = None
+    if dry_run or key is not None:
+        active, proposed = digest(actual), digest(candidate)
+        if dry_run:
+            print(f"Dry run for {connector}. The current EDID and override will be backed up before writing.")
+            print(f"Active SHA-256:   {active}")
+            print(f"Proposed SHA-256: {proposed}")
+        expected = _review_override(connector, actual, dry_run=dry_run)
+        review = check_review(
+            key, "write", [(connector, active, proposed)], override=digest(expected),
+            stage=stage, grace=seconds, confirm_word=word, backup_dir=backup,
+        )
     if stage:
         print("Staging skips the mode scan. Linux may report the new EDID immediately.", flush=True)
     if dry_run:
-        print(f"Dry run for {connector}. The current EDID and override will be backed up before writing.")
-        print(f"Active SHA-256:   {digest(actual)}")
-        print(f"Proposed SHA-256: {digest(candidate)}")
+        print(f"Backup directory: {backup!r}")
         if not stage:
             print("Request one mode scan even if the EDID already matches, then verify the reported bytes.")
         if trial:
             print("Keeping the trial rechecks the EDID without another scan.")
-            print(f"Attempt to undo the trial unless confirmed within {seconds} seconds.")
+            print(f"Attempt to undo the trial unless confirmed within {seconds} seconds. Confirmation word: {word!r}.")
             print("Recovery rechecks the saved override. If it fails, check override-status before continuing.")
+        print(review_hint(review))
         return preview_exit(args)
 
-    directory = getattr(args, "backup_dir", None)
     if trial:
         assert seconds is not None and word is not None
         with system.write_trial(
             connector, candidate, confirm=True, activate=True, backup_dir=directory, expected_original=actual,
+            expected_override=expected,
         ) as (snapshot, keep):
             _recovery(snapshot)
             print(f"Check the picture. Type {word!r} and press Enter within {seconds}s to keep it.", flush=True)
@@ -100,6 +146,7 @@ def cmd_write(args: argparse.Namespace) -> int:
     else:
         snapshot = system.write_edid_to_drm(
             connector, candidate, confirm=True, activate=not stage, backup_dir=directory, expected_original=actual,
+            expected_override=expected,
         )
         _recovery(snapshot)
     if stage:
@@ -140,7 +187,7 @@ def reviewed_displays(
 @command
 def cmd_write_group(args: argparse.Namespace) -> int:
     """Verify the entire reviewed set before starting one reversible picture check."""
-    dry_run = preview(args)
+    dry_run, key = review_request(args)
     seconds, word = args.grace, args.confirm_word
     system.validate_confirmation(seconds, word)
     if not dry_run:
@@ -148,12 +195,28 @@ def cmd_write_group(args: argparse.Namespace) -> int:
             raise UsageError("An interactive terminal is required for a display trial")
         system.require_root("write-group")
     edits = reviewed_displays(args.display)
-    if dry_run:
-        for edit in edits:
+    backup = backup_location(args.backup_dir, default=system._DEFAULT_BACKUP_DIR)
+    if dry_run or key is not None:
+        displays = []
+        overrides = {}
+        for index, edit in enumerate(edits):
             assert edit.original is not None
-            print(f"{edit.connector}  {digest(edit.original)} -> {digest(edit.candidate)}")
+            active, proposed = digest(edit.original), digest(edit.candidate)
+            displays.append((edit.connector, active, proposed))
+            if dry_run:
+                print(f"{edit.connector}  {active} -> {proposed}")
+            expected = _review_override(edit.connector, edit.original, dry_run=dry_run)
+            overrides[edit.connector] = digest(expected)
+            edits[index] = replace(edit, expected_override=expected)
+        review = check_review(
+            key, "write-group", displays, overrides=overrides, grace=seconds, confirm_word=word, backup_dir=backup,
+        )
+    if dry_run:
+        print(f"Backup directory: {backup!r}")
         print("Request one mode scan per display, even for matching EDIDs. Keep rechecks every EDID without a scan.")
         print(f"Test all displays. Unless confirmed within {seconds}s, try to undo every change.")
+        print(f"Confirmation word: {word!r}")
+        print(review_hint(review))
         return preview_exit(args)
     with system.write_group_trial(edits, confirm=True, backup_dir=args.backup_dir) as (snapshots, keep):
         for snapshot in snapshots:
@@ -170,12 +233,9 @@ def cmd_write_group(args: argparse.Namespace) -> int:
     return EX_OK
 
 
-@command
-def cmd_override_status(args: argparse.Namespace) -> int:
-    validate_connector(args.connector)
-    current = system.override_status(args.connector, allow_empty=True)
-    result = {
-        "connector": args.connector,
+def _status_fields(connector: str, current: system.OverrideStatus) -> dict[str, object]:
+    result: dict[str, object] = {
+        "connector": connector,
         "connected": current.connected,
         "active": current.active,
         "edid_sha256": digest(current.original) if current.original else None,
@@ -183,16 +243,28 @@ def cmd_override_status(args: argparse.Namespace) -> int:
     }
     if current.activation_issue:
         result["activation_issue"] = current.activation_issue
+    return result
+
+
+def _print_status(connector: str, current: system.OverrideStatus, result: dict[str, object]) -> None:
+    print(f"{connector}  connected={current.connected}  override active={current.active}")
+    if current.activation_issue:
+        print(current.activation_issue)
+    elif current.active:
+        print("The DRM EDID matches the override. Check the picture separately.")
+    print(f"DRM property SHA-256: {result['edid_sha256'] or 'unavailable'}")
+    print(f"Override SHA-256: {result['override_sha256'] or 'none'}")
+
+
+@command
+def cmd_override_status(args: argparse.Namespace) -> int:
+    validate_connector(args.connector)
+    current = system.override_status(args.connector, allow_empty=True)
+    result = _status_fields(args.connector, current)
     if json_requested(args):
         emit(result)
     else:
-        print(f"{args.connector}  connected={current.connected}  override active={current.active}")
-        if current.activation_issue:
-            print(current.activation_issue)
-        elif current.active:
-            print("The DRM EDID matches the override. Check the picture separately.")
-        print(f"DRM property SHA-256: {result['edid_sha256'] or 'unavailable'}")
-        print(f"Override SHA-256: {result['override_sha256'] or 'none'}")
+        _print_status(args.connector, current, result)
     return EX_OK
 
 
@@ -211,16 +283,82 @@ def cmd_clear_override(args: argparse.Namespace) -> int:
     return EX_OK
 
 
+def _show_restore_preview(
+    args: argparse.Namespace, snapshot: system.OverrideSnapshot, current: system.OverrideStatus,
+    review: str, verify: bool,
+) -> None:
+    backup = snapshot.backup_path.absolute()
+    metadata = backup.with_suffix(".override.json")
+    result = _status_fields(snapshot.connector, current)
+    state = "empty" if current.override is None else "active" if current.active else "staged"
+    if current.activation_issue:
+        state = "unverified"
+    original = digest(snapshot.original)
+    previous = digest(snapshot.previous) if snapshot.previous is not None else None
+    applied = digest(snapshot.applied) if snapshot.applied else None
+    baseline = digest(snapshot.baseline) if snapshot.baseline is not None else None
+    if json_requested(args):
+        emit({
+            **result, "dry_run": True, "override_state": state, "backup_path": str(backup),
+            "metadata_path": str(metadata), "metadata_sha256": snapshot.metadata_sha256,
+            "original_sha256": original, "previous_override_sha256": previous,
+            "applied_override_sha256": applied, "baseline_sha256": baseline,
+            "slot_matches_target": current.override == snapshot.previous,
+            "verify_original": verify, "review_sha256": review,
+        })
+        return
+    print(f"Dry run for {snapshot.connector}. No writes or mode scans.")
+    print(f"Backup: {str(backup)!r}")
+    print(f"Metadata: {str(metadata)!r}")
+    print(f"Saved DRM property SHA-256: {original}")
+    print(f"Applied override SHA-256: {applied or 'none (clear)'}")
+    _print_status(snapshot.connector, current, result)
+    print(f"Current override slot: {state}")
+    print(f"Restore override SHA-256: {previous}" if previous else "Restore an empty override slot (clear).")
+    if current.override == snapshot.previous:
+        print("The slot already matches the saved state.")
+    if baseline:
+        print(f"Saved underlying EDID SHA-256: {baseline}")
+    if verify:
+        print("Live undo may rescan modes and must verify the saved DRM property. Check the picture separately.")
+    else:
+        print("Restore the slot only. No mode scan or verification of the previous DRM property.")
+    print(review_hint(review))
+
+
 @command
 def cmd_restore_override(args: argparse.Namespace) -> int:
-    if preview(args):
+    dry_run, key = review_request(args)
+    if dry_run and not getattr(args, "dry_run", False):
+        if json_requested(args):
+            emit({"error": "Use --dry-run to preview recovery or --confirm to restore."})
         return preview_exit(args)
-    system.require_root("restore-override")
+    if not dry_run:
+        system.require_root("restore-override")
     snapshot = system.load_override_snapshot(args.snapshot)
     activate = getattr(args, "activate", False)
-    system.restore_override(snapshot, confirm=True, activate=activate)
+    verify = activate or snapshot.activate
+    if dry_run or key is not None:
+        current = system.review_restore_override(snapshot, activate=activate)
+        review = check_review(
+            key, "restore-override", [(snapshot.connector, digest(current.original), digest(snapshot.previous or b""))],
+            backup=str(snapshot.backup_path.absolute()), metadata=snapshot.metadata_sha256,
+            override=digest(current.override or b""), issue=current.activation_issue, activate=activate,
+        )
+        if dry_run:
+            _show_restore_preview(args, snapshot, current, review, verify)
+            return EX_OK
+        system.restore_override(snapshot, confirm=True, activate=activate, reviewed=current)
+    else:
+        system.restore_override(snapshot, confirm=True, activate=activate)
+    if json_requested(args):
+        emit({
+            "dry_run": False, "restored": True, "connector": snapshot.connector,
+            "backup_path": str(snapshot.backup_path.absolute()), "original_verified": verify,
+        })
+        return EX_OK
     print(f"Restored the previous override state on {snapshot.connector}.")
-    if activate or snapshot.activate:
+    if verify:
         print("Linux reports the previous EDID. Check the picture separately.")
     else:
         print("Check the picture and reconnect if the EDID needs refreshing.")

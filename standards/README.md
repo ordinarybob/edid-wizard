@@ -20,6 +20,8 @@ Use this directory to trace a field from the publication that defines it to the 
 
 For example, a [Type VII timing on DisplayPort](displayport/rules.csv) can depend on the DSC target in a different extension. Look up `DP05`, read its source and locator, then run the indicated probe. A rule identifier is local to its family. The same publication can appear in several families.
 
+A link such as `tests/test_goal_integrity.py::test_displayport_range_review_distinguishes_i915_policy` names a pytest function. For a method, include the class name as in `tests/test_bootloader_backends.py::TestActiveLoaderProbe::test_failed_bootctl_respects_partial_loader_identity`. The inventory checks the exact function or method. The Linux release check also requires passing results for each named test, including the browser check for receiver support.
+
 ## Reproduce the checks
 
 From the source root, use Python 3.10 or later with the standard library. The checks run offline and need no display, administrator access or application server.
@@ -44,6 +46,17 @@ Review any change in data or tests against the cited source. Seven numeric table
 Run `python3 -I -B standards/check.py . --record` from the source checkout. It replaces the combined fingerprints only after the independent checks pass. Review the fingerprint changes alongside the new cases.
 
 ## Read the evidence correctly
+
+The Linux release index uses keys such as `displayport/DP05`. The `check` column in each family’s `rules.csv` determines what evidence the index records.
+
+| Index entry | What it establishes |
+| --- | --- |
+| `named` | A named pytest function has passing cases in the source suite. The entry gives the test link, the number of passing cases including parameter variations, and how many of those also passed in the installed wheel’s browser suite. |
+| `modules` | The linked test file has at least one passing source case. The link alone cannot identify which case checks this rule. |
+| `installed_probes` | The family checker called the named function, such as `check.py#wire`, while checking the installed wheel. Several rules can share one probe. |
+| `notes` | A `partial` or `unavailable` row has a note or `none` in place of an executable check. |
+
+The `status` column describes the basis for each rule. Read it separately from the test evidence.
 
 | Status | Meaning |
 | --- | --- |

@@ -115,7 +115,7 @@ def test_state_evidence_errors_are_not_absence(roots, monkeypatch, kind, denied)
 
 @pytest.mark.parametrize("marker", ["applied", "installed"])
 def test_nonregular_one_shot_evidence_is_rejected(roots, marker):
-    record = Installation(PORT, "udev", roots, "", "", oneshot=True)
+    record = Installation(PORT, "udev", roots, "", "", oneshot=True, boot="test-boot")
     _, installed, applied, _, _ = roots.trial_files(PORT)
     installed.parent.mkdir()
     for name, path in [("installed", installed), ("applied", applied)]:

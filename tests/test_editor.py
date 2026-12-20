@@ -45,8 +45,12 @@ def test_consistent_views(lg_g4):
 def test_current_manufacturer_quirks_remain_visible(lg_g4_raw):
     review = review_document(lg_g4_raw, lg_g4_raw)
     assert review["valid_export"] and review["can_activate"] and not review["changed"]
-    # Optional DisplayID 1.x metadata does not imply a defect in the source.
-    assert not any("product type" in w or "preferred timing" in w for w in review["existing_warnings"])
+    # The decoder notices describe what the display already supplied.
+    notices = [w for w in review["existing_warnings"] if "DisplayID 1.x" in w]
+    assert len(notices) == 2 and all("edid-decode" in w for w in notices)
+    assert any("product type 0" in w for w in notices)
+    assert any("preferred timing" in w for w in notices)
+    assert not review["errors"] and not review["activation_errors"]
     assert any("sRGB" in w for w in review["existing_warnings"])
     assert review["new_warnings"] == []
     fixed = edit_document(lg_g4_raw, [
@@ -149,6 +153,19 @@ def test_nested_selection_cannot_hide_a_physical_cta_block():
     # An unambiguous physical destination is still available after a nested edit.
     copy = op("move_detailed_timing", index=0, destination=0, copy=True, destination_target="cta")
     assert edit_document(source, [nested, copy]).raw == edit_document(changed, [copy]).raw
+
+
+def test_standard_timing_offsets_are_block_relative_and_do_not_affect_equality():
+    vtb = checksum_block(bytes.fromhex("10 01 00 01 01 1b 24 3f d1 c0").ljust(128, b"\0"))
+    base = bytearray(edid(vtb)[:128])
+    base[38:54] = bytes.fromhex("0101 01c0 00ff 8100 0000 0101 0101 0101")
+    base[108:126] = b"\0\0\0\xfa\0" + bytes.fromhex("0101 8100 0101 0101 0101 0101") + b"\n"
+    doc = parse_edid(checksum_block(base) + vtb)
+    assert doc.base.standard_timings[1] == doc.base.additional_standard_timings[0]
+    view = inspect_document(doc)
+    assert [r["offset"] for r in view["base"]["standard_timings"]] == [40, 44]
+    assert view["base"]["additional_standard_timings"][0]["offset"] == 115
+    assert view["extensions"][0]["decoded"]["standard_timings"][0]["offset"] == 8
 
 
 def test_standard_rows_and_raw_record(lg_g4_raw):

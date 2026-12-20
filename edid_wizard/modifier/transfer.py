@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 
 from .._capabilities import drm_reads_vdb
 from ..layout import (
     Record,
     checksum_block,
-    collections,
     cta_descriptors,
     cta_extension_override,
     cta_records,
@@ -26,15 +26,16 @@ from ..modes import CTA_MODES
 from ..parser import EdidData, parse_edid
 from ..parser._common import OUI_HDMI
 from ..parser.base import _parse_detailed_timing, parse_range_limits, parse_standard_timing
-from ..parser.cta import _parse_3d_from_hdmi_vsdb
+from ..parser.cta import _is_microsoft_display_vsdb, _parse_3d_from_hdmi_vsdb
+from ..parser.displayid import displayid_version_issue
 from ..signals import HDMI_VICS, hdmi_codes, video_code
 from ..video_formats import resolve_video_reference
 from ._common import rebind, rebind_replacement
 from ._cta_records import rewrite_collections
-from ._cta_video import _type8_code, _vtdb_targets
+from ._cta_video import _type8_code, _vtdb_targets, remap_vtdb_references
 from ._descriptors import DUMMY, base_slots, is_padding, is_timing, matching_slots
-from .blocks import paste_block, set_block_map
-from .dtd import _image_size
+from .blocks import paste_block_with_index, set_block_map
+from .dtd import _image_size, remap_dtd_references
 
 # A resolution copy replaces all timing-dependent data together. This preserves
 # positional references across base DTDs, CTA listings and DisplayID timings.
@@ -158,6 +159,8 @@ def _display_use(raw: bytes, use: int) -> bytes:
 
 
 def _copy_displayid(raw: bytes, local: bytes | None) -> bytes:
+    if issue := displayid_version_issue(raw[1]):
+        raise ValueError(issue)
     saved = _display_identity(local) if local is not None else []
     if local and saved and local[1] >> 4 != raw[1] >> 4:
         raise ValueError("Incompatible DisplayID versions for the destination product and interface records")
@@ -233,42 +236,72 @@ def _copy_extensions(target: EdidData, donor: EdidData) -> bytes:
     return b"".join(result)
 
 
-def _hardware(edid: EdidData, index: int | None = None) -> tuple[list[bytes], dict[int, list[bytes]]]:
-    """Collect CEC addresses, video-device and product records, and native image sizes."""
-    addresses: list[bytes] = []
-    fields: dict[int, list[bytes]] = {2: [], 0x21: [], 8: []}
-    groups = collections(edid) if index is None else record_groups(edid.extension(index).raw)
-    for group in groups:
-        for r in group:
-            p = r.payload
-            if r.tag == 3 and p.startswith(OUI_HDMI):
-                addresses.append(p[3:5])
-            elif r.tag == 7 and p[0] in fields:
-                fields[p[0]].append(p[2:] if p[0] == 8 else r.wire)
-    return addresses, fields
+@dataclass
+class _Carrier:
+    # Physical positions can change while the local declarations stay the same.
+    blocks: set[int] = field(default_factory=set, compare=False)
+    addresses: list[bytes] = field(default_factory=list)
+    usage: list[bytes] = field(default_factory=list)
+    fields: dict[int, list[bytes]] = field(default_factory=lambda: {2: [], 0x21: [], 8: []})
+
+
+def _hardware(edid: EdidData, index: int | None) -> dict[int, _Carrier]:
+    """Match direct CTA and each DisplayID generation independently, as in _copy_extensions."""
+    carriers: dict[int, _Carrier] = {}
+    extensions = edid.extensions if index is None else (edid.extension(index),)
+    for ext in extensions:
+        if ext.tag not in (2, 0x70):
+            continue
+        key = ext.raw[1] >> 4 if ext.tag == 0x70 else 0
+        carrier = carriers.setdefault(key, _Carrier())
+        carrier.blocks.add(ext.index)
+        for group in record_groups(ext.raw):
+            for r in group:
+                p = r.payload
+                if r.tag == 3 and p.startswith(OUI_HDMI):
+                    carrier.addresses.append(p[3:5])
+                elif r.tag == 3 and _is_microsoft_display_vsdb(p):
+                    carrier.usage.append(r.wire)
+                elif r.tag == 7 and p[0] in carrier.fields:
+                    carrier.fields[p[0]].append(p[2:] if p[0] == 8 else r.wire)
+    return carriers
 
 
 def _retain_hardware(target: EdidData, result: EdidData, *, index: int | None = None) -> EdidData:
-    current, local = _hardware(target, index)
-    incoming, copied = _hardware(result, index)
-    if current == incoming and local == copied:
-        return result
+    current = _hardware(target, index)
+    incoming = _hardware(result, index)
+    preserve_usage = any(carrier.usage for carrier in current.values())
+    for key in sorted(current.keys() | incoming.keys()):
+        local = current.get(key, _Carrier())
+        copied = incoming.get(key, _Carrier())
+        if preserve_usage and len(local.usage) != len(copied.usage):
+            raise ValueError("Cannot preserve the destination Microsoft display usage and identifier")
+        if local != copied:
+            result = _retain_carrier(result, local, copied)
+    return result
+
+
+def _retain_carrier(result: EdidData, local: _Carrier, copied: _Carrier) -> EdidData:
+    current, incoming = local.addresses, copied.addresses
     if bool(current) != bool(incoming):
-        raise ValueError("Both displays must have HDMI support to preserve the local CEC physical address")
+        raise ValueError("HDMI support must use the same carrier to preserve the local CEC physical address")
     if len(set(current)) == 1:
         current = current[:1] * len(incoming)
     if len(current) != len(incoming):
         raise ValueError("Ambiguous HDMI physical addresses across the selected extensions")
     addresses = iter(current)
-    for tag, entries in local.items():
-        if any(any(entry) for entry in entries) and len(entries) != len(copied[tag]):
+    saved_usage = iter(local.usage)
+    for tag, entries in local.fields.items():
+        if any(any(entry) for entry in entries) and len(entries) != len(copied.fields[tag]):
             raise ValueError("Cannot preserve the destination CTA product, device or image size information")
-    saved = {tag: iter(entries) for tag, entries in local.items()}
+    saved = {tag: iter(entries) for tag, entries in local.fields.items()}
 
     def keep_local(record: Record) -> bytes | None:
         p = record.payload
         if record.tag == 3 and p.startswith(OUI_HDMI):
             return record.wire[:4] + next(addresses) + p[5:]
+        if record.tag == 3 and _is_microsoft_display_vsdb(p):
+            return next(saved_usage, None)
         if record.tag == 7 and p[0] == 8:
             # Only the first byte after the tag references a timing.
             return encode_cta(7, p[:2] + next(saved[8], b""))
@@ -276,7 +309,7 @@ def _retain_hardware(target: EdidData, result: EdidData, *, index: int | None = 
             return next(saved[p[0]], None)
         return record.wire
 
-    return rewrite_collections(result, keep_local, blocks=frozenset({index}) if index is not None else None)
+    return rewrite_collections(result, keep_local, blocks=frozenset(copied.blocks))
 
 
 def _local_cta_header(target: EdidData, block: bytes, local: bytes | None, index: int | None) -> bytes:
@@ -290,30 +323,62 @@ def _local_cta_header(target: EdidData, block: bytes, local: bytes | None, index
     return pack_cta(block, rows, flags=flags)
 
 
-def _reference_targets(doc: EdidData) -> tuple[list[tuple[int, int]], dict[int, tuple[int, bytes]]]:
-    """Resolve ordinal targets to physical owners and mode bytes, excluding local image sizes."""
-    dtds = [(0, row) for row in base_slots(doc.base.raw) if is_timing(row)]
-    for ext in doc.extensions:
-        if ext.tag == 2:
-            dtds.extend((ext.index, row) for row in cta_descriptors(ext.raw) if is_timing(row))
-    links = {129 + i: (owner, row[:12] + row[15:]) for i, (owner, row) in enumerate(dtds[:16])}
-    video: list[tuple[int, int]] = []
+def _dtd_slots(doc: EdidData) -> list[tuple[int, int, bytes]]:
+    """CTA numbers base and physical CTA DTDs. Image sizes belong to the recipient."""
+    groups = [(0, base_slots(doc.base.raw))]
+    groups.extend((e.index, list(cta_descriptors(e.raw))) for e in doc.extensions if e.tag == 2)
+    return [
+        (owner, slot, row[:12] + row[15:])
+        for owner, rows in groups
+        for slot, row in enumerate(r for r in rows if is_timing(r))
+    ]
+
+
+@dataclass(frozen=True)
+class _Slot:
+    owner: int
+    collection: int  # -1 for a physical CTA, otherwise the embedded collection ordinal
+    position: int
+
+
+_Video = tuple[_Slot, int]
+_Timing = tuple[_Slot, bytes]
+
+
+def _reference_targets(
+    doc: EdidData, owners: dict[int, int] | None = None,
+) -> tuple[list[_Video], dict[int, _Timing]]:
+    """Resolve each ordinal to a physical slot and the timing advertised there."""
+    def owner(index: int) -> int:
+        return index if owners is None else owners[index]
+
+    links = {
+        129 + i: (_Slot(owner(block), -1, slot), row)
+        for i, (block, slot, row) in enumerate(_dtd_slots(doc)[:16])
+    }
+    video: list[_Video] = []
     timing = 145
     for ext in doc.extensions:
-        for group in record_groups(ext.raw):
+        for group_index, group in enumerate(record_groups(ext.raw)):
+            block = owner(ext.index)
+            collection = -1 if ext.tag == 2 else group_index
+            svd = vtdb = 0
             for r in group:
                 p = r.payload
                 if r.tag == 2:
-                    video.extend((ext.index, video_code(v)) for v in p)
+                    for value in p:
+                        video.append((_Slot(block, collection, svd), video_code(value)))
+                        svd += 1
                 elif r.tag == 6:
-                    links.setdefault(161, (ext.index, p))
+                    links.setdefault(161, (_Slot(block, collection, 0), p))
                 elif r.tag == 7 and p[0] == 0x23:
-                    links.setdefault(254, (ext.index, p))
+                    links.setdefault(254, (_Slot(block, collection, 0), p))
                 elif r.tag == 7 and p[0] in (0x22, 0x2A):
                     for target in _vtdb_targets(r):
                         if timing <= 160:
-                            links[timing] = (ext.index, target)
+                            links[timing] = (_Slot(block, collection, vtdb), target)
                             timing += 1
+                            vtdb += 1
     return video, links
 
 
@@ -361,35 +426,105 @@ def _drm_key(document: EdidData, index: int) -> tuple[bool, int]:
     return document.extension(index).tag == 0x70, index
 
 
-def _drm_video(document: EdidData, rows: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    return sorted(rows, key=lambda row: _drm_key(document, row[0]))[:64]
+def _drm_video(rows: list[_Video]) -> list[_Video]:
+    # Keep file order within each group even when the owner numbers are translated.
+    return sorted(rows, key=lambda row: row[0].collection >= 0)[:64]
 
 
-def _check_links(before: EdidData, after: EdidData, blocks: Sequence[bytes]) -> None:
-    """A valid ordinal can silently point at a different mode after a paste."""
-    old, original = _reference_targets(before)
-    new, current = _reference_targets(after)
+def _donor_owners(doc: EdidData, supplied: int) -> dict[int, int]:
+    """Identify the pasted block separately from the other CTAs and DisplayIDs."""
+    owners = {0: 0, supplied: -1}
+    for tag in (2, 0x70):
+        others = (e.index for e in doc.extensions if e.tag == tag and e.index != supplied)
+        owners.update({owner: number for number, owner in enumerate(others, 1)})
+    return owners
+
+
+def _append_origins(before: EdidData, after: EdidData, added: int) -> dict[int, int]:
+    """Exclude the insertion and any new block maps when locating old extensions."""
+    old = (e.index for e in before.extensions if e.tag != 0xF0)
+    new = (e.index for e in after.extensions if e.tag != 0xF0 and e.index != added)
+    return {0: 0, added: -1, **dict(zip(new, old, strict=True))}
+
+
+def _remap_cta_timings(
+    before: EdidData, after: EdidData, references: set[int], blocks: frozenset[int], *,
+    old_owners: dict[int, int] | None = None, new_owners: dict[int, int] | None = None,
+) -> EdidData:
+    """Type VII/X share sixteen positions. Never borrow another copy if a slot disappears."""
+    needed = {ref for ref in references if 145 <= ref <= 160}
+    if not needed:
+        return after
+    _, original = _reference_targets(before, old_owners)
+    _, current = _reference_targets(after, new_owners)
+    available = {target: ref - 145 for ref, target in current.items() if 145 <= ref <= 160}
+    if any(ref not in original or original[ref] not in available for ref in needed):
+        raise ValueError("Paste would redirect a Type VII/X timing or move it beyond the first 16")
+    positions = [available.get(original[ref]) for ref in range(145, 161) if ref in original]
+    if all(positions[ref - 145] == ref - 145 for ref in needed):
+        return after
+    return remap_vtdb_references(after, positions, blocks=blocks)
+
+
+def _remap_retained_timings(
+    before: EdidData, after: EdidData, supplied: frozenset[int], *, origins: dict[int, int] | None = None,
+) -> EdidData:
+    """Keep each recipient link on its original block and local timing slot."""
+    retained = frozenset(e.index for e in after.extensions if e.tag in (2, 0x70) and e.index not in supplied)
+    blocks = [before.extension(origins[i] if origins else i).raw for i in retained]
+    _, refs = _linked_positions(blocks, 0)
+    after = _remap_cta_timings(before, after, refs, retained, new_owners=origins)
+    if not any(129 <= ref <= 144 for ref in refs):
+        return after
+    slots = {key: i for i, key in enumerate(_dtd_slots(before))}
+    order = [
+        slots.get((origins[owner] if origins else owner, slot, row))
+        for owner, slot, row in _dtd_slots(after)
+    ]
+    if order == list(range(len(slots))):
+        return after
+    # A native prefix cannot skip a newly inserted timing, even an identical one.
+    native = max((b[3] & 15 for b in blocks if b[0] == 2 and b[1] >= 2), default=0)
+    if order[:native] != list(range(native)):
+        raise ValueError("Paste would redirect a native detailed timing. Copy all resolutions together.")
+    if any(ref - 129 not in order for ref in refs if 129 <= ref <= 144):
+        raise ValueError("Paste would redirect a referenced detailed timing. Copy all resolutions together.")
+    return remap_dtd_references(after, order, blocks=retained, preserve=True)
+
+
+def _check_links(
+    before: EdidData, after: EdidData, blocks: Sequence[bytes], *, retained: bool = False,
+    old_owners: dict[int, int] | None = None, new_owners: dict[int, int] | None = None,
+) -> None:
+    """Default blocks keep literal ordinals. Paste remaps owned links before this check."""
+    old, original = _reference_targets(before, old_owners)
+    new, current = _reference_targets(after, new_owners)
     positions, references = _linked_positions(blocks, max(len(old), len(new)))
-    if any(i >= min(len(old), len(new)) or old[i][1] != new[i][1] for i in positions):
+    if any(i >= min(len(old), len(new)) or old[i] != new[i] for i in positions):
         raise ValueError("Paste would redirect a 4:2:0 or HDMI 3D reference. Copy all resolutions together.")
     if positions and drm_reads_vdb(after):
         # The document check above has already bounded every position.
         # Linux uses at most 64 map bits and 16 HDMI 3D slots.
-        old_drm, new_drm = _drm_video(before, old), _drm_video(after, new)
-        if any(old_drm[i][1] != new_drm[i][1] for i in positions if i < 64):
+        old_drm, new_drm = _drm_video(old), _drm_video(new)
+        if any(old_drm[i] != new_drm[i] for i in positions if i < 64):
             raise ValueError("Paste would redirect a Linux 4:2:0 or HDMI 3D reference. Copy all resolutions together.")
     for ref in references:
+        if (retained and 129 <= ref <= 160) or (old_owners is not None and 145 <= ref <= 160):
+            # The retained records and supplied Type VII/X links have already been remapped.
+            continue
         key = _reference_key(ref)
-        previous = original[key][1] if key in original else None
-        revised = current[key][1] if key in current else None
+        if key not in original and key not in current:
+            continue  # A direct VIC is a name, not a slot.
+        if key not in original or key not in current or original[key][0] != current[key][0]:
+            raise ValueError("Paste would redirect a donor preference or native timing to another slot")
+        previous, revised = original[key][1], current[key][1]
         if previous == revised:
             continue
         # A reference selects one DMT or one rate of the first VFD, even
         # when the block containing it also advertises unrelated formats.
         if ref == 254 and _type8_code(previous) == _type8_code(revised):
             continue
-        if (key == 161 and previous and revised
-                and resolve_video_reference(previous, ref) == resolve_video_reference(revised, ref)):
+        if key == 161 and resolve_video_reference(previous, ref) == resolve_video_reference(revised, ref):
             continue
         raise ValueError("Paste would redirect a video preference or native timing. Copy all resolutions together.")
 
@@ -402,14 +537,14 @@ def _check_indexed_links(donor: EdidData, indices: frozenset[int], blocks: list[
     # section could contain video even if its local counterpart has none.
     omitted = [e.index for e in donor.extensions if e.tag in (2, 0x70) and e.index not in indices]
     missing = omitted[0] if omitted else len(donor.extensions) + 1
-    if any(i >= len(video) or video[i][0] >= missing for i in positions):
+    if any(i >= len(video) or video[i][0].owner >= missing for i in positions):
         raise ValueError("A 4:2:0 or HDMI 3D reference may use another block. Supply the missing source blocks.")
     if positions and omitted and drm_reads_vdb(donor):
-        drm = _drm_video(donor, video)
+        drm = _drm_video(video)
         first = min(_drm_key(donor, index) for index in omitted)
-        if any(_drm_key(donor, drm[i][0]) >= first for i in positions if i < 64):
+        if any(_drm_key(donor, drm[i][0].owner) >= first for i in positions if i < 64):
             raise ValueError("A Linux 4:2:0 or HDMI 3D reference may use another block. Supply the source blocks.")
-    regular = {vic for index, vic in video if index in indices}
+    regular = {vic for slot, vic in video if slot.owner in indices}
     codes = regular.copy()
     for block in blocks:
         for group in record_groups(block):
@@ -428,7 +563,7 @@ def _check_indexed_links(donor: EdidData, indices: frozenset[int], blocks: list[
             # DTD numbering always starts in the absent donor base block.
             raise ValueError("A preference or native timing can refer to another block. Supply the donor base block.")
         key = _reference_key(ref)
-        if key in links and links[key][0] >= missing:
+        if key in links and links[key][0].owner >= missing:
             raise ValueError("Cannot verify a video preference without its source blocks")
 
 
@@ -450,11 +585,11 @@ def copy_indexed_blocks(target: EdidData, donor: EdidData, indices: tuple[int, .
             localized = _local_cta_header(donor, localized, local, index)
         parts[index] = localized
     # No intermediate mixture of the new lists and old maps is a candidate.
-    result = parse_edid(b"".join(parts))
+    result = _remap_retained_timings(target, parse_edid(b"".join(parts)), selected)
     for index in indices:
         result = _retain_hardware(target, result, index=index)
     result = validated_document(result.raw)
-    _check_links(target, result, [e.raw for e in target.extensions if e.index not in selected])
+    _check_links(target, result, [e.raw for e in target.extensions if e.index not in selected], retained=True)
     _check_links(donor, result, incoming)
     return result
 
@@ -523,10 +658,20 @@ def copy_extension(edid: EdidData, source: bytes, source_index: int, *, index: i
         if not any(e.tag == 0x70 and e.raw[1] >> 4 == major for e in target.extensions):
             first = next(e for e in donor.extensions if e.tag == 0x70 and e.raw[1] >> 4 == major)
             block = _display_use(block, first.raw[3])
-    pasted = paste_block(target, block, index)
-    localized = _retain_hardware(target, pasted)
+    pasted, destination = paste_block_with_index(target, block, index)
+    supplied = frozenset({destination})
+    origins = _append_origins(target, pasted, destination) if index is None else None
+    pasted = _remap_retained_timings(target, pasted, supplied, origins=origins)
+    donor_owners = _donor_owners(donor, source_index)
+    result_owners = _donor_owners(pasted, destination)
+    _, incoming_refs = _linked_positions([incoming.raw], 0)
+    pasted = _remap_cta_timings(
+        donor, pasted, incoming_refs, supplied, old_owners=donor_owners, new_owners=result_owners,
+    )
+    # A replacement owns one physical slot. Only an append has no existing slot to match.
+    localized = _retain_hardware(target, pasted, index=index)
     result = validated_document(localized.raw)
     retained = [e.raw for e in target.extensions if e.index != index]
-    _check_links(target, result, retained)
-    _check_links(donor, result, [incoming.raw])
+    _check_links(target, result, retained, retained=True, new_owners=origins)
+    _check_links(donor, result, [incoming.raw], old_owners=donor_owners, new_owners=result_owners)
     return rebind(edid if result.raw == edid.raw else localized, result)

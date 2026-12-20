@@ -501,7 +501,8 @@ class TestInstallSystemdOverride:
             ["systemctl", "is-enabled", name],
             ["systemctl", "enable", name],
             ["systemctl", "is-enabled", name],
-            ["systemctl", "is-enabled", name],  # Verify again at commit.
+            ["systemctl", "is-enabled", name],  # Before the final display read.
+            ["systemctl", "is-enabled", name],  # After the read, before checking writer ownership.
         ]
 
     def test_card1_connector(self, tmp_path, monkeypatch):
@@ -1873,6 +1874,26 @@ class TestConfirmOneshotGate:
         assert permanent.read_bytes() == applied.read_bytes() == installed.read_bytes()
         assert self.keep(lab)
         assert not lab.status()["pending_confirmation"]
+
+    @pytest.mark.parametrize("damaged", [False, True])
+    def test_confirmed_oneshot_requires_removal_before_replacement(self, lab, damaged):
+        result = lab.install("udev", display_variant(), oneshot=True)
+        assert self.keep(lab, expected_installation_id=result.installation_id)
+        permanent = lab.roots.trial_files(PORT)[3]
+        if damaged:
+            permanent.write_bytes(b"old")
+        before = {p: p.read_bytes() for p in (*result.paths, permanent, lab.roots.record(PORT))}
+        lab.services.run.reset_mock()
+        with pytest.raises(ValueError) as rejected:
+            lab.install("udev")
+        message = str(rejected.value)
+        if damaged:
+            assert "Permanent one-shot marker" in message
+        else:
+            assert "already confirmed" in message and "pending" not in message
+            assert f"unpersist {PORT} --installation-id {result.installation_id} --dry-run" in message
+        assert {p: p.read_bytes() for p in before} == before
+        assert not lab.services.run.called and len(lab.writes) == 1
 
     @pytest.mark.parametrize("marker", [1, 2])
     @pytest.mark.parametrize("content", [None, b"", b"\xff", b"old-boot"])

@@ -17,7 +17,7 @@ edid-wizard --help
 For a **local wheel**, create and activate the environment as above. Replace the install line with the following, adjusting the path to your copy.
 
 ```bash
-python -m pip install "./dist/edid_wizard-0.2.0-py3-none-any.whl[gui]"
+python -m pip install "./dist/edid_wizard-0.2.1-py3-none-any.whl[gui]"
 ```
 
 Omit `[gui]` for the CLI alone. Extract the source archive for the documentation, example plans, desktop launcher and offline sample. In later sessions, activate the same environment or run `.venv/bin/edid-wizard` directly. Run `python -I -m edid_wizard --version` to check the installed package even from a directory containing another source copy.
@@ -26,24 +26,35 @@ Omit `[gui]` for the CLI alone. Extract the source archive for the documentation
 
 Run `edid-wizard gui` in a terminal. It listens on `127.0.0.1` and opens the browser with a private, per-launch sign-in link. Use `edid-wizard gui --no-browser` to print the full link in an interactive terminal and open it yourself. This also works if the usual browser launcher fails. Keep it private. Opening the plain address alone shows a sign-in page in a fresh session. Use `edid-wizard gui --port 0` to choose an available port.
 
-Keep the terminal open during a display trial. Closing the tab leaves the server running. Press Ctrl+C in the terminal to stop it after the trial ends. A standard user can edit, inspect and export. If an action requires elevated privileges, export the reviewed file and use the administrator CLI below.
+Keep the terminal open during a display trial. Closing the tab leaves the server running. Press Ctrl+C in the terminal to stop it after the trial ends. A standard user can edit, inspect and export. For a device change that needs administrator access, export the reviewed binary and follow the [terminal trial](QUICKSTART.md#test-on-a-display) or [installation handoff](QUICKSTART.md#continue-an-installation-in-the-terminal) with the root-owned CLI below.
 
 ### Optional desktop entry
 
-The [launcher](examples/edid-wizard.desktop) starts the editor in a terminal so the sign-in fallback and stop control remain available. For a new personal desktop entry, copy it into your applications directory.
+The [launcher](examples/edid-wizard.desktop) opens a terminal for sign-in and Ctrl+C. Your desktop may find an older system copy even after you activate a virtual environment in the terminal. With your personal environment active, check the exact executable you want the desktop to use.
 
 ```bash
-mkdir -p "$HOME/.local/share/applications"
-install -m 0644 examples/edid-wizard.desktop "$HOME/.local/share/applications/edid-wizard.desktop"
+launcher="${VIRTUAL_ENV:?Activate your personal environment first}/bin/edid-wizard"
+printf '%s\n' "$launcher"
+"$launcher" --version
 ```
 
-If your desktop session cannot find `edid-wizard` on its executable search path, edit the installed copy. Set [`TryExec`](https://specifications.freedesktop.org/desktop-entry/latest/recognized-keys.html) to the full path of your virtual environment’s `bin/edid-wizard`. Set [`Exec`](https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html) to the same path followed by ` gui`. On that line, double-quote a path containing spaces and put `gui` outside the quotes. Use absolute paths without `~` or shell variables.
+Check that the version is `0.2.1`. From the extracted source directory, copy the template only if you have no personal entry yet.
+
+```bash
+entry="$HOME/.local/share/applications/edid-wizard.desktop"
+if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+    mkdir -p "$HOME/.local/share/applications"
+    install -m 0644 examples/edid-wizard.desktop "$entry"
+fi
+```
+
+For both new installations and upgrades, edit `~/.local/share/applications/edid-wizard.desktop` in place. Set [`TryExec`](https://specifications.freedesktop.org/desktop-entry/latest/recognized-keys.html) to the absolute path printed above. In [`Exec`](https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html), use that same path followed by ` gui`. Double-quote the executable path on the `Exec` line if it contains spaces. Keep `gui` and any existing options outside the quotes. Use the literal path without `~` or shell variables. Leave other customizations intact.
 
 ## Administrator installation
 
 Prepare a trusted, non-editable wheel for privileged operations. Systemd, udev and next-boot trials require an interpreter and package available at boot. The installer checks ownership, permissions, path and an isolated import. A working personal virtual environment can fail these checks.
 
-Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.2.0 wheel.
+Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.2.1 wheel.
 
 ```bash
 python -m pip install build
@@ -54,7 +65,7 @@ For a new installation under `/opt`, run the following from the directory contai
 
 ```bash
 sudo /usr/bin/python3 -I -m venv /opt/edid-wizard
-sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.2.0-py3-none-any.whl
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.2.1-py3-none-any.whl
 sudo /opt/edid-wizard/bin/python -I -m edid_wizard --version
 sudo /opt/edid-wizard/bin/edid-wizard grace-revert --help
 ```
@@ -69,24 +80,39 @@ For connector-specific card events, the rule checks `/sys/class/drm/CONNECTOR/co
 
 Updating the package leaves installed rules in place. Older rules can treat a change in content protection or privacy screen state as a reconnect. Do not edit an installed rule by hand. Its contents are checked against the installation record.
 
-For an ordinary udev installation, [review a replacement](QUICKSTART.md#configure-a-boot-trial) with the same display and saved candidate. Use `--method udev --dry-run`, then `--method udev --previous-installation-id ID --confirm` with the ID shown in the preview. Finish any pending grace trial first.
+For an ordinary udev installation, finish any pending grace trial first. Use the same display and saved candidate. Substitute your connector and file below. For a [next-boot trial](QUICKSTART.md#configure-a-boot-trial) with automatic recovery on a systemd host, add `--grace` to **both** commands before you start.
 
-If the replacement fails, the installer tries to restore the previous rule. For automatic recovery after an unconfirmed boot trial, add `--grace` to both commands on a systemd host. Explicit removal never reinstates the previous rule.
+```bash
+ew=/opt/edid-wizard/bin/edid-wizard
+port=card1-HDMI-A-1
+sudo "$ew" persist "$port" "$HOME/candidate.bin" --method udev --dry-run
+```
 
-For a one-shot installation, even a confirmed one, [remove it](QUICKSTART.md#remove-an-installation) and verify the original display before installing again.
+Check the connector, active and proposed EDID hashes, planned files and recovery settings. Match **Replaces installation** to your saved 32-character ID. Stop if it is absent or different. Copy the 64-character digest after `--review-sha256` from this same preview. The ID identifies the existing installation. The digest checks the edit and options you reviewed.
+
+```bash
+read -r -p "Previous installation ID " previous
+read -r -p "Replacement review SHA-256 " review
+sudo "$ew" persist "$port" "$HOME/candidate.bin" --method udev \
+  --previous-installation-id "$previous" --review-sha256 "$review" --confirm
+```
+
+Save the new installation ID and backup path. If the replacement fails, the installer tries to restore the previous rule. Explicit removal never reinstates it.
+
+For a [one-shot udev trial](QUICKSTART.md#try-udev-on-this-boot), `--confirm` on `persist` starts the trial. The separate `confirm` command keeps the rule across reboots. To update either a consumed or a confirmed one-shot installation, [remove it](QUICKSTART.md#remove-an-installation) and verify the original display before installing again.
 
 ### Optional administrator web session
 
 The installation above provides the CLI. To use **Test on display** or **Review installation** directly from the browser, also install the web dependencies. As a normal user with the same Python version, [download the wheels](https://pip.pypa.io/en/stable/cli/pip_download/) into a new directory.
 
 ```bash
-python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.2.0-py3-none-any.whl[gui]"
+python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.2.1-py3-none-any.whl[gui]"
 ```
 
 Review the files, then [install from the local directory](https://pip.pypa.io/en/stable/cli/pip_install/) and start the server in a private, interactive terminal.
 
 ```bash
-sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.2.0"
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.2.1"
 sudo /opt/edid-wizard/bin/edid-wizard gui --port 0 --no-browser
 ```
 
@@ -100,10 +126,14 @@ The root server always leaves browser launch to you. Open its private link in yo
 | Read a display | A connected port and readable EDID. For diagnostics, `read --raw` can also save complete cached blocks on a disconnected port. |
 | Temporary test | Root access, writable debugfs `edid_override` and sysfs `status` endpoints, a connected display with readable EDID, a connector whose force setting reads `unspecified` and a driver that can refresh modes |
 | systemd or udev | The live override prerequisites, the relevant service manager and the boot-available installation above |
-| Firmware | A uniquely identifiable loader, selected kernels with `CONFIG_DRM_LOAD_EDID_FIRMWARE=y`, and a supported initramfs generator with inspectable output |
+| Firmware | A supported boot configuration, selected kernels with `CONFIG_DRM_LOAD_EDID_FIRMWARE=y`, and a supported initramfs generator with inspectable output |
 | `persist --grace` | A working systemd boot, boot IDs, persistent state and the checked recovery interpreter |
 
-Firmware support covers editable Type #1 entries for active systemd-boot and grubby, plus supported GRUB configurations using `update-grub` or `grub-mkconfig`. The image adapters use `update-initramfs`, `dracut`, `mkinitcpio` or `booster`. Depending on image compression, verification may also need `zstd`, `lz4` or `lzop`. A tool on the executable search path alone cannot identify the correct boot target. Ambiguous installations, unsupported layouts such as a unified kernel image without a separate initrd, and unverified kernel support stop the firmware operation.
+Firmware support covers editable Type #1 entries for active systemd-boot and grubby, plus supported GRUB configurations using `update-grub` or `grub-mkconfig`. The image adapters use `update-initramfs`, `dracut`, `mkinitcpio` or `booster`. Depending on image compression, verification may also need `zstd`, `lz4` or `lzop`. Ambiguous boot targets, unsupported layouts such as a unified kernel image without a separate initrd, and unverified kernel support stop the firmware operation.
+
+The wizard checks the EFI `LoaderInfo` variable first. If it provides no usable identity, the wizard checks the current boot loader’s **Product** in `bootctl status`. The wizard selects systemd-boot only when EFI or a successful `bootctl status` identifies it. Even if `bootctl` fails or times out, a partial report naming systemd-boot rules out GRUB. If the check identifies an unsupported loader such as rEFInd or Limine, firmware installation stops even when GRUB tools are installed.
+
+The wizard can check a GRUB configuration when the loader identifies itself as GRUB or when neither source identifies a loader, as on some BIOS systems. Installed tools and a valid local menu cannot prove that GRUB started this system or that the next boot will use that menu. Match the [reviewed boot targets](QUICKSTART.md#configure-a-boot-trial) to the entry you actually use before installing.
 
 Check the boot options for `drm.edid_firmware=` or `drm.edid-firmware=` after `--`. Linux passes these arguments to init, but a loadable DRM module can still pick them up. Even an empty assignment or one for another display can replace the entire list. The wizard leaves init arguments untouched and stops firmware installation until you resolve the conflict. Check the normal and recovery entries before retrying.
 

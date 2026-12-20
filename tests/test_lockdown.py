@@ -333,7 +333,7 @@ class TestCmdWriteGraceCommitConfirm:
                 prompt.side_effect = KeyboardInterrupt()
             assert cli.main(["write", PORT, args.input, "--confirm", "--grace", "5"]) != 0
         endpoint.restore.assert_called_once_with(
-            endpoint.prepare.return_value, failed_write=False, rollback=True, require_active=True,
+            endpoint.prepare.return_value, failed_write=None, rollback=True, require_active=True,
         )
 
     def test_grace_restore_failure_surfaces_exact_backup(self, tmp_path, endpoint, capsys):

@@ -2,7 +2,7 @@
 
 import pytest
 
-from edid_wizard.diagnostics import drm_mode_aliases, drm_mode_signal
+from edid_wizard.diagnostics import drm_mode_aliases, drm_mode_projections, drm_mode_signal
 from edid_wizard.editor import edit_document, review_document
 from edid_wizard.layout import checksum_block, encode_cta, encode_displayid, pack_cta
 from edid_wizard.modifier import (
@@ -11,12 +11,14 @@ from edid_wizard.modifier import (
     set_display_range_limits,
     set_displayid_range,
     set_vrr_goal,
+    set_vrr_range,
 )
 from edid_wizard.parser import parse_edid
 from edid_wizard.signals import inventory
 from edid_wizard.validation import drm_inferred_modes, validate_candidate, validate_draft, validate_export
 from tests.test_delivery import _display
 from tests.test_displayid_records import _section
+from tests.test_signal_limits_checks import VGA
 
 _DUMMY = b"\0\0\0\x10" + bytes(14)
 _INTERLACED = bytes.fromhex("01 1d 80 18 71 1c 16 20 58 2c 25 00 48 20 42 00 00 9e")
@@ -337,6 +339,70 @@ def test_strict_refresh_cap_prevents_drm_from_reintroducing_rounded_modes(revisi
     assert higher.raw[24] & 1 and higher.base.display_range_limits.timing_support == support
 
 
+# At 56.12 MHz and 1184×790 total, this 1024×768 DTD rounds to 60 Hz.
+# DRM then suppresses the 65 MHz DMT 10h which has the same rounded rate.
+_XGA_60 = bytes.fromhex("ec 15 00 a0 40 00 16 30 30 20 36 00 00 00 00 00 00 1a")
+
+
+@pytest.mark.parametrize("mhz,khz,hz,reason", [
+    (60, 49, 61, "60 MHz pixel clock limit"),
+    (70, 48, 61, "outside horizontal range"),
+    (70, 49, 60, "outside vertical range"),
+    (70, 49, 61, None),
+])
+def test_removing_dtd_rechecks_an_unchanged_standard_timing(mhz, khz, hz, reason):
+    doc = set_display_range_limits(
+        _document(descriptor=VGA, continuous=False), max_pixel_clock_mhz=mhz, max_h_rate_khz=khz, max_v_rate_hz=hz,
+    )
+    doc = _change(doc, 38, bytes.fromhex("61 40"))
+    original = _change(doc, 72, _XGA_60 + doc.raw[72:90])
+    exposed = _change(original, 72, _DUMMY)
+    assert not any(m.source == "Standard" for m, _ in drm_mode_projections(original, inventory(original)))
+    signal, = (s for m, s in drm_mode_projections(exposed, inventory(exposed)) if m.source == "Standard")
+    assert (signal.pixel_clock_khz, signal.h_total, signal.v_total) == (65_000, 1344, 806)
+    validate_candidate(original.raw, _change(original, 23, b"\x77").raw)
+    validate_export(original.raw, exposed.raw)
+    if reason:
+        _deny(original, exposed, reason)
+    else:
+        validate_candidate(original.raw, exposed.raw)
+
+
+@pytest.mark.parametrize("mhz", [60, 70])
+def test_skipped_vtb_pair_cannot_authorize_an_inferred_clock_above_the_limit(mhz):
+    # A 50 Hz primary keeps the raster eligible for inference. The VTB pair
+    # is never read by DRM. Its eight prerequisite base pairs all fit 60 MHz.
+    vtb = checksum_block(bytes.fromhex("10 01 00 00 01 61 40").ljust(128, b"\0"))
+    doc = _document(descriptor=bytes.fromhex("45 12") + _XGA_60[2:], extensions=[vtb])
+    doc = _change(doc, 38, bytes.fromhex("3140 314c 314f 3159 4540 454c 454f 4559"))
+    doc = set_display_range_limits(doc, max_pixel_clock_mhz=mhz, max_h_rate_khz=54, max_v_rate_hz=86)
+    original = _change(doc, 72, _XGA_60 + doc.raw[72:90])
+    exposed = _change(original, 72, _DUMMY)
+    before, after = inventory(original), inventory(exposed)
+    pair, = (m for m in before.modes if m.source == "VTB standard")
+    assert drm_mode_signal(original, pair) is None
+    assert pair.signal.pixel_clock_khz == 65_000
+    assert drm_inferred_modes(exposed, after) - drm_inferred_modes(original, before) == {pair.signal}
+    validate_export(original.raw, exposed.raw)
+    if mhz == 60:
+        _deny(original, exposed, "60 MHz pixel clock limit")
+
+        # Now start with that same 65 MHz signal already visible by inference.
+        # An FA descriptor takes its place without changing the wire or the limit.
+        explicit = _change(exposed, 108, bytes.fromhex("00 00 00 fa 00 61 40") + b"\x01\x01" * 5 + b"\n")
+        modes = inventory(explicit)
+        visible = drm_mode_projections(explicit, modes)
+        assert [s for m, s in visible if m.source == "Additional standard"] == [pair.signal]
+        assert pair.signal not in drm_inferred_modes(explicit, modes)
+        validate_candidate(exposed.raw, explicit.raw)
+        validate_candidate(explicit.raw, exposed.raw)
+        discrete = _change(explicit, 24, b"\x02")
+        assert not drm_inferred_modes(discrete, inventory(discrete))
+        validate_candidate(exposed.raw, discrete.raw)
+    else:
+        validate_candidate(original.raw, exposed.raw)
+
+
 def test_unlisted_dmt_and_gtf_rounding_and_safe_continuous_control():
     dmt = _document()
     hidden = drm_inferred_modes(dmt, inventory(dmt))
@@ -454,6 +520,53 @@ def test_inferred_modes_count_toward_link_and_mode_dependent_vrr_budgets():
     validate_candidate(listed.raw, limited.raw)
 
 
+def _cvt_vrr(maximum, payload, *, clock, vics=()):
+    legacy = encode_cta(3, bytes.fromhex("03 0c 00 10 00 00 44"))
+    forum = encode_cta(3, bytes.fromhex("d8 5d c4 01 78 80 60 00 28") + bytes([maximum]))
+    video = [encode_cta(2, bytes(vics))] if vics else []
+    cta = pack_cta(_EMPTY_CTA, [*video, legacy, forum], [])
+    section = _section(encode_displayid(0x2A, 0, payload))
+    return set_display_range_limits(
+        _document(clock=clock, extensions=[cta, section], continuous=False),
+        max_pixel_clock_mhz=800, max_h_rate_khz=250,
+    )
+
+
+def test_linux_cvt_alias_constrains_mode_dependent_vrr_without_proving_support():
+    # The DTD supplies exactly 120 Hz. Linux clocks the first 2560x1440
+    # formula at 120.016 Hz instead of its listed 119.953 Hz.
+    fixed = _cvt_vrr(120, bytes.fromhex("00 ff09 9f05 77 01 ff09 9f05 77"), clock=29700)
+    by_mode = set_vrr_range(fixed, 40, 0)
+    validate_export(fixed.raw, by_mode.raw)
+    _deny(fixed, by_mode, "HDMI VRR exceeds")
+    validate_candidate(by_mode.raw, set_vrr_range(by_mode, 48, 0).raw)
+    validate_candidate(by_mode.raw, fixed.raw)
+    validate_candidate(fixed.raw, set_vrr_range(cap_refresh(fixed, 120), 40, 0).raw)
+
+    # Without that DTD the Linux clock alone cannot justify an explicit 120 Hz.
+    slower = _change(by_mode, 54, (14850).to_bytes(2, "little"))
+    _deny(slower, set_vrr_range(slower, 40, 120), "HDMI VRR")
+
+
+@pytest.mark.parametrize("blanking,maximum,clock,expected", [
+    (0, 100, 14850, (0, 0)),     # Ordinary CVT crosses the old fixed limit.
+    (1, 100, 14850, (40, 0)),    # Reduced blanking stays below 100 Hz.
+    (0, 101, 14850, (40, 0)),    # The same Linux projection fits a higher limit.
+    (0, 100, 24750, (40, 100)),  # A retained 100 Hz DTD supports the fixed field.
+])
+def test_refresh_cap_checks_linux_alias_before_switching_to_mode_dependent_vrr(blanking, maximum, clock, expected):
+    # Removing VIC 63 loses 120 Hz. Ordinary 2560x1440 CVT is 99.974 Hz
+    # on the wire but 100.012 Hz in Linux, with no range inference enabled.
+    source = _cvt_vrr(maximum, bytes([blanking]) + bytes.fromhex("ff09 9f05 63"), clock=clock, vics=(63,))
+    capped = cap_refresh(source, 110)
+    hf = capped.cta.hf_vsdb
+    assert (hf.vrr_min_hz, hf.vrr_max_hz) == expected
+    assert capped.displayid.raw == source.displayid.raw
+    assert cap_refresh(capped, 110).raw == capped.raw
+    validate_export(source.raw, capped.raw)
+    validate_candidate(source.raw, capped.raw)
+
+
 def test_cvt_clock_cannot_be_rounded_up_to_disable_inference():
     source = set_display_range_limits(_document(support=4), max_pixel_clock_mhz=149.75)
     with pytest.raises(ValueError, match="understating"):
@@ -511,6 +624,29 @@ def test_linux_cvt_sync_uses_unsimplified_vertical_divisor(width, height, vsync,
     assert (alias.sync[3], alias.v_total) == (vsync, total)
 
 
+def test_narrow_type_ix_cvt_edit_needs_a_nonzero_linux_sync_pulse():
+    # At 2160 lines and 120 Hz, both widths have 32 blanking pixels.
+    # The 112-pixel total still has an 8-pixel CVT pulse, but DRM rounds it to zero.
+    section = _section(encode_displayid(0x24, 0, bytes.fromhex("00 5f00 6f08 77")))
+    source = set_display_range_limits(_document(extensions=[section]), max_h_rate_khz=290)
+
+    def resize(width):
+        return edit_document(source.raw, [{
+            "type": "set_displayid_formula", "extension": 1,
+            "params": {"timing_type": 9, "index": 0, "h_active": width},
+        }])
+
+    wider = resize(88)
+    assert drm_mode_signal(wider, inventory(wider).modes[-1]).sync[1] == 8
+    validate_export(source.raw, wider.raw)
+    narrow = resize(80)
+    signal = inventory(narrow).modes[-1].signal
+    assert (signal.h_total, signal.sync[1]) == (112, 8)
+    review = review_document(source.raw, narrow.raw)
+    assert review["can_draft"] and not review["valid_export"] and not review["can_activate"]
+    assert any("CVT does not produce usable blanking" in error for error in review["errors"])
+
+
 @pytest.mark.parametrize("rb,hz,clock", [(0, 56, 160200), (1, 69, 160086)])
 def test_formula_authority_checks_linux_clock_even_when_vesa_clock_fits(rb, hz, clock):
     data = bytes([rb]) + bytes.fromhex("7f07 3704") + bytes([hz - 1])
@@ -544,6 +680,23 @@ _LONG_240P = bytes.fromhex("18 15 40 28 b2 f0 17 00 4c f8 53 00 00 00 00 00 00 1
 _EMPTY_CTA = checksum_block(b"\x02\x03\x04".ljust(128, b"\0"))
 
 
+@pytest.mark.parametrize(("descriptor", "khz", "aliases"), [
+    (VGA, 25170, {(25175, 525), (25200, 525)}),
+    (VGA, 25180, {(25200, 525)}),
+    (_LONG_240P, 54050, {(54054, 263), (54000, 262)}),
+    (_LONG_240P, 54060, set()),
+], ids=["minus-five", "plus-five", "240p-minus-four", "240p-plus-six"])
+def test_linux_cta_dtd_clock_tolerance_includes_five_khz_but_not_six(descriptor, khz, aliases):
+    # drm_edid.c:fixup_detailed_cea_mode_clock accepts either clock within 5 kHz.
+    # VIC 1 straddles 25175 exactly. The closest 10 kHz DTD steps around VIC 12's
+    # 54054 are 4 kHz below and 6 kHz above. Only the former gains a short-porch partner.
+    dtd = (khz // 10).to_bytes(2, "little") + descriptor[2:]
+    doc = _document(continuous=False, descriptor=dtd, extensions=[_EMPTY_CTA])
+    modes = inventory(doc)
+    assert [mode.signal.pixel_clock_khz for mode in modes.modes] == [khz]
+    assert {(s.pixel_clock_khz, s.v_total) for _, s in drm_mode_aliases(doc, modes)} == aliases
+
+
 @pytest.mark.parametrize("clock,partner", [(54000, 54054), (54050, 54000)])
 @pytest.mark.parametrize("location", ["base", "cta", "nested"])
 def test_240p_dtd_uses_linux_short_porch_partner(location, clock, partner):
@@ -569,6 +722,51 @@ def test_240p_dtd_uses_linux_short_porch_partner(location, clock, partner):
     validate_candidate(doc.raw, capped.raw)
     assert cap_refresh(capped, 60).raw == capped.raw
     assert inventory(cap_refresh(doc, 61)).modes == modes.modes
+
+
+def test_cap_filters_cta_timing_descriptors_and_preserves_other_slots():
+    # First slots exceed 65 Hz. Keep 848x480, both 1280x720x60 blanking
+    # choices and 640x480, including the CVT preference and all padding.
+    f7 = bytes.fromhex("00 00 00 f7 00 0a 18").ljust(18, b"\0")
+    f8 = bytes.fromhex("00 00 00 f8 00 01 7f 10 62 67 14 6b").ljust(18, b"\0")
+    fa = bytes.fromhex("00 00 00 fa 00 45 59 31 40").ljust(17, b"\1") + b"\n"
+    text = b"\0\0\0\xfe\0Panel\n".ljust(18, b" ")
+    timing = _display(12375)[54:72]
+    refs = encode_cta(7, bytes([13, 130, 129]))
+    ext = pack_cta(_EMPTY_CTA, [refs], [timing, f7, text, f8, fa], flags=0x82)
+    source = _document(continuous=False, extensions=[ext])
+    capped = cap_refresh(source, 65)
+    expected = [
+        timing, f7[:6] + b"\x08" + bytes(11), text,
+        f8[:6] + bytes.fromhex("67 14 29") + bytes(9),
+        fa[:5] + b"\x31\x40" + b"\x01" * 10 + b"\n",
+    ]
+    assert capped.extension(1).raw == pack_cta(_EMPTY_CTA, [refs], expected, flags=0x82)
+    assert cap_refresh(capped, 65).raw == capped.raw
+    validate_export(source.raw, capped.raw)
+    validate_candidate(source.raw, capped.raw)
+
+
+def test_empty_cta_descriptors_do_not_count_as_dtd_references_or_native_timings():
+    fast, slow = (_display(clock)[54:72] for clock in (24750, 12375))
+    f7 = bytes.fromhex("00 00 00 f7 00 0a 10").ljust(18, b"\0")
+    f8 = bytes.fromhex("00 00 00 f8 00 01 7f 10 62").ljust(18, b"\0")
+    fa = bytes.fromhex("00 00 00 fa 00 31 59").ljust(17, b"\1") + b"\n"
+    refs = encode_cta(7, bytes([13, 131, 130, 129]))
+    ext = pack_cta(_EMPTY_CTA, [refs], [fast, slow, f7, f8, fa], flags=0x83)
+    source = _document(continuous=False, extensions=[ext])
+    capped = cap_refresh(source, 60)
+    remapped = encode_cta(7, bytes([13, 130, 129]))
+    assert capped.extension(1).raw == pack_cta(_EMPTY_CTA, [remapped], [slow], flags=0x82)
+    validate_candidate(source.raw, capped.raw)
+
+
+@pytest.mark.parametrize("row", ["00 00 00 f7 00 0b 10", "00 00 00 f8 00 02 7f 10 62"])
+def test_cap_does_not_rewrite_unknown_cta_descriptor_versions(row):
+    ext = pack_cta(_EMPTY_CTA, [], [bytes.fromhex(row).ljust(18, b"\0")])
+    source = _document(continuous=False, extensions=[ext])
+    with pytest.raises(ValueError, match="CTA extension 1, descriptor 0"):
+        cap_refresh(source, 60)
 
 
 def test_dtd_filter_retains_same_clock_neighbor_with_distinct_polarity():

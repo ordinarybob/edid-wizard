@@ -27,6 +27,14 @@ The two methods agreed on all 154 clock, geometry, aspect, scan and polarity tup
 
 The offline check follows these two entries through insertion, a preference edit, a reorder and deletion. It verifies the entire extension after each change to the list. Reserved codes and a native flag on VIC 65 are rejected.
 
+### How Linux matches picture aspect
+
+At Linux DRM revision `2687c848e578`, the [capability map parser](https://codebrowser.dev/linux/linux/drivers/gpu/drm/drm_edid.c.html#5285) keeps up to 64 regular SVD positions. Each map replaces the previous one. DRM [translates the selected positions into VICs](https://codebrowser.dev/linux/linux/drivers/gpu/drm/drm_edid.c.html#6049) and [checks 4:2:0 support by matching the mode to a VIC](https://codebrowser.dev/linux/linux/drivers/gpu/drm/drm_modes.c.html#2711). The [matcher](https://codebrowser.dev/linux/linux/drivers/gpu/drm/drm_edid.c.html#4365) compares picture aspect when the mode specifies one. Otherwise the first matching VIC wins.
+
+[VICs 118 and 120](https://codebrowser.dev/linux/linux/drivers/gpu/drm/drm_edid.c.html#1374) both describe 3840 × 2160 at 120 Hz with a 1,188 MHz pixel clock. Their picture aspects are 16:9 and 64:27 respectively. In the [600 MHz HDMI examples](../../tests/test_signal_limits_checks.py#L364-L392), the first VIC has a 594 MHz 4:2:0 path. Adding the other VIC without its own map bit passes file export. EDID Wizard refuses activation because Linux cannot use the first VIC’s permission for the other aspect. The examples cover both orders across physical and embedded CTA collections. A sufficient full-color FRL or DSC path allows the new VIC. Reordering an existing pair with its map intact preserves the original support.
+
+The [native DisplayID Type VII example](../../tests/test_signal_limits_checks.py#L395-L418) supplies the same timing without a picture aspect in DRM. Linux matches VIC 118 first. Keeping only VIC 120 therefore loses the required 4:2:0 path. The [map boundary tests](../../tests/test_signal_limits_checks.py#L421-L444) separately cover an inherited duplicate map and a move from position 64 to 65. These are EDID Wizard activation checks based on generic DRM behavior.
+
 ## DisplayID Type X in CTA
 
 [CTA-861.7 §6, pp. 6–7](https://studylib.net/doc/28165048/cta-861.7-final) revises [CTA-861-I §7.5.17.3](https://www.scribd.com/document/800341552/ANSI-CTA-861-I-Errata-Updated). Revision 0 uses six or seven bytes per descriptor, with one size per block. Table A renumbers the original Tables 113–118 to 112–117. The CTA form uses CVT 2.0 for RB2 and RB3 and has no eighth byte for an alternate minimum. Native [DisplayID](../displayid/README.md#type-x-formula-timings) has separate rules.

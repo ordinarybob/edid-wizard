@@ -24,6 +24,7 @@ from edid_wizard.modifier import (
     set_video_mode,
 )
 from edid_wizard.parser import parse_edid
+from edid_wizard.parser._common import SRGB_CHROMATICITY
 from tests.test_base_extensions import _INTERLACED, _TEXT
 from tests.test_cru_interchange_parity import _DTD, _DUMMY, _NAME, _SERIAL, _block, _edid
 from tests.test_cta_records import _cta, _doc, _nested
@@ -598,6 +599,201 @@ def test_copy_before_last_native_dtd_refuses_a_sixteenth_native_slot():
     with pytest.raises(ValueError, match="native CTA prefix"):
         move_detailed_timing(source, 0, 0, copy=True, destination_target="cta", destination_extension_index=3)
     assert source.raw == saved
+
+
+def _displayid_panel_pair(*, clock_khz=148500):
+    # Base RGBW is 10-bit. The independently encoded 12-bit record keeps the
+    # same values, unspecified luminance, standard scan and no integrated speakers.
+    assert clock_khz % 10 == 0  # Type I uses 10 kHz ticks, Type VII uses 1 kHz.
+    old = _record(3, _timing(clock_khz // 10), 1)
+    new = _record(0x22, _timing(clock_khz), 1)
+    shared = _record(0x81, bytes.fromhex("41 04"))
+    params = _record(0x21, bytes.fromhex(
+        "0000 0000 8007 3804 80 3c8a54 cc8499 68420f 004554 0080 0080 0080 00 ff"
+    ))
+    base = bytearray(_edid(_cta())[:128])
+    base[24] |= 4
+    base[25:35] = SRGB_CHROMATICITY
+    original = checksum_block(base) + _section((old + shared).ljust(121, b"\0"), version=0x12, product=0)
+    expected = checksum_block(base) + _section((new + shared + params).ljust(121, b"\0"))
+    fields = {
+        "panel_features": 128, "native_pixels": [1920, 1080],
+        "confirmed_native_rgbw": [code / 1024 for code in (655, 338, 307, 614, 154, 61, 320, 337)],
+    }
+    return original, expected, fields
+
+
+def test_displayid_convert_generic_requires_native_panel_evidence_and_resets_exactly():
+    original, expected, fields = _displayid_panel_pair()
+    result = change(original, "extension", "to-displayid-2", 1, **fields)
+    assert result == expected
+    review = review_document(original, result)
+    assert review["can_draft"] and review["valid_export"]
+    assert not review["can_activate"]  # A new panel declaration is still subject to the device checks.
+    assert not any("omits" in warning for warning in review["new_warnings"])
+    edited = set_serial_number(parse_edid(result), 1357)
+    assert change(edited.raw, "extension", "reset", 1, source=original.hex()) == edited.raw[:128] + original[128:]
+    with pytest.raises(ValueError, match="0x21"):
+        change(result, "extension", "to-displayid-1", 1)
+    unrelated = set_displayid_timing(edited, 0, pixel_clock_khz=148510)
+    with pytest.raises(ValueError, match="losing other DisplayID edits"):
+        change(unrelated.raw, "extension", "reset", 1, source=original.hex())
+
+
+@pytest.mark.parametrize(("key", "bad", "reason"), [
+    ("confirmed_native_rgbw", None, "RGBW"),
+    ("confirmed_native_rgbw", [0.25] * 8, "RGBW"),
+    ("native_pixels", None, "native pixel"),
+    ("native_pixels", [1280, 720], "native pixel"),
+    ("panel_features", None, "scan orientation"),
+    ("panel_features", 0x40, "scan orientation"),
+])
+def test_displayid_convert_never_infers_native_panel_values_from_srgb(key, bad, reason):
+    original, _, fields = _displayid_panel_pair()
+    if bad is None:
+        del fields[key]
+    else:
+        fields[key] = bad
+    with pytest.raises(ValueError, match=reason):
+        change(original, "extension", "to-displayid-2", 1, **fields)
+
+
+@pytest.mark.parametrize(("red", "valid"), [
+    ((181, 75), True),  # x + y == 1 is representable.
+    ((181, 76), False),
+    ((0, 75), False),
+    ((181, 0), False),
+    ((77, 153), False),  # Duplicates the green primary.
+])
+def test_displayid_convert_checks_the_confirmed_base_rgbw_points(red, valid):
+    original, _, fields = _displayid_panel_pair()
+    base = bytearray(original[:128])
+    base[24] &= ~4  # Use the panel's stated coordinates without an sRGB claim.
+    base[25:35] = b"\0\0" + bytes((*red, 77, 153, 38, 15, 80, 84))
+    source = checksum_block(base) + original[128:]
+    # The low two bits of every coordinate are zero. Confirm exactly what the file says.
+    coords = [v / 256 for v in base[27:35]]
+    fields["confirmed_native_rgbw"] = coords
+    if valid:
+        result = change(source, "extension", "to-displayid-2", 1, **fields)
+        assert parse_edid(result).displayid.display_params.chromaticity == tuple(coords)
+    else:
+        with pytest.raises(ValueError, match="complete set of valid base EDID RGBW"):
+            change(source, "extension", "to-displayid-2", 1, **fields)
+
+
+def test_displayid_convert_requires_one_full_section_of_the_source_version():
+    original, modern, _ = _displayid_panel_pair()
+    for group, block in (("extension", 0), ("records", 1)):
+        with pytest.raises(ValueError, match="Conversion must target one extension"):
+            change(original, group, "to-displayid-2", block)
+    compact = _section(_record(3, _timing(14850)), version=0x12, product=1)
+    for source in (_edid(compact), modern):
+        with pytest.raises(ValueError, match="full DisplayID .* opposite version"):
+            change(source, "extension", "to-displayid-2", 1)
+
+
+def test_displayid_convert_refuses_unreadable_nested_cta_and_bad_section_checksum():
+    # The collection is correctly framed, but the HDMI Audio record omits its stream header.
+    records = _record(3, _timing(14850)) + _record(0x81, bytes.fromhex("e1 12"))
+    section = _section(records.ljust(121, b"\0"), version=0x12, product=1)
+    source = _edid(section)
+    assert parse_edid(source).displayid.nested_cta_records[0].error == "HDMI Audio header too short"
+    with pytest.raises(ValueError, match="Repair unreadable DisplayID or embedded CTA"):
+        change(source, "extension", "to-displayid-2", 1)
+
+    # Recomputing only the outer EDID checksum cannot legitimize a damaged inner section.
+    original, _, fields = _displayid_panel_pair()
+    damaged = bytearray(original[128:])
+    damaged[-2] ^= 1
+    with pytest.raises(ValueError, match="DisplayID block checksum invalid"):
+        change(original[:128] + checksum_block(damaged), "extension", "to-displayid-2", 1, **fields)
+
+
+def test_displayid_convert_rejects_generic_panel_inputs_for_test_equipment():
+    original, _, fields = _displayid_panel_pair()
+    equipment = set_displayid_product_type(parse_edid(original), 1)
+    with pytest.raises(ValueError, match="test equipment cannot use generic display parameters"):
+        change(equipment.raw, "extension", "to-displayid-2", 1, **fields)
+
+
+def test_displayid_convert_preserves_every_timing_slot_and_nested_cta_selection():
+    mapping = _block(bytes.fromhex("f0 02 70"))
+    cta = _cta("41 04")
+    embedded = _record(0x81, bytes.fromhex("41 10"))
+    # The second timing has different sync polarity, clock and preference.
+    def section(version, tag, step):
+        second = bytearray(_timing(148510 // step))
+        second[3] &= 127
+        second[9] &= 127
+        items = _record(tag, _timing(148500 // step) + second, 1) + embedded + _record(tag, _timing(148520 // step))
+        return _section(items.ljust(121, b"\0"), version=version, product=1)
+
+    legacy = _edid(mapping, cta, section(0x12, 3, 10))
+    modern = _edid(mapping, cta, section(0x20, 0x22, 1))
+    result, origins, reset = edit_with_origins(legacy, [{
+        "type": "edit_list", "params": {"action": "to-displayid-2", "group": "extension", "block": 3},
+    }])
+    assert result.raw == modern and origins == (None, 2, 3) and not reset
+    restored = edit_list(result.with_cta_collection(3, 1), "extension", "to-displayid-1", block=3)
+    assert restored.raw == legacy
+    assert (restored.displayid_index, restored.cta_collection_index) == (3, 1)
+
+
+@pytest.mark.parametrize(("version", "record", "reason"), [
+    # Product IDs use PNP letters in 1.x and a vendor OUI in 2.x. Neither may be silently discarded.
+    (0x12, _record(0, b"ABC" + bytes(9)) + _record(3, _timing(14850)), "tag 0x00"),
+    (0x20, _record(0x20, bytes.fromhex("01 23 45") + bytes(9)) + _record(0x22, _timing(148500)), "tag 0x20"),
+    (0x12, _record(3, _timing(1 << 24)), "pixel_clock_khz"),
+    (0x12, _record(3, _timing(14850)[:3] + b"\x04" + _timing(14850)[4:]), "explicitly preferred"),
+    (0x12, _record(3, _timing(14850)[:3] + b"\x94" + _timing(14850)[4:]), "progressive"),
+    (0x12, _record(3, _timing(14850)[:3] + b"\xa4" + _timing(14850)[4:]), "stereo"),
+    (0x12, _record(3, _timing(14850)) + _record(0x81, b"\x41\x10", 1), "0x81"),
+    (0x12, _record(3, _timing(14850)) + _record(1, bytes(12)), "0x01"),
+    (0x12, _record(3, _timing(14850)) + _record(0x6D, b"opaque"), "0x6D"),
+    (0x20, _record(0x22, _timing(148501)), "multiple of 10"),
+    (0x20, _record(0x22, _timing(148500), 2), "flags 0x02"),
+    (0x20, _record(0x22, _timing(148500), 9), "flags 0x09"),
+    (0x20, _record(0x22, _timing(148500) + b"\x33", 0x11), "flags 0x11"),
+])
+def test_displayid_convert_refuses_unrepresentable_records(version, record, reason):
+    original = _edid(_section(record.ljust(121, b"\0"), version=version, product=1))
+    action = "to-displayid-1" if version == 0x20 else "to-displayid-2"
+    with pytest.raises(ValueError, match=reason):
+        change(original, "extension", action, 1)
+
+
+@pytest.mark.parametrize("active,blank", [("h_active", 280), ("v_active", 45)])
+def test_displayid_conversion_checks_drm_totals_after_the_preferred_timing(active, blank):
+    # Each count fits DisplayID separately, but DRM stores the sum in 16 bits.
+    record = _record(3, _timing(14850) + _timing(14851))
+    source = parse_edid(_edid(_section(record.ljust(121, b"\0"), version=0x12, product=1)))
+
+    def with_total(total):
+        return set_displayid_timing(source, 1, preferred=False, **{active: total - blank}).raw
+
+    limit = with_total(65535)
+    converted = change(limit, "extension", "to-displayid-2", 1)
+    assert change(converted, "extension", "to-displayid-1", 1) == limit
+    with pytest.raises(ValueError, match="timing totals exceed the Linux DRM limit"):
+        change(with_total(65536), "extension", "to-displayid-2", 1)
+
+
+def test_displayid_convert_refuses_ambiguous_chains_roles_and_insufficient_space():
+    original, expected, fields = _displayid_panel_pair()
+    for sibling in (original[128:], expected[128:]):
+        with pytest.raises(ValueError, match="one DisplayID"):
+            change(_edid(original[128:], sibling), "extension", "to-displayid-2", 1, **fields)
+    valid = _record(3, _timing(14850))
+    for role in (2, 3, 4, 5, 6):
+        other = _section(valid.ljust(121, b"\0"), version=0x12, product=role)
+        with pytest.raises(ValueError, match="product type"):
+            change(_edid(other), "extension", "to-displayid-2", 1, **fields)
+    full = _section(_record(3, _timing(14850) * 5).ljust(121, b"\0"), version=0x12, product=0)
+    with pytest.raises(ValueError, match="enough space"):
+        change(original[:128] + full, "extension", "to-displayid-2", 1, **fields)
+    with pytest.raises(ValueError, match="Panel inputs require"):
+        change(original, "extension", "clear", 1, **fields)
 
 
 def test_convert_moved_block_keeps_map_origins_and_six_exact_timing_slots():

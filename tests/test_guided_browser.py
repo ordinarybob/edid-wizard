@@ -13,6 +13,8 @@ from tests.persist_lab import DISPLAY, PORT, display_variant
 pytestmark = pytest.mark.e2e
 OWNER = "card3-DP-4"
 RECORD = "f3" * 16
+REVIEW = "ba" * 32
+BOOT_TARGETS = ["/simulated/vmlinuz", "/simulated/initrd"]
 PERSIST = "/api/persist"
 STATUS = "/api/persist-status"
 
@@ -21,7 +23,7 @@ def _status(page, label):
     page.locator(f'#persist-status-bar[data-state-label="{label}"]').wait_for(state="attached")
 
 
-def _edit(model):
+def _edit(model, *, expect_ready=True):
     model.read()
     page = model.page
     page.evaluate("""async () => {
@@ -31,7 +33,8 @@ def _edit(model):
         await w.commit(preview);
     }""")
     page.locator("#guided-heading-4").click()
-    page.locator("#guided-persist-btn:enabled").wait_for()
+    if expect_ready:
+        page.locator("#guided-persist-btn:enabled").wait_for()
     return page
 
 
@@ -51,6 +54,8 @@ def _installer(model):
         if body.get("dry_run"):
             previous = model.status.get(connector, {}).get("installation_id")
             return {"dry_run": True, "planned_paths": ["/simulated/override.bin", "/simulated/service"],
+                    "review_sha256": REVIEW, "boot_targets": BOOT_TARGETS if method == "firmware" else [],
+                    "recovery_entry": method == "firmware",
                     "method": method, "previous_installation_id": previous, **common}
         model.status[connector] = _record(
             installed_method=method, pending_confirmation=body["grace"] or body["oneshot"],
@@ -132,6 +137,54 @@ def test_cancel_opening_quick_fix_releases_controls_before_catalog_returns(displ
     assert p.locator("#wiz-error").is_hidden()
     p.keyboard.press("Escape")
     assert not model.bodies("/api/modify") and not model.bodies("/api/write")
+
+
+@pytest.mark.parametrize(("kind", "field", "value", "key"), [
+    ("video", "video-vic", "219", None),
+    ("audio", "audio-format", "2", "Enter"),
+    ("resolution", "res-width", "1920", "Space"),
+], ids=["video-click", "audio-enter", "resolution-space"])
+def test_quick_fix_waits_for_open_expert_entry(display_page, kind, field, value, key):  # noqa: F811
+    from tests.test_web_workspace import read_in_fields
+
+    p = display_page.page
+    quick = p.locator("#mode-toggle-quick")
+    assert quick.get_attribute("aria-pressed") == "true"
+    read_in_fields(display_page)
+    p.locator("#mod-gamma").fill("2.40")
+    p.locator(f"#mod-add-{kind}-btn").click()
+    entry = p.locator(f"#mod-{field}")
+    if kind == "resolution":
+        entry.fill(value)
+    else:
+        entry.select_option(value)
+
+    if key:
+        quick.press(key)
+    else:
+        quick.click()
+    warning = p.locator("#warning-text")
+    assert "Choose Add or Cancel in Expert" in warning.inner_text()
+    assert quick.get_attribute("aria-pressed") == "false"
+    assert p.locator("#mode-toggle-expert").get_attribute("aria-pressed") == "true"
+    assert p.evaluate('localStorage.getItem("edid-wizard-mode")') == "expert"
+    assert entry.is_visible() and entry.input_value() == value
+
+    installations = p.locator("#status-manage-btn")
+    installations.click()
+    assert p.locator("#guided-heading-5").get_attribute("aria-expanded") == "false"
+    assert entry.is_visible() and entry.input_value() == value
+    prefix = "res" if kind == "resolution" else kind
+    p.locator(f"#mod-{prefix}-add-cancel").click()
+    assert not warning.text_content()
+    quick.click()
+    assert quick.get_attribute("aria-pressed") == "true"
+    assert p.locator("#guided-note-3").inner_text() == "Pending edits"
+    assert p.locator("#mod-gamma").input_value() == "2.40"
+    installations.click()
+    p.locator("#guided-body-5").wait_for()
+    assert not display_page.bodies("/api/modify") and not display_page.bodies("/api/write")
+    assert not display_page.bodies(PERSIST) and not display_page.errors
 
 
 def test_cancel_pending_quick_fix_keeps_expert_fields_for_restart(display_page):  # noqa: F811
@@ -233,6 +286,7 @@ def test_file_upload_wizard_review_export_reset_and_re_read(display_page):  # no
     p.locator("#guided-export-btn").click()
     with p.expect_download() as download:
         p.locator("#export-download").click()
+    assert download.value.suggested_filename == "edid-modified.bin"
     assert download.value.path().read_bytes().hex() == candidate
     p.locator("#guided-heading-3").click()
     p.locator("#guided-reset-btn").click()
@@ -269,6 +323,9 @@ def test_review_locks_exact_bytes_method_and_confirmation(display_page, recovery
         assert p.locator("#persist-method").is_disabled()
         assert p.locator('#persist-mode option[value="oneshot"]').is_disabled()
     p.locator("#persist-mode").select_option(recovery)
+    choice = "choose Keep installation and confirm before rebooting"
+    if recovery == "oneshot":
+        assert choice in p.locator("#persist-recovery-description").inner_text()
     assert p.locator("#persist-method").input_value() == ("auto" if recovery == "grace" else method)
     p.locator("#persist-check").click()
     p.locator("#persist-confirm").wait_for()
@@ -279,10 +336,23 @@ def test_review_locks_exact_bytes_method_and_confirmation(display_page, recovery
     text = p.locator("#modal-body").inner_text()
     for value in (method, PORT, "/simulated/service", p.evaluate("EDIDWIZ.workspace.snapshot().data.review.sha256")):
         assert value in text
+    assert "review_sha256" not in plan
+    help_panel = p.locator("#modal-body .guided-command")
+    help_panel.locator("summary").click()
+    instructions = help_panel.inner_text()
+    assert hashlib.sha256(bytes.fromhex(plan["edid_hex"])).hexdigest() in instructions
+    assert "--review-sha256 DIGEST --confirm" in instructions
+    assert REVIEW not in instructions
+    if recovery == "oneshot":
+        assert choice in text and "Otherwise the trial ends at reboot" in text
+        assert "--confirm starts the trial" in instructions and "separate confirm command" in instructions
     if method == "firmware":
         assert "e5" * 16 in text and "Replaces installation" in text
-        p.locator("#modal-body .guided-command summary").click()
-        assert "--previous-installation-id" in p.locator("#modal-body .guided-command").inner_text()
+        assert "Boot targets" in text and all(target in text for target in BOOT_TARGETS)
+        assert p.locator('#modal-body dt:has-text("Bootloader recovery support") + dd').inner_text() == "Yes"
+        assert "--previous-installation-id " + "e5" * 16 in instructions
+    else:
+        assert "Boot targets" not in text and "--previous-installation-id" not in instructions
     assert p.locator("#modal-body .diff-byte-dump").count()
     model.delay.add(PERSIST)
     with p.expect_request("**/api/persist"):
@@ -295,7 +365,8 @@ def test_review_locks_exact_bytes_method_and_confirmation(display_page, recovery
     submitted = model.bodies(PERSIST)[-1]
     assert submitted == {
         **{k: v for k, v in plan.items() if k != "dry_run"},
-        "confirm": True, "method": method, "previous_installation_id": "e5" * 16 if method == "firmware" else None,
+        "confirm": True, "method": method, "review_sha256": REVIEW,
+        "previous_installation_id": "e5" * 16 if method == "firmware" else None,
     }
     assert submitted["grace"] == (recovery == "grace")
     assert submitted["oneshot"] == (recovery == "oneshot")
@@ -303,12 +374,48 @@ def test_review_locks_exact_bytes_method_and_confirmation(display_page, recovery
     p.locator("#modal-title", has_text="Installed for").wait_for()
     assert RECORD in p.locator("#modal-body").inner_text()
     assert "/test/backup.bin" in p.locator("#modal-body").inner_text()
+    if recovery == "oneshot":
+        assert choice in p.locator("#modal-body").inner_text()
+        help_panel.locator("summary").click()
+        assert "keep the installation for later boots" in help_panel.inner_text()
+        assert f"confirm {PORT} --installation-id {RECORD} --confirm" in help_panel.inner_text()
     p.keyboard.press("Escape")
     p.locator("#guided-feedback").wait_for(state="hidden")
     if not expert:
         assert p.locator("#guided-body-5").is_visible()
         assert p.locator("#guided-confirm-btn").is_enabled() == (recovery == "oneshot")
     assert not model.bodies("/api/write")
+
+
+@pytest.mark.parametrize("method,field,value", [
+    ("systemd", "review_sha256", None), ("systemd", "review_sha256", "AB" * 32),
+    ("systemd", "boot_targets", BOOT_TARGETS),
+    ("firmware", "boot_targets", []), ("firmware", "boot_targets", [42]),
+    ("firmware", "recovery_entry", None), ("firmware", "recovery_entry", "false"),
+])
+def test_incomplete_installation_plan_never_offers_confirmation(display_page, method, field, value):  # noqa: F811
+    model = display_page
+    _installer(model)
+    reply = model.replies[PERSIST]
+
+    def incomplete(body):
+        plan = reply(body)
+        if value is None:
+            del plan[field]
+        else:
+            plan[field] = value
+        return plan
+
+    model.replies[PERSIST] = incomplete
+    page = _edit(model)
+    page.locator("#guided-persist-btn").click()
+    page.locator("#persist-method").select_option(method)
+    page.locator("#persist-check").click()
+    page.get_by_role("alertdialog", name="Installation check failed").wait_for()
+    assert not page.locator("#persist-confirm").count()
+    request, = model.bodies(PERSIST)
+    assert request["dry_run"] and "confirm" not in request
+
 
 def test_owned_replacement_uses_only_the_matching_installation(display_page, monkeypatch):  # noqa: F811
     from edid_wizard.modifier.hdmi import set_vrr_range
@@ -326,9 +433,7 @@ def test_owned_replacement_uses_only_the_matching_installation(display_page, mon
         return RECORD
 
     monkeypatch.setattr("edid_wizard.web.app.validate_delivery", review)
-    model.replies[PERSIST] = lambda body: {
-        **body, "planned_paths": ["/simulated/override.bin"], "previous_installation_id": RECORD,
-    }
+    _installer(model)
     model.read()
     page = model.page
     page.evaluate("""async () => {
@@ -340,6 +445,14 @@ def test_owned_replacement_uses_only_the_matching_installation(display_page, mon
     page.locator("#guided-persist-btn:enabled").wait_for()
     assert page.locator("#guided-trial-btn").is_disabled() and page.locator("#mod-write-btn").is_disabled()
     assert "saved original" in page.locator("#guided-delivery-reason").inner_text()
+    page.locator("#guided-export-btn").click()
+    page.locator("#mod-export-draft").wait_for()
+    assert page.locator("#export-download").is_disabled()
+    page.locator("#mod-export-draft").check()
+    with page.expect_download() as download:
+        page.locator("#export-download").click()
+    assert download.value.suggested_filename == "edid-draft.bin"
+    assert download.value.path().read_bytes().hex() == page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex")
     page.locator("#guided-persist-btn").click()
     method = page.locator("#persist-method")
     assert method.input_value() == "systemd" and method.is_disabled()
@@ -347,6 +460,11 @@ def test_owned_replacement_uses_only_the_matching_installation(display_page, mon
     page.locator("#persist-check").click()
     page.locator("#persist-confirm").wait_for()
     assert RECORD in page.locator("#modal-body").inner_text()
+    help_panel = page.locator("#modal-body .guided-command")
+    help_panel.locator("summary").click()
+    assert "offline draft" in help_panel.inner_text()
+    assert "edid-modified.bin" not in help_panel.inner_text()
+    assert help_panel.locator("code").all_inner_texts() == [f"sudo {admin_cli()} persist-status {PORT}"]
     page.keyboard.press("Escape")
     page.locator("#guided-persist-btn:enabled").wait_for()
     model.status[PORT]["installation_id"] = "bc" * 16
@@ -462,6 +580,8 @@ def test_error_dialog_shows_safe_administrative_check_for_resolved_method(displa
     commands = error.locator("code").all_inner_texts()
     assert commands[-1] == f"sudo {admin_cli()} persist {PORT} edid-modified.bin --method {method} --grace --dry-run"
     assert not any("--confirm" in command for command in commands)
+    expected = hashlib.sha256(bytes.fromhex(model.bodies(PERSIST)[0]["edid_hex"])).hexdigest()
+    assert expected in error.inner_text() and "--review-sha256 DIGEST --confirm" in error.inner_text()
     if code == "kernel_lockdown":
         assert "Firmware cannot run a one-shot trial" in error.inner_text()
         p.keyboard.press("Escape")
@@ -476,12 +596,66 @@ def test_error_dialog_shows_safe_administrative_check_for_resolved_method(displa
         assert error.locator("code").all_inner_texts() == [f"sudo {admin_cli()} persist-status {PORT}"]
 
 
+def test_detached_ownerless_journal_is_visible_without_mutation_controls(display_page):  # noqa: F811
+    model, page = display_page, display_page.page
+    journal = f"/test/transaction-{OWNER}.json"
+    model.status[OWNER] = {
+        "transaction_pending": True, "effective_hex": None, "issues": [f"Recovery record: {journal}"],
+    }
+
+    def assert_read_only():
+        for action in ("open-saved", "confirm", "revert", "reload"):
+            assert page.locator(f"#guided-{action}-btn").is_disabled()
+        assert page.locator("#guided-reload-btn").is_hidden()
+        assert page.locator("#guided-remove-group").is_hidden()
+
+    page.evaluate("EDIDWIZ.statusBar.refresh()")
+    # Manage rechecks the inventory. Hold that request to exercise both states.
+    model.delay.add(STATUS)
+    with page.expect_request("**/api/persist-status"):
+        page.locator("#status-manage-btn", has_text="1 pending").click()
+    assert page.locator("#guided-recovery-select").is_disabled()
+    assert_read_only()
+    model.delay.clear()
+    model.release()
+    page.locator("#guided-recovery-select:enabled").wait_for()
+    assert page.locator("#guided-recovery-select").input_value() == OWNER
+    notice = page.locator("#guided-recovery-notice")
+    assert notice.is_visible() and journal in notice.inner_text()
+    assert_read_only()
+    page.locator("#guided-recovery-details summary").click()
+    commands = page.locator("#guided-recovery-details code").all_inner_texts()
+    assert commands == [f"sudo {admin_cli()} persist-status {OWNER}"]
+    for route in (PERSIST, "/api/confirm", "/api/unpersist", "/api/unpersist-group", "/api/retry-service-reload"):
+        assert not model.bodies(route)
+
+
+def test_consumed_one_shot_offers_removal_without_keep_or_restart(display_page):  # noqa: F811
+    model, page = display_page, display_page.page
+    model.status[PORT] = _record(
+        installed_method="udev", udev_rule=True, udev_oneshot=True, state_label="oneshot_consumed",
+        apply_verified=False, persisted_hex=display_variant().hex(),
+    )
+    _edit(model, expect_ready=False)
+    _status(page, "oneshot_consumed")
+    page.locator("#status-summary-body", has_text="Remove").wait_for(state="attached")
+    reason = page.locator("#guided-delivery-reason", has_text="Remove the installation").inner_text()
+    assert "keep" not in reason.lower() and page.locator("#guided-persist-btn").is_disabled()
+    page.locator("#status-manage-btn").click()
+    page.locator("#guided-revert-btn:enabled").wait_for()
+    assert page.locator("#guided-confirm-btn").is_disabled()
+    notice = page.locator("#guided-recovery-notice").inner_text()
+    assert notice == reason and "restart" not in notice.lower()
+
+
 @pytest.mark.parametrize("oneshot", [False, True], ids=["grace", "oneshot"])
 def test_udev_confirmation_explains_what_keeping_the_trial_changes(display_page, oneshot):  # noqa: F811
     page = _recovery(
         display_page, connector=PORT, installed_method="udev", udev_rule=True, udev_oneshot=oneshot,
         trial_boot_id=None if oneshot else "4e" * 16,
     )
+    notice = page.locator("#guided-recovery-notice").inner_text()
+    assert ("later display events and boots" in notice) == oneshot
     page.locator("#guided-confirm-btn").click()
     page.locator("#modal-root[open]").wait_for()
     message = page.locator("#modal-body").inner_text()

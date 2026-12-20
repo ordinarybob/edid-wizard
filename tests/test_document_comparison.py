@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from edid_wizard import cli
 from edid_wizard.diff import compare_documents, diff_edid_fields_text
 from edid_wizard.format import (
     format_all_fields,
@@ -27,6 +28,9 @@ from edid_wizard.modifier import (
 )
 from edid_wizard.modifier.hdmi import set_allm
 from edid_wizard.parser import parse_edid
+from tests.test_cru_interchange_parity import _cta as _cta_block
+from tests.test_cru_interchange_parity import _edid
+from tests.test_displayid_records import _section
 
 
 def _document(lg, *extensions):
@@ -255,3 +259,119 @@ def test_vtb_descriptor_and_opaque_record_are_both_accounted_for(lg_g4):
     assert "VTB DTD 1" in dict(format_all_fields(changed))
     assert any(row["field"] == "extensions[1].vtb.detailed_timings[0].h_front_porch" for row in report["field_diffs"])
     assert any(row["field"] == "extensions[2].cta.records[0].payload" for row in report["field_diffs"])
+
+
+def _vendor_edit(mixed):
+    original = _edid(_section(bytes.fromhex("7e 00 04 00 11 22 01")))
+    wire = bytes.fromhex("7e 00 04 00 11 22 02")
+    base = bytearray(original[:128])
+    plan = []
+    if mixed:
+        base[23] = 130
+        plan.append({"type": "set_base_features", "params": {"gamma": 2.3}})
+    params = {"index": 1, "action": "replace", "position": 0, "wire": wire.hex()}
+    plan.append({"type": "edit_record", "params": params})
+    return original, checksum_block(base) + _section(wire), plan
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["vendor-only", "gamma-and-vendor"])
+def test_cli_diff_and_modify_preview_show_displayid_vendor_edit(tmp_path, capsys, mixed):
+    original, changed, plan = _vendor_edit(mixed)
+    source, candidate = tmp_path / "original.bin", tmp_path / "changed.bin"
+    edits, target = tmp_path / "plan.json", tmp_path / "draft.bin"
+    source.write_bytes(original)
+    candidate.write_bytes(changed)
+    edits.write_text(json.dumps(plan), encoding="utf-8")
+    expected = [
+        "Gamma: 2.2 -> 2.3",
+        "Extension 1 · DID Record 0 (0x7E) · payload bytes [3]: 01 -> 02",
+    ] if mixed else ["extensions[1].displayid.records[0].payload: 00112201 -> 00112202"]
+    command = ["diff", str(source), str(candidate)]
+    assert cli.main(command) == 0
+    assert capsys.readouterr().out.splitlines() == expected
+    assert cli.main([*command, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert not report["identical"]
+    # Base gamma and checksum, then vendor data and the embedded DisplayID checksum.
+    offsets = [23, 127, 139, 140] if mixed else [139, 140]
+    assert report["total_byte_changes"] == len(offsets)
+    assert report["byte_changes"] == [
+        {"offset": f"0x{i:04X}", "original": f"0x{original[i]:02X}", "modified": f"0x{changed[i]:02X}"}
+        for i in offsets
+    ]
+    assert cli.main(["modify", str(source), "--plan", str(edits), "-o", str(target), "--draft", "--dry-run"]) == 0
+    preview = capsys.readouterr().out.splitlines()
+    assert [line for line in preview if line.startswith("  ")] == [
+        "  " + line.replace(" -> ", " → ") for line in expected
+    ]
+    assert source.read_bytes() == original and not target.exists()
+
+
+def test_opaque_diff_skips_decoded_displayid_fields_and_unchanged_bytes():
+    def document(brightness, rgb, vendor):
+        return parse_edid(_edid(_section(
+            bytes.fromhex(f"2e 00 06 00 {brightness} d0 5f dc 65"),
+            bytes.fromhex(f"7e 00 05 3a 02 92 {rgb} 00"),
+            bytes.fromhex("7e 00 04 ab cd ef 99"),
+            bytes.fromhex(f"7e 00 06 00 11 22 {vendor}"),
+        )))
+
+    old = document("45", "00", "01 aa cc")
+    new = document("46", "80", "02 aa e7")
+    lines = diff_edid_fields_text(old, new)
+    assert len(lines) == 3
+    assert "Minimum SDR Luminance" in lines[0] and "DID DisplayPort" in lines[1]
+    assert lines[2] == "Extension 1 · DID Record 3 (0x7E) · payload bytes [3, 5]: 01 CC -> 02 E7"
+
+
+def test_api_mixed_edit_keeps_displayid_payload_and_physical_offsets():
+    pytest.importorskip("flask")
+    from edid_wizard.web.app import create_app
+    from tests.web_helpers import authenticated_client, delivery
+
+    original, changed, plan = _vendor_edit(True)
+    client = authenticated_client(create_app())
+    response = client.post("/api/modify", json={"edid_hex": original.hex(), "modifications": plan})
+    assert response.status_code == 200
+    result = response.json
+    assert result["edid_hex"] == changed.hex()
+    assert result["document"]["extensions"][0]["records"][0]["wire"] == "7e000400112202"
+    comparison = client.post("/api/diff", json={"original_hex": original.hex(), "modified_hex": changed.hex()})
+    assert comparison.json == result["diff"]
+    assert [row["offset"] for row in result["diff"]["byte_changes"]] == ["0x0017", "0x007F", "0x008B", "0x008C"]
+    assert result["diff"]["field_diffs"] == [
+        {"field": "base.features.gamma", "original": 2.2, "modified": 2.3},
+        {"field": "extensions[1].displayid.records[0].payload", "original": "00112201", "modified": "00112202"},
+    ]
+    assert result["review"]["can_draft"] and not result["review"]["can_activate"]
+    ticket = delivery(result, original.hex())
+    assert client.post("/api/export", json={**ticket, "draft": True}).data == changed
+
+
+def test_inspect_keeps_invalid_brightness_record_without_nonfinite_json(tmp_path, capsys):
+    wire = bytes.fromhex("2e 00 06 00 7c d0 5f dc 65")
+    path = tmp_path / "infinite-brightness.bin"
+    path.write_bytes(_edid(_section(wire)))
+    assert cli.main(["inspect", str(path), "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    json.dumps(document, allow_nan=False)
+    section, = document["extensions"]
+    assert section["records"][0]["wire"] == wire.hex()
+    assert section["decoded"]["brightness_ranges"] == []
+    assert any("Invalid brightness luminance at payload byte 0" in note for note in document["warnings"])
+
+
+def test_conflicting_hdmi_records_do_not_present_an_inferred_limit():
+    pytest.importorskip("flask")
+    from edid_wizard.web.app import create_app
+    from tests.web_helpers import authenticated_client
+
+    original = _edid(_cta_block("65 03 0c 00 10 00"))
+    added = {"type": "edit_record", "params": {"index": 1, "action": "add", "wire": "65030c002000"}}
+    client = authenticated_client(create_app())
+    response = client.post("/api/modify", json={"edid_hex": original.hex(), "modifications": [added]})
+    assert response.status_code == 200
+    document, review = response.json["document"], response.json["review"]
+    assert document["limits"] is None and "Conflicting HDMI capability blocks" in document["warnings"]
+    assert not review["valid_export"] and not review["can_activate"]
+    assert "Conflicting HDMI capability blocks" in review["errors"]

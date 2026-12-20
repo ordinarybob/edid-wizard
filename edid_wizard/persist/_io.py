@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .._atomic import atomic_write, sync_directory
-from .._errors import PersistenceRollbackError, PersistError
+from .._errors import ConfirmGateError, PersistenceRollbackError, PersistError
 from .._naming import validate_connector
 from ..backup import _read_file
 from ._paths import Paths, _install_lock_path
@@ -164,14 +164,17 @@ class Snapshot:
         return cls(stat.S_IMODE(info.st_mode), data, info.st_dev, info.st_ino, (info.st_uid, info.st_gid))
 
     @classmethod
-    def capture(cls, path: Path) -> Snapshot | None:
+    def capture(cls, path: Path, *, limit: int | None = None) -> Snapshot | None:
         info = regular_file(path)
         if info is None:
             return None
+        if limit is not None and info.st_size > limit:
+            raise PersistError(f"File exceeds {limit} bytes at {path}")
         data = _read_file(path, info.st_size)
-        if len(data) != info.st_size or not os.path.samestat(info, path.lstat()):
+        snapshot = cls.from_stat(info, data)
+        if len(data) != info.st_size or snapshot != cls.from_stat(path.lstat(), data):
             raise PersistError(f"File changed during capture: {path}")
-        return cls.from_stat(info, data)
+        return snapshot
 
     @classmethod
     def write(
@@ -182,6 +185,10 @@ class Snapshot:
         result = cls.from_stat(published[0], data)
         result.verify(path)
         return result
+
+    def fingerprint(self) -> list[object]:
+        """Stable JSON identity for reviews and reload retries without including file contents."""
+        return [self.device, self.inode, list(self.owner), self.mode, hashlib.sha256(self.data).hexdigest()]
 
     def verify(self, path: Path) -> None:
         if self.capture(path) != self:
@@ -234,6 +241,27 @@ class Transaction:
         # through commit and rollback without nesting archives on every edit.
         tx.retained = set(retained)
         return tx
+
+    def retain_backup(self, connector: str, installation_id: str, *, optional: bool = False) -> None:
+        """Guard an archive through commit and compensation without copying it into the journal."""
+        path = self.roots.backup(connector, installation_id)
+        if path in self.previous or connector not in (self.members or {self.connector}):
+            raise RuntimeError(f"Invalid retained backup for {connector}")
+        try:
+            before = Snapshot.capture(path)
+        except OSError as exc:
+            # Explicit removal can still retire an owner with an unusable archive.
+            if optional and (exc.errno == errno.ELOOP or isinstance(exc, PermissionError)):
+                return
+            raise
+        if before is None and not optional:
+            raise ConfirmGateError(f"Required installation backup changed. Missing file at {path}")
+        self.previous[path] = before
+        self.retained.add(path)
+        if self.members:
+            # Include this dependency in the per-owner checks before re-enabling
+            # a service. The list of files to retire was fixed at construction.
+            self.members[connector].append(path)
 
     def require_unused(self) -> None:
         if any(snapshot is not None for snapshot in self.previous.values()):
@@ -301,8 +329,8 @@ class Transaction:
         return {
             "services": self.services,
             "files": {
-                str(p): (b.device, b.inode, b.owner, b.mode, hashlib.sha256(b.data).hexdigest()) if b else None
-                for p, b in self.previous.items() if p not in new_backups
+                str(p): before.fingerprint() if before is not None else None
+                for p, before in self.previous.items() if p not in new_backups
             },
         }
 
@@ -444,12 +472,12 @@ class Transaction:
                         failures.append(f"Activation mismatch for {name}")
                 except Exception as exc:
                     failures.append(str(exc))
-        if self.removal_paths or self.retained:
-            # Keep the shared journal if any owner differs, even for a failure
-            # before the first unlink or an installation with disabled units.
-            attempt(self.check_owner)
         if self.reload_udev:
             attempt(command, "udevadm", "control", "--reload-rules")
+        if self.removal_paths or self.retained or self.retry_reload:
+            # Recheck restored owners and their backups after the last service
+            # operation, even if no file was retired or no unit was enabled.
+            attempt(self.check_owner)
         return failures
 
     def capture_services(self, units: Sequence[Path]) -> None:
@@ -457,9 +485,17 @@ class Transaction:
         for unit in units:
             self.services[unit.name] = service_enabled(unit.name, strict=True) if self.previous.get(unit) else False
 
+    def check_activation(self) -> None:
+        """Verify the expected registration of each changed service, including retired units."""
+        for name, expected in self.changed_units.items():
+            retired = not expected and any(path.name == name for path in self.retired)
+            if service_enabled(name, strict=True, retired=retired) != expected:
+                raise PersistError(f"Activation changed before commit for {name}")
+
     @contextmanager
     def protect(
         self, units: Sequence[Path] = (), *, boot: AbstractContextManager[None] | None = None,
+        verify_display: Callable[[], None] | None = None,
     ) -> Iterator[Transaction]:
         self.capture_services(units)
         journal_bytes = encode_json(self.serialize())
@@ -469,10 +505,11 @@ class Transaction:
             # Retain the bootloader and image snapshots until both succeed.
             with boot if boot is not None else nullcontext():
                 yield self
-                for name, expected in self.changed_units.items():
-                    retired = not expected and any(path.name == name for path in self.retired)
-                    if service_enabled(name, strict=True, retired=retired) != expected:
-                        raise PersistError(f"Activation changed before commit for {name}")
+                self.check_activation()
+                # Service queries can wait for the manager. Recheck displays while
+                # rollback of the boot image, services and files is still armed.
+                if verify_display is not None:
+                    verify_display()
                 for path in self.previous:
                     if path in self.retired:
                         if regular_file(path) is not None:
@@ -509,6 +546,17 @@ class Transaction:
             hint = ""
             if self.retry_reload and len(failures) == 1 and not getattr(exc, "rollback_failed", False):
                 journal["reload_roots"] = asdict(self.roots)
+                # Restoration can replace inodes. Bind only this local retry to the
+                # verified post-rollback files, leaving portable archives unchanged.
+                for path, restored in self.previous.items():
+                    if restored is not None and path not in self.retained:
+                        journal["files"][str(path)]["fingerprint"] = restored.fingerprint()
+                if self.retained:
+                    # A later retry must verify the same private archives as compensation.
+                    journal["reload_backups"] = {
+                        str(path): before.fingerprint() if before is not None else None
+                        for path, before in self.previous.items() if path in self.retained
+                    }
                 journal["reload_id"] = hashlib.sha256(encode_json(journal)).hexdigest()
             try:
                 guard.verify(self.journal)

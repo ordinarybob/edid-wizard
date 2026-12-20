@@ -52,8 +52,8 @@ from .parser import (
 )
 from .parser._common import AUDIO_CODEC_FLAGS, SPEAKER_IDS, SPEAKER_LAYOUTS
 from .parser.displayid import displayid_version_issue
-from .signals import Mode, Signal, inventory
-from .timing import TIMING_METHODS
+from .signals import HDMI_VICS, Mode, Signal, inventory
+from .timing import TIMING_METHODS, _recover_refresh_hz
 from .validation import (
     DSC_SLICES,
     FRL_GBPS,
@@ -105,6 +105,22 @@ _VENDOR_NAMES = {
 }
 
 
+def _edit_rates(timing: DetailedTiming | DisplayIdTiming) -> dict[str, float | None]:
+    """Recover manual targets for opening and for a paste across clock precisions."""
+    if isinstance(timing, DetailedTiming):
+        ht, vt, step = timing.h_total, timing.frame_v_total, 10
+    else:
+        ht, vt = timing.h_active + timing.h_blank, timing.v_active + timing.v_blank
+        step = 1 if timing.timing_type == 7 else 10
+
+    def recover(tick: int) -> float | None:
+        # CRU rounds a copied clock upward before running Init at the destination.
+        clock = (timing.pixel_clock_khz + tick - 1) // tick * tick
+        return _recover_refresh_hz(clock, ht, vt, interlaced=timing.interlaced, clock_step_khz=tick)
+
+    return {"edit_refresh_hz": recover(step), "other_step_refresh_hz": recover(1 if step == 10 else 10)}
+
+
 def _json_value(value: Any) -> Any:
     if isinstance(value, bytes):
         return value.hex()
@@ -117,6 +133,8 @@ def _json_value(value: Any) -> Any:
         return [_json_value(v) for v in value]
     if not isinstance(value, type) and is_dataclass(value):
         result = {f.name: _json_value(getattr(value, f.name)) for f in fields(value)}
+        if isinstance(value, (DetailedTiming, DisplayIdTiming)):
+            result.update(_edit_rates(value))
         if isinstance(value, DetailedTiming):
             for name in ("h_total", "frame_v_total", "frame_v_active", "frame_v_blanking",
                          "frame_v_front_porch", "frame_v_sync_width", "refresh_rate", "h_rate_khz", "frame_rate"):
@@ -236,7 +254,8 @@ def inspect_document(edid: EdidData) -> dict[str, Any]:
         "display_name": edid.display_name, "product_information": _json_value(edid.product_information),
         "base": _json_value(edid.base), "free_descriptors": sum(is_padding(s) for s in base_slots(edid.base.raw)),
         "extensions": [_extension(e) for e in edid.extensions],
-        "extension_override": extension_override(edid.raw), "effective_extension_count": edid.effective_extension_count,
+        "extension_override": extension_override(edid.raw),
+        "effective_extension_count": edid.effective_extension_count,
         "modes": _json_value(modes.modes), "limits": limits, "drm_vrr_range": drm_range,
         "six_bpc_restriction": six_bpc_restriction(edid),
         "warnings": list(dict.fromkeys(warnings)), "unresolved": modes.unresolved,
@@ -253,6 +272,7 @@ def editor_catalog() -> dict[str, Any]:
         "timing_methods": dict(TIMING_METHODS), "extensions": dict(EXTENSION_KINDS),
         "established": [item[2] for item in ESTABLISHED_TIMINGS], "established_iii": list(ESTABLISHED_III),
         "cta_modes": _json_value(CTA_MODES), "dmt_modes": _json_value(DMT_MODES),
+        "hdmi_vics": _json_value(HDMI_VICS),
         "dmt_standard_codes": _json_value(DMT_STANDARD_CODES),
         "formats": _json_value(AUDIO_FORMAT_NAMES), "sample_rates": list(SAMPLE_RATES_KHZ),
         "audio_extensions": _json_value(AUDIO_EXTENSION_NAMES), "video_formats": video_format_catalog(),
@@ -345,8 +365,10 @@ def edit_with_origins(
     return parse_edid(document.raw), document.block_origins, from_original
 
 
-def _range_advice(before: EdidData, after: EdidData) -> list[str]:
-    """Driver-specific advice for changed ranges, separate from validation."""
+def change_advice(before: EdidData, after: EdidData) -> list[str]:
+    """Explain driver effects of changed ranges after validating the proposed bytes."""
+    if before.raw == after.raw:
+        return []
     warnings = []
     try:
         prior, band = drm_vrr_range(before), drm_vrr_range(after)
@@ -374,7 +396,30 @@ def _range_advice(before: EdidData, after: EdidData) -> list[str]:
         except ValueError:
             # Conflicting records are reported by the regular link checks.
             pass
+    if before.raw[24] & 1 and (
+        not after.raw[24] & 1 or before.base.display_range_limits != after.base.display_range_limits
+    ):
+        try:
+            inferred = drm_inferred_modes(before, inventory(before))
+            if inferred - drm_inferred_modes(after, inventory(after)):
+                warnings.append("The changed range can remove modes Linux infers from the display limits.")
+        except ValueError as exc:
+            warnings.append(f"Could not compare the modes Linux infers from the display limits. {exc}")
     return warnings
+
+
+def validate_export_with_advice(before: EdidData, after: EdidData) -> list[str]:
+    """Preserve advice about valid file edits even if the target later rejects them."""
+    validate_export(before.raw, after.raw)
+    return change_advice(before, after)
+
+
+def warning_groups(warnings: list[str], existing: set[str]) -> dict[str, list[str]]:
+    """Preserve display order within each group, including warnings about relocated records."""
+    return {
+        "existing_warnings": [w for w in warnings if w in existing],
+        "new_warnings": [w for w in warnings if w not in existing],
+    }
 
 
 def review_document(original: bytes, candidate: bytes) -> dict[str, Any]:
@@ -391,21 +436,10 @@ def review_document(original: bytes, candidate: bytes) -> dict[str, Any]:
     try:
         after, before = parse_edid(candidate), parse_edid(original)
         warnings, existing = compare_observations(before, after)
-        validate_export(original, candidate)
+        warnings.extend(validate_export_with_advice(before, after))
     except ValueError as exc:
         errors.append(str(exc))
     if not errors:
-        if before.raw != after.raw:
-            warnings.extend(_range_advice(before, after))
-        if before.raw[24] & 1 and (
-            not after.raw[24] & 1 or before.base.display_range_limits != after.base.display_range_limits
-        ):
-            try:
-                inferred = drm_inferred_modes(before, inventory(before))
-                if inferred - drm_inferred_modes(after, inventory(after)):
-                    warnings.append("The changed range can remove modes Linux infers from the display limits.")
-            except ValueError as exc:
-                warnings.append(f"Could not compare the modes Linux infers from the display limits. {exc}")
         try:
             validate_candidate(original, candidate)
         except ValueError as exc:
@@ -416,6 +450,5 @@ def review_document(original: bytes, candidate: bytes) -> dict[str, Any]:
         "can_draft": not draft, "draft_errors": draft,
         "valid_export": not errors, "can_activate": not errors and not activation,
         "errors": errors, "activation_errors": errors or activation,
-        "warnings": warnings, "existing_warnings": [w for w in warnings if w in existing],
-        "new_warnings": [w for w in warnings if w not in existing],
+        "warnings": warnings, **warning_groups(warnings, existing),
     }

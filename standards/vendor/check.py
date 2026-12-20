@@ -245,7 +245,7 @@ def check_vision_v2():
     rejected("exactly", set_dolby_vision, base, target_min_pq=1)
     rejected("exactly", set_dolby_vision, base, target_max_pq=4095)
     # These plausible prefixes have unsupported lengths or versions.
-    for version, size in ((0, 16), (0, 18), (1, 8), (1, 9), (1, 11), (2, 2), (3, 7)):
+    for version, size in ((0, 16), (0, 18), (0, 21), (1, 8), (1, 9), (1, 11), (2, 2), (3, 7)):
         raw = bytes([228 + size]) + hx("01 46d000") + bytes([32 * version]) + bytes(size - 1)
         doc = sink(raw)
         dv = doc.cta.dolby_vision_vsdb

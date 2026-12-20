@@ -98,6 +98,53 @@ def test_second_preflight_refusal_prevents_any_commands(live, edits, monkeypatch
     assert not device.commands and not live.notices
 
 
+@pytest.mark.parametrize("when", ["backup", "peer-scan"])
+def test_group_checks_force_before_first_command_and_at_each_target(live, edits, monkeypatch, when):
+    device = live.device
+    load = system.load_override_snapshot
+    detect = system._Endpoint.detect
+
+    def after_backup(path):
+        saved = load(path)
+        if when == "backup" and saved.connector == DP:
+            live.force.write_bytes(b"on\n")
+        return saved
+
+    def after_scan(target, expected):
+        detect(target, expected)
+        if when == "peer-scan" and target.connector == HDMI:
+            live.force.write_bytes(b"on\n")
+
+    monkeypatch.setattr(system, "load_override_snapshot", after_backup)
+    monkeypatch.setattr(system._Endpoint, "detect", after_scan)
+    with pytest.raises(ValueError, match="forced"), system.write_group_trial(edits, confirm=True, **device.options):
+        pytest.fail("A forced display cannot enter a group trial")
+    assert device.commands == ([] if when == "backup" else [edits[0].candidate, edits[0].original])
+    assert live.notices == ([] if when == "backup" else [HDMI, HDMI])
+    _check(device, edits, active=False)
+
+
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("expected_empty", [False, True])
+def test_bound_slot_mismatch_refuses_every_backup(live, edits, group, expected_empty):
+    device = live.device
+    expected = b"" if expected_empty else device.previous
+    actual = device.previous if expected_empty else b""
+    device.node().write_bytes(actual)
+    hdmi, dp = edits
+    if group:
+        request = [replace(hdmi, expected_override=hdmi.original), replace(dp, expected_override=expected)]
+        trial = system.write_group_trial(request, confirm=True, **device.options)
+    else:
+        trial = system.write_trial(
+            DP, dp.candidate, expected_override=expected, confirm=True, activate=True, **device.options,
+        )
+    with pytest.raises(ValueError, match="override"), trial:
+        pytest.fail("The staged override changed after review")
+    assert not device.backup.exists() and not device.commands and not live.notices
+    assert device.node().read_bytes() == actual and device.node(HDMI).read_bytes() == hdmi.original
+
+
 @pytest.mark.parametrize("staged_match", [False, True])
 @pytest.mark.parametrize("retain", [False, True])
 def test_distinct_candidates_restore_independent_states_and_backups(live, edits, monkeypatch, staged_match, retain):
@@ -170,6 +217,7 @@ def command(live, edits, monkeypatch, tmp_path):
     device = live.device
     read = partial(system.read_edid_from_drm, drm_base=str(device.drm))
     monkeypatch.setattr(system, "read_edid_from_drm", read)
+    monkeypatch.setattr(system, "override_status", partial(system.override_status, **device.options))
     monkeypatch.setattr(system, "write_group_trial", partial(system.write_group_trial, **device.options))
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
     args = ["write-group"]
@@ -256,7 +304,10 @@ def test_cli_one_timed_prompt_and_independent_recovery(command, live, edits, mon
     assert set(backups) == {DP, HDMI} and not device.backup.exists()
     for edit in edits:
         path = backups[edit.connector]
-        assert f"restore-override {shlex.quote(str(path))} --confirm" in output
+        preview = f"restore-override {shlex.quote(str(path))} --dry-run"
+        undo = f"restore-override {shlex.quote(str(path))} --confirm"
+        assert preview in output and undo in output and output.index(preview) < output.index(undo)
+        assert "--review-sha256" in output
         assert system.load_override_snapshot(path).applied == edit.candidate
     _check(device, edits, active=outcome == "keep")
 

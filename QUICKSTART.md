@@ -4,7 +4,7 @@
 
 ## Save the original
 
-In the browser, select a connector and choose **Read display**. In the status bar, choose **Save original** and **Download original**. The file `edid-original.bin` contains the original EDID bytes with no browser edits. Keep it private because it may contain a serial number. If you started from a file, this saves its decoded EDID as a binary. Use the downloaded path in place of `$HOME/original.bin` below.
+In the browser, select a connector and choose **Read display**. In the status bar, choose **Save original** and **Download original**. The file `edid-original.bin` contains the original EDID bytes with no browser edits. Keep it private. Changing the numeric serial with `modify --serial` leaves text descriptors and extension identifiers intact. If you started from a file, this saves its decoded EDID as a binary. Use the downloaded path in place of `$HOME/original.bin` below.
 
 For a terminal read, start with the following commands in Bash.
 
@@ -47,7 +47,17 @@ In **Expert → All modes**, locate the detailed timing and note its block.
 
 Check the resulting rate and changed bytes, then choose **Apply changes** and **Export**. For records that refer to other modes, choose **Reset list** and review the linked modes together. [Editing and standards](STANDARDS.md) includes working file examples, byte limits and ordered CLI plans.
 
-An offline file can be edited and exported. Testing or installing from the browser requires a current connector read. If a port is unplugged or its status is unknown, the editor cannot use cached bytes as a current read. Changing the selector invalidates the previous target. Read it again before making device changes.
+**Review a file for this display.** After **Read display**, save your original. If you have edits, save them and choose **Reset browser copy**. In the status bar, choose **Review file for display**, select a complete EDID and choose **Compare file**. If the fresh display read differs, read the display again and restart the comparison.
+
+Check the connector, warnings, differences and SHA-256 hashes. The hashes cover the display read and the decoded EDID. A text file's own hash will differ.
+
+- **Apply changes** updates only the browser copy.
+- **Keep as offline draft** keeps the edit in the browser with display testing blocked.
+- Identical EDID bytes show **No pending changes to apply.** There is no apply button.
+
+**Open file** loads a separate offline document. An offline file can be edited and exported. Testing or installing from the browser requires a current connector read. If a port is unplugged or its status is unknown, the editor cannot use cached bytes as a current read. Changing the selector invalidates the previous target. Read it again before making device changes.
+
+**Keep offline drafts separate.** Use **Save an offline draft** or `modify --draft` for work in progress. The CLI reports `can_activate` as false for an explicit draft, even when the same bytes pass ordinary export checks. The file itself carries no draft or approval marker. Before testing a change, export a regular copy and check it against your display.
 
 ## Check the saved bytes
 
@@ -57,7 +67,15 @@ edid-wizard validate "$HOME/candidate.bin" --original "$HOME/original.bin"
 edid-wizard validate "$HOME/candidate.bin" --connector "$port"
 ```
 
-Resolve file errors and unexpected differences before continuing. An offline draft is for design work only. If `validate --connector` fails, do not start a live trial.
+Read the scope beside `PASS` or `FAIL`. Each check leaves the display unchanged.
+
+| Command | What it checks |
+| --- | --- |
+| `validate FILE` | File export rules using the file itself as the baseline. It has no independent evidence of the display's capabilities. |
+| `validate FILE --original ORIGINAL` | File export rules against your saved original. This works offline and allows identity edits. |
+| `validate FILE --connector PORT` | Compatibility with the EDID Linux reports now, including display identity, advertised limits and driver size restrictions. |
+
+A comparison labels existing and new warnings separately. With `--json`, look for `scope`, `issues` and `warnings`. The `existing_warnings` and `new_warnings` lists appear when a comparison is available. Investigate warnings and unexpected differences even after a pass. A pass cannot certify standards compliance or guarantee a visible picture. If the connector check fails, stop before a live trial.
 
 **Replacing a systemd or udev installation?** The connector check uses the EDID Linux reports now. An active override can hide a capability you want to restore. If that explains the failure, check the installation ID and use the [boot trial preview](#configure-a-boot-trial) with the same method or a [systemd group preview](#stage-several-displays-for-the-next-boot) with `--replace`. The preview can verify a replacement against the saved original. Stop if it fails.
 
@@ -73,17 +91,29 @@ In an [administrator web session](INSTALL.md#optional-administrator-web-session)
 2. Choose **Start trial** to apply the temporary override. Record the backup path. Closing the dialog leaves the timer running.
 3. Choose **Keep** only after testing the change. If the mode is missing or you cannot finish the check, choose **Undo now**. Let the timer expire if the screen goes blank. Keep the server running until it reports the outcome.
 
+After **Keep**, choose **Trial history → Check current state** to compare the trial with the EDID Linux reports now and the override waiting in the slot. These can differ after a reconnect or another change. For a previous trial, use the matching [backup and recovery preview](TROUBLESHOOTING.md#undo-a-temporary-override).
+
 For an interactive terminal trial, preview first.
 
 ```bash
 ew=/opt/edid-wizard/bin/edid-wizard
 sudo "$ew" write "$port" "$HOME/candidate.bin" --grace 30 --dry-run
+sha256sum "$HOME/original.bin" "$HOME/candidate.bin"
 ```
 
-If the target and changes are correct, start the trial.
+Compare the two binary file hashes with **Active SHA-256** and **Proposed SHA-256**. Check the connector, backup directory, timer and confirmation word. The preview hashes cover decoded EDID bytes, so the hashes of text files can differ.
+
+**Check the existing override separately.** A staged override can differ from the EDID Linux reports. For `write` (including `--stage`) and `write-group`, the review digest also covers the exact bytes in each connector’s override slot, or requires it to stay empty. Check the **existing override** hash or `empty` for every connector. Stop if you do not recognize a staged override.
+
+If a preview without administrator access says the override is unreadable, confirmation with that digest can proceed only if the slot is empty. To replace an existing override, repeat the dry run with `sudo` and the root-owned CLI, check the override hash and use the new review digest. Repeat the preview if the slot changes.
+
+**Keep confirmation tied to this preview.** For `write`, `write-group` and `persist`, `--review-sha256` lets you require the same connectors, decoded EDIDs and effective delivery options. Without this optional check, the command can accept a different valid edit at confirmation. A preview leaves the connector available to other processes. If anything changes, inspect a fresh preview.
+
+Copy the 64 lowercase hexadecimal characters shown after `--review-sha256`. This review digest is separate from the two EDID hashes. Paste it at the prompt to start the trial.
 
 ```bash
-sudo "$ew" write "$port" "$HOME/candidate.bin" --grace 30 --confirm
+read -r -p "Trial review SHA-256 " review
+sudo "$ew" write "$port" "$HOME/candidate.bin" --grace 30 --review-sha256 "$review" --confirm
 ```
 
 Record the backup path. Type `KEEP` and press Enter before the deadline only if the intended mode is active and the picture is stable. A timeout or rejected response triggers a restore attempt. Check the terminal for the result. Keeping this trial leaves a temporary override in effect.
@@ -125,13 +155,14 @@ other=card1-DP-1
   --grace 30 --dry-run
 ```
 
-If every pair is correct, start the timed trial from an interactive terminal.
+Check every pair, each [existing override](#test-on-a-display) and the shared trial options. If any slot is unreadable and you intend to replace its contents, repeat the whole preview with `sudo "$ew" write-group` and the same arguments. Copy the value after `--review-sha256` from the final group preview. Keep the same order when you start the timed trial from an interactive terminal.
 
 ```bash
+read -r -p "Group trial review SHA-256 " review
 sudo "$ew" write-group \
   --display "$port" "$HOME/original.bin" "$HOME/candidate.bin" \
   --display "$other" "$HOME/other-original.bin" "$HOME/other-candidate.bin" \
-  --grace 30 --confirm
+  --grace 30 --review-sha256 "$review" --confirm
 ```
 
 Save the backup path for each connector. Type `KEEP` and press Enter only if every display shows a stable picture in its intended mode. A kept group remains temporary. [Restore the group](TROUBLESHOOTING.md#undo-a-group-trial) before staging a boot trial.
@@ -159,7 +190,7 @@ sudo "$ew" persist-group \
   --dry-run
 ```
 
-After checking every target, both hashes and any installation IDs being replaced, copy the 64-character value shown after `--review-sha256`. The group review covers the connectors, active EDIDs, edits, prior installations and boot trial policy. Repeat the review if anything changes.
+For `persist-group`, the review digest is required. After checking every target, both hashes and any installation IDs being replaced or removed, copy the 64-character value shown after `--review-sha256`. The group review covers the connectors, active EDIDs, edits, prior installations and boot trial policy. Repeat the review if anything changes.
 
 ```bash
 read -r -p "Group review SHA-256 " review
@@ -177,7 +208,13 @@ On the trial boot, [verify every display](#verify-and-keep) and check the pictur
 
 ## Configure a boot trial
 
-In an [administrator web session](INSTALL.md#optional-administrator-web-session), choose **Review installation**. Select a method and set **Recovery** to **Trial on the next boot**. Choose **Check installation** to preview the resolved method and files. Check the target, EDID SHA-256 and recovery plan before choosing **Install on** followed by the connector name. Save the installation ID and backup path. If the app requests administrator access, use the exported candidate and the root-owned CLI instead.
+To try a udev override immediately, follow [Try udev on this boot](#try-udev-on-this-boot). For a trial on the next boot, use the steps below.
+
+In an [administrator web session](INSTALL.md#optional-administrator-web-session), choose **Review installation**. Select a method and set **Recovery** to **Trial on the next boot**. Choose **Check installation**. Check the connector, resolved method, EDID SHA-256, **Planned files** and recovery plan. Match any **Replaces installation** ID to your saved record.
+
+For firmware, inspect **Boot targets**. Match each kernel to its main initrd (initramfs) and any early microcode images in load order. Check every **Rebuild** output path and its Linux release, including additional images for the same kernel. Stop if the selection differs from the entries you intend to boot.
+
+Choose **Install on** followed by the connector name only after those checks. The editor submits the plan’s review digest and any previous installation ID. Save the new installation ID and backup path. If the app requests administrator access, [continue in the terminal](#continue-an-installation-in-the-terminal).
 
 | Method | When the change can take effect |
 | --- | --- |
@@ -192,19 +229,62 @@ When replacing a working systemd or udev installation, use the same method. The 
 
 Before a replacement trial, the app checks whether it could restore the old settings. If they fail current display or driver checks, the app refuses the trial.
 
+### Continue an installation in the terminal
+
+If you started in the browser, open **Terminal instructions for an administrator**. Check the root-owned CLI path. Export **Binary (.bin)** with **Save an offline draft** unchecked. If only a draft is available, keep it offline. In the download directory, use the actual filename and run the suggested status check and dry run. If an install was already attempted, check its outcome before retrying.
+
+Match **Proposed SHA-256** to the browser’s EDID hash. Check that the connector, method, recovery settings and previous installation ID agree. Stop if a first installation would replace anything. In that same command, replace `--dry-run` with `--review-sha256 DIGEST --confirm`. Use the digest from the **terminal dry run** for `DIGEST`. The EDID hash alone identifies only the file contents. For a replacement, also add `--previous-installation-id ID` with the verified ID.
+
+### Preview a firmware trial in the terminal
+
+Set `ew` and `port` as in the [display test](#test-on-a-display) and preview your saved binary.
+
 ```bash
 sudo "$ew" persist "$port" "$HOME/candidate.bin" --method firmware --grace --dry-run
 ```
 
-Verify the exact connector, file hashes, bootloader, image builder and recovery plan. For a **first installation**, use the command below. It stops if another installation has appeared on this connector.
+Check the connector, both EDID hashes, planned paths, bootloader, image builder and recovery plan. Verify the [boot targets](#configure-a-boot-trial), including each kernel, early microcode image, initrd and **Rebuild** path with its Linux release. Copy the value after `--review-sha256` from this installation preview. The digest covers the selected boot targets and resolved method, even with `--method auto`. If a kernel update or boot selection changes the plan, preview again. Use the same file, method and recovery options when confirming. For the firmware trial above, choose **one** of the following commands.
+
+For a **first installation**, check that the preview lists no prior installation. The command stops if one has appeared on this connector.
 
 ```bash
-sudo "$ew" persist "$port" "$HOME/candidate.bin" --method firmware --grace --confirm
+read -r -p "Installation review SHA-256 " review
+sudo "$ew" persist "$port" "$HOME/candidate.bin" --method firmware --grace \
+  --review-sha256 "$review" --confirm
 ```
 
-For a **replacement**, keep the method shown in the preview and add `--previous-installation-id` followed by the 32-character ID from **Replaces installation** to the confirmed command. If that installation changed or disappeared, repeat the dry run and check the result before continuing.
+For a **replacement**, match the 32-character ID under **Replaces installation** to your saved record. Supply it with `--previous-installation-id` only when confirming. A replacement always requires this ID, even with the review digest. The example replaces a firmware installation. For another method, use that same method in both preview and confirmation. If the installation changes or disappears, repeat the dry run and check the result.
+
+```bash
+read -r -p "Previous installation ID " previous
+read -r -p "Replacement review SHA-256 " review
+sudo "$ew" persist "$port" "$HOME/candidate.bin" --method firmware --grace \
+  --previous-installation-id "$previous" --review-sha256 "$review" --confirm
+```
 
 Store the **32-character installation ID**, backup path and removal instructions somewhere accessible if the display goes blank. Save other work and reboot normally. The first subsequent boot on which the recovery service runs is the test boot. If you leave the trial unconfirmed, the service attempts recovery on a later distinct boot. Firmware already loaded can remain active until another reboot. If recovery fails or the service never runs, follow [manual recovery](TROUBLESHOOTING.md#blank-screen-after-installation).
+
+### Try udev on this boot
+
+Use this option for a first installation on the connector. It applies the EDID immediately, with no countdown. Keep another screen or console available.
+
+In the [administrator web session](INSTALL.md#optional-administrator-web-session), choose **Review installation → Recovery → One-shot udev trial now**. Choose **Check installation**, review the connector and file details, then choose **Install on** followed by the connector name.
+
+For the terminal option, set `ew` and `port` as in the [display test](#test-on-a-display) and preview the saved binary.
+
+```bash
+sudo "$ew" persist "$port" "$HOME/candidate.bin" --method udev --oneshot --dry-run
+```
+
+Check the connector, EDID hashes and planned files. Copy the digest after `--review-sha256` from this preview. On `persist`, **`--oneshot --confirm` starts the trial**. Leave out `--grace`.
+
+```bash
+read -r -p "One-shot review SHA-256 " review
+sudo "$ew" persist "$port" "$HOME/candidate.bin" --method udev \
+  --review-sha256 "$review" --oneshot --confirm
+```
+
+Save the installation ID and backup path. [Verify the EDID and picture](#verify-and-keep) on this same boot.
 
 ## Verify and keep
 
@@ -220,7 +300,11 @@ read -r -p "Installation ID saved at install time: " id
 sudo "$ew" verify "$port" "$HOME/candidate.bin" --installation-id "$id"
 ```
 
-`verify` compares the expected file with the installed and active EDID byte for byte, checks the saved installation ID and reports outstanding issues. A successful check cannot judge the visible picture. Only after both checks pass during the trial boot, choose **Keep installation** and confirm with **Picture works, keep it**, or run the following.
+`verify` compares the expected file with the installed and active EDID byte for byte, checks the saved installation ID and reports outstanding issues. A successful check cannot judge the visible picture.
+
+**For this boot only**, stop after `verify` on a one-shot udev trial. Reboot without choosing **Keep installation** or running `confirm`. The trial cannot apply again. [Remove the saved installation](#remove-an-installation) using its ID before starting another trial.
+
+**To keep the installation**, wait until `verify` succeeds and the picture is stable. Choose **Keep installation** and then **Picture works, keep it**, or run the separate `confirm` command below. For a one-shot trial, confirming before reboot keeps the udev rule across reboots and lets it apply again on later display events.
 
 ```bash
 sudo "$ew" confirm "$port" --installation-id "$id" --confirm
@@ -229,8 +313,6 @@ sudo "$ew" confirm "$port" --installation-id "$id" --confirm
 At the next normal boot after confirmation, repeat the EDID and active mode checks to make sure the change survived.
 
 An ordinary udev installation responds to events on the selected connector and to relevant hotplug events on its card. Property changes are ignored. For a numbered hotplug, the ID must belong to this connector. If the kernel omits the connector ID in sysfs, the rule checks the ID and connector name together in the card’s DRM state. If neither source is available, that numbered event cannot start the helper. When the helper observes a definite disconnect it can clear a temporary override that belongs to the installation. It verifies the exposed original before applying it again. A fast cable swap can hide the disconnect. If you change displays on the same port, remove the old installation and clear the old active override first, then read and identify the new display. Verify both status and active bytes after the event completes.
-
-For immediate application through udev, `persist --method udev --oneshot` is a different trial. It has no countdown. Verify and confirm during the **installation boot**. Without confirmation the consumed trial will not apply again after reboot. Use **Remove installation** to retire the saved configuration. The flags `--oneshot` and `--grace` are mutually exclusive.
 
 ## Remove an installation
 
@@ -268,7 +350,7 @@ sudo "$ew" unpersist-group \
   --installation "$other" "$other_id" --dry-run
 ```
 
-Check both entries and copy the review digest from this preview. Repeat the preview if you change the order or any installation changes.
+For `unpersist-group`, the review digest is required. Check both entries and copy the digest from this preview. Repeat the preview if you change the order or any installation changes.
 
 ```bash
 read -r -p "Removal review SHA-256 " review

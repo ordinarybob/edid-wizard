@@ -8915,30 +8915,7 @@ class TestStyleCssThemeConsistency:
     # ----- (7) literal historical-bug-shape pin (V1 path) -----
 
 
-# ---------------------------------------------------------------------------
-# GUI session recorder: POST /api/_trace endpoint + session_recorder.js
-# ---------------------------------------------------------------------------
-#
-# The recorder lets a user reproduce a bug once with recording on and hand
-# off a structured JSONL trace instead of typing symptoms. The client buffer
-# (static/session_recorder.js) POSTs to /api/_trace on Stop; the endpoint
-# appends the batch as JSON lines under .tmp/gui-traces/ (gitignored) and
-# returns {ok, written, path}. These tests pin the request/response contract,
-# the CSRF gate, the body-validation 400s, and the CSP-clean static shape of
-# the recorder script so a future change to either side fails loudly here.
-
-
-def _read_trace_relpath(repo_relpath):
-    """Resolve a server-returned repo-relative trace path to an absolute
-    path under the project root. ``app.py`` builds the same relative path
-    from ``Path(__file__).parent.parent.parent`` (edid_wizard/web/app.py
-    -> repo root); this test file lives at ``<root>/tests/test_web.py`` so
-    the root is one parent up from ``tests/``.
-    """
-    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    return os.path.join(repo_root, repo_relpath)
-
-
+# Action logs stay in the browser. The former trace endpoint must remain unavailable.
 class TestTraceEndpoint:
     @pytest.mark.parametrize("payload", [
         {"events": [{"kind": "click", "target": "#display", "value": "private"}]}, None, [], {},

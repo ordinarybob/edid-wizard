@@ -48,9 +48,11 @@ def _issues(doc):
 def test_lg_tv_use_case_does_not_invent_parameters(lg_g4):
     before = lg_g4.raw
     assert lg_g4.displayid.raw[1:5] == bytes.fromhex("12 79 00 00")
-    assert format_displayid(lg_g4)["DID Product Type Name"] == "Unspecified"
+    assert format_displayid(lg_g4)["DID Product Type Name"] == "Extension section"
+    assert _issues(lg_g4).count("product type 0") == _issues(lg_g4).count("preferred timing") == 1
     tv = set_displayid_product_type(lg_g4, 4)
     assert format_displayid(tv)["DID Product Type Name"] == "Television receiver"
+    assert "product type 0" not in _issues(tv) and "preferred timing" in _issues(tv)
     assert tv.raw[:387] == before[:387] and tv.raw[388:510] == before[388:510]
     marked = set_displayid_timing(tv, 0, preferred=True)
     assert marked.raw[395] == before[395] | 128
@@ -59,6 +61,50 @@ def test_lg_tv_use_case_does_not_invent_parameters(lg_g4):
     assert not any("omits its display parameters" in message for message in review["new_warnings"])
     assert "preferred timing" not in _issues(marked)
     assert lg_g4.raw == before
+
+
+@pytest.mark.parametrize("tag,option,hex_data", [
+    (3, 3, "013a00 04 7f07 1701 5780 2b00 3704 2c00 0380 0400"),
+    (4, 3, "013a00 0c ef 44 a4 3704 2c 34"),
+    (5, 0, "14 ef 3b"),
+    (0x11, 0, "00 00 7f07 3704 3b"),
+    (0x13, 2, "134402 7f87 3784 175701 2b2c0304"),
+])
+def test_legacy_preference_is_checked_across_sections(tag, option, hex_data):
+    descriptor = bytearray.fromhex(hex_data)
+    unmarked = _record(tag, bytes(descriptor))
+    first = _section(unmarked, version=0x12, product=3)
+    second = _section(unmarked, version=0x12, product=0)
+    doc = _document(first, second).with_extension(2)
+    assert format_displayid(doc)["DID Product Type Name"] == "Extension section"
+    assert "product type 0" not in _issues(doc)
+    assert _issues(doc).count("preferred timing") == 1
+    descriptor[option] |= 128
+    last = _section(_record(tag, bytes(descriptor)), version=0x12, product=0)
+    preferred = _document(first, last)
+    assert "preferred timing" not in _issues(preferred)
+    assert not any("preferred timing" in w for w in review_document(doc.raw, preferred.raw)["warnings"])
+    review = review_document(preferred.raw, doc.raw)
+    assert sum("preferred timing" in w for w in review["new_warnings"]) == 1
+
+
+def test_legacy_preference_requires_complete_decoding_and_a_preference_bit():
+    unmarked = _record(3, bytes.fromhex("013a00 04") + _TIMING[4:])
+    # A nested CTA VIC, a 1.x code and bitmaps do not carry a legacy preference bit.
+    for record in (_record(0x81, b"\x41\x10"), _record(6, b"\x52", 1), _record(7, b"\x08"), _record(8, b"\x00\x80")):
+        doc = _did(record, version=0x12)
+        assert doc.displayid.enumerated_timings
+        assert "preferred timing" not in _issues(doc)
+    unsupported = _record(3, _TIMING, 2)
+    doc = _did(unmarked, unsupported, version=0x12)
+    assert doc.displayid.parse_warnings and "preferred timing" not in _issues(doc)
+    first = _section(unmarked, version=0x12)
+    other = _section(_record(0x22, _TIMING))
+    assert "preferred timing" not in _issues(_document(first, other))
+    # A damaged earlier section must not promote a continuation into a base.
+    damaged = _document(first[:-1] + b"\x91", _section(unmarked, version=0x12, product=0))
+    assert damaged.displayid_index == 2 and damaged.extension(1).error
+    assert not any("edid-decode" in warning for warning in observations(damaged))
 
 
 @pytest.mark.parametrize(("kind", "version"), [("displayid-1", 0x12), ("displayid-2", 0x20)])
@@ -70,7 +116,7 @@ def test_new_display_sections_can_be_built_in_steps(kind, version):
         assert "Type VII detailed timing" in _issues(blank)
         assert "display parameters" in _issues(blank) and "preferred timing" in _issues(blank)
     else:
-        assert not _issues(blank)
+        assert "product type 0" in _issues(blank) and "preferred timing" not in _issues(blank)
     validate_draft(blank.raw)
     timed = _add(blank, preferred=True)
     assert "preferred timing" not in _issues(timed) and "detailed timing" not in _issues(timed)
@@ -79,8 +125,10 @@ def test_new_display_sections_can_be_built_in_steps(kind, version):
               dict(aspect_ratio=1.78, color_depth=8, native_color_depth=8))
     complete = set_displayid_parameters(timed, create=True, h_pixel_count=1920, v_pixel_count=1080, **fields)
     validate_draft(complete.raw)
-    assert not _issues(complete)
-    assert format_displayid(set_displayid_product_type(complete, 3))[
+    assert _issues(complete) == (_issues(blank) if version == 0x12 else "")
+    identified = set_displayid_product_type(complete, 3)
+    assert not _issues(identified)
+    assert format_displayid(identified)[
         "DID Primary Use Case" if version == 0x20 else "DID Product Type Name"
     ] == ("Television" if version == 0x20 else "Standalone display")
 
@@ -266,6 +314,25 @@ def test_unsupported_timing_keeps_neighbour_and_its_original_ordinal():
 def test_cta_transport_has_its_own_revision_constraints(tag, flags):
     assert displayid_timing_issue(tag, flags) is None
     assert displayid_timing_issue(tag, flags, cta=True)
+
+
+@pytest.mark.parametrize(("version", "tag"), [(0x13, 6), (0x20, 0x23)])
+def test_reserved_code_family_cannot_shadow_a_following_cta_list(version, tag):
+    # 10h is a known VIC, but selector 11b gives it no defined code family.
+    reserved = _record(tag, b"\x10", 0xC1)
+    listed = _record(tag, b"\x04", 0x41)
+    doc = _did(reserved, listed, version=version)
+    codes, = doc.displayid.code_lists
+    assert (codes.record_index, codes.family, codes.codes) == (1, "cta", [4])
+    modes = inventory(doc)
+    assert [(mode.record, mode.code) for mode in modes.modes] == [(1, 4)]
+    assert any("flags 0xC1" in reason for reason in modes.unresolved)
+    validate_draft(doc.raw)
+    with pytest.raises(ValueError, match="flags 0xC1"):
+        validate_export(doc.raw, doc.raw)
+
+    revised = set_displayid_codes(doc, [16], family="cta")
+    assert revised.displayid.raw == _section(reserved, _record(tag, b"\x10", 0x41), version=version)
 
 
 def test_native_dmt_two_byte_pairs_and_legacy_entries_stay_distinct():

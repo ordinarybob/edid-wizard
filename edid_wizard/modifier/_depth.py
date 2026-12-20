@@ -12,6 +12,7 @@ from ..parser.cta import (
     _parse_dolby_vision_vsvdb,
     _parse_hdmi_vsdb,
     _parse_hf_vsdb,
+    forum_version_issue,
 )
 from ..parser.displayid import _RGB_DEPTHS, _YCC_DEPTHS, validate_displayid_record
 from ._common import rebind
@@ -83,8 +84,8 @@ def _cta(r: Record, maximum: int, remove_dolby: bool) -> bytes | None:
             ),
         )
     if _is_forum(r):
-        if _parse_hf_vsdb(p).version != 1:
-            raise ValueError("Cannot verify input depth for this HDMI Forum version")
+        if issue := forum_version_issue(_parse_hf_vsdb(p).version):
+            raise ValueError(f"Cannot verify input depth for this HDMI Forum version. {issue}")
         data = bytearray(p)
         for depth in (10, 12, 16):
             if depth > maximum:

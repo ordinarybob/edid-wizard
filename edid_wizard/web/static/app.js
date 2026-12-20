@@ -12,6 +12,7 @@
     const warning = $("warning-text");
     const tickets = new WeakSet();
     const modeKey = "edid-wizard-mode";
+    const openEntryNotice = "Choose Add or Cancel in Expert → Fields before switching to Quick fix.";
     let original = null;
     let current = null;
     let key = null;
@@ -213,7 +214,11 @@
         draftButton.textContent = "Drafts (" + drafts.size + ")";
         draftButton.disabled = !drafts.size || loading || preparingBatch;
         $("workspace-dirty").hidden = !hasPending();
+        if (warning.textContent === openEntryNotice && !forms.hasOpenEntry()) {
+            warning.textContent = warning.title = "";
+        }
         $("save-original-btn").hidden = !current || loading;
+        $("review-file-btn").hidden = !readyForDevice();
         $("workspace-source").textContent = !current ? "" : !original.origin.connector ? "Offline file · " + sourceName :
             readyForDevice() ? original.origin.connector : `${original.origin.connector} · offline`;
         $("mod-reset-btn").disabled = !hasEdits();
@@ -481,9 +486,52 @@
         return reviewed(reference, data, data.applied.map(type=>({type})), JSON.stringify([]));
     }
 
+    function timingLinksOnly(ext, before, after) {
+        // Use the original record boundaries. A native resolution has one
+        // reference, a video preference list can have several.
+        if (ext.tag !== 2 && ext.tag !== 0x70) return false;
+        const records = ext.tag === 2 ? ext.records : ext.records.flatMap(row => row.children);
+        const positions = new Set();
+        for (const row of records) {
+            if (row.tag !== 7) continue;
+            const tag = row.payload.slice(0, 2);
+            if (tag !== "08" && tag !== "0d") continue;
+            const size = tag === "08" ? 3 : row.size;
+            for (let i = 2; i < size; i++) positions.add(row.offset + i);
+        }
+        const bytes = hex => hex.match(/../g).map(pair => Number.parseInt(pair, 16));
+        const old = bytes(before), next = bytes(after);
+        const section = ext.tag === 0x70 ? 5 + old[2] : -1;
+        const validSum = values => values.reduce((sum, n) => sum + n, 0) % 256 === 0;
+        if (!validSum(next) || (section >= 0 && !validSum(next.slice(1, section + 1)))) return false;
+        // DTDs and CTA Type VII/X timings have separate ordinal ranges.
+        const family = n => n >= 129 && n <= 144 ? 1 : n >= 145 && n <= 160 ? 2 : 0;
+        return old.every((n, i) => n === next[i] || i === 127 || i === section ||
+            (positions.has(i) && family(n) !== 0 && family(n) === family(next[i])));
+    }
+
+    function checkedRelinks(input, hex, copied) {
+        const before = input.edid_hex;
+        if (typeof hex !== "string" || hex.length !== before.length || !/^[0-9a-f]+$/.test(hex) ||
+            hex.slice(0, 256) !== before.slice(0, 256))
+            throw new Error("The copy changed the base or extension count.");
+        const relinked = [];
+        for (const ext of input.document.extensions) {
+            if (copied.includes(ext.index)) continue;
+            const start = ext.index * 256;
+            const local = before.slice(start, start + 256), updated = hex.slice(start, start + 256);
+            if (local === updated) continue;
+            if (!timingLinksOnly(ext, local, updated))
+                throw new Error("The copy changed data outside the listed extension blocks.");
+            relinked.push(ext.index);
+        }
+        return relinked;
+    }
+
     async function prepareOverride(operation, file) {
         const copy = operation === "copy_extensions";
-        const context = copy ? "copy_extensions" : "defaults";
+        const complete = operation === "import_complete_edid";
+        const context = complete ? "complete" : copy ? "copy_extensions" : "defaults";
         const reference = snapshot();
         if (!reference || hasEdits())
             throw new Error("Use the unedited original. Save your edits before resetting.");
@@ -494,19 +542,27 @@
         const reply = await request("/api/import", {method:"POST", body});
         fresh(reference);
         const data = checked(reply, reference.origin.connector, reference);
+        const unchanged = index => data.edid_hex.slice(index * 256, (index + 1) * 256) ===
+            reference.original_hex.slice(index * 256, (index + 1) * 256);
+        if (complete) {
+            // A complete file can replace, move or add blocks. Only an exact
+            // match in its original slot gives an extension a known Reset target.
+            const blockOrigins = data.document.extensions.map(ext =>
+                unchanged(ext.index) ? original.blockOrigins[ext.index - 1] : null);
+            return reviewed(reference, {...data, blockOrigins}, [{type:operation}], JSON.stringify([]));
+        }
         const indices = copy ? data.copied_blocks : data.restored_blocks;
         if (!Array.isArray(indices) || !indices.length || !indices.every((index, i) =>
             Number.isInteger(index) && index > (indices[i-1] ?? 0) && index * 128 < data.size_bytes))
             throw new Error("The server did not identify the extension blocks.");
-        const unchanged = index => data.edid_hex.slice(index * 256, (index + 1) * 256) ===
-            reference.original_hex.slice(index * 256, (index + 1) * 256);
         // A copy edits existing slots. A partial override supplies its own base
         // and extensions, so only its restored defaults have known Reset targets.
         let blockOrigins = reference.data.blockOrigins;
         if (copy) {
-            if (data.edid_hex.length !== reference.original_hex.length || !unchanged(0) ||
-                data.document.extensions.some(ext => !indices.includes(ext.index) && !unchanged(ext.index)))
-                throw new Error("The copy changed data outside the listed extension blocks.");
+            const relinked = checkedRelinks(reference.data, data.edid_hex, indices);
+            if (!Array.isArray(data.relinked_blocks) || data.relinked_blocks.length !== relinked.length ||
+                relinked.some((index, i) => data.relinked_blocks[i] !== index))
+                throw new Error("The copy did not identify the retained blocks with updated timing references.");
         } else {
             if (!indices.every(unchanged))
                 throw new Error("The restored extension blocks do not match the loaded original.");
@@ -541,9 +597,9 @@
         notify("Changes applied in this browser. The original remains available through Reset.");
     }
 
-    async function showPreview(preview) {
+    async function showPreview(preview, fileName) {
         verifyPreview(preview);
-        const result = await ui.showPreview(preview);
+        const result = await ui.showPreview(preview, fileName);
         if (result) verifyPreview(preview);
         return result;
     }
@@ -554,6 +610,49 @@
         try {
             const preview = await prepare(operations);
             if (await showPreview(preview)) await commit(preview);
+        } finally {
+            reviewOpen = false;
+        }
+    }
+
+    async function reviewDisplayFile() {
+        if (reviewOpen || !readyForDevice()) return;
+        if (hasEdits()) throw new Error("Save your edits and reset the browser copy before reviewing a complete file.");
+        const reference = snapshot();
+        const picker = ui.node("input");
+        picker.type = "file";
+        picker.id = "review-file-input";
+        picker.accept = $("file-input").accept;
+        const label = ui.node("label", "Complete EDID file");
+        label.append(picker);
+        picker.addEventListener("change", () => { $("compare-file-btn").disabled = !picker.files.length; });
+        reviewOpen = true;
+        try {
+            const action = await ui.dialog({
+                title: "Review a file for " + reference.origin.connector,
+                message: "Choose a complete EDID from this display. The editor will read it again and compare the " +
+                    "whole file, including its identity and extensions. The display and boot settings stay unchanged.",
+                content: label,
+                actions: [{label: "Cancel", value: null},
+                    {label: "Compare file", id: "compare-file-btn", value: "review", disabled: true}],
+            });
+            if (action !== "review") return;
+            fresh(reference);
+            if (!readyForDevice()) throw stale();
+            const file = picker.files[0];
+            let preview;
+            try {
+                preview = await prepareOverride("import_complete_edid", file);
+            } catch (error) {
+                fresh(reference);
+                if (error.status === 409) invalidate();
+                throw error;
+            }
+            if (!readyForDevice()) throw stale();
+            if (await showPreview(preview, file.name)) {
+                if (!readyForDevice()) throw stale();
+                await commit(preview);
+            }
         } finally {
             reviewOpen = false;
         }
@@ -662,6 +761,10 @@
 
     function setMode(mode) {
         const expert = mode === "expert";
+        if (!expert && forms.hasOpenEntry()) {
+            notify(openEntryNotice, "warning");
+            return false;
+        }
         document.body.classList.toggle("expert-mode", expert);
         document.body.classList.toggle("quick-fix-mode", !expert);
         for (const button of document.querySelectorAll("#mode-toggle [data-mode]")) {
@@ -671,6 +774,7 @@
         }
         try { localStorage.setItem(modeKey, expert ? "expert" : "quick"); } catch (_) { /* Session-only mode. */ }
         announce("edid-mode-change");
+        return true;
     }
 
     const ui = api.createWorkspaceUI({run, notify, recall, toggleSections: value => forms.collapse(value)});
@@ -682,7 +786,7 @@
     api.workspace = Object.freeze({
         snapshot, readyForDevice, hasPending, hasEdits, prepare, preparePlan, showPreview, commit, delivery, request,
         prepareDefaults: file => prepareOverride("resolve_defaults", file),
-        prepareExtensions: file => prepareOverride("copy_extensions", file),
+        prepareExtensions: file => prepareOverride("copy_extensions", file), checkedRelinks,
         loadConnector, loadFile, replaceSource, verifiedBytes, exportFile, reset, notify, setMode, dialog: ui.dialog,
         displayDrafts: () => drafts.displays(revision),
         getConnectors: () => connectors.slice(), refreshConnectors, selectConnector, catalog,
@@ -701,6 +805,7 @@
     action("mod-reset-btn", reset);
     action("mod-export-btn", exportFile);
     action("save-original-btn", saveOriginal);
+    action("review-file-btn", reviewDisplayFile);
     action("settings-btn", ui.settings);
     action("history-btn", () => ui.showHistory(snapshot()));
     action("drafts-btn", showDrafts);

@@ -577,19 +577,47 @@ def _enumerated(
     )
 
 
+def _formula_details(entry: DisplayIdEnumeratedTiming, tag: int, raw: bytes) -> None:
+    """Keep Type IX and X formula options consistent across native and embedded records."""
+    from ..signals import rb3_blanking, type_x_vblank_us
+
+    entry.method = ("cvt", "cvt-rb", "cvt-rb2", "cvt-rb3")[raw[0] & 7]
+    if tag == 0x2A:
+        if entry.method == "cvt-rb3":
+            entry.h_blank, entry.min_vblank_us = rb3_blanking(raw)
+            entry.early_vsync = bool(raw[0] & 8)
+        elif entry.method == "cvt-rb2":
+            entry.min_vblank_us = type_x_vblank_us(raw)
+
+
 def _decode_modes(
     r: Record, row: int, detailed: list[DisplayIdTiming], others: list[DisplayIdEnumeratedTiming],
     warnings: list[str] | None = None,
 ) -> None:
-    from ..signals import _cta_modes, displayid_signals, displayid_slots, rb3_blanking, type_x_vblank_us
+    from ..signals import _cta_modes, displayid_signals, displayid_slots
 
     tag, flags, data = r.tag, r.revision or 0, r.payload
     pos = r.offset + 3
     if tag == 0x81:
         nested = tuple(replace(c, offset=pos + c.offset) for c in cta_collection(data, 0, len(data)))
         for mode in _cta_modes(0, nested, warnings=warnings):
-            start = nested[mode.record].offset
-            others.append(_enumerated("CTA " + mode.source, mode.signal, mode.code, row, mode.slot, start))
+            child = nested[mode.record]
+            entry = _enumerated("CTA " + mode.source, mode.signal, mode.code, row, mode.slot, child.offset)
+            entry.stereo = mode.displayid_stereo
+            entry.ycbcr420 = mode.ycbcr420 or mode.source == "4:2:0 only"
+            entry.alternate_rate = mode.fractional_signal is not None
+            if child.tag == 7 and child.payload[0] in (0x22, 0x2A):
+                # A damaged descriptor can precede a readable slot in the same CTA record.
+                kind, revision = child.payload[:2]
+                raw = tuple(displayid_slots(kind, revision, child.payload[2:]))[mode.slot]
+                if kind == 0x22:
+                    entry.aspect_code = raw[3] & 15
+                    entry.preferred = bool(raw[3] & 128) and not entry.ycbcr420
+                    entry.h_blank = mode.signal.h_total - mode.signal.width
+                    entry.v_blank = mode.signal.v_total - mode.signal.height
+                else:
+                    _formula_details(entry, kind, raw)
+            others.append(entry)
         return
     if tag not in _TIMING_TYPES:
         return
@@ -632,13 +660,7 @@ def _decode_modes(
             if tag in (0x11, 0x24) or (tag == 0x2A and raw[0] & 7 == 2):
                 entry.alternate_rate = bool(raw[0] & 16)
             if tag in (0x24, 0x2A):
-                entry.method = ("cvt", "cvt-rb", "cvt-rb2", "cvt-rb3")[raw[0] & 7]
-            if tag == 0x2A:
-                if entry.method == "cvt-rb3":
-                    entry.h_blank, entry.min_vblank_us = rb3_blanking(raw)
-                    entry.early_vsync = bool(raw[0] & 8)
-                elif entry.method == "cvt-rb2":
-                    entry.min_vblank_us = type_x_vblank_us(raw)
+                _formula_details(entry, tag, raw)
         others.append(entry)
 
 

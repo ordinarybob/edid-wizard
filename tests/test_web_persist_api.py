@@ -6,6 +6,7 @@ All system and device functions are replaced. No privileged path is touched.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -87,6 +88,8 @@ def test_explicit_consent_and_non_root_refusal(client, proposed, monkeypatch, ro
     {"method": "firmware", "oneshot": True}, {"oneshot": "yes"}, {"grace": 1}, {"dry_run": "false"},
     {"dry_run": True, "confirm": True}, {"firmware_dir": "/tmp"}, {"apply_script_dir": "/tmp"},
     {"grace_state_dir": "/tmp"}, {"service_dir": "/tmp"}, {"connector": "card0-DP-2\n"},
+    {"review_sha256": None}, {"review_sha256": "a" * 63}, {"review_sha256": "B" * 64},
+    {"review_sha256": "a" * 64, "dry_run": True, "confirm": False},
     {"previous_installation_id": "invalid"}, {"previous_installation_id": []},
     {"previous_installation_id": None, "dry_run": True, "confirm": False},
 ])
@@ -95,11 +98,57 @@ def test_validate_before_privilege(client, proposed, simulated, overrides):
     assert response.status_code == 400 and not simulated
 
 
+@pytest.mark.parametrize("drift", ["target", "recovery", "files", "replacement", "method"])
+def test_reviewed_installation_refuses_a_changed_plan_before_consuming_review(client, proposed, monkeypatch, drift):
+    targets = [(Path("/boot/initial.img"), "6.1")]
+    loader = object()
+    image = SimpleNamespace(target_image_releases=lambda: tuple(targets))
+    resolved = ["firmware", loader, image, True]
+    plans = [Path("initial")]
+    installs = []
+
+    def install(*args, **options):
+        installs.append(options)
+        return persist.InstallResult(
+            True, plans[0], "configured", method="firmware", installation_id=INSTALLATION_ID,
+            activation="image_verified", backup_path=Path("recovery.bin"),
+        )
+
+    monkeypatch.setattr(persist, "preflight_candidate", lambda *a, **kw: None)
+    monkeypatch.setattr(persist, "preflight_install", lambda *a: tuple(resolved))
+    monkeypatch.setattr(persist, "planned_paths", lambda *a, **kw: list(plans))
+    monkeypatch.setattr(persist, "install_firmware_edid", install)
+    preview = client.post("/api/persist", json={**proposed, "dry_run": True, "confirm": False})
+    assert preview.status_code == 200 and not installs
+    assert preview.json["boot_targets"] == ["Rebuild /boot/initial.img for Linux 6.1"]
+    command = {**proposed, "review_sha256": preview.json["review_sha256"]}
+    changed = command.copy()
+    if drift == "target":
+        targets[0] = (Path("/boot/new.img"), "6.1")
+    elif drift == "recovery":
+        resolved[-1] = False
+    elif drift == "files":
+        plans.append(Path("second"))
+    elif drift == "replacement":
+        changed["previous_installation_id"] = "c7" * 16
+    else:
+        resolved[:] = ["systemd", None, None, False]
+    failure = client.post("/api/persist", json=changed)
+    assert failure.status_code == 409 and "installation plan changed" in failure.json["error"]
+    assert not installs
+    targets[0] = (Path("/boot/initial.img"), "6.1")
+    plans[:] = [Path("initial")]
+    resolved[:] = ["firmware", loader, image, True]
+    assert client.post("/api/persist", json=command).status_code == 200
+    assert len(installs) == 1
+
+
 @pytest.mark.parametrize("method", ["firmware", "systemd", "udev"])
 def test_preview_and_install_with_actual_preflight(client, monkeypatch, proposed, simulated, method):
-    loader, image = object(), object()
+    loader, image = (object(), object()) if method == "firmware" else (None, None)
     probes, installs, plans = [], [], []
     once, grace = method == "udev", method != "udev"
+    activation = {"firmware": "image_verified", "systemd": "enabled", "udev": "applied"}[method]
     previous = None if once else "b7" * 16
     checks = []
 
@@ -119,8 +168,8 @@ def test_preview_and_install_with_actual_preflight(client, monkeypatch, proposed
         installs.append((connector, data, kwargs))
         return persist.InstallResult(
             True, Path("first"), "configured", method=method,
-            installation_id=INSTALLATION_ID, activation="configured",
-            backup_path=Path("recovery.bin"), apply_verified=False, trigger_fired=True,
+            installation_id=INSTALLATION_ID, activation=activation,
+            backup_path=Path("recovery.bin"), apply_verified=once,
         )
 
     monkeypatch.setattr(persist, "preflight_install", preflight)
@@ -142,7 +191,7 @@ def test_preview_and_install_with_actual_preflight(client, monkeypatch, proposed
     payload = {**proposed, **options, "method": method, "previous_installation_id": previous}
     applied = client.post("/api/persist", json=payload)
     assert applied.status_code == 200 and applied.json["pending_confirmation"] is True
-    assert applied.json["activation"] == "configured" and not applied.json["apply_verified"]
+    assert applied.json["activation"] == activation and applied.json["apply_verified"] is once
     assert applied.json["installation_id"] == INSTALLATION_ID
     assert applied.json["backup_path"] == "recovery.bin" and applied.json["method"] == method
     assert probes[-1] == (CONNECTOR, method) and simulated == ["persist"]

@@ -39,7 +39,8 @@ DEFAULT_EXPORT_FORMATS = ("dat", "txt", "csv")
 _CRU_MAX_EXTENSIONS = 7  # CRU 1.5.3 EDIDListClass.h, including maps and omitted defaults.
 _DEFAULT_EXTENSION = bytes(128)
 _COLUMNS = " ".join(f"{column:02X}" for column in range(16))
-_INF_KEY = re.compile(r'(?:^|(?<=\r))[ \t]*"?HKR"?[ \t]*,[ \t]*"?EDID_OVERRIDE\b', re.I | re.M | re.ASCII)
+_INF_KEY = re.compile(r'"?HKR"?[ \t]*,[ \t]*"?EDID_OVERRIDE\b', re.I | re.ASCII)
+_INF_TARGET = re.compile(r'[ \t]*(?:"([^"]+)"[ \t]*|([^", \t][^",]*))(?:,|$)')
 _DAT_TITLE = re.compile(r"EDID\s+BYTES\s*:.*", re.I)
 
 
@@ -92,9 +93,14 @@ def _dat_rows(lines: list[str], *, indexed: bool = False) -> Iterator[tuple[int,
         yield int(address, 16), bytes.fromhex("".join(values))
 
 
-def _dat(lines: list[str]) -> bytes:
+def _dat(lines: list[str], *, sparse: bool) -> bytes:
     result = bytearray()
     for address, row in _dat_rows(lines):
+        # CRU can skip whole blocks in addressed 16-column tables. Only
+        # Resolve defaults has an original from which to fill those slots.
+        if (sparse and len(row) == 16 and 128 <= len(result) < address <= MAX_EDID - 128
+                and len(result) % 128 == address % 128 == 0):
+            result.extend(bytes(address - len(result)))
         if address != len(result):
             raise ValueError(f"Expected DAT offset 0x{len(result):04X}")
         result.extend(row)
@@ -127,7 +133,7 @@ def _inf_lines(text: str) -> Iterator[str]:
     parts: list[str] = []
     for line in StringIO(text, newline=None):
         if ";" in line:
-            for token in re.finditer(r'"[^"]*"|%[^%]*%|;', line):
+            for token in re.finditer(r'^[ \t]*\[[^\]]+\]|"[^"]*"|%[^%]*%|;', line):
                 if token[0] == ";":
                     line = line[:token.start()]
                     break
@@ -145,16 +151,44 @@ def _inf_lines(text: str) -> Iterator[str]:
         raise ValueError("Unfinished line continuation in INF file")
 
 
+def _is_inf(text: str, form: str) -> bool:
+    """A continuation can split even the HKR,EDID_OVERRIDE key."""
+    if form != "auto":
+        return form == "inf"
+    return any(_INF_KEY.match(line) for line in _inf_lines(text))
+
+
+def _inf_targets(value: str) -> Iterator[str]:
+    """AddReg and DelReg each reference a list of possibly quoted section names."""
+    if not value or value.endswith(","):
+        raise ValueError("Missing INF registry section name")
+    pos = 0
+    while pos < len(value):
+        match = _INF_TARGET.match(value, pos)
+        if not match:
+            raise ValueError("Invalid INF registry section name")
+        yield (match[1] or match[2].rstrip()).casefold()
+        pos = match.end()
+
+
 def _inf_blocks(text: str) -> dict[int, bytes]:
     """Microsoft EDID_OVERRIDE AddReg entries, indexed by physical block."""
     blocks: dict[int, bytes] = {}
     section = ""
     origin: str | None = None
+    additions: set[str] = set()
+    deletions: set[str] = set()
+    clears: set[str] = set()
     for line in _inf_lines(text):
         if re.fullmatch(r"\[[^\[\]]+\]", line):
-            section = line.casefold()
+            section = line[1:-1].casefold()
             continue
         if not _INF_KEY.match(line):
+            directive = re.match(r"(?i)(addreg|delreg)[ \t]*=(.*)", line)
+            if directive and section.partition(".")[0] != "strings":
+                targets = additions if directive[1].casefold() == "addreg" else deletions
+                targets.update(_inf_targets(directive[2]))
+                continue
             if "=" in line or re.match(r"(?i)^HK(?:R|LM|CU|CR|U)\s*,", line):
                 continue
             raise ValueError("Unexpected data in INF file")
@@ -162,8 +196,9 @@ def _inf_blocks(text: str) -> dict[int, bytes]:
         if (not re.fullmatch(r'(?i)(?:HKR|"HKR")', fields[0])
                 or not re.fullmatch(r'(?i)(?:EDID_OVERRIDE|"EDID_OVERRIDE")', fields[1])):
             raise ValueError("Invalid INF override key")
-        if len(fields) == 2 and "delreg" in section:
-            continue  # CRU's deletion directive contains no EDID data.
+        if len(fields) == 2:
+            clears.add(section)
+            continue
         if (len(fields) != 132 or not re.fullmatch(r'(?:[0-9]{1,3}|"[0-9]{1,3}")', fields[2])
                 or not re.fullmatch(r"(?i)(?:0x)?0{0,7}1", fields[3])):
             raise ValueError("Expected an INF binary override with a block index and 128 hexadecimal bytes")
@@ -174,6 +209,17 @@ def _inf_blocks(text: str) -> dict[int, bytes]:
         if any(not re.fullmatch(r"(?i)(?:0x)?[0-9a-f]{1,2}", field) for field in fields[4:]):
             raise ValueError(f"Invalid INF data byte in block {index}")
         blocks[index] = bytes(int(field, 16) for field in fields[4:])
+
+    # References may follow the rows. CRU fragments without directives use
+    # [Monitor.DelReg] for a key deletion and may omit the AddReg header.
+    if additions or deletions:
+        if origin is not None and (origin not in additions or origin in deletions):
+            raise ValueError("INF binary overrides require an unambiguous AddReg section")
+        if not clears <= deletions or not clears.isdisjoint(additions):
+            raise ValueError("INF key deletion requires an unambiguous DelReg section")
+    elif ((origin is not None and origin.rsplit(".", 1)[-1] == "delreg")
+          or any(name.rsplit(".", 1)[-1] != "delreg" for name in clears)):
+        raise ValueError("Expected only a key deletion in an INF DelReg section")
     return blocks
 
 
@@ -250,7 +296,7 @@ def _text_rows(text: str) -> list[str]:
 
 def _text(data: bytes, form: str, *, sparse: bool) -> bytes:
     text = _decode_text(data)
-    if form == "inf" or (form == "auto" and _INF_KEY.search(text)):
+    if _is_inf(text, form):
         return _inf(text, sparse=sparse)
     lines = _text_rows(text)
     if form == "auto":
@@ -259,7 +305,7 @@ def _text(data: bytes, form: str, *, sparse: bool) -> bytes:
         else:
             form = "csv" if "," in text else "hex"
     if form == "dat":
-        return _dat(lines)
+        return _dat(lines, sparse=sparse)
     return _hex(lines, form)
 
 
@@ -288,6 +334,7 @@ def import_edid(data: bytes, format: str = "auto") -> bytes:
 
 def _indexed_source(target: bytes, blocks: dict[int, bytes]) -> tuple[EdidData, EdidData]:
     """Check the whole set before transferring any record or borrowing local metadata."""
+    from .modifier.transfer import _remap_retained_timings
     from .parser.displayid import displayid_version_issue
     from .validation import validated_document
 
@@ -308,7 +355,29 @@ def _indexed_source(target: bytes, blocks: dict[int, bytes]) -> tuple[EdidData, 
         elif local[:2] not in (b"\x02\x03", b"\x10\x01"):
             raise ValueError("Choose a CTA revision 3, VTB version 1 or DisplayID data extension")
         parts[index] = incoming
-    return destination, validated_document(b"".join(parts))
+    raw = b"".join(parts)
+    validate_complete_edid(raw)
+    # A retained reference can be beyond the shorter list until its original
+    # detailed or CTA timing has been located in the combined donor.
+    combined = _remap_retained_timings(destination, parse_edid(raw), frozenset(blocks))
+    return destination, validated_document(combined.raw)
+
+
+def _checked_relinks(
+    destination: EdidData, donor: EdidData, candidate: EdidData, indices: tuple[int, ...],
+) -> tuple[int, ...]:
+    """Outside the supplied rows, accept only the links already remapped in _indexed_source."""
+    if candidate.base.raw != destination.base.raw or len(candidate.raw) != len(destination.raw):
+        raise ValueError("The indexed copy changed the base or extension count")
+    relinked = []
+    for local, expected, actual in zip(destination.extensions, donor.extensions, candidate.extensions, strict=True):
+        if local.index in indices:
+            continue
+        if actual.raw != expected.raw:
+            raise ValueError(f"The indexed copy changed unrelated data in extension {local.index}")
+        if expected.raw != local.raw:
+            relinked.append(local.index)
+    return tuple(relinked)
 
 
 def inf_extension_source(target: bytes, data: bytes, index: int) -> bytes:
@@ -319,27 +388,34 @@ def inf_extension_source(target: bytes, data: bytes, index: int) -> bytes:
         raise ValueError(f"Supply exactly one INF override for extension {index}, without a base block")
     destination, donor = _indexed_source(target, blocks)
     check_isolated_links(donor, index)
-    copy_extension(destination, donor.raw, index, index=index)
+    candidate = copy_extension(destination, donor.raw, index, index=index)
+    _checked_relinks(destination, donor, candidate, (index,))
     return donor.raw
 
 
 def copy_indexed_extensions(target: bytes, data: bytes, format: str = "auto") -> tuple[bytes, tuple[int, ...]]:
     """Transfer an extension-only INF or addressed DAT as one edit to matching physical slots."""
+    candidate, indices, _ = review_indexed_extensions(target, data, format)
+    return candidate, indices
+
+
+def review_indexed_extensions(
+    target: bytes, data: bytes, format: str = "auto",
+) -> tuple[bytes, tuple[int, ...], tuple[int, ...]]:
+    """Return the localized copy, supplied positions and retained positions whose timing references moved."""
     from .validation import validate_draft
 
     _check_input(data)
     if format not in ("auto", "inf", "dat"):
         raise ValueError("Indexed extensions require an INF or DAT file")
     text = _decode_text(data)
-    if format == "inf" or (format == "auto" and _INF_KEY.search(text)):
-        blocks = _inf_blocks(text)
-    else:
-        blocks = _indexed_dat(_text_rows(text))
+    blocks = _inf_blocks(text) if _is_inf(text, format) else _indexed_dat(_text_rows(text))
     destination, donor = _indexed_source(target, blocks)
     indices = tuple(sorted(blocks))
-    candidate = copy_indexed_blocks(destination, donor, indices).raw
-    validate_draft(candidate)
-    return candidate, indices
+    candidate = copy_indexed_blocks(destination, donor, indices)
+    relinked = _checked_relinks(destination, donor, candidate, indices)
+    validate_draft(candidate.raw)
+    return candidate.raw, indices, relinked
 
 
 def _default_link_context(original: bytes, candidate: bytes) -> tuple[EdidData, EdidData] | None:

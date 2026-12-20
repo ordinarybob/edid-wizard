@@ -205,7 +205,7 @@ def get_persistence_status(
             issues.append(f"Cannot verify firmware image: {exc}")
     if managed_fw and has_fw and releases:
         try:
-            _check_search_order(fw, releases)
+            _check_search_order(fw, releases, builder)
         except PersistError as exc:
             issues.append(str(exc))
     ready = bool(managed_fw and has_fw and future and snippet and image and persisted and kernel_support)
@@ -328,6 +328,9 @@ def get_persistence_status(
         label = "access_limited"
     elif issues:
         label = "mismatch_needs_investigation"
+    elif record and record.oneshot and pending and not active:
+        # An unconfirmed trial with complete application evidence cannot run again.
+        label = "oneshot_consumed"
     else:
         label = _compute_state_label(persisted, effective if active else None, loaded_hex)
     return {

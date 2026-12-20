@@ -8,6 +8,7 @@ from edid_wizard.editor import OperationError, edit_document, editor_catalog
 from edid_wizard.modifier import add_extension
 from edid_wizard.modifier.dispatch import MODIFIER_REGISTRY
 from tests import browser_workspace
+from tests.test_list_editor import _displayid_panel_pair
 from tests.test_organizer_browser import accept, clean, control, current, dialog, review, set_field, start, view
 
 browser = browser_workspace.browser
@@ -34,7 +35,7 @@ def test_manual_fields_are_scalars_and_accept_the_described_values(lg_g4_raw, na
 
 @pytest.mark.parametrize(("operation", "params", "choices"), [
     ("edit_list", {"group": "standard", "action": "move"},
-     ["clear", "reset", "keep-first", "to-cta", "to-vtb", "to-y420", "to-video"]),
+     ["clear", "reset", "keep-first", "to-cta", "to-vtb", "to-displayid-1", "to-displayid-2", "to-y420", "to-video"]),
     ("edit_record", {"index": 1, "action": "clear"}, ["add", "replace", "remove", "move", "copy"]),
 ])
 def test_action_choices_match_the_selected_editor(lg_g4_raw, operation, params, choices):
@@ -43,6 +44,20 @@ def test_action_choices_match_the_selected_editor(lg_g4_raw, operation, params, 
     with pytest.raises(OperationError, match="Field 'action' must be one of") as error:
         edit_document(lg_g4_raw, [{"type": operation, "params": params}])
     assert all(repr(option) in str(error.value) for option in choices)
+
+
+def test_displayid_panel_inputs_have_no_catalog_defaults_or_boolean_shortcuts():
+    params = editor_catalog()["operations"]["edit_list"]["params"]
+    assert params["panel_features"] == {"type": "int", "required": False}
+    for name, kind in (("native_pixels", "int"), ("confirmed_native_rgbw", "float")):
+        assert params[name] == {"type": "list", "item": {"type": kind}, "required": False}
+    original, expected, supplied = _displayid_panel_pair()
+    action = {"group": "extension", "block": 1, "action": "to-displayid-2"}
+    plan = [{"type": "edit_list", "params": {**action, **supplied}}]
+    assert edit_document(original, json.loads(json.dumps(plan))).raw == expected
+    for field in supplied:
+        with pytest.raises(OperationError, match=field):
+            edit_document(original, [{"type": "edit_list", "params": {**action, **supplied, field: True}}])
 
 
 def test_every_form_row_has_an_ordered_label_for_each_field():

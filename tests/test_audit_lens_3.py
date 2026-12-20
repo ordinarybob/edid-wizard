@@ -402,13 +402,23 @@ class TestDocumentControls:
     def test_checkbox_log_records_directions_once_and_keeps_data_local(self, display_page):
         page = expert.start(display_page)
         expert.view(page, "fields")
-        page.locator("#record-btn").click()
+        record = page.locator("#record-btn")
+        assert "checkbox states" in record.get_attribute("title")
+        record.click()
+        assert "checkbox states" in page.locator("#status-text").text_content()
         for state in (False, True):
             page.locator("#mod-allm").set_checked(state)
-        page.locator("#record-btn").click()
+        serial = page.locator("#mod-serial-number")
+        serial.fill("3917286045")
+        serial.blur()
+        record.click()
         with page.expect_download() as download:
             page.locator("#record-download-btn").click()
-        log = json.loads(download.value.path().read_bytes())
+        raw = download.value.path().read_bytes()
+        assert b"3917286045" not in raw
+        log = json.loads(raw)
+        serial_events = [row for row in log["events"] if row.get("control") == "mod-serial-number"]
+        assert serial_events and all(set(row) == {"elapsed_ms", "kind", "control"} for row in serial_events)
         events = [row for row in log["events"] if row.get("control") == "mod-allm"]
         assert [row["checked"] for row in events] == [False, True]
         assert not display_page.bodies("/api/_trace")

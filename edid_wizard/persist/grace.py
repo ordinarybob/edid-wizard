@@ -6,7 +6,7 @@ import json
 import os
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -191,6 +191,9 @@ def require_trial(record: Installation) -> None:
     if not service_enabled(recovery.name, strict=True):
         raise ConfirmGateError("Trial recovery is not enabled")
     _require_writer_enabled(record)
+    # The manager queries can block while trial evidence or ownership changes.
+    if _verify_marker(record) != trial_boot or read_installation(record.connector, record.roots.state) != record:
+        raise ConfirmGateError("The trial boot or installation changed during the service checks")
 
 
 def _require_writer_enabled(record: Installation) -> None:
@@ -216,13 +219,41 @@ def _write_rehearsal_log(rehearsal_marker_dir: str, connector: str, method: str,
 
 
 def _finish_rehearsal(record: Installation, *, keep: bool) -> None:
-    record.check_files(missing_ok=True)
     roots = record.roots
     unit = roots.grace_files(record.connector)[-1]
-    with Transaction(roots, record.connector, record.files, record.method).protect([unit]) as tx:
+    tx = Transaction(roots, record.connector, record.files, record.method)
+    record.check_files(missing_ok=True)
+    if keep:
+        require_trial(record)
+    with tx.protect([unit]):
+        tx.check_owner()
         retire(record, tx)
         tx.consume(record.record)
         _write_rehearsal_log(roots.rehearsal, record.connector, record.method, "committed" if keep else "reverted")
+
+
+def _verify_firmware_confirmation(record: Installation, *, require_mapping: bool) -> None:
+    from . import firmware_kernel_support
+    from ._kernel import running_kernel_support
+    from .firmware import FirmwareTarget, check_firmware_selector
+
+    # The original adapters must still own the selected boot entries and images.
+    # Confirmation holds the image lock and has already opened its own journal.
+    try:
+        target = FirmwareTarget._select(record, None, None)
+        target.verify(present=True)
+        selected = firmware_kernel_support(target.image)
+        running = running_kernel_support()
+        # Discovery and image inspection can block. Recheck the display last.
+        check_firmware_selector(record.connector)
+        record.verify_active(require_firmware_mapping=require_mapping)
+        for support in (selected, running):
+            if support.supported is not True:
+                raise ConfirmGateError(support.issue)
+    except ConfirmGateError:
+        raise
+    except (OSError, ValueError, PersistError) as exc:
+        raise ConfirmGateError(f"Cannot confirm firmware selection on {record.connector}: {exc}") from exc
 
 
 def confirm_grace(
@@ -230,12 +261,14 @@ def confirm_grace(
     expected_installation_id: str | None = None,
 ) -> bool:
     from . import require_root
+    from ._manage import _firmware_lock, _retain_removal
+    from .firmware import _check_firmware_journals
 
     if confirm is not True:
         raise ValueError("Write Safety: confirm=True is required to confirm grace.")
     validate_connector(connector)
     require_root("confirm_grace")
-    with connector_lock(connector, Paths(state=state_dir)):
+    with connector_lock(connector, Paths(state=state_dir)), ExitStack() as locks:
         record = read_installation(connector, state_dir)
         if not record:
             if expected_installation_id is not None:
@@ -244,12 +277,18 @@ def confirm_grace(
         record.check_id(expected_installation_id)
         if not record.grace:
             return False
-        require_trial(record)
         if record.rehearsal:
             _finish_rehearsal(record, keep=True)
             return True
+        if record.method == "firmware":
+            locks.enter_context(_firmware_lock(record.roots))
+            _check_firmware_journals(record.roots.state)
+        # Capture the trial before the first manager query. Keep both generations
+        # available until the final writer and display checks have passed.
+        tx = Transaction(record.roots, connector, record.files, record.method)
+        require_trial(record)
+        _retain_removal(tx, record, recovery=True)
         record.verify_active()
-        releases: tuple[str, ...] = ()
         require_mapping = False
         if record.method == "firmware":
             from .status import get_persistence_status
@@ -257,26 +296,24 @@ def confirm_grace(
             status = get_persistence_status(connector, state_dir=record.roots.state)
             if not status["apply_verified"] or not status["firmware_install_effective"]:
                 raise ConfirmGateError("The running kernel and next boot must both verify this firmware override")
-            releases = tuple(status["firmware_kernel_releases"])
             require_mapping = status["firmware_runtime_mapping"] is True
-        files = record.roots.grace_files(connector)
-        with Transaction(record.roots, connector, [*files, record.record], record.method).protect([files[-1]]) as tx:
+
+        def verify_confirmation() -> None:
+            # The final service query can block. Check the writer and display
+            # after it returns, while the transaction can still restore the trial.
+            if record.method == "firmware":
+                _verify_firmware_confirmation(record, require_mapping=require_mapping)
+            else:
+                _require_writer_enabled(record)
+                record.verify_active()
+
+        unit = record.roots.grace_files(connector)[-1]
+        with tx.protect([unit], verify_display=verify_confirmation):
+            tx.check_owner()
             retire(record, tx)
             record.grace = False
             record.activation = "confirmed"
             record.publish(tx)
-            if releases:
-                # The connector lock cannot prevent a hotplug or a package
-                # update. Recheck selection while recovery can still roll back.
-                from .firmware import _check_search_order, check_firmware_selector
-
-                try:
-                    check_firmware_selector(connector)
-                    _check_search_order(record.primary[0], releases)
-                except (OSError, ValueError, PersistError) as exc:
-                    raise ConfirmGateError(f"Cannot confirm firmware selection on {connector}: {exc}") from exc
-            record.verify_active(require_firmware_mapping=require_mapping)
-            _require_writer_enabled(record)
         return True
 
 

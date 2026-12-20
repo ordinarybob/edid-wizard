@@ -17,7 +17,7 @@ from . import _implicit
 from .layout import Record, cta_collection, cta_descriptors, cta_start, displayid_records, vtb_sections
 from .modes import CTA_MODES, DMT_MODES, ESTABLISHED_III, VideoMode, dmt_id_from_standard
 from .parser import ESTABLISHED_TIMINGS, BaseBlock, EdidData
-from .parser.base import _parse_detailed_timing, parse_cvt_timing, parse_standard_timing
+from .parser.base import _header_issue, _parse_detailed_timing, parse_cvt_timing, parse_standard_timing
 from .parser.displayid import (
     displayid_code,
     displayid_tag_issue,
@@ -481,8 +481,15 @@ def _displayid_mode(
 
 def _cta_modes(
     index: int, records: Iterable[Record], prefix: str = "", *, warnings: list[str] | None = None,
-    result: Inventory | None = None,
+    result: Inventory | None = None, unsupported_header: bytes = b"",
 ) -> Iterator[Mode]:
+    def skipped_timing(record: Record, mode: Mode, *, invalid: bool = False) -> Mode:
+        # DRM skips these two timing families even when it reads the VICs.
+        # Keep them inspectable without trusting an unknown container layout.
+        if result is not None and (invalid or unsupported_header):
+            result.misplaced[mode] = unsupported_header + record.wire
+        return mode
+
     for row, r in enumerate(records):
         p = r.payload
         position = f"{prefix}CTA byte {r.offset}"
@@ -501,9 +508,9 @@ def _cta_modes(
                 from .video_formats import video_format_companion, video_format_signals
 
                 for slot, signal, rid in video_format_signals(p, warnings=warnings, location=f"{position}, "):
-                    yield Mode(index, prefix + "Video format", row, slot, signal, rid,
-                               fractional_signal=video_format_companion(signal),
-                               ycbcr420=bool(p[0] & 128))
+                    mode = Mode(index, prefix + "Video format", row, slot, signal, rid,
+                                fractional_signal=video_format_companion(signal), ycbcr420=bool(p[0] & 128))
+                    yield skipped_timing(r, mode)
             elif r.tag == 7 and p[0] in (0x22, 0x23, 0x2A):
                 if len(p) < 2:
                     raise ValueError("Missing CTA DisplayID timing flags")
@@ -520,9 +527,7 @@ def _cta_modes(
                     # A CTA VII record holds one 20-byte timing. Its fourth byte
                     # must describe progressive scan and a defined aspect (§7.5.17.1).
                     invalid_vii = p[0] == 0x22 and (signal.interlaced or p[5] & 15 > 8)
-                    if result is not None and (misplaced or invalid_vii):
-                        result.misplaced[mode] = p
-                    yield mode
+                    yield skipped_timing(r, mode, invalid=bool(misplaced) or invalid_vii)
 
 
 def _descriptor_modes(
@@ -570,7 +575,10 @@ def _modes(
     elif raw[0] == 2:
         start = cta_start(raw)
         if raw[1] >= 3:
-            yield from _cta_modes(index, cta_collection(raw, 4, start), warnings=issues, result=result)
+            yield from _cta_modes(
+                index, cta_collection(raw, 4, start), warnings=issues, result=result,
+                unsupported_header=raw[:2] if raw[1] != 3 else b"",
+            )
         yield from _descriptor_modes(index, cta_descriptors(raw), base, start, issues)
     elif raw[0] == 0x10:
         detailed, cvt, standards = vtb_sections(raw)
@@ -604,7 +612,10 @@ def _modes(
                     raise ValueError(issue)
                 if r.tag == 0x81:
                     children = cta_collection(raw, r.offset + 3, r.end)
-                    yield from _cta_modes(index, children, f"Nested {row} ", warnings=issues, result=result)
+                    yield from _cta_modes(
+                        index, children, f"Nested {row} ", warnings=issues, result=result,
+                        unsupported_header=raw[:2] + bytes((r.tag, flags)) if flags else b"",
+                    )
                 else:
                     for slot, sig, ident in displayid_signals(
                         r.tag, flags, r.payload, warnings=issues, location=f"byte {r.offset}, ",
@@ -618,12 +629,27 @@ def _modes(
         raise ValueError(f"Unrecognized timing content in extension 0x{raw[0]:02x}")
 
 
+def _timing_descriptor(document: EdidData, mode: Mode) -> bytes:
+    """Return the F7, F8 or FA containing this mode, or empty bytes for other carriers."""
+    if mode.source not in ("Established III", "CVT", "Additional standard"):
+        return b""
+    block = document.extension(mode.block).raw if mode.block else document.base.raw
+    start = (cta_start(block) if mode.block else 54) + 18 * mode.record
+    return block[start:start + 18]
+
+
 def inventory(edid: EdidData) -> Inventory:
     result = Inventory()
     for index, block in enumerate([edid.base.raw, *(e.raw for e in edid.extensions)]):
         issues: list[str] = []
         try:
-            result.modes.extend(_modes(index, block, edid.base, issues, result))
+            for mode in _modes(index, block, edid.base, issues, result):
+                # E-EDID A2 Table 3.23. Keep malformed lists inspectable, but
+                # do not let them authorize a newly usable timing on repair.
+                descriptor = _timing_descriptor(edid, mode)
+                if descriptor and _header_issue(descriptor):
+                    result.misplaced[mode] = descriptor
+                result.modes.append(mode)
         except ValueError as exc:
             # Framing failed. Further boundaries in this block cannot be inferred.
             issues.append(str(exc))

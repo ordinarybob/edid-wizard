@@ -1,4 +1,4 @@
-"""Discovery reads only bounded owner records in an isolated state directory."""
+"""Discovery of owners and interrupted operations in an isolated state directory."""
 
 from __future__ import annotations
 
@@ -25,9 +25,26 @@ def test_known_sorted_owners_without_any_hardware(tmp_path):
     _record(tmp_path, "card3-DP-2")
     _record(tmp_path, "card0-HDMI-A-1")
     for name in ("not-a-record", "installation-root.json", "installation-card1-HDMI-A-1.json.bak",
-                 "installation-card9-DP-1.json.tmp", "transaction-card1-DP-1.json"):
+                 "installation-card9-DP-1.json.tmp", "transaction-card1-DP-1.json.tmp", "transaction-root.json"):
         (tmp_path / name).write_bytes(b"not an installation")
-    assert persist.list_installations(state_dir=str(tmp_path)) == ["card0-HDMI-A-1", "card3-DP-2"]
+    roots = Paths(state=str(tmp_path))
+    detached = "card1-DP-1"
+    roots.journal(detached).write_bytes(b'{"connector":')
+    roots.journal("card3-DP-2").write_bytes(b"")
+    assert persist.list_installations(state_dir=roots.state) == ["card0-HDMI-A-1", detached, "card3-DP-2"]
+    assert persist.service_reload_id(detached, state_dir=roots.state) is None
+
+
+def test_journal_iterator_excludes_group_and_rejects_nonregular_entries(tmp_path):
+    roots = Paths(state=str(tmp_path))
+    port = "card3-DP-2"
+    _record(tmp_path, "card0-HDMI-A-1")
+    roots.journal("group").write_bytes(b"")
+    roots.journal(port).write_bytes(b"")
+    assert list(_state.iter_journals(roots.state)) == [(port, roots.journal(port))]
+    roots.journal("card1-DP-1").mkdir()
+    with pytest.raises(OSError, match="regular file"):
+        list(_state.iter_journals(roots.state))
 
 
 @pytest.mark.parametrize("issue", ["invalid", "missing-id", "different", "too-big"])

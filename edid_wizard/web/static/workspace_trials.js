@@ -13,7 +13,7 @@
             starting: "Waiting for Linux to report the new EDID.",
             keeping: "Rechecking the reported EDID without another mode scan.",
             reverting: "Restoring the previous state.",
-            kept: "Linux reported the requested EDID. The server kept the temporary override.",
+            kept: "The server kept the temporary override. Linux reported the requested EDID at that time.",
             reverted: "The server restored the previous EDID settings. Check the picture.",
             failed: "The display trial failed.",
             rollback_failed: "Recovery failed. Check the display and override status before trying to restore a backup.",
@@ -64,18 +64,80 @@
 
         function describe(trial) {
             const content = document.createDocumentFragment();
-            if (["kept", "rollback_failed"].includes(trial.state) && targets(trial).some(t => t.recovery_command)) {
-                content.append(ui.node("p", "For recovery, use the absolute path to your root-owned administrator installation."));
+            const recover = ["kept", "rollback_failed"].includes(trial.state);
+            if (recover && targets(trial).some(t => t.recovery_preview_command)) {
+                content.append(ui.node("p", "Preview recovery with your root-owned administrator installation. " +
+                    "The preview checks the backup and current override without changing the display."));
             }
             for (const item of targets(trial)) {
                 if (trial.targets) content.append(ui.node("h4", item.connector));
                 if (item.sha256) content.append(ui.node("p", "EDID SHA-256 " + item.sha256, "workspace-digest"));
-                if (item.backup_path) content.append(ui.node("p", "Backup: " + item.backup_path, "workspace-message"));
-                if (item.recovery_command && ["kept", "rollback_failed"].includes(trial.state)) {
-                    content.append(ui.node("code", "Recovery command: " + item.recovery_command, "workspace-command"));
+                if (item.backup_path) content.append(ui.node("p", "Recorded backup " + item.backup_path, "workspace-message"));
+                if (recover && item.recovery_preview_command) {
+                    content.append(ui.node("code", item.recovery_preview_command, "workspace-command"));
+                } else if (recover && !item.backup_path) {
+                    content.append(ui.node("p", "No recovery backup was recorded for this display.", "workspace-warning"));
                 }
             }
             return content;
+        }
+
+        const comparisons = {
+            active: "Both the reported EDID and the staged override matched this trial. Check the picture separately.",
+            staged: "The staged override matched this trial. Linux reported a different EDID.",
+            conflict: "Linux reported this trial’s EDID, but the staged override was missing or different.",
+            different: "Both the reported EDID and the staged override differed from this trial.",
+            absent: "No override was staged. Linux reported a different EDID.",
+            disconnected: "The display was disconnected.",
+            connection_unknown: "Linux could not determine whether the display was connected.",
+            unavailable: "Could not verify the EDID and override. Check the connection and read permissions.",
+        };
+
+        function comparison(row, target) {
+            if (!row || row.connector !== target.connector || row.sha256 !== target.sha256 ||
+                !Object.hasOwn(comparisons, row.activation) || !/^[a-f0-9]{64}$/.test(target.sha256) ||
+                (row.activation === "active" && (row.connected !== true || row.activation_issue ||
+                    row.edid_sha256 !== target.sha256 || row.override_sha256 !== target.sha256))) {
+                throw new Error("The display check did not match this trial.");
+            }
+            const noConnection = ["disconnected", "connection_unknown"].includes(row.activation);
+            let text = comparisons[row.activation];
+            if (row.activation_issue) text = noConnection ? text + " " + row.activation_issue : row.activation_issue;
+            if (noConnection || (row.activation === "unavailable" && row.connected !== null)) {
+                text += row.override_sha256 === null ? " No override was staged." : row.override_sha256 === target.sha256
+                    ? " The staged override matched this trial." : " A different override was staged.";
+            }
+            return ui.node("p", row.connector + " — " + text, row.activation === "active" ? "" : "workspace-warning");
+        }
+
+        function clearObservations() {
+            for (const card of cards.values()) {
+                card.current.replaceChildren();
+                card.observe.disabled = false;
+            }
+        }
+
+        async function observe(id) {
+            const trial = recent.find(t => t.trial_id === id);
+            const card = cards.get(id);
+            if (!trial || !card || busy() || card.observe.disabled) return;
+            const result = ui.node("div", "Reading the reported EDID and staged override…");
+            card.current.replaceChildren(result);
+            card.observe.disabled = true;
+            try {
+                const data = await post("/api/trial", {trial_id: id, decision: "observe"});
+                if (!result.isConnected) return;
+                const expected = targets(trial);
+                if (data?.trial_id !== id || !Array.isArray(data.observations) || data.observations.length !== expected.length) {
+                    throw new Error("The display check did not cover this trial.");
+                }
+                result.replaceChildren(ui.node("p", "Checked at " + new Date().toLocaleTimeString()),
+                    ...data.observations.map((row, i) => comparison(row, expected[i])));
+            } catch (error) {
+                result.textContent = "Current state unavailable. " + error.message;
+            } finally {
+                if (result.isConnected) card.observe.disabled = false;
+            }
         }
 
         function cardFor(id) {
@@ -91,13 +153,18 @@
             undo.dataset.decision = "undo";
             keep.dataset.decision = "keep";
             controls.append(undo, keep);
-            container.append(name, state, controls, details);
-            const card = {container, name, state, details, controls, keep, undo};
+            const check = ui.button("Check current state", () => run(() => observe(id)));
+            const current = ui.node("div");
+            current.setAttribute("aria-live", "polite");
+            container.append(name, state, controls, details, check, current);
+            const card = {container, name, state, details, controls, keep, undo, observe: check, current};
             cards.set(id, card);
             return card;
         }
 
         function render() {
+            const checkingDisabled = busy();
+            if (checkingDisabled) clearObservations();
             const ids = new Set(recent.map(t => t.trial_id));
             for (const [id, card] of cards) {
                 if (!ids.has(id)) {
@@ -116,7 +183,9 @@
                 card.state.textContent = unknown ? "Status unavailable. Waiting for server confirmation." :
                     pending ? prompt : [messages[trial.state] || "Checking the outcome…", trial.error].filter(Boolean).join(" ");
                 card.state.classList.toggle("workspace-warning", ["failed", "rollback_failed"].includes(trial.state));
-                const key = JSON.stringify([trial.state, trial.targets ?? [trial.sha256, trial.backup_path, trial.recovery_command]]);
+                card.observe.hidden = checkingDisabled;
+                const key = JSON.stringify([trial.state, trial.targets ??
+                    [trial.sha256, trial.backup_path, trial.recovery_preview_command]]);
                 if (card.key !== key) {
                     card.key = key;
                     card.details.replaceChildren(describe(trial));
@@ -480,7 +549,7 @@
             fresh(source);
             const connector = source.origin.connector;
             const content = ui.node("div");
-            content.append(ui.node("p", "EDID SHA-256 " + source.data.review.sha256, "workspace-digest"));
+            content.append(ui.renderReview(source.data));
             const durationSeconds = duration(content, 15);
             const choice = await ui.dialog({
                 title: `Test a live override on ${connector}?`,
@@ -498,13 +567,15 @@
         function init() {
             api.batch = Object.freeze({review: reviewGroup});
             document.body.append(panel);
+            panel.addEventListener("close", clearObservations);
             byId("mod-write-btn").addEventListener("click", () => run(start));
             statusButton.addEventListener("click", () => {
                 if (recent.length) open();
                 run(() => synchronize(true));
             });
             document.addEventListener("visibilitychange", () => {
-                if (!document.hidden) run(() => synchronize(false));
+                if (document.hidden) clearObservations();
+                else run(() => synchronize(false));
             });
             run(async () => {
                 await synchronize(false);

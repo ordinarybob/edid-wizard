@@ -16,7 +16,13 @@ from .parser import AUDIO_EXTENSION_NAMES, CtaBlock, DisplayIdBlock, EdidData, S
 from .parser._cta_audio import audio_extension_issue, hdmi_audio_issue, parse_audio_data_block, speaker_location_issues
 from .parser._cta_vesa import display_device_issues
 from .parser.base import base_declaration_issues
-from .parser.cta import AMD_DRM_MAX_LENGTH, _is_microsoft_display_vsdb, _parse_3d_from_hdmi_vsdb, dynamic_hdr_issues
+from .parser.cta import (
+    AMD_DRM_MAX_LENGTH,
+    FRL_GBPS,
+    _is_microsoft_display_vsdb,
+    _parse_3d_from_hdmi_vsdb,
+    dynamic_hdr_issues,
+)
 from .parser.displayid import (
     _TIMING_TYPES,
     _VESA_OUI,
@@ -270,9 +276,52 @@ def _base_descriptor_issues(document: EdidData) -> Iterator[str]:
     yield from base_declaration_issues(document)
 
 
-def _has_hdmi(document: EdidData, *, vsdb: bool) -> bool:
-    """A CTA collection alone does not identify the interface."""
-    return vsdb or (document.base.edid_revision >= 4 and document.raw[20] & 0x8F in (0x82, 0x83))
+def _has_hdmi(document: EdidData, *, include_embedded: bool) -> bool:
+    """Recognize HDMI-A/B in EDID 1.4 or DisplayID 1.x 0Fh, or a legacy HDMI VSDB."""
+    if document.base.edid_revision >= 4 and document.raw[20] & 0x8F in (0x82, 0x83):
+        return True
+    for ext in document.extensions:
+        block = ext.decoded
+        if isinstance(block, CtaBlock) and block.hdmi_vsdb is not None:
+            return True
+        if isinstance(block, DisplayIdBlock):
+            if any(interface.interface_code in (7, 8) for interface in block.interfaces):
+                return True
+            if include_embedded and any(isinstance(row.decoded, HdmiVsdb) for row in block.nested_cta_records):
+                return True
+    return False
+
+
+def hdmi_sink_profile(document: EdidData) -> bool:
+    """A nested vendor record alone cannot establish the physical HDMI layout."""
+    return not _has_displayport(document) and _has_hdmi(document, include_embedded=False)
+
+
+def _hdmi_audio(document: EdidData, original: EdidData | None = None) -> bool:
+    """Audio spans all CTA collections. Activation must still satisfy the original HDMI sink."""
+    return _has_hdmi(document, include_embedded=True) or (
+        original is not None and _has_hdmi(original, include_embedded=True)
+    )
+
+
+def _hdmi_displayid_issues(document: EdidData) -> Iterator[str]:
+    """HDMI 2.1b Amendment A2 §10.3.11 applies to each physical DisplayID extension."""
+    from .layout import extension_override
+
+    count = extension_override(document.raw) or 0
+    last_cta = max((e.index for e in document.extensions if e.tag == 2), default=0)
+    for ext in document.extensions:
+        if ext.tag != 0x70:
+            continue
+        if ext.index < last_cta:
+            yield "HDMI DisplayID extensions must follow all CTA extensions"
+        if ext.index <= count:
+            continue
+        # A map lists only the next 126 tags. Its last byte is the checksum.
+        mapping = document.extension(1 if ext.index <= 127 else 128)
+        offset = ext.index - mapping.index
+        if mapping.tag != 0xF0 or not 1 <= offset <= 126 or mapping.raw[offset] != ext.tag:
+            yield "HDMI DisplayID extension must be counted by HF-EEODB or listed in a block map"
 
 
 def _speaker_issues(audio: list[ShortAudioDescriptor], mask: int, *, hdmi: bool) -> Iterator[str]:
@@ -467,7 +516,9 @@ def _stereo_issues(document: EdidData, sections: list[DisplayIdBlock]) -> Iterat
             )
 
 
-def declaration_issues(document: EdidData, *, original: EdidData | None = None) -> list[str]:
+def declaration_issues(
+    document: EdidData, *, original: EdidData | None = None, activation: bool = False,
+) -> list[str]:
     """Check cross-record relationships, including embedded CTA collections."""
     errors = list(_base_descriptor_issues(document))
     errors.extend(_displayport_issues(document, original))
@@ -475,8 +526,9 @@ def declaration_issues(document: EdidData, *, original: EdidData | None = None) 
     errors.extend(_displayid_identity_issues(sections))
     errors.extend(displayid_color_issues(sections))
     errors.extend(_stereo_issues(document, sections))
+    y420_vics = cta_420_vics(document)
     # DisplayID 2.1a Table 4-26 and section 4.5.2.
-    if sections and cta_420_vics(document):
+    if sections and y420_vics:
         for section in sections:
             for interface in section.interfaces:
                 if rate := interface.minimum_420_khz:
@@ -592,20 +644,39 @@ def declaration_issues(document: EdidData, *, original: EdidData | None = None) 
                 errors.append("HDMI Forum capabilities must immediately follow HDMI support")
             if isinstance(value, (HfVsdb, HdmiVsdb, AmdVsdb, DolbyVisionVsdb)):
                 errors.extend(value.issues)
+            # HDMI 2.1 §7.8.1, Table 7-33 and §10.3.2 p. 350. The A formats
+            # use uncompressed 10-bit 4:2:0 at 40 Gbit/s, independent of DSC FRL.
+            if (isinstance(value, HfVsdb) and value.dsc_1p2 and value.dc_420_30bit
+                    and 5 <= value.max_frl_rate < len(FRL_GBPS) and (value.dsc_max_slices_code or 0) < 3):
+                for vic, name in ((198, "8K50A"), (199, "8K60A")):
+                    if vic in y420_vics:
+                        errors.append(
+                            f"HDMI DSC with {name} (VIC {vic}) requires at least four slices "
+                            f"(selector 3 or higher), got {value.dsc_max_slices}"
+                        )
             previous = row
     # CTA-861-I §7.5.5 links two document-wide declarations. Either may
     # appear first, even in a separate CTA or embedded collection.
     if ictcp and not pq_or_hlg:
         errors.append("ICtCp requires PQ or HLG in the HDR static metadata block")
     # UEFI's reserved PNP ID delegates to CTA-861.7 §7.5.20 or DisplayID 2.1a §4.1.
-    if document.base.manufacturer_id == "CID" and "product information" not in seen and not any(
-        isinstance(ext.decoded, DisplayIdBlock) and ext.decoded.version_major == 2
-        and ext.decoded.product_identity is not None for ext in document.extensions
-    ):
-        errors.append("CID requires a CTA product information or DisplayID 2.x product identification block")
-    # HDMI 1.4b §7.4 and HDMI 2.1b A2 §10.3.10. A CTA collection alone
-    # does not identify the interface. Check for a VSDB or EDID 1.4 HDMI-A/B.
-    hdmi = _has_hdmi(document, vsdb="HDMI vendor-specific" in seen)
+    if document.base.manufacturer_id == "CID":
+        # An inherited truncated PIDB has a tag but no manufacturer ID.
+        # The three identifier bytes precede the optional version and name.
+        product = document.product_information
+        if (product is None or product.identifier is None) and not any(
+            section.version_major == 2 and section.product_identity is not None for section in sections
+        ):
+            errors.append(
+                "CID requires a three-byte manufacturer ID in CTA product information "
+                "or DisplayID 2.x product identification"
+            )
+    # Clearing the last HDMI identifier changes the file's profile but not the connected sink.
+    target = original if activation else None
+    if sections and (hdmi_sink_profile(document) or (target is not None and hdmi_sink_profile(target))):
+        errors.extend(_hdmi_displayid_issues(document))
+    # HDMI 1.4b §7.4 and HDMI 2.1b A2 §10.3.10.
+    hdmi = _hdmi_audio(document, target)
     errors.extend(_speaker_issues(audio, first_mask or 0, hdmi=hdmi))
     if hdmi and "room configuration" not in seen and any(sad.format_code_extension == 13 for sad in audio):
         errors.append("HDMI CTA LPCM 3D audio requires a Room Configuration Data Block")
@@ -630,7 +701,7 @@ def _unsupported_cta_collections(document: EdidData) -> Counter[tuple[int, int, 
     )
 
 
-def check_declarations(original: EdidData, final: EdidData) -> None:
+def check_declarations(original: EdidData, final: EdidData, *, activation: bool = False) -> None:
     """Preserve existing quirks, but do not create or multiply them."""
     # Point to a reserved field even if it was added in a duplicate block.
     flags = _reserved_colorimetry(final) - _reserved_colorimetry(original)
@@ -638,7 +709,8 @@ def check_declarations(original: EdidData, final: EdidData) -> None:
         raise ValueError(f"CTA-861.7 reserves colorimetry bit MD{min(flags)}. Save new flags as an offline draft.")
     if _unsupported_cta_collections(final) - _unsupported_cta_collections(original):
         raise ValueError("Unsupported DisplayID CTA collection header. Keep the original record or repair it.")
-    added = Counter(declaration_issues(final, original=original)) - Counter(declaration_issues(original))
+    issues = declaration_issues(final, original=original, activation=activation)
+    added = Counter(issues) - Counter(declaration_issues(original))
     if added:
         raise ValueError(next(iter(added)))
 
@@ -647,6 +719,7 @@ def _same_audio_profile(new: ShortAudioDescriptor, old: ShortAudioDescriptor) ->
     if new.raw == old.raw:
         return True
     flags_match = new.format_flags == old.format_flags
+    level_match = new.level == old.level
     # CTA-861-I §7.5.2 Tables 72–73. AAC bits 1 and 2 independently
     # advertise 960/1024-sample frames. Permit dropping either from a
     # dual-length SAD. Keep System H / explicit MPS and all other bits exact.
@@ -654,12 +727,18 @@ def _same_audio_profile(new: ShortAudioDescriptor, old: ShortAudioDescriptor) ->
             and old.format_flags is not None and new.format_flags is not None):
         changed = old.format_flags ^ new.format_flags
         flags_match = flags_match or (old.format_flags & 0x06 == 0x06 and changed in (0x02, 0x04))
+    elif new.format_code_extension == 11:
+        # CTA-861-I Tables 74–75. MPEG-H advertises two independent profiles.
+        # Zero means unspecified. Only levels 1–5 are ordered maxima.
+        flags_match = flags_match or (old.format_flags == 3 and new.format_flags in (1, 2))
+        if new.level and old.level:
+            level_match = 1 <= new.level <= old.level <= 5
     return (
         (new.format_code, new.format_code_extension, new.profile) ==
         (old.format_code, old.format_code_extension, old.profile)
         and (new.max_channels or 0) <= (old.max_channels or 0)
         and (new.max_bitrate_kbps or 0) <= (old.max_bitrate_kbps or 0)
-        and (new.level or 0) <= (old.level or 0)
+        and level_match
         and set(new.sample_rates_khz).issubset(old.sample_rates_khz)
         and set(new.bit_depths).issubset(old.bit_depths)
         and flags_match
@@ -912,12 +991,14 @@ class _Claims:
     video_format_420: set[tuple[int, int]] = field(default_factory=set)
     stereo: Counter[tuple[int, int, int]] = field(default_factory=Counter)
     drm_stereo: set[tuple[int, int, int]] = field(default_factory=set)
+    drm_tile: bytes | None = None
     audio: list[ShortAudioDescriptor] = field(default_factory=list)
     dynamic_hdr: set[tuple[int, bytes]] = field(default_factory=set)
     addresses: set[str] = field(default_factory=set)
     devices: list[DisplayDevice] = field(default_factory=list)
     amd: list[AmdVsdb] = field(default_factory=list)
     vision: dict[int, list[DolbyVisionVsdb]] = field(default_factory=dict)
+    vision_order: list[DolbyVisionVsdb] = field(default_factory=list)
     frames: list[InfoFrameBlock] = field(default_factory=list)
     multistream: list[HdmiAudio] = field(default_factory=list)
     speakers: set[tuple[int, int]] = field(default_factory=set)
@@ -927,15 +1008,16 @@ class _Claims:
     adaptive: list[DisplayIdAdaptiveSync] = field(default_factory=list)
     ranges: list[DisplayIdRange] = field(default_factory=list)
     luminance: list[_Luminance] = field(default_factory=list)
+    panel_profiles: set[tuple[int, int, int, tuple[float, ...]]] = field(default_factory=set)
     # Vendor formats can concatenate records. A new copy changes the
     # payload even when all of its bytes appeared in the original.
     opaque: Counter[tuple[int, bytes]] = field(default_factory=Counter)
     first_vendor: dict[str, bytes] = field(default_factory=dict)
     opaque_displayid: Counter[tuple[int, int, bytes]] = field(default_factory=Counter)
 
-    def linux_speaker_issues(self, document: EdidData) -> set[str]:
+    def linux_speaker_issues(self, document: EdidData, original: EdidData | None = None) -> set[str]:
         mask = self.flags.get("speaker allocation in the first Linux block", 0)
-        return set(_speaker_issues(self.audio, mask, hdmi=_has_hdmi(document, vsdb=bool(self.addresses))))
+        return set(_speaker_issues(self.audio, mask, hdmi=_hdmi_audio(document, original)))
 
     def flag(self, field_name: str, bits: int) -> None:
         self.flags[field_name] = self.flags.get(field_name, 0) | bits
@@ -977,9 +1059,15 @@ class _Claims:
             self.flag("HDMI content and interface", (data[5] & 0x81) | ((data[7] & 15) << 8))
         elif isinstance(value, AmdVsdb):
             self.amd.append(value)
-        elif isinstance(value, DolbyVisionVsdb) and value.profile is not None:
-            # Leave unknown layouts to the exact-payload vendor check below.
-            self.vision.setdefault(value.version, []).append(value)
+        elif isinstance(value, DolbyVisionVsdb):
+            # Coalesce only adjacent identical copies in the ordering check.
+            # The per-version and opaque checks still account for each copy.
+            if not self.vision_order or self.vision_order[-1].raw_payload != value.raw_payload:
+                self.vision_order.append(value)
+            if value.profile is None:
+                self.opaque[row.tag, p] += 1
+            else:
+                self.vision.setdefault(value.version, []).append(value)
         elif isinstance(value, HdrDynamicMetadata):
             self.dynamic_hdr.update(value.entries)
         elif row.tag == 4:
@@ -1064,17 +1152,28 @@ class _Claims:
             claims.flag("DFP compatibility", edid.raw[20] & 1)
         if edid.base.edid_revision >= 4 and edid.raw[20] & 128:
             claims.flag("base color formats", edid.raw[24] & 0x18)
+        displayid_version: int | None = None
         for ext in edid.extensions:
             block = ext.decoded
             if isinstance(block, CtaBlock):
                 if block.revision >= 2:
                     claims.flag("CTA audio or color formats", block.raw[3] & 0x70)
             elif isinstance(block, DisplayIdBlock):
+                # DRM uses the first DisplayID header for every section, even across generations.
+                if displayid_version is None:
+                    displayid_version = block.raw[1]
                 # A future revision of a known record may omit its decoded
                 # object, just like a vendor-defined tag. Preserve such bytes
                 # without accepting a new capability that we cannot compare.
                 brightness = {value.record_index: value for value in block.brightness_ranges}
                 for index, record in enumerate(block.data_blocks):
+                    # Each matching tile replaces the last in _drm_update_tile_info.
+                    # Compare the fixed layout including all nine bytes of the topology ID.
+                    if len(record.payload) >= 22 and (
+                        (record.tag == 0x12 and displayid_version < 0x20)
+                        or (record.tag == 0x28 and displayid_version == 0x20)
+                    ):
+                        claims.drm_tile = record.payload[:22]
                     if record.tag == 0x2E and not record.revision and index in brightness:
                         levels = brightness[index]
                         claims.luminance.append(_Luminance(
@@ -1101,9 +1200,14 @@ class _Claims:
                         claims.luminance.append(_Luminance(
                             params.min_luminance, params.max_luminance, params.peak_luminance, (features >> 3) & 3,
                         ))
-                        # Clearing guidance strengthens a claim. Compare the mode with its own levels.
-                        features &= ~0x18
-                    claims.flag("DisplayID panel features", features)
+                        # DisplayID 2.1a Table 4-10. Scan, coordinate system and speaker status
+                        # are choices. Even zero means normal scan, CIE 1931 and integrated speakers.
+                        # Keep each choice with its native pixel counts and colors. Compare luminance separately.
+                        claims.panel_profiles.add((
+                            features & 0xC7, params.h_pixel_count, params.v_pixel_count, params.chromaticity,
+                        ))
+                    else:
+                        claims.flag("DisplayID panel features", features)
         if claims.flags.get("CTA audio or color formats", 0) & 0x40:
             # CTA Basic Audio includes two-channel 16-bit LPCM at 32, 44.1 and 48 kHz.
             claims.audio.extend(parse_audio_data_block(b"\x09\x07\x01"))
@@ -1129,11 +1233,14 @@ def check_hardware_claims(original: EdidData, final: EdidData) -> None:
         raise ValueError("DisplayID product identity differs from the target")
     if new.addresses - old.addresses:
         raise ValueError("HDMI physical address differs from the target")
-    if added := new.linux_speaker_issues(final) - old.linux_speaker_issues(original):
+    if added := new.linux_speaker_issues(final, original) - old.linux_speaker_issues(original):
         raise ValueError(f"The first Linux block has no usable speaker positions. {min(added)}")
     for name, bits in new.flags.items():
         if bits & ~old.flags.get(name, 0):
             raise ValueError(f"Original display does not advertise the requested {name}")
+    if new.panel_profiles - old.panel_profiles:
+        raise ValueError("Original display does not advertise this DisplayID 2.x panel profile (scan, speakers, "
+                         "native pixel counts and colors)")
     if new.half - old.half:
         raise ValueError("4:2:0 advertised for a video mode without original 4:2:0 support")
     if (old.half.intersection(CTA_MODES) and not new.half.intersection(CTA_MODES)
@@ -1157,6 +1264,8 @@ def check_hardware_claims(original: EdidData, final: EdidData) -> None:
         raise ValueError("Cannot verify the changed vendor-specific data or device record against the original display")
     if new.opaque_displayid - old.opaque_displayid:
         raise ValueError("Cannot verify a changed DisplayID record against the original display")
+    if new.drm_tile is not None and new.drm_tile != old.drm_tile:
+        raise ValueError("Changing the tile topology selected by Linux DRM requires offline editing")
     if new.room_count > old.room_count or new.speakers - old.speakers:
         raise ValueError("Speaker configuration exceeds the original display profile")
     for index, device in enumerate(new.devices):
@@ -1167,6 +1276,20 @@ def check_hardware_claims(original: EdidData, final: EdidData) -> None:
     for amd in new.amd:
         if not any(_amd_subset(amd, source) for source in old.amd):
             raise ValueError("AMD display features differ from or exceed the original display profile")
+    # Amlogic U-Boot decodes CTA length 0x19 as v0 and overwrites one
+    # profile across versions. Keep the sequence for first/last readers
+    # when this opaque layout occurs, or remove Dolby Vision altogether.
+    check_vision_order = bool(new.vision_order) and any(
+        v.version == 0 and v.profile is None and len(v.raw_payload) == 24 for v in old.vision_order
+    )
+    if check_vision_order and (
+        len(new.vision_order) != len(old.vision_order)
+        or any(
+            not _vision_subset(current, prior)
+            for current, prior in zip(new.vision_order, old.vision_order, strict=True)
+        )
+    ):
+        raise ValueError("Cannot verify a changed Dolby Vision sequence containing a long v0 record")
     for version, profiles in new.vision.items():
         # CTA-861-I section 7.6. Each known version has its own first effective profile.
         originals = old.vision.get(version, [])

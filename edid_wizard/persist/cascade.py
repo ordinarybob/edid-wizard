@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from dataclasses import dataclass
 
 from .._backend_cascade import first_probing_backend, probing_backends
 from .._bootloader_backends import (
@@ -175,6 +176,65 @@ def auto_select_method(
     bootloader, initramfs = firmware_backends()
     require_firmware_support(initramfs)
     return "firmware", bootloader, initramfs, bool(bootloader.supports_recovery_entry)
+
+
+@dataclass(frozen=True)
+class InstallReview:
+    """The same resolved installation choices for the browser and the CLI."""
+
+    paths: tuple[str, ...]
+    parameter: str | None
+    boot_targets: tuple[str, ...]
+    sha256: str
+
+
+def installation_review(
+    connector: str, original: bytes, candidate: bytes, *, previous: str | None, method: str,
+    grace: bool, oneshot: bool, loader: BootloaderBackend | None, image: InitramfsBackend | None, recovery: bool,
+) -> InstallReview:
+    """Bind the selected outputs as well as the builder and recovery policy.
+
+    Boot targets may share a release or an initrd. Keep their order, including
+    early microcode, and record each builder output with its own release.
+    """
+    from . import get_firmware_kernel_param, planned_paths
+    from ._io import encode_json
+    from ._state import digest
+
+    paths = tuple(str(p) for p in planned_paths(connector, method, grace=grace, oneshot=oneshot))
+    parameter = get_firmware_kernel_param(connector) if method == "firmware" else None
+    entries: list[tuple[str, str, tuple[str, ...], bool]] = []
+    outputs: list[tuple[str, str]] = []
+    releases: tuple[str, ...] = ()
+    if method == "firmware":
+        read_targets = getattr(loader, "boot_targets", None)
+        if callable(read_targets):
+            for target in read_targets():
+                entries.append((str(target.kernel), str(target.initrd), tuple(str(p) for p in target.microcode),
+                                bool(getattr(target, "canonical_first", False))))
+        read_images = getattr(image, "target_image_releases", None)
+        read_releases = getattr(image, "target_kernel_releases", None)
+        if callable(read_images):
+            outputs = [(str(path), release) for path, release in read_images()]
+        elif callable(read_releases):
+            # External adapters may expose only a list of kernel releases.
+            releases = tuple(read_releases())
+    plan = {
+        "connector": connector, "active": digest(original), "candidate": digest(candidate),
+        "previous": previous or "", "method": method, "grace": grace, "oneshot": oneshot,
+        "paths": paths, "parameter": parameter, "recovery": recovery,
+        "loader": type(loader).__name__ if loader is not None else None,
+        "image": type(image).__name__ if image is not None else None,
+        "entries": entries, "outputs": outputs, "releases": releases,
+    }
+    labels = [
+        f"Kernel {kernel} with initramfs {initrd}" + (" and microcode " + ", ".join(early) if early else "")
+        + (" with /lib/firmware searched first" if first else "")
+        for kernel, initrd, early, first in entries
+    ]
+    labels.extend(f"Rebuild {path} for Linux {release}" for path, release in outputs)
+    labels.extend(f"Linux release {release}" for release in releases)
+    return InstallReview(paths, parameter, tuple(labels), digest(encode_json(["install-review-v1", plan])))
 
 
 def preflight_install(

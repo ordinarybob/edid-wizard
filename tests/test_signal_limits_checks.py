@@ -2,8 +2,16 @@
 
 import pytest
 
-from edid_wizard.diagnostics import drm_mode_aliases, observations
-from edid_wizard.modifier import cap_refresh, limit_color_depth, set_vrr_goal, set_vrr_range
+from edid_wizard.diagnostics import drm_mode_aliases, drm_mode_signal, observations
+from edid_wizard.modifier import (
+    add_video_mode,
+    cap_refresh,
+    limit_color_depth,
+    set_hdmi_deep_color,
+    set_hdmi_forum_features,
+    set_vrr_goal,
+    set_vrr_range,
+)
 from edid_wizard.parser import parse_edid
 from edid_wizard.signals import inventory
 from edid_wizard.validation import (
@@ -134,6 +142,21 @@ def test_hdmi_clock_distinguishes_exact_limit_and_next_step():
     validate_candidate(source, document(165000))
     reject_both(source, document(165010), "HDMI link budget")
     reject_both(edid(), edid(cta("65 03 0c 00 10 00")), "no HDMI capability block")
+
+
+@pytest.mark.parametrize(("edit", "options", "label"), [
+    (set_hdmi_deep_color, {"dc_36bit": True}, "Deep Color"),
+    (set_hdmi_forum_features, {"dc_420_30bit": True}, "4:2:0 Deep Color"),
+    (set_hdmi_forum_features, {"dsc_all_bpp": True}, "DSC"),
+])
+def test_unchanged_hdmi_rates_do_not_authorize_new_format_flags(edit, options, label):
+    # VIC 97 supports optional 4:2:0 and fits the 600 MHz link without DSC.
+    source = parse_edid(edid(cta("41 61 e1 0f 67 03 0c 00 10 00 00 44 6d d8 5d c4 01 78 80 30 00 00 00 80 35 04")))
+    expanded = edit(source, **options)
+    validate_draft(expanded.raw)
+    reject_both(source.raw, expanded.raw, f"^{label} capability is absent from the original display")
+    validate_export(expanded.raw, source.raw)
+    validate_candidate(expanded.raw, source.raw)
 
 
 @pytest.mark.parametrize(("vic", "target", "nested"), [
@@ -361,6 +384,37 @@ def test_removing_optional_420_can_leave_an_existing_full_color_dsc_path():
         check(source, edid(cta("41 76 " + link)))
 
 
+@pytest.mark.parametrize(("mapped", "added", "nested"), [(118, 120, False), (120, 118, True)])
+def test_linux_420_map_cannot_supply_a_new_vic_with_another_aspect(mapped, added, nested):
+    # Both 4K120 formats need 1188 MHz or their own 594 MHz 4:2:0 path.
+    def profile(video):
+        if nested:
+            return edid(cta(_HDMI_600), displayid(f"81 00 {len(bytes.fromhex(video)):02x} " + video))
+        return edid(cta(video + " " + _HDMI_600))
+
+    original = profile(f"41 {mapped:02x} e2 0f 01")
+    source = parse_edid(original)
+    if nested:
+        source = source.with_cta_collection(2, 0)
+    changed = add_video_mode(source, added).raw
+    assert changed == profile(f"42 {mapped:02x} {added:02x} e2 0f 01")
+    validate_export(original, changed)
+    with pytest.raises(ValueError, match=f"Linux has no usable HDMI transport for CTA VIC {added}"):
+        validate_candidate(original, changed)
+
+    # A display that already declared both may reorder them with the map intact.
+    validate_candidate(changed, profile(f"42 {added:02x} {mapped:02x} e2 0f 02"))
+
+
+@pytest.mark.parametrize("link", [
+    "67 03 0c 00 10 00 00 44 67 d8 5d c4 01 78 80 60",  # Full-rate FRL.
+    "67 03 0c 00 10 00 00 44 6d d8 5d c4 01 78 80 20 00 00 00 88 23 05",  # Full-color DSC.
+])
+def test_linux_accepts_a_new_aspect_with_a_full_color_path(link):
+    original = edid(cta("41 76 e2 0f 01 " + link))
+    validate_candidate(original, edid(cta("42 76 78 e2 0f 01 " + link)))
+
+
 def test_linux_420_permission_follows_a_retained_displayid_signal():
     # CTA VII allows 4:2:0 for the same 4K120 signal as VIC 118. DRM reads the
     # native VII timing but gets its 4:2:0 permission only from the CTA VIC.
@@ -442,6 +496,18 @@ def test_no_timing_or_range_does_not_grant_capabilities():
 @pytest.mark.parametrize("span", [limits(low=61, high=60), limits(h_low=80, h_high=79)])
 def test_reversed_display_range_is_not_a_cap(span):
     reject_both(edid(span=limits()), edid(span=span), "Inverted .* display range")
+
+
+def test_legacy_gtf_range_removal_requires_clearing_gtf_before_activation():
+    # EDID 1.2 uses feature bit 0 for default GTF. Removing the range is a
+    # valid file edit, but leaves no bounds for the driver's inferred modes.
+    original = edid(revision=2, continuous=True, span=limits(support=0))
+    unbounded = edid(revision=2, continuous=True)
+    discrete = edid(revision=2)
+    validate_export(original, unbounded)
+    with pytest.raises(ValueError, match="requires display range limits"):
+        validate_candidate(original, unbounded)
+    validate_candidate(original, discrete)
 
 
 @pytest.mark.parametrize("revision", [3, 4])
@@ -531,6 +597,61 @@ def test_invalid_cta_vii_cannot_establish_dtd_support(detail, dtd, issue, nested
     validate_export(source, repaired)
     with pytest.raises(ValueError, match="no original display range"):
         validate_candidate(source, repaired)
+
+
+def _unsupported_cta(rows, flags):
+    if flags is None:
+        return block(b"\x02\x04" + cta(rows)[2:127])
+    return displayid(f"81 {flags:02x} {len(bytes.fromhex(rows)):02x} {rows}")
+
+
+@pytest.mark.parametrize("flags", [None, 1, 0x80], ids=["cta4", "nested-revision", "nested-reserved"])
+def test_unsupported_cta_container_cannot_authorize_native_type_vii(flags):
+    # 74,249 kHz cannot be represented as an EDID DTD. The base has only 1080p and no range.
+    timing = "08 22 01 04 ff04 7101 6d80 2700 cf02 1d00 0480 0400"
+    row = "f6 22 02 " + timing
+    unsupported = _unsupported_cta(row, flags)
+    source = edid(unsupported)
+    native = edid(displayid("22 02 14 " + timing))
+    before, after = parse_edid(source), parse_edid(native)
+    modes = inventory(before)
+    skipped = modes.modes[-1]
+    assert skipped in modes.misplaced and drm_mode_signal(before, skipped) is None
+    assert drm_mode_signal(after, inventory(after).modes[-1]) == skipped.signal
+
+    validate_candidate(source, source)
+    validate_candidate(source, edid(unsupported, cta()))
+    validate_candidate(source, edid())
+    validate_export(source, native)
+    with pytest.raises(ValueError, match="no original display range"):
+        validate_candidate(source, native)
+    # A valid copy is independent evidence, including when the unknown copy remains in the source.
+    validate_candidate(edid(cta(row)), native)
+    validate_candidate(edid(cta(row), unsupported), native)
+
+
+@pytest.mark.parametrize("flags", [None, 1], ids=["cta4", "nested-revision"])
+def test_unsupported_cta_container_keeps_visible_vic_but_not_video_format_evidence(flags):
+    rows = "41 04 c3 01 08 82"
+    source = edid(_unsupported_cta(rows, flags))
+    modes = inventory(parse_edid(source))
+    base, vic, video_format = modes.modes
+    assert list(modes.supported()) == [base, vic] and vic.code == 4
+    assert video_format in modes.misplaced and video_format.fractional_signal is not None
+    validate_candidate(source, source)
+    validate_candidate(source, edid(cta("41 04")))
+    with pytest.raises(ValueError, match="no original display range"):
+        validate_candidate(source, edid(cta(rows)))
+
+
+def test_future_cta_revision_binds_skipped_timing_but_keeps_dtd_evidence():
+    def profile(revision, rate):
+        return edid(block(bytes([2, revision, 8, 0, 0xC3, 1, 8, rate]) + VGA))
+
+    source = profile(4, 0x82)
+    validate_candidate(source, edid(timings=(FULL_HD, VGA)))
+    reject_both(source, profile(5, 0x82), "unsupported carrier layout")
+    reject_both(source, profile(4, 0x83), "unsupported carrier layout")
 
 
 def test_displayid_topology_requires_an_identity_and_consistent_headers():
@@ -640,6 +761,23 @@ def test_first_cta_can_expose_a_lower_partner_on_a_retained_dtd():
     validate_candidate(document(low=59), document(cta(), low=59))
 
 
+@pytest.mark.parametrize("with_base_range", [False, True], ids=["static-only", "loose-base"])
+def test_first_cta_lower_partner_must_fit_the_static_displayid_floor(with_base_range):
+    def document(low, *extensions):
+        static = displayid(f"09 00 0f 000000 2f7500 0f aa 2000 {low:02x} 90 0a00 60", version=0x12)
+        span = limits(low=48, high=61, h_low=67, h_high=68, mhz=150) if with_base_range else None
+        return edid(*extensions, static, span=span, continuous=with_base_range)
+
+    # FULL_HD runs at 60 Hz. The first CTA adds the 148352 kHz partner at 59.94 Hz.
+    source, added = document(60), document(60, cta())
+    validate_export(source, added)
+    with pytest.raises(ValueError, match=r"59\.940 Hz outside DisplayID timing ranges"):
+        validate_candidate(source, added)
+    validate_candidate(document(59), document(59, cta()))
+    # An unrelated gamma edit preserves a pre-existing partner below the floor.
+    validate_candidate(added, block(added[:23] + b"\x77" + added[24:127]) + added[128:])
+
+
 def test_dtd_vic_partner_needs_exact_frame_totals():
     # VIC 16's fractional clock is 148352 kHz. This DTD is within the 5 kHz
     # matching tolerance. One extra blank line must break the correspondence.
@@ -653,6 +791,74 @@ def test_dtd_vic_partner_needs_exact_frame_totals():
     assert aliases(nominal) == [148352, 148500]
     assert not aliases(extra)
     assert not aliases(clock(148360))
+
+
+def _type_x_and_cta_1080p60(minimum):
+    # The same RB2 signal is skipped in Type X and visible as a CTA DTD.
+    selector, dtd = {
+        300: ("01", "90 33 80 50 70 38 14 40 08 20 68 00 00 00 00 00 00 1a"),
+        460: ("00", "14 34 80 50 70 38 1f 40 08 20 18 04 00 00 00 00 00 1a"),
+    }[minimum]
+    return displayid("2a 20 08 02 7f07 3704 3b 00 " + selector), block(bytes.fromhex("02 03 04 00 " + dtd))
+
+
+@pytest.mark.parametrize(("minimum", "khz"), [(300, 132000), (460, 133320)])
+@pytest.mark.parametrize(("authority", "reason"), [
+    ("base", "exceeds the 120 MHz pixel clock limit"),
+    ("DisplayID", "outside DisplayID timing ranges"),
+])
+def test_newly_visible_type_x_equivalent_must_fit_the_display_range(minimum, khz, authority, reason):
+    formula, detailed = _type_x_and_cta_1080p60(minimum)
+
+    def profile(mhz, video, *extra):
+        if authority == "base":
+            return edid(video, *extra, timings=(VGA,), span=limits(mhz=mhz))
+        top = (mhz * 100 - 1).to_bytes(3, "little").hex()
+        static = displayid("09 00 0f 000000 " + top + " 0f aa 2000 18 90 0a00 60", version=0x12)
+        return edid(video, static, *extra, timings=(VGA,))
+
+    source = profile(120, cta(), formula)
+    copied = profile(120, detailed, formula)
+    moved = profile(120, detailed)
+    before, after = parse_edid(source), parse_edid(moved)
+    hidden, visible = inventory(before).modes[-1], inventory(after).modes[-1]
+    assert hidden.requested_vblank_us == minimum
+    assert drm_mode_signal(before, hidden) is None
+    assert drm_mode_signal(after, visible) == visible.signal
+    assert hidden.signal.pixel_clock_khz == visible.signal.pixel_clock_khz == khz
+
+    validate_candidate(source, source)
+    for candidate in (copied, moved):
+        validate_export(source, candidate)
+        with pytest.raises(ValueError, match=reason):
+            validate_candidate(source, candidate)
+    validate_candidate(copied, moved)  # Removing the hidden copy exposes nothing new.
+    allowed = profile(140, cta(), formula)
+    validate_candidate(allowed, profile(140, detailed, formula))
+    validate_candidate(allowed, profile(140, detailed))
+
+
+@pytest.mark.parametrize(("ranges", "reason"), [
+    ((limits(mhz=140), limits(mhz=120)), "unambiguous display range descriptor"),
+    ((limits(mhz=0),), "Cannot verify the display range limits"),
+    ((limits(support=3),), "Cannot verify the display range limits"),
+    ((), None),
+], ids=["conflicting", "zero-clock", "reserved-formula", "no-range"])
+def test_newly_visible_type_x_equivalent_requires_reliable_declared_limits(ranges, reason):
+    # The first descriptor alone would allow 132 MHz. The second rules it out.
+    formula, detailed = _type_x_and_cta_1080p60(300)
+    slots = (VGA, *ranges)
+    hidden = edid(cta(), formula, timings=slots)
+    copied = edid(detailed, formula, timings=slots)
+    visible = edid(detailed, timings=slots)
+    validate_candidate(hidden, hidden)
+    validate_candidate(copied, visible)
+    validate_export(hidden, visible)
+    if reason is None:
+        validate_candidate(hidden, visible)
+    else:
+        with pytest.raises(ValueError, match=reason):
+            validate_candidate(hidden, visible)
 
 
 def test_type_x_rb3_rate_boundary_and_exact_detailed_equivalent():
@@ -761,6 +967,31 @@ def test_revised_dual_link_mapping_rechecks_new_clock_on_export():
         validate_export(source, packed(330010))
     with pytest.raises(ValueError, match="DI-EXT.*differs"):
         validate_candidate(source, packed(330000))
+
+
+def test_displayid_dynamic_refresh_high_bits_depend_on_the_range_revision():
+    def document(revision, high, flags):
+        return edid(displayid(f"25 {revision:02x} 09 ff0000 ffff0f 30 {high:02x} {flags:02x}"))
+
+    # At revision zero, bit 0 is reserved even if treating it as a high
+    # refresh bit would appear to repair the 48–47 Hz interval.
+    original = document(0, 60, 0x80)
+    reserved = document(0, 60, 0x81)
+    assert parse_edid(reserved).displayid.timing_ranges[0].max_hz == 60
+    validate_draft(reserved)
+    reject_both(original, reserved, "Reserved DisplayID dynamic range payload byte 8 bit 0")
+
+    inverted = document(0, 47, 0x81)
+    section = parse_edid(inverted).displayid
+    assert not section.timing_ranges and section.data_blocks[0].payload[-3:] == bytes.fromhex("30 2f 81")
+    assert any("clock or vertical refresh range" in warning for warning in section.parse_warnings)
+    with pytest.raises(ValueError, match="clock or vertical refresh range"):
+        validate_draft(inverted)
+
+    extended = document(1, 47, 0x81)
+    span, = parse_edid(extended).displayid.timing_ranges
+    assert (span.min_hz, span.max_hz, span.seamless) == (48, 303, True)
+    validate_draft(extended)
 
 
 def test_new_displayid_static_range_applies_to_the_same_edit():

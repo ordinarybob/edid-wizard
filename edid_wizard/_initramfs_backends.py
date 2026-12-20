@@ -137,25 +137,59 @@ def _read_exact(src: IO[bytes], n: int) -> bytes:
 
 
 def firmware_search_prefixes(release: str) -> tuple[str, ...]:
-    """Kernel firmware_loader/main.c checks these before /lib/firmware."""
+    """Linux lookup order before /lib/firmware. See driver-api/firmware/fw_search_path.html."""
     return (f"updates/{release}", "updates", release)
 
 
-def _image_members(image: Path, include: Callable[[str], bool], release: str) -> dict[str, bytes]:
+class _FirmwareMembers(NamedTuple):
+    canonical: dict[str, bytes]
+    effective: dict[str, bytes]
+
+    def selected(self, path: str, *, canonical_first: bool) -> bytes | None:
+        # An explicit firmware_class.path=/lib/firmware is searched first.
+        # If that file is absent, the regular release-specific search resumes.
+        if canonical_first and path in self.canonical:
+            return self.canonical[path]
+        return self.effective.get(path)
+
+
+def _archive_path(raw: bytes) -> bytes:
+    """Compare paths inside the image without resolving '..' across possible symlinks."""
+    return b"/".join(part for part in raw.split(b"/") if part not in (b"", b"."))
+
+
+def _merged_usr_link(name: bytes, target: bytes) -> bool:
+    if name not in (b"lib", b"lib/firmware"):
+        return False
+    # Relative links start in the directory containing the link. Some CPIO
+    # writers include a terminating NUL in the symlink body.
+    prefix = b"../" if name == b"lib/firmware" and not target.startswith(b"/") else b""
+    return _archive_path(target.removesuffix(b"\0")) == prefix + b"usr/" + name
+
+
+def _image_members(image: Path, include: Callable[[str], bool], release: str) -> _FirmwareMembers:
     """Inspect Linux newc/crc records, including a prepended early CPIO.
 
     https://www.kernel.org/doc/html/latest/driver-api/early-userspace/buffer-format.html
     Only requested firmware files are retained. Avoid extracting an entire
     privileged archive to disk and never treat a parse failure as absence.
     """
-    result: dict[str, bytes] = {}
-    higher: dict[str, bytes] = {}
-    directories = tuple(f"lib/firmware/{prefix}/edid/".encode() for prefix in firmware_search_prefixes(release))
-    default = b"lib/firmware/edid/"
+    search = tuple(f"lib/firmware/{prefix}/edid".encode() for prefix in firmware_search_prefixes(release))
+    search += (b"lib/firmware/edid",)
+    members: dict[bytes, dict[str, bytes]] = {root + d: {} for root in (b"", b"usr/") for d in search}
+    # Linux unpacks records in order. Track only the parents of relevant EDIDs
+    # and the ordinary merged-/usr links, without consulting the host filesystem.
+    parents: set[bytes] = set()
+    for directory in members:
+        while directory:
+            parents.add(directory)
+            directory = directory.rpartition(b"/")[0]
+    created = {b""}
+    alias = b""
     has_init = False
 
     def scan(stream: IO[bytes], *, compressed: bool) -> None:
-        nonlocal has_init
+        nonlocal alias, has_init
         while True:
             c = stream.read(1)
             while c == b"\0":
@@ -179,22 +213,33 @@ def _image_members(image: Path, include: Callable[[str], bool], release: str) ->
             raw = _read_exact(stream, length)
             if not raw.endswith(b"\0"):
                 raise ValueError("Unterminated CPIO filename")
-            name = raw.rstrip(b"\0").removeprefix(b"./").lstrip(b"/")
+            name = _archive_path(raw.rstrip(b"\0"))
+            if b"\0" in name or b".." in name.split(b"/"):
+                raise ValueError("Invalid CPIO filename")
             _read_exact(stream, -(110 + length) % 4)
             if name == b"init" and (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
                 has_init = True
-            name = name.removeprefix(b"usr/")
-            path = ""
-            source = result
-            if name.startswith(default):
-                path = "/" + name.decode("ascii", errors="replace")
-            elif name.startswith(directories):
-                source = higher
-                directory = next(d for d in directories if name.startswith(d))
-                path = "/lib/firmware/edid/" + name[len(directory):].decode("ascii", errors="replace")
-            if _SAFE_FIRMWARE_PATH_RE.fullmatch(path) and include(path):
+            if alias and name.startswith(alias + b"/"):
+                name = b"usr/" + name
+            parent, _, leaf = name.rpartition(b"/")
+            source = members.get(parent)
+            path = "/lib/firmware/edid/" + leaf.decode("ascii", errors="replace") if source is not None else ""
+            if name in parents:
+                if parent not in created:
+                    raise ValueError("Missing initramfs firmware parent directory")
+                if stat.S_ISDIR(mode) and not size and name != alias:
+                    created.add(name)
+                elif stat.S_ISLNK(mode) and 0 < size <= 4096 and name not in created:
+                    if not _merged_usr_link(name, _read_exact(stream, size)):
+                        raise ValueError("Unsupported initramfs firmware directory link")
+                    alias = name
+                else:
+                    raise ValueError("Invalid initramfs firmware directory")
+            elif source is not None and _SAFE_FIRMWARE_PATH_RE.fullmatch(path) and include(path):
                 if not stat.S_ISREG(mode) or not 0 < size <= 32768:
                     raise ValueError("Invalid embedded EDID")
+                if parent not in created:
+                    raise ValueError("Missing embedded EDID directory")
                 member = _read_exact(stream, size)
                 if path in source and source[path] != member:
                     raise ValueError("Conflicting copies of embedded EDID")
@@ -211,13 +256,17 @@ def _image_members(image: Path, include: Callable[[str], bool], release: str) ->
         scan(src, compressed=False)
     if not has_init:
         raise ValueError(f"No init in image {image}")
-    for path in sorted(result.keys() & higher.keys()):
-        if result[path] != higher[path]:
-            raise ValueError(f"A higher-priority firmware file overrides {path} in {image}")
-    return result
+    root = b"usr/" if alias else b""
+    effective: dict[str, bytes] = {}
+    for directory in search:
+        for path, member in members[root + directory].items():
+            effective.setdefault(path, member)
+    if not alias and any(members[b"usr/" + d].keys() - effective.keys() for d in search):
+        raise ValueError(f"Cannot reach embedded /usr/lib firmware through /lib in {image}")
+    return _FirmwareMembers(members[root + search[-1]], effective)
 
 
-def _inspect(image: Path, include: Callable[[str], bool], release: str) -> dict[str, bytes]:
+def _inspect(image: Path, include: Callable[[str], bool], release: str) -> _FirmwareMembers:
     """Read fresh contents. Equal inode, size and timestamp do not prove equal bytes."""
     identity = _image_identity(image)
     result = _image_members(image, include, release)
@@ -307,6 +356,10 @@ class _Binding(NamedTuple):
     releases: dict[Path, str]
     inputs: dict[Path, _BootInput]
 
+    def search_orders(self, output: Path) -> set[bool]:
+        # Preset outputs without a corresponding boot entry retain the default order.
+        return {target.canonical_first for target in self.targets if target.initrd == output} or {False}
+
 
 class _ImageBackend(Reversible):
     _images: tuple[Path, ...] = ()
@@ -359,8 +412,8 @@ class _ImageBackend(Reversible):
         ):
             raise InitramfsRegenerateError("Selected kernel or initrd changed. Check the boot entries and retry.")
 
-    def target_kernel_releases(self) -> tuple[str, ...]:
-        """All kernels targeted by the bound builder, including whole preset outputs."""
+    def target_image_releases(self) -> tuple[tuple[Path, str], ...]:
+        """Return the checked output and release pairs, including unlisted preset images."""
         if not self._images or not self._kernel_specs:
             raise NoSupportedInitramfsError("Bind the intended initrd and kernel before checking firmware support")
         self._check_selection()
@@ -368,8 +421,12 @@ class _ImageBackend(Reversible):
             for target in self._binding.targets:
                 if not self._binding.inputs[target.kernel].release:
                     raise NoSupportedInitramfsError(f"Cannot determine kernel release from {target.kernel}")
-            return tuple(dict.fromkeys(self._binding.releases.values()))
-        return tuple(dict.fromkeys(_kernel_release(spec) for _, spec in self._kernel_specs))
+            return tuple(self._binding.releases.items())
+        return tuple((output, _kernel_release(spec)) for output, spec in self._kernel_specs)
+
+    def target_kernel_releases(self) -> tuple[str, ...]:
+        """All distinct kernels targeted by the bound builder."""
+        return tuple(dict.fromkeys(release for _, release in self.target_image_releases()))
 
     @contextmanager
     def transaction(self, path: str) -> Iterator[None]:
@@ -409,12 +466,20 @@ class _ImageBackend(Reversible):
             for output, spec in self._kernel_specs:
                 release = self._binding.releases[output] if self._binding else _kernel_release(spec)
                 previous = self._files.saved.get(output) if self._files else None
-                peers = _inspect(previous, preserve, release) if previous and preserve else {}
-                actual = _inspect(output, {path, *peers}.__contains__, release)
-                for other, member in peers.items():
-                    if actual.get(other) != member:
-                        raise InitramfsRegenerateError(f"Regeneration lost or changed {other} in {output}")
-                found.append(actual.get(path))
+                old = _inspect(previous, preserve, release) if previous and preserve else _FirmwareMembers({}, {})
+                actual = _inspect(output, {path, *old.effective}.__contains__, release)
+                # One output may serve entries with different search orders. Preserve
+                # every selected payload, even when a canonical and an updates copy coexist.
+                orders = self._binding.search_orders(output) if self._binding else {False}
+                managed = actual.canonical.get(path)
+                for first in orders:
+                    for other in old.effective:
+                        prior = old.selected(other, canonical_first=first)
+                        if actual.selected(other, canonical_first=first) != prior:
+                            raise InitramfsRegenerateError(f"Regeneration lost or changed {other} in {output}")
+                    if managed is not None and actual.selected(path, canonical_first=first) != managed:
+                        raise ValueError(f"A higher-priority firmware file overrides {path} in {output}")
+                found.append(managed)
             if all(member is None for member in found):
                 return False
             expected = Path(path).read_bytes()
@@ -423,6 +488,18 @@ class _ImageBackend(Reversible):
         except _INSPECTION_ERRORS as exc:
             logger.warning("Cannot verify %s in selected images: %s", path, exc)
         return None
+
+
+def default_search_releases(image: InitramfsBackend | None, releases: tuple[str, ...]) -> tuple[str, ...]:
+    """Skip updates on disk only if every boot path for a release searches /lib/firmware first."""
+    if not isinstance(image, _ImageBackend) or image._binding is None:
+        return releases
+    binding = image._binding
+    canonical = set(binding.releases.values())
+    for output, release in binding.releases.items():
+        if False in binding.search_orders(output):
+            canonical.discard(release)
+    return tuple(release for release in releases if release not in canonical)
 
 
 def verify_regenerated_firmware(
@@ -934,6 +1011,33 @@ class BoosterBackend(_ImageBackend):
             return path in managed
         except (OSError, ValueError, InitramfsRegenerateError):
             return False
+
+
+def remember_firmware_registrations(image: InitramfsBackend, paths: tuple[str, ...]) -> None:
+    """Join verified peer registrations to the current image rollback set.
+
+    A builder may replace a peer hook independently of the image it writes.
+    External adapters manage their own registration state in transaction().
+    """
+    if not paths or not isinstance(image, _ImageBackend):
+        return
+    files = image._files
+    if files is None:
+        raise InitramfsRegenerateError("Remember firmware registrations inside the active image transaction")
+    for path in paths:
+        if not image.is_firmware_file_registered(path):
+            raise InitramfsRegenerateError(f"Firmware registration changed before building: {path}")
+        if isinstance(image, _FileHookBackend):
+            hook, _ = image._hook(path)
+            files.remember(hook)
+        elif isinstance(image, MkinitcpioBackend):
+            if path in image._main()[1]:
+                files.remember(image._conf_path)
+            drop = image._drop_in_path(path)
+            if not image._force_main and not drop.is_symlink() and _read_text(drop) == f"FILES+=({path})\n":
+                files.remember(drop)
+        elif isinstance(image, BoosterBackend):
+            files.remember(image._config_path)
 
 
 __all__ = [

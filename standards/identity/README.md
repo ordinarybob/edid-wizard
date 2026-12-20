@@ -10,6 +10,10 @@ A display can give a three-letter ID in its base EDID and a 24-bit company ident
 
 The identifier in the last two examples is synthetic. The same tests exercise all five IEEE assignments used for vendor decoding, as recorded in [registries.json](registries.json). A product name in version 0 of the first CTA product information block takes precedence over the base name. The raw descriptor remains available for editing. The app escapes control characters in the displayed product name.
 
+When you change the base ID to `CID`, the editor checks the first CTA Product Information Data Block (PIDB) in document order, including CTA records inside DisplayID. The compact record `E4 21 56 34 12` supplies all three identifier bytes. The truncated record `E3 21 56 34` supplies only two. In that case, a DisplayID 2.x product identification block can provide the missing identity. Removing that sole source blocks export and activation.
+
+[The editor checks identifier presence separately from the product name](../../tests/test_cta_auxiliary.py). Three zero bytes count as a complete field without establishing a registered assignment. An inherited invalid name or an unrecognized version leaves a complete identifier readable. The editor still rejects newly introduced name errors.
+
 ## Reproduce
 
 From the project root run `python3 -I -B standards/identity/check.py .`. The check constructs all 65,536 bit patterns independently, including the reserved high bit, and compares the codec and write diagnostics. There are 17,576 legal three-letter encodings. A legal encoding alone conveys no registration or ownership.

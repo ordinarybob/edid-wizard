@@ -10,7 +10,7 @@ import shutil
 import subprocess
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple, Protocol, runtime_checkable
 
 from . import _marker_block
@@ -86,22 +86,29 @@ def _read_efi_loader_info(
         return None
 
 
-def _bootctl_status_loader_section_says_systemd_boot() -> bool:
-    """Structural parse of `bootctl status` for the active-loader section.
+def _loader_choice(product: str) -> bool | None:
+    """True selects systemd-boot, False permits GRUB discovery, None vetoes both."""
+    product = product.strip().casefold()
+    if product.startswith("systemd-boot "):
+        return True
+    if product in ("", "n/a", "unknown") or re.match(r"^(?:gnu )?grub2?(?:\s|$)", product):
+        # BIOS installs often have no loader metadata. The actual GRUB menu
+        # and selected local kernel still have to pass the adapter's checks.
+        return False
+    return None
 
-    Fallback when the `LoaderInfo` EFI variable is read-protected or
-    absent. Returns True when the output contains a "Current Boot
-    Loader:" (or "Boot Loader:") section followed by a `Product:` line
-    naming systemd-boot. Structural rather than one-liner regex because
-    the field labels have drifted across systemd 252/253/254.
-    """
+
+def _bootctl_status_loader_section_says_systemd_boot() -> bool | None:
+    """Only the active loader's Product line can identify a competing loader."""
     try:
         result = _run(["bootctl", "status"])
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except FileNotFoundError:
         return False
-    if result.returncode != 0:
-        return False
-    text = result.stdout.decode("utf-8", errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        output, complete = exc.stdout or b"", False
+    else:
+        output, complete = result.stdout, result.returncode == 0
+    text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output
     lines = text.splitlines()
     in_loader_section = False
     section_re = re.compile(r"^\s*(Current Boot Loader|Boot Loader)\s*:", re.I)
@@ -116,8 +123,10 @@ def _bootctl_status_loader_section_says_systemd_boot() -> bool:
                 in_loader_section = False
                 continue
             if stripped.startswith(("Product:", "product:")):
-                value = stripped.split(":", 1)[1].strip().lower()
-                return "systemd-boot" in value
+                # bootctl prints the active product before later checks can fail.
+                # Partial output can veto GRUB but cannot select systemd-boot.
+                choice = _loader_choice(stripped.split(":", 1)[1])
+                return None if choice is True and not complete else choice
             # New section without finding Product → fail-safe False.
             if re.match(r"^[A-Z][A-Za-z ]+:", line):
                 in_loader_section = False
@@ -126,15 +135,11 @@ def _bootctl_status_loader_section_says_systemd_boot() -> bool:
 
 def _active_loader_is_systemd_boot(
     efivars_root: str = "/sys/firmware/efi/efivars",
-) -> bool:
-    """True iff EITHER the EFI LoaderInfo OR bootctl status names systemd-boot.
-
-    Either signal alone is sufficient (LoaderInfo is the strong signal;
-    bootctl status is the fallback). Mismatch on both → False (fail-safe).
-    """
+) -> bool | None:
+    """Prefer EFI identity. A named third-party loader vetoes stale GRUB tools."""
     loader_info = _read_efi_loader_info(efivars_root)
-    if loader_info is not None and loader_info.startswith("systemd-boot "):
-        return True
+    if loader_info and loader_info.strip().casefold() not in ("", "n/a", "unknown"):
+        return _loader_choice(loader_info)
     return _bootctl_status_loader_section_says_systemd_boot()
 
 
@@ -144,6 +149,8 @@ class BootTarget(NamedTuple):
     kernel: Path
     initrd: Path
     microcode: tuple[Path, ...]
+    # Explicit firmware_class.path=/lib/firmware moves this directory ahead of updates.
+    canonical_first: bool = False
 
 
 @runtime_checkable
@@ -239,6 +246,11 @@ _OPTION = re.compile(r"^([ \t]*options[ \t]+)([^\r\n]*)(\r?\n)?$", re.I)
 _ARG = re.compile(r"[A-Za-z0-9_.-]+=[A-Za-z0-9_,.:/+-]+")
 _WIZARD_MAPPING = re.compile(r"([\w.-]+):edid/card\d+-\1\.bin")
 _EDID_ALIAS = "drm.edid-firmware="
+_FIRMWARE_PATH_KEYS = ("firmware_class.path=", "firmware-class.path=")
+_FIRMWARE_PATH_ERROR = (
+    "Cannot verify a custom firmware_class.path in both the boot image and the root filesystem. "
+    "Remove the custom path from the boot entry before installing firmware."
+)
 _INIT_EDID = (
     "An EDID option after -- can replace the entire firmware list when DRM loads as a module. "
     "Resolve the EDID option in the init arguments before installing firmware."
@@ -301,6 +313,22 @@ def _check_init_edid(rows: list[str], *, grub: bool = False) -> None:
         raise BootloaderInvocationError(_INIT_EDID)
 
 
+def _firmware_directory(rows: list[str], *, grub: bool = False) -> str:
+    """The last assignment before -- determines the additional firmware search directory."""
+    directory = ""
+    for _, _, word in _kernel_tokens(rows, grub=grub):
+        if word.startswith(_FIRMWARE_PATH_KEYS):
+            directory = word.partition("=")[2].removeprefix('"').removesuffix('"')
+    return (directory.rstrip("/") or "/") if directory else ""
+
+
+def _check_firmware_options(rows: list[str], *, grub: bool = False) -> None:
+    """The live firmware_class parameter cannot establish a future entry's search order."""
+    _check_init_edid(rows, grub=grub)
+    if _firmware_directory(rows, grub=grub) not in ("", "/lib/firmware"):
+        raise BootloaderInvocationError(_FIRMWARE_PATH_ERROR)
+
+
 def _selected_mapping(values: list[str], selector: str | None) -> str | None:
     """Return DRM's first matching prefix or the last nonempty fallback."""
     fallback = None
@@ -317,6 +345,26 @@ def _selected_mapping(values: list[str], selector: str | None) -> str | None:
 def _mapping_effective(values: list[str], item: str) -> bool:
     selector, colon, _ = item.partition(":")
     return _selected_mapping(values, selector if colon else None) == item
+
+
+def _firmware_peer_paths(values: list[str], requested: list[str]) -> set[str]:
+    """Only the requested mappings own their files. A live peer may use the same file."""
+    def filename(mapping: str) -> str:
+        return str(PurePosixPath(mapping.split(":", 1)[-1].lstrip("/")))
+
+    targets = {filename(item) for item in requested}
+    peers = set()
+    for item in values:
+        if item in requested or not _mapping_effective(values, item):
+            continue
+        relative = filename(item)
+        if relative in targets:
+            raise BootloaderInvocationError(
+                f"Another active EDID mapping ({item}) uses {relative}. Give it a separate file before proceeding."
+            )
+        if re.fullmatch(r"edid/[A-Za-z0-9._-]+\.bin", relative):
+            peers.add("/lib/firmware/" + relative)
+    return peers
 
 
 def _check_selectors(values: list[str]) -> None:
@@ -341,7 +389,7 @@ def kernel_arg_present(options: str, arg: str, *, grub: bool = False) -> bool:
 def _entry_has_arg(options: str, arg: str, *, grub: bool = False, for_removal: bool = False) -> bool:
     # Only removal asks about the editable token independently of module loading.
     if not for_removal and arg.startswith((_EDID, _EDID_ALIAS)):
-        _check_init_edid([options], grub=grub)
+        _check_firmware_options([options], grub=grub)
     return kernel_arg_present(options, arg, grub=grub)
 
 
@@ -450,6 +498,9 @@ def _edit_options(rows: list[str], arg: str, *, remove: bool) -> list[str]:
         # a prefix that is about to be removed (e.g. DP-1 before DP-10).
         _check_selectors(latest)
         _check_selectors(merged)
+        # Preflight must refuse a shared payload before its replacement is published.
+        if any(_WIZARD_MAPPING.fullmatch(item) for item in requested):
+            _firmware_peer_paths(merged, requested)
         replacement = _rewrite_assignment(m[0], merged) if merged or shadowed else ""
         edits[i].append((*m.span(), replacement))
     else:
@@ -502,13 +553,13 @@ _MICROCODE = {
 }
 
 
-def _boot_target(root: Path, kernel: str, initrds: list[str]) -> BootTarget:
+def _boot_target(root: Path, kernel: str, initrds: list[str], *, canonical_first: bool = False) -> BootTarget:
     # Only an identified early image can be excluded from regeneration. A
     # substring in a directory or release name does not identify microcode.
     paths = tuple(_image_path(root, value) for value in initrds)
     if not paths or paths[-1].name in _MICROCODE or any(p.name not in _MICROCODE for p in paths[:-1]):
         raise BootloaderInvocationError(f"Ambiguous or missing initrd for {kernel}")
-    return BootTarget(_image_path(root, kernel), paths[-1], paths[:-1])
+    return BootTarget(_image_path(root, kernel), paths[-1], paths[:-1], canonical_first)
 
 
 def _grubby_matches(value: str, rows: list[str], *, initrd: bool = False) -> bool:
@@ -667,6 +718,7 @@ def _render_kernel_install_plugin(
         + f"COUNTER = {_BLS_COUNTER.pattern!r}\n"
         + f"OWNED = {_WIZARD_MAPPING.pattern!r}\nARG = {_ARG.pattern!r}\n"
         + f"OPTION = {_OPTION.pattern!r}\n"
+        + f"PATH_KEYS = {_FIRMWARE_PATH_KEYS!r}\nPATH_ERROR = {_FIRMWARE_PATH_ERROR!r}\n"
         + r"""
 import os
 import re
@@ -697,11 +749,12 @@ if not Path(boot).is_absolute():
     sys.exit("Cannot resolve kernel-install boot root")
 directory = Path(boot) / "loader" / "entries"
 
-def check_owner(text):
-    if IDENTITY is None:
+def check_owner(text, *, installing=False):
+    if IDENTITY is None and not installing:
         return
     machines = {s.strip() for s in re.findall(r"(?im)^[ \t]*machine-id[ \t]+([^\r\n]+)", text)}
     roots, flags = set(), set()
+    directory_option = ""
     rows = re.findall(r"(?im)^[ \t]*options[ \t]+([^\r\n]+)", text)
     for match in tokens.finditer(" ".join(rows)):
         word = match[0]
@@ -713,7 +766,11 @@ def check_owner(text):
             roots.add(word)
         if word.startswith("rootflags="):
             flags.add(word)
-    if (machines, roots, flags) != tuple({value} if value else set() for value in IDENTITY):
+        if word.startswith(PATH_KEYS):
+            directory_option = word.partition("=")[2].removeprefix('"').removesuffix('"')
+    if installing and directory_option and directory_option.rstrip("/") != "/lib/firmware":
+        sys.exit(PATH_ERROR)
+    if IDENTITY is not None and (machines, roots, flags) != tuple({value} if value else set() for value in IDENTITY):
         sys.exit("BLS entry does not belong to this installation: " + name)
 
 # A systemd boot counter changes after each attempt. The sibling name is stable.
@@ -741,7 +798,7 @@ if not entries:
     sys.exit("Cannot identify new BLS entry " + name)
 regular = entries[0]
 original = regular.read_bytes().decode("utf-8")
-check_owner(original)
+check_owner(original, installing=True)
 kernels = re.findall(r"(?im)^[ \t]*linux[ \t]+([^\r\n]+)", original)
 if (len(kernels) != 1 or len(kernels[0].split()) != 1
         or re.search(r"(?im)^[ \t]*(?:efi|uki|uki-url)[ \t]+", original)
@@ -925,7 +982,7 @@ class _BLSRecoveryMixin(_BootAdapter):
             raise BootloaderInvocationError("Cannot identify absolute boot root")
         return Path(root) / "loader" / "entries"
 
-    def _default_entry(self, entries: dict[Path, str]) -> Path:
+    def _default_entry(self, entries: dict[Path, str], *, check_options: bool = False) -> Path:
         directory = next(iter(entries)).parent
         if self._selected_entry is not None:
             return directory / self._selected_entry
@@ -958,6 +1015,11 @@ class _BLSRecoveryMixin(_BootAdapter):
                 actual = _effective_mappings(_fields(entries[selected], "options"))
                 if options is None or _effective_mappings([options]) != actual:
                     raise BootloaderInvocationError("The grubby default and its BLS entry disagree on EDID mappings")
+                if check_options:
+                    # grubby can report an expanded value absent from the literal BLS rows.
+                    _check_firmware_options([options])
+                    if _firmware_directory([options]) != _firmware_directory(_fields(entries[selected], "options")):
+                        raise BootloaderInvocationError("grubby and its BLS entry disagree on firmware_class.path")
             return selected
         raw = _check_call(["bootctl", "list", "--json=short"], "Resolve default boot entry")
         try:
@@ -975,7 +1037,7 @@ class _BLSRecoveryMixin(_BootAdapter):
             raise BootloaderInvocationError("Missing bootctl entry identity")
         return directory / path
 
-    def _entries(self, *, required: bool = True) -> dict[Path, str]:
+    def _entries(self, *, required: bool = True, check_options: bool = False) -> dict[Path, str]:
         directory = self._resolve_entries_dir()
         if not directory.is_dir():
             if not required:
@@ -992,7 +1054,7 @@ class _BLSRecoveryMixin(_BootAdapter):
             if not required:
                 return {}
             raise BootloaderInvocationError(f"No editable Linux boot entry in {directory}")
-        selected = self._default_entry(entries)
+        selected = self._default_entry(entries, check_options=check_options)
         if selected not in entries:
             raise BootloaderInvocationError(f"Default entry {selected} is not an editable Linux entry")
         if _BLS_RESCUE.search(selected.name):
@@ -1058,7 +1120,8 @@ class _BLSRecoveryMixin(_BootAdapter):
                 for line in _fields(text, "initrd") for value in line.split()
                 if not (isinstance(self, GrubbyBackend) and value == "$tuned_initrd")
             ]
-            targets.append(_boot_target(root, kernel, initrds))
+            first = _firmware_directory(_fields(text, "options")) == "/lib/firmware"
+            targets.append(_boot_target(root, kernel, initrds, canonical_first=first))
         return tuple(targets)
 
     @staticmethod
@@ -1117,7 +1180,7 @@ class _BLSRecoveryMixin(_BootAdapter):
         return sibling
 
     def _plan(self, arg: str, *, remove: bool, preflight: bool = False) -> dict[Path, str]:
-        entries = self._entries()
+        entries = self._entries(check_options=not remove and arg.startswith((_EDID, _EDID_ALIAS)))
         managed = self._managed(entries)
         if preflight or self._kernel_install_dir is not None:
             _check_owned(self._plugin)
@@ -1135,12 +1198,14 @@ class _BLSRecoveryMixin(_BootAdapter):
             selectors = {v.split(":", 1)[0] for v in requested if ":" in v}
             for text in entries.values():
                 rows = _fields(text, "options")
-                _check_init_edid(rows)
+                _check_firmware_options(rows)
                 for item in _effective_mappings(rows):
                     if item.split(":", 1)[0] in selectors and item not in requested:
                         raise BootloaderInvocationError(f"Conflicting existing mapping {item}")
         plan = {p: _edit_entry(t, arg, remove=remove) for p, t in entries.items()}
-        self._managed(plan)
+        if self._managed(plan) and remove:
+            for text in plan.values():
+                _check_firmware_options(_fields(text, "options"))
         return plan
 
     def preflight(self, arg: str) -> None:
@@ -1208,7 +1273,10 @@ class _BLSRecoveryMixin(_BootAdapter):
 
     def has_kernel_arg(self, arg: str, *, for_removal: bool = False) -> bool | None:
         try:
-            entries = self._entries(required=self._entries_dir_override is None)
+            entries = self._entries(
+                required=self._entries_dir_override is None,
+                check_options=not for_removal and arg.startswith((_EDID, _EDID_ALIAS)),
+            )
             present = {
                 _entry_has_arg(" ".join(_fields(text, "options")), arg, for_removal=for_removal)
                 for text in entries.values()
@@ -1259,7 +1327,7 @@ class GrubbyBackend(_BLSRecoveryMixin):
 
     @classmethod
     def probe(cls) -> bool:
-        return shutil.which("grubby") is not None and not _active_loader_is_systemd_boot()
+        return shutil.which("grubby") is not None and _active_loader_is_systemd_boot() is False
 
     @staticmethod
     def _grubby_default() -> dict[str, str]:
@@ -1294,7 +1362,7 @@ class SystemdBootBackend(_BLSRecoveryMixin):
 
     @classmethod
     def probe(cls) -> bool:
-        return _active_loader_is_systemd_boot()
+        return _active_loader_is_systemd_boot() is True
 
 
 def _grub_default_block_body(args: list[str]) -> str:
@@ -1547,7 +1615,8 @@ class _DefaultGrubMixin(_BootAdapter):
                     if value.startswith(prefix + "/"):
                         paths[i] = value.removeprefix(prefix)
                         break
-            targets.append(_boot_target(root, paths[0], paths[1:]))
+            first = _firmware_directory([linux], grub=True) == "/lib/firmware"
+            targets.append(_boot_target(root, paths[0], paths[1:], canonical_first=first))
         return tuple(targets)
 
     def preflight(self, arg: str) -> None:
@@ -1571,9 +1640,9 @@ class _DefaultGrubMixin(_BootAdapter):
             cmd = self._regen_cmd()
             _check_call(cmd, f"{cmd[0]} regeneration")
             if expected is not None:
-                self._check_mappings(expected)
+                self._check_mappings(expected, check_options=bool(_effective_mappings(expected)))
 
-    def _check_mappings(self, managed: list[str], *, check_init: bool = False) -> None:
+    def _check_mappings(self, managed: list[str], *, check_options: bool = False) -> None:
         # Regeneration replaces every local entry, including other displays'
         # mappings. Compare the ordered, effective assignments, not just arg.
         expected = _effective_mappings(managed)
@@ -1583,22 +1652,24 @@ class _DefaultGrubMixin(_BootAdapter):
                     "Managed EDID mappings in /etc/default/grub disagree with the generated GRUB menu. "
                     "Reconcile the mappings before retrying."
                 )
-            if check_init:
-                _check_init_edid([linux], grub=True)
+            if check_options:
+                _check_firmware_options([linux], grub=True)
 
     def _render_default(self, arg: str, *, remove: bool, require_menu: bool = False) -> tuple[str, str]:
         text = self._read_default()
         current = _extract_managed_args(text)
         if any(not _ARG.fullmatch(word) for word in current):
             raise BootloaderInvocationError("Invalid managed GRUB option")
-        # A standalone edit can generate a first menu. Firmware transactions
-        # always need an existing menu, even if it vanished after preflight.
+        original = " ".join(current)
+        result = _edit_options([original], arg, remove=remove)[0]
+        # An unsupported directory in the old menu may conceal the peer's
+        # original payload. Only the last removal can safely ignore it.
         if require_menu or self._files is not None or Path(self.grub_cfg_path).exists():
-            self._check_mappings(current, check_init=not remove)
+            self._check_mappings(current, check_options=not remove or bool(_effective_mappings([result])))
         bare = _rewrite_managed_block(text, [])
         if not remove and arg.startswith((_EDID, _EDID_ALIAS)):
             rows = _grub_source_options(bare)
-            _check_init_edid(rows, grub=True)
+            _check_firmware_options(rows, grub=True)
             for i, _, word in _kernel_tokens(rows, grub=True):
                 if i == 0 and word == "--":
                     raise BootloaderInvocationError(
@@ -1609,8 +1680,6 @@ class _DefaultGrubMixin(_BootAdapter):
                     raise BootloaderInvocationError(
                         "Found a manually configured EDID value outside the managed GRUB options"
                     )
-        original = " ".join(current)
-        result = _edit_options([original], arg, remove=remove)[0]
         if not remove and set(_effective_mappings(current)).difference(_effective_mappings([result])):
             raise BootloaderInvocationError("Conflicting existing EDID mapping in managed GRUB options")
         if remove and result == original:
@@ -1637,7 +1706,11 @@ class _DefaultGrubMixin(_BootAdapter):
             files.write(path, _render_grub_d_recovery_script(kernel_arg_to_strip), executable=True)
 
     def remove_recovery_entry(self) -> None:
-        if _effective_mappings(_extract_managed_args(self._read_default())):
+        managed = _extract_managed_args(self._read_default())
+        if _effective_mappings(managed):
+            self._check_mappings(managed, check_options=True)
+            if not self.has_recovery_entry():
+                raise BootloaderInvocationError("Remaining GRUB recovery entries did not verify")
             return
         path = self._grub_d_recovery_path()
         if not path.exists():
@@ -1668,17 +1741,16 @@ class _DefaultGrubMixin(_BootAdapter):
             regular = self._normal_menu()
             recovery = _menu_entries(_grub_section(_text(Path(self.grub_cfg_path)), _GRUB_D_RECOVERY_NAME)[1])
 
-            # Match actual kernel, root, subvolume and initrd, including microcode.
-            def identity(linux: str, initrd: str) -> tuple[str, ...]:
+            # Keep argument order and duplicates, including unlock and storage options.
+            def identity(linux: str, initrd: str) -> tuple[tuple[str, ...], str, tuple[str, ...]]:
                 _check_init_edid([linux], grub=True)
                 words = [word for _, _, word in _kernel_tokens([linux], grub=True)]
                 if not words or not words[0]:
                     raise BootloaderInvocationError("Missing GRUB kernel path")
                 return (
-                    words[0],
-                    *[word for word in words[1:] if word.startswith(("root=", "rootflags="))],
+                    (words[0], *(word for word in words[1:] if not word.startswith(_EDID))),
                     initrd,
-                    *_init_tail([linux], grub=True),
+                    _init_tail([linux], grub=True),
                 )
 
             if any(
@@ -1694,7 +1766,7 @@ class _DefaultGrubMixin(_BootAdapter):
 class UpdateGrubBackend(_DefaultGrubMixin):
     @classmethod
     def probe(cls) -> bool:
-        return shutil.which("update-grub") is not None and not _active_loader_is_systemd_boot()
+        return shutil.which("update-grub") is not None and _active_loader_is_systemd_boot() is False
 
     @staticmethod
     def _discover_grub_cfg() -> str:
@@ -1710,11 +1782,78 @@ class GrubMkconfigBackend(_DefaultGrubMixin):
         return (
             shutil.which("grub-mkconfig") is not None
             and shutil.which("update-grub") is None
-            and not _active_loader_is_systemd_boot()
+            and _active_loader_is_systemd_boot() is False
         )
 
     def _regen_cmd(self) -> list[str]:
         return ["grub-mkconfig", "-o", self.grub_cfg_path]
+
+
+class FirmwareMappings(NamedTuple):
+    """Effective ordered assignments expected after the requested edit, before rebuilding images."""
+
+    entries: tuple[tuple[Path, tuple[str, ...]], ...]
+    peer_paths: tuple[str, ...]
+
+
+def _bls_mappings(entries: dict[Path, str]) -> tuple[tuple[Path, tuple[str, ...]], ...]:
+    return tuple((path, tuple(_effective_mappings(_fields(text, "options")))) for path, text in entries.items())
+
+
+def expected_firmware_mappings(
+    loader: BootloaderBackend, arg: str, *, remove: bool,
+) -> FirmwareMappings | None:
+    """Plan the edit before a generator can change its own inputs or another display's recovery."""
+    if isinstance(loader, _BLSRecoveryMixin):
+        plan = loader._plan(arg, remove=remove)
+        entries = _bls_mappings(plan)
+        if loader._files is not None:
+            for path in plan:
+                loader._files.remember(path)
+                loader._files.remember(loader._sibling(path))
+            loader._files.remember(loader._plugin)
+    elif isinstance(loader, _DefaultGrubMixin):
+        _, planned = loader._render_default(arg, remove=remove, require_menu=True)
+        defaults = Path(loader.grub_default_path)
+        entries = ((defaults, tuple(_effective_mappings(_extract_managed_args(planned)))),)
+        if loader._files is not None:
+            for path in (defaults, Path(loader.grub_cfg_path), loader._grub_d_recovery_path()):
+                loader._files.remember(path)
+    else:
+        return None
+
+    # A manual mapping can still use an EDID under the firmware tree. Preserve
+    # that file even if the builder does not have a separate registration for it.
+    requested = _mappings(arg)
+    peers: set[str] = set()
+    for _, values in entries:
+        peers.update(_firmware_peer_paths(list(values), requested))
+    return FirmwareMappings(entries, tuple(sorted(peers)))
+
+
+def verify_firmware_mappings(loader: BootloaderBackend, expected: FirmwareMappings | None) -> bool:
+    """Reject late generator drift and report whether a managed recovery entry must survive."""
+    if expected is None:
+        return False
+    check_options = any(values for _, values in expected.entries)
+    if isinstance(loader, _BLSRecoveryMixin):
+        entries = loader._entries(check_options=check_options)
+        actual = _bls_mappings(entries)
+        if check_options:
+            for text in entries.values():
+                _check_firmware_options(_fields(text, "options"))
+        managed = bool(loader._managed(entries))
+    elif isinstance(loader, _DefaultGrubMixin):
+        args = _extract_managed_args(loader._read_default())
+        loader._check_mappings(args, check_options=check_options)
+        values = tuple(_effective_mappings(args))
+        actual = ((Path(loader.grub_default_path), values),)
+        managed = bool(values)
+    else:
+        raise BootloaderInvocationError("Bootloader changed during firmware regeneration")
+    if actual != expected.entries:
+        raise BootloaderInvocationError("Boot entries or EDID mappings changed during firmware regeneration")
+    return managed
 
 
 def has_stored_kernel_arg(loader: BootloaderBackend, arg: str) -> bool | None:
@@ -1733,4 +1872,7 @@ __all__ = [
     "GrubMkconfigBackend",
     "kernel_arg_present",
     "has_stored_kernel_arg",
+    "FirmwareMappings",
+    "expected_firmware_mappings",
+    "verify_firmware_mappings",
 ]

@@ -102,6 +102,29 @@ def test_continuations_keep_real_rows_and_comments_separate() -> None:
             import_edid(malformed)
 
 
+@pytest.mark.parametrize("split", [b"HKR,", b"HKR,EDID_"])
+def test_auto_inf_joins_keys_before_detecting_complete_or_indexed_rows(split: bytes) -> None:
+    original, incoming = _edid(_cta("41 04")), _cta("41 10")
+    continued = split + b"\\ ; key continues\r\n  "
+    complete = _reg(0, _edid()).replace(split, continued)
+    partial = _reg(0, original[:128]).replace(split, continued)
+    indexed = _reg(1, incoming).replace(split, continued).decode().encode("utf-16")
+    for fmt in ("auto", "inf"):
+        assert import_edid(complete, fmt) == _edid()
+        assert interchange.resolve_defaults(original, partial, fmt) == (original, (1,))
+        assert interchange.copy_indexed_extensions(original, indexed, fmt) == (_edid(incoming), (1,))
+
+
+def test_indexed_inf_rejects_binary_rows_referenced_only_for_deletion() -> None:
+    target = _edid(_cta("41 04"))
+    wire = b"[Old]\n" + _reg(1, _cta("41 10")) + b"\n[Install.HW]\nDelReg=Old\n"
+    with pytest.raises(ValueError, match="AddReg"):
+        interchange.inf_extension_source(target, wire, 1)
+    for fmt in ("auto", "inf"):
+        with pytest.raises(ValueError, match="AddReg"):
+            interchange.copy_indexed_extensions(target, wire, fmt)
+
+
 def test_alternate_byte_tables_require_real_offsets_and_valid_byte_values() -> None:
     raw = _edid()
     table = _dat(raw, 10)
@@ -754,6 +777,56 @@ def test_indexed_inf_extension_rejects_ambiguous_links() -> None:
 def _extension_table(raw: bytes, *indices: int) -> bytes:
     rows = _dat(raw).splitlines(keepends=True)
     return b"".join(rows[:3] + [rows[3 + i * 8 + j] for i in indices for j in range(8)])
+
+
+def test_resolve_addressed_dat_keeps_physical_slots() -> None:
+    first, last = _cta("41 04"), _cta("41 1f")
+    original = _edid(first, _cta("41 10"), last)
+    candidate = _edid(first, _cta("41 13"), last)
+    sparse = _extension_table(candidate, 0, 2)
+    for wire in (sparse, sparse.decode().encode("utf-16")):
+        for fmt in ("auto", "dat"):
+            assert interchange.resolve_defaults(original, wire, fmt) == (candidate, (1, 3))
+            with pytest.raises(ValueError, match="DAT offset"):
+                import_edid(wire, fmt)
+            with pytest.raises(ValueError):
+                interchange.copy_indexed_extensions(original, wire, fmt)
+    # Ten-column tables have no addressed block selection in CRU.
+    assert interchange.resolve_defaults(original, _dat(original[:128], 10)) == (original, (1, 2, 3))
+    large = _edid(*[first] * 10)
+    rows = _dat(large, 10).splitlines(keepends=True)
+    with pytest.raises(ValueError, match="DAT offset"):
+        interchange.resolve_defaults(large, b"".join(rows[:3 + 64] + rows[3 + 128:]))
+
+
+def test_resolve_addressed_dat_checks_boundaries_and_complete_rows() -> None:
+    block = _block(b"\xff\x01")
+    full = _edid(*[block] * 255)
+    edge = _extension_table(full, 0, 255)
+    assert interchange.resolve_defaults(full, edge) == (full, tuple(range(1, 255)))
+    with pytest.raises(ValueError, match="DAT offset"):
+        interchange.resolve_defaults(full, edge.replace(b"7F80 |", b"8000 |"))
+    original = _edid(block, block, block)
+    table = _extension_table(original, 0, 2)
+    rows = table.splitlines(keepends=True)
+    for bad in (
+        _extension_table(original, 2), _extension_table(original, 0, 2, 1), _extension_table(original, 0, 2, 2),
+        b"".join(rows[:10] + rows[11:]), b"".join(rows[:13] + rows[14:]), b"".join(rows[:-1]),
+        table.replace(b"0100 |", b"0110 |"),
+        _extension_table(_edid(block, block, block, count=2), 0, 3),
+        _extension_table(_edid(block, block, block, foreign=True), 0, 2),
+        _extension_table(_edid(block, block[:-1] + bytes([block[-1] ^ 1]), block), 0, 2),
+    ):
+        with pytest.raises(ValueError):
+            interchange.resolve_defaults(original, bad)
+
+
+def test_resolve_addressed_dat_does_not_redirect_a_skipped_map() -> None:
+    mapping, tail = _cta("e2 0f 01"), _cta("41 1f")
+    original = _edid(_cta("42 04 10"), mapping, tail)
+    reordered = _edid(_cta("42 10 04"), mapping, tail)
+    with pytest.raises(ValueError, match="redirect"):
+        interchange.resolve_defaults(original, _extension_table(reordered, 0, 1, 3))
 
 
 def test_indexed_extensions_keep_physical_slots_product_and_cec() -> None:

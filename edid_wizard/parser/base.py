@@ -218,21 +218,23 @@ def standard_aspects(revision: int) -> tuple[str, ...]:
     return tuple("1:1" if code == 0 and revision < 3 else ratio for code, ratio in _ASPECT_RATIO.items())
 
 
-def parse_standard_timing(pair: bytes, revision: int) -> StandardTiming | None:
+def parse_standard_timing(pair: bytes, revision: int, *, offset: int | None = None) -> StandardTiming | None:
     if len(pair) != 2:
         raise ValueError("Expected a two-byte standard timing identifier")
     if pair in (b"\1\1", b"\0\0"):
         return None
     if not pair[0]:
         raise ValueError("Standard timing uses a reserved horizontal size")
-    return StandardTiming((pair[0] + 31) * 8, standard_aspects(revision)[pair[1] >> 6], 60 + (pair[1] & 63))
+    return StandardTiming(
+        (pair[0] + 31) * 8, standard_aspects(revision)[pair[1] >> 6], 60 + (pair[1] & 63), offset=offset,
+    )
 
 
-def _standard_list(data: bytes, revision: int, warnings: list[str]) -> list[StandardTiming]:
+def _standard_list(data: bytes, revision: int, warnings: list[str], *, start: int) -> list[StandardTiming]:
     result = []
     for i in range(0, len(data), 2):
         try:
-            timing = parse_standard_timing(data[i:i + 2], revision)
+            timing = parse_standard_timing(data[i:i + 2], revision, offset=start + i)
         except ValueError as exc:
             warnings.append(str(exc))
         else:
@@ -249,7 +251,8 @@ def parse_vtb_block(raw: bytes, revision: int = 4) -> VtbBlock:
     if any(row[:2] == b"\0\0" for row in dtd):
         raise ValueError("A VTB detailed timing has no pixel clock")
     cvt_rows = [parse_cvt_timing(code, vtb=True) for code in cvt]
-    rows = [parse_standard_timing(pair, revision) for pair in standard]
+    start = 5 + 18 * len(dtd) + 3 * len(cvt)
+    rows = [parse_standard_timing(pair, revision, offset=start + i * 2) for i, pair in enumerate(standard)]
     if None in rows or None in cvt_rows:
         raise ValueError("An unused timing was counted in VTB-EXT")
     return VtbBlock(raw, [_parse_detailed_timing(d) for d in dtd],
@@ -397,13 +400,18 @@ def _has_extension_transfer(document: EdidData) -> bool:
 
 
 def base_declaration_issues(document: EdidData) -> Iterator[str]:
-    """A1 and A2. Report individual field defects to compare edits against the source."""
+    """Report individual declaration defects to compare edits against the source."""
     base = document.base
     b = base.raw
     revision = base.edid_revision
     yield from descriptor_order_issues(base)
     if b[8] & 128 or any(not "A" <= c <= "Z" for c in base.manufacturer_id):
         yield f"Invalid manufacturer ID 0x{b[8:10].hex()}. Use three letters A–Z and clear the reserved bit."
+    # IBM/EIZO RC23759 §2. Count each DPVL extension so a new copy cannot inherit an old exception.
+    if base.edid_version == 1 and revision < 3:
+        for ext in document.extensions:
+            if ext.tag == 0x60:
+                yield "DPVL-EXT (0x60) requires EDID 1.3 or newer."
     if revision not in (3, 4):
         return
     if revision == 3:
@@ -499,7 +507,9 @@ def _parse_descriptors(block: bytes, *, parsed: BaseBlock | None = None) -> tupl
             if parsed is None:
                 continue
             if tag == 0xFA:
-                parsed.additional_standard_timings.extend(_standard_list(desc[5:17], block[19], warnings))
+                parsed.additional_standard_timings.extend(
+                    _standard_list(desc[5:17], block[19], warnings, start=offset + 5)
+                )
             elif tag == 0xF7:
                 parsed.established_timings_iii.extend(
                     code for bit, code in enumerate(ESTABLISHED_III) if desc[6 + bit // 8] & (128 >> (bit % 8))
@@ -528,7 +538,7 @@ def _parse_established_timings(block: bytes) -> list[str]:
 
 
 def _parse_standard_timings(block: bytes) -> list[StandardTiming]:
-    return _standard_list(block[38:54], block[19], [])
+    return _standard_list(block[38:54], block[19], [], start=38)
 
 
 def _parse_chromaticity(block: bytes) -> Chromaticity:
@@ -597,7 +607,7 @@ def parse_base_block(block: bytes) -> BaseBlock:
         established_timings=_parse_established_timings(block),
         chromaticity=_parse_chromaticity(block),
     )
-    result.standard_timings = _standard_list(block[38:54], edid_revision, result.parse_warnings)
+    result.standard_timings = _standard_list(block[38:54], edid_revision, result.parse_warnings, start=38)
     if issue := _analog_issue(block):
         result.parse_warnings.append(issue)
     (result.detailed_timings, result.monitor_name, result.monitor_serial,

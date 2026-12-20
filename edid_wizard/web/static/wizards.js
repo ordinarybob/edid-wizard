@@ -290,7 +290,11 @@
             if (!sameRevision(session)) return fail(session, new Error());
             session.baseline = data.edid_hex;
             if (pending) add(root, "p", "The review will include your pending field edits.", "wiz-warning");
-            session.form = spec.build({root, doc: data.document, catalog, ui: tools});
+            const limit = {cap_refresh: "cap_refresh", "fix-vrr-range": "set_vrr_goal",
+                "limit-color-depth": "limit_color_depth"}[id];
+            const reason = limit && window.EDIDWIZ.limitRestrictions(data.document)[limit];
+            if (reason) add(root, "p", reason, "wiz-warning");
+            else session.form = spec.build({root, doc: data.document, catalog, ui: tools});
             session.blocked = !session.form;
             stage(session, false);
         } catch (error) {
@@ -312,7 +316,8 @@
             || hex.length < 256 || hex.length % 256 || !/^[\da-f]+$/i.test(hex)
             || !completeDiff(diff) || !completeDiff(overallDiff)
             || !Array.isArray(doc.unresolved) || !Array.isArray(doc.modes)
-            || ![review.new_warnings, review.errors, review.draft_errors, review.activation_errors].every(Array.isArray)
+            || ![review.new_warnings, review.existing_warnings,
+                review.errors, review.draft_errors, review.activation_errors].every(Array.isArray)
             || ![review.can_draft, review.valid_export, review.can_activate].every(v => typeof v === "boolean")) {
             throw new Error("The server returned an incomplete review. Try the edit again.");
         }
@@ -329,10 +334,6 @@
         body.replaceChildren();
         const summary = add(body, "div", null, "wiz-summary");
         session.form.summarize(summary, data.document, steps);
-        if (review.new_warnings.length) {
-            add(summary, "strong", "New warnings", "wiz-warning-text");
-            list(summary, review.new_warnings, "wiz-warning-text");
-        }
         session.blocked = !review.can_draft;
         session.consent = null;
         if (review.replacement_id) {

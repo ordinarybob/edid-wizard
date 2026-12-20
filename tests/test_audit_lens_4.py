@@ -116,6 +116,7 @@ def test_direct_297_mhz_refusal_preserves_prior_and_cli_preview_is_read_only(mon
     source = tmp_path / "file.bin"
     source.write_bytes(device.original)
     monkeypatch.setattr(system, "read_edid_from_drm", lambda connector: device.original)
+    monkeypatch.setattr(system, "override_status", lambda connector: system.OverrideStatus(True, device.original, None))
     monkeypatch.setattr(system, "write_edid_to_drm", lambda *a, **kw: pytest.fail("Preview attempted a write"))
     assert main(["write", PORT, str(source), "--dry-run"]) == 0
 
@@ -223,7 +224,8 @@ def test_incomplete_or_mixed_journals_never_offer_a_reload(interrupted_reload, i
     else:
         del stored["reload_roots"]
     journal.write_bytes(_io.encode_json(stored))
-    assert persist.service_reload_id(PORT) is None and not persist.list_installations()
+    assert persist.service_reload_id(PORT) is None
+    assert persist.list_installations() == [PORT]  # Still blocks the connector even when no retry is safe.
     assert journal.exists() and not services.run.called
 
 

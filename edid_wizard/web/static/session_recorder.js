@@ -1,4 +1,4 @@
-/* Opt-in, tab-local action log. No network transport or captured field contents. */
+/* Tab-local actions and checkbox states. No field text, EDID bytes or network transport. */
 (() => {
     "use strict";
     const limit = 500;
@@ -36,7 +36,7 @@
                 dropped = 0;
                 active = true;
                 record("start");
-                notify("Recording actions in this tab. Field values and EDID data are excluded.");
+                notify("Recording actions and checkbox states in this tab. Typed values and EDID bytes stay out of the log.");
             } else {
                 record("stop");
                 active = false;

@@ -42,6 +42,20 @@ def test_incomplete_identifier_cannot_borrow_from_following_record(lg_g4, embedd
 _AMD = "6f 1a0000 03 41 28 90 42 c0 11 22 33 44 68 f1"
 
 
+def test_freesync_requires_the_complete_amd_identifier_for_inspection_and_editing(lg_g4):
+    foreign = _AMD.replace("1a0000", "1a0001")
+    only = _sink(lg_g4, foreign)
+    assert only.cta.amd_vsdb is None and link_limits(only).amd_max == 0
+    mixed = _sink(lg_g4, foreign + " " + _AMD)
+    assert mixed.cta.other_vsdbs == [bytes.fromhex(foreign)[1:]]
+    assert link_limits(mixed).amd_max == 360
+    with pytest.raises(ValueError, match="record_index"):
+        set_freesync_range(mixed, 48, 120, record_index=0)
+    narrowed = set_freesync_range(mixed, 48, 120)
+    assert narrowed.cta.records[0].payload == bytes.fromhex(foreign)[1:]
+    assert link_limits(narrowed).amd_max == 120
+
+
 def test_narrowing_freesync_preserves_lower_legacy_limit(lg_g4):
     src = _sink(lg_g4, _AMD)
     narrow = set_freesync_range(src, 48, 300)

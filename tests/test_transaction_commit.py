@@ -66,12 +66,15 @@ def test_boot_snapshots_stay_armed_through_commit(discover, monkeypatch, tmp_pat
         discover.install("firmware", display_variant())
 
     def entries():
-        directories = (discover.regular.parent, tmp_path / "plugins", Path(discover.roots.firmware))
+        directories = (
+            discover.regular.parent, tmp_path / "plugins", tmp_path / "dracut.conf.d", Path(discover.roots.firmware),
+        )
         return {p: p.read_bytes() for folder in directories for p in folder.rglob("*") if p.is_file()}
 
     original = entries()
     images = discover.image.images.copy()
     registered = discover.image.registered.copy()
+    builds = discover.image.regenerate_calls
     record = discover.roots.record(PORT)
     before = record.read_bytes() if record.exists() else None
     journal = _fail_finish(monkeypatch, discover.roots, after=after)
@@ -81,6 +84,7 @@ def test_boot_snapshots_stay_armed_through_commit(discover, monkeypatch, tmp_pat
         else:
             discover.install("firmware", display_variant(2))
     assert not journal.exists()
+    assert discover.image.regenerate_calls == builds + 1
     assert entries() == original
     assert discover.image.images == images and discover.image.registered == registered
     assert (record.read_bytes() if record.exists() else None) == before

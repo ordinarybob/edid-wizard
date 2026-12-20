@@ -1,6 +1,9 @@
 /* Field help shared by the editor, change review and guided tasks. */
 "use strict";
 
+const HDMI_VRR_OFF = "Turning HDMI VRR off clears Cinema VRR, Negative M VRR, QMS and both QMS TFR flags. " +
+    "M Delta and FVA stay unchanged.";
+
 window.TOOLTIPS = {
     "manufacturer_id": {
         label: "Manufacturer ID",
@@ -112,11 +115,13 @@ window.TOOLTIPS = {
     },
     "vrr_min": {
         label: "Minimum VRR",
-        description: "The lowest HDMI variable refresh rate is 1 to 48 Hz. Set both rate fields to zero to disable this declaration.",
+        description: "Choose 1 to 48 Hz. Set both rates to 0 to disable HDMI VRR.",
+        impact: HDMI_VRR_OFF,
     },
     "vrr_max": {
         label: "Maximum VRR",
-        description: "Choose 100 to 1023 Hz. Zero with a positive minimum means that the upper limit depends on the video mode.",
+        description: "Choose a maximum of 100 to 1023 Hz. With a positive minimum, 0 follows the active video mode. Set both rates to 0 to disable HDMI VRR.",
+        impact: HDMI_VRR_OFF,
     },
     "enabled": {
         label: "Capability flag",

@@ -265,6 +265,8 @@ def test_one_shot_and_rehearsal_never_imply_next_boot_delivery_under_dry_run(
     assert cli.main([*args, "--oneshot"]) == 0
     text = capsys.readouterr().out
     assert "verified readback" in text and "on this boot" in text
+    assert "With --confirm, persist starts a udev trial" in text
+    assert "separate confirm command on this boot keeps the rule for later boots" in text
     assert not (tmp_path / "preview.rules").exists()
     assert cli.main([*args, "--grace", "--rehearse"]) == 64
     assert "--rehearse and --dry-run are mutually exclusive" in caplog.text

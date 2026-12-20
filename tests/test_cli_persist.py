@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import shlex
 import uuid
 from functools import partial
@@ -10,9 +11,12 @@ from pathlib import Path
 import pytest
 
 from edid_wizard import persist, system
+from edid_wizard._bootloader_backends import BootTarget
 from edid_wizard.cli import build_parser, main
 from edid_wizard.modifier.goals import cap_refresh
 from edid_wizard.parser import parse_edid
+from edid_wizard.persist._io import Transaction, encode_json
+from edid_wizard.persist._paths import Paths
 from edid_wizard.persist.apply import apply_installed
 from tests.persist_lab import DISPLAY, PORT, Lab, display_variant
 
@@ -25,16 +29,24 @@ def lab(tmp_path, monkeypatch):
     room.file = tmp_path / "display candidate.bin"
     room.file.write_bytes(display_variant())
     roots = room.roots
+    # Ownership records include every directory, even for other methods. Use the same
+    # isolated defaults for the planned paths, the preflight and each backend.
+    local_paths = partial(Paths, **vars(roots))
+    monkeypatch.setattr("edid_wizard.persist._paths.Paths", local_paths)
+    monkeypatch.setattr("edid_wizard._cli_persist.Paths", local_paths)
     monkeypatch.setattr(system, "read_edid_from_drm", lambda connector: room.active)
     monkeypatch.setattr(system, "list_drm_connectors", lambda: [PORT])
     monkeypatch.setattr(persist, "preflight_candidate", partial(persist.preflight_candidate, roots=roots))
     monkeypatch.setattr(persist, "list_installations", partial(persist.list_installations, state_dir=roots.state))
     monkeypatch.setattr(persist, "detect_desktop_environment", lambda: "GNOME")
     for method in METHODS:
+        monkeypatch.setattr(f"edid_wizard.persist.{method}.Paths", local_paths)
         suffix = "edid" if method == "firmware" else "override"
         for action in ("install", "remove"):
             name = f"{action}_{method}_{suffix}"
             options = room.options(method)
+            if action == "install" and method != "udev":
+                options["grace_script_dir"] = roots.scripts
             if action == "install" and method == "firmware":
                 options["grace_service_dir"] = roots.services
             monkeypatch.setattr(persist, name, partial(getattr(persist, name), **options))
@@ -69,6 +81,56 @@ def test_previewed_occupancy_checked_under_installation_lock(lab, method):
         assert persist.get_persistence_status(PORT)["installation_id"] == first.installation_id
     second = commit(first.installation_id)
     assert second.success and second.installation_id != first.installation_id
+
+
+def test_firmware_review_preserves_release_only_backend_contract(lab, monkeypatch):
+    monkeypatch.setattr(lab.image, "probe", lambda: True, raising=False)
+    assert isinstance(lab.image, persist.InitramfsBackend)
+
+    def preview():
+        return persist.installation_review(
+            PORT, DISPLAY, display_variant(), previous=None, method="firmware",
+            grace=True, oneshot=False, loader=lab.loader, image=lab.image, recovery=True,
+        )
+
+    original = preview()
+    assert original.boot_targets == ("Linux release 6.18.0-lab",)
+    monkeypatch.setattr(lab.image, "releases", ("6.19.0-lab",))
+    changed = preview()
+    assert changed.boot_targets == ("Linux release 6.19.0-lab",)
+    assert original.sha256 != changed.sha256
+
+
+@pytest.mark.parametrize("drift", ["kernel", "microcode", "image", "release", "auxiliary", "order"])
+def test_firmware_review_binds_kernel_and_all_builder_outputs(lab, capsys, monkeypatch, drift):
+    kernel = Path("/boot/vmlinuz-6.1")
+    initrd = Path("/boot/initramfs-6.1.img")
+    early = Path("/boot/early.img")
+    fallback = Path("/boot/fallback.img")
+    entries = [BootTarget(kernel, initrd, (early,))]
+    outputs = [(initrd, "6.1"), (fallback, "6.1")]
+    monkeypatch.setattr(lab.loader, "boot_targets", lambda: tuple(entries), raising=False)
+    monkeypatch.setattr(lab.image, "target_image_releases", lambda: tuple(outputs), raising=False)
+    args = ["persist", PORT, str(lab.file), "--method", "firmware", "--grace"]
+    assert main([*args, "--dry-run"]) == 0
+    preview = capsys.readouterr().out
+    assert all(str(name) in preview for name in (kernel, initrd, early, fallback))
+    pin, = re.findall(r"--review-sha256 ([0-9a-f]{64}) --confirm$", preview, re.M)
+    if drift == "kernel":
+        entries[0] = BootTarget(Path("/boot/vmlinuz-6.2"), initrd, (early,))
+    elif drift == "microcode":
+        entries[0] = BootTarget(kernel, initrd, ())
+    elif drift == "order":
+        entries[0] = BootTarget(kernel, initrd, (early,), canonical_first=True)
+    elif drift == "image":
+        outputs[0] = (Path("/boot/initramfs-new.img"), "6.1")
+    elif drift == "release":
+        outputs[0] = (initrd, "6.2")
+    else:
+        outputs.pop()
+    monkeypatch.setattr(persist, "install_firmware_edid", forbid)
+    assert main([*args, "--review-sha256", pin, "--confirm"]) == 64
+    assert not lab.image.registered and not lab.loader.args and not Path(lab.roots.state).exists()
 
 
 def forbid(*args, **kwargs):
@@ -247,6 +309,26 @@ def test_boot_group_rejects_incomplete_or_changed_review(boot_group, lab, monkey
     assert main([*boot_group, *approval]) == 1
     assert not Path(lab.roots.state).exists()
     assert not lab.services.enabled and not lab.writes
+
+
+@pytest.mark.parametrize("incomplete", ["missing_result", "missing_backup"])
+def test_boot_group_checks_all_results_before_offering_actions(boot_group, monkeypatch, capsys, tmp_path, incomplete):
+    approval = _review_boot_group(boot_group, capsys)
+    results = [
+        persist.InstallResult(True, tmp_path / "first.bin", "configured", method="systemd",
+                              installation_id="1" * 32, backup_path=tmp_path / "saved.bin"),
+    ]
+    if incomplete == "missing_backup":
+        results.append(persist.InstallResult(True, tmp_path / "second.bin", "configured", method="systemd",
+                                             installation_id="2" * 32))
+    monkeypatch.setattr(persist, "install_group", lambda *args, **kwargs: results)
+    assert main([*boot_group, *approval]) == 1
+    report = capsys.readouterr()
+    assert not report.out and "persist-status" in report.err
+    assert "--confirm" not in report.err
+    assert "1" * 32 in report.err and str(tmp_path / "saved.bin") in report.err
+    if incomplete == "missing_backup":
+        assert boot_group[6] in report.err and "2" * 32 in report.err and "backup" in report.err
 
 
 def test_boot_group_stages_distinct_grace_trials_without_live_apply(boot_group, lab, capsys):
@@ -495,6 +577,31 @@ def test_persist_check_identity_verify_all_bytes_and_remove(lab, method, monkeyp
     assert not lab.loader.args and not lab.image.registered and not lab.services.enabled
 
 
+def test_global_status_discovers_detached_journals_before_owner_publication(lab, monkeypatch, capsys):
+    roots = lab.roots
+    Path(roots.state).mkdir()
+    single = Transaction(roots, PORT, [*roots.primary(PORT, "systemd"), roots.record(PORT)], "systemd")
+    members = ["card1-DP-1", "card1-DP-2"]
+    group = Transaction.systemd_group(roots, {
+        port: [*roots.primary(port, "systemd"), roots.record(port)] for port in members
+    })
+    before = {tx.journal: encode_json(tx.serialize()) for tx in (single, group)}
+    for path, content in before.items():
+        path.write_bytes(content)
+    lab.connected = False
+    monkeypatch.setattr(system, "list_drm_connectors", lambda: [])
+    assert main(["persist-status", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["discovery_error"] is None
+    assert [row["connector"] for row in report["connectors"]] == sorted([PORT, *members])
+    for row in report["connectors"]:
+        assert row["transaction_pending"] and not row["apply_verified"]
+        assert row["installation_id"] is None and row["service_reload_id"] is None
+        journal = single.journal if row["connector"] == PORT else group.journal
+        assert any(str(journal) in issue for issue in row["issues"])
+    assert {path: path.read_bytes() for path in before} == before
+
+
 @pytest.mark.parametrize("method", METHODS)
 def test_status_explains_active_and_pending_without_raw_edid(lab, method, capsys):
     identifier = install(lab, method)
@@ -600,6 +707,10 @@ def test_one_shot_requires_active_evidence_and_same_generation(lab, capsys, monk
     identifier = install(lab, method, "--oneshot")
     out = capsys.readouterr().out
     assert "One-shot EDID verified on this boot" in out
+    assert "For this boot only, reboot without confirming" in out
+    assert "remove the used trial with unpersist" in out
+    assert "keep the udev rule for later display events and boots" in out
+    assert f"confirm {PORT} --installation-id {identifier} --confirm" in out
     assert "trigger" not in out.lower()
     assert lab.writes == [(PORT, display_variant())]
     assert persist.get_persistence_status(PORT)["pending_confirmation"]
@@ -612,7 +723,65 @@ def test_one_shot_requires_active_evidence_and_same_generation(lab, capsys, monk
     assert main(keep) == 0
     assert not persist.get_persistence_status(PORT)["pending_confirmation"]
     assert main(keep) == 0
-    assert "Confirmed" in capsys.readouterr().out
+    confirmed = capsys.readouterr().out
+    assert "Confirmed" in confirmed and "apply the override again on later display events and boots" in confirmed
+
+
+def test_one_shot_owner_boot_must_match_both_witnesses_and_current_boot(lab, capsys):
+    identifier = install(lab, "udev", "--oneshot")
+    capsys.readouterr()
+    path = lab.roots.record(PORT)
+    owner = json.loads(path.read_bytes())
+    owner["boot"] = str(uuid.uuid4())
+    path.write_bytes(encode_json(owner))
+    report = persist.get_persistence_status(PORT)
+    assert report["persisted_hex"] == report["effective_hex"] == display_variant().hex()
+    assert report["state_label"] == "mismatch_needs_investigation"
+    assert not report["apply_verified"] and report["pending_confirmation"]
+    assert main(["verify", PORT, str(lab.file), "--installation-id", identifier, "--json"]) == 1
+    assert not json.loads(capsys.readouterr().out)["ok"]
+    assert main(["confirm", PORT, "--installation-id", identifier, "--confirm"]) == 64
+    assert not lab.roots.trial_files(PORT)[3].exists()
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_consumed_one_shot_directs_removal_instead_of_reboot(lab, capsys, connected):
+    identifier = install(lab, "udev", "--oneshot")
+    capsys.readouterr()
+    lab.active, lab.override, lab.connected = DISPLAY, None, connected
+    assert main(["persist-status", PORT, "--json"]) == 0
+    row = json.loads(capsys.readouterr().out)["connectors"][0]
+    assert row["state_label"] == "oneshot_consumed"
+    assert not row["apply_verified"] and row["pending_confirmation"]
+    assert row["recommended_method"] is None and "unpersist" in row["recommendation_error"]
+    assert main(["verify", PORT, str(lab.file), "--installation-id", identifier, "--json"]) == 1
+    assert any("unpersist" in issue for issue in json.loads(capsys.readouterr().out)["issues"])
+    assert lab.writes == [(PORT, display_variant())]
+
+
+@pytest.mark.parametrize("failure", ["rolled_back", "missing_id", "malformed_id", "unverified_application"])
+def test_unverified_installation_reports_recovery_without_offering_actions(lab, capsys, monkeypatch, failure):
+    once = failure == "unverified_application"
+    identifier = {"missing_id": "", "malformed_id": "bad"}.get(failure, "3" * 32)
+    backup = lab.file.with_name("recovery archive.json")
+    result = persist.InstallResult(
+        failure != "rolled_back", lab.file, "configured", method="udev", installation_id=identifier,
+        backup_path=backup, rolled_back=failure == "rolled_back",
+        errors=["rule reload failed"] if failure == "rolled_back" else [],
+    )
+    monkeypatch.setattr(persist, "install_udev_override", lambda *args, **kwargs: result)
+    args = ["persist", PORT, str(lab.file), "--method", "udev", "--confirm"]
+    if once:
+        args.append("--oneshot")
+    assert main(args) == 1
+    report = capsys.readouterr()
+    assert not report.out and "--confirm" not in report.err
+    assert f"persist-status {PORT}" in report.err and str(backup) in report.err
+    assert ("Current-boot application" if once else "Installation") + " was not verified" in report.err
+    if identifier:
+        assert identifier in report.err
+    if failure == "rolled_back":
+        assert "rule reload failed" in report.err and "rollback" in report.err
 
 
 def test_one_shot_no_verified_readback_unwinds_without_success_message(lab, capsys):
@@ -735,6 +904,81 @@ def test_mixed_boot_group_replaces_installs_and_removes_a_pending_owner(boot_gro
     assert len(lab.services.enabled) == 4 and not lab.roots.journal("group").exists()
     assert all(path.read_bytes() == data for path, data in before.items())
     assert not lab.writes and not lab.restores and lab.override is None
+
+
+def _approved_mixed_pair(boot_group, lab, capsys):
+    dropped = lab.connectors[2]
+    prior = _settled_group_member(lab, dropped, display_variant(3))
+    args = [*boot_group[:5], "--remove", dropped, prior.installation_id]
+    _, approval = _group_approval(args, capsys)
+    return [*args, *approval], dropped, prior
+
+
+def test_mixed_boot_group_recovery_covers_requested_removal(boot_group, lab, monkeypatch, capsys):
+    command, dropped, prior = _approved_mixed_pair(boot_group, lab, capsys)
+    # One edit returns one result, even with a removal. The backup is missing.
+    result = persist.InstallResult(True, lab.file, "configured", method="systemd", installation_id="1" * 32)
+    monkeypatch.setattr(persist, "install_group", lambda *args, **kwargs: [result])
+    assert main(command) == 1
+    report = capsys.readouterr()
+    assert not report.out and "--confirm" not in report.err
+    assert "did not report a recovery backup" in report.err and PORT in report.err
+    assert f"requested removal of installation {prior.installation_id} on {dropped}" in report.err
+    assert " persist-status" in report.err and "persist-status " not in report.err
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_mixed_boot_group_reports_failure_after_retirement(boot_group, lab, capsys, incomplete):
+    command, dropped, prior = _approved_mixed_pair(boot_group, lab, capsys)
+    roots = lab.roots
+    journal = roots.journal("group")
+    record = roots.record(dropped)
+    before = record.read_bytes()
+    writer = roots.primary(dropped, "systemd")[1]
+
+    def fail_reload(args, **kwargs):
+        # Fail after the old installation is gone and the new trial is published.
+        if args == ["systemctl", "daemon-reload"] and not record.exists():
+            assert journal.exists() and roots.record(PORT).exists()
+            lab.services.failures[tuple(args)] = 1
+            if incomplete:
+                lab.services.failures[("systemctl", "enable", writer.name)] = 7
+        return lab.services.dispatch(args, **kwargs)
+
+    lab.services.run.side_effect = fail_reload
+    assert main(command) == 1
+    report = capsys.readouterr()
+    assert not report.out and "--confirm" not in report.err
+    assert "systemctl daemon-reload failed (exit 1) injected failure" in report.err
+    assert f"Requested installations on {PORT}." in report.err
+    assert f"requested removal of installation {prior.installation_id} on {dropped}" in report.err
+    assert " persist-status" in report.err and "persist-status " not in report.err
+    assert ("Recovery incomplete" in report.err) is incomplete
+    assert journal.exists() is incomplete and record.read_bytes() == before
+    assert not roots.record(PORT).exists() and not lab.writes and not lab.restores
+    if incomplete:
+        assert str(journal) in report.err and f"enable {writer.name} failed (exit 7)" in report.err
+        assert not lab.services.enabled
+    else:
+        assert lab.services.enabled == {writer.name}
+
+
+def test_mixed_boot_group_preserves_locked_review_refusal(boot_group, lab, monkeypatch, capsys):
+    command, dropped, prior = _approved_mixed_pair(boot_group, lab, capsys)
+    install = persist.install_group
+
+    def changed_after_preflight(*args, **kwargs):
+        lab.services.enabled.remove(lab.roots.primary(dropped, "systemd")[1].name)
+        return install(*args, **kwargs)
+
+    monkeypatch.setattr(persist, "install_group", changed_after_preflight)
+    assert main(command) == 64
+    report = capsys.readouterr()
+    assert not report.out and "The reviewed group changed" in report.err
+    assert PORT in report.err and dropped in report.err and prior.installation_id in report.err
+    assert "persist-status" in report.err and "rollback" not in report.err.lower()
+    assert "Recovery incomplete" not in report.err and not lab.roots.journal("group").exists()
+    assert not lab.roots.record(PORT).exists() and lab.roots.record(dropped).exists()
 
 
 def test_mixed_boot_group_pins_removal_order_and_replaced_owner(boot_group, lab, capsys):

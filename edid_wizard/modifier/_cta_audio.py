@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter, defaultdict
 
 from ..layout import collections
 from ..parser._common import AUDIO_CODEC_FLAGS, AUDIO_EXTENSION_NAMES, BIT_DEPTHS, SAMPLE_RATES_KHZ
@@ -14,6 +15,7 @@ from ..parser._cta_audio import (
     parse_hdmi_audio,
     parse_room_configuration,
     parse_speaker_locations,
+    speaker_location_descriptors,
     speaker_location_issues,
 )
 from ..parser.models import EdidData, ShortAudioDescriptor
@@ -102,7 +104,7 @@ def _sad(
     edid: EdidData, code: int, channels: int | None, rates: list[float], *,
     max_bitrate_kbps: int | None, bit_depths: list[int] | None, profile: int | None,
     format_code_extension: int | None, format_flags: int | None, level: int | None,
-    codec_flags: dict[str, bool] | None, previous_flags: int = 0,
+    codec_flags: dict[str, bool] | None, previous: ShortAudioDescriptor | None = None,
 ) -> bytes:
     """CTA-861-I Tables 68–79. Never interpret a codec-dependent byte as a bitrate."""
     if type(code) is not int or not 1 <= code <= 15:
@@ -119,7 +121,7 @@ def _sad(
         options = AUDIO_CODEC_FLAGS.get(ext or 0)
         if not options or not isinstance(codec_flags, dict) or not codec_flags:
             raise ValueError("This format needs a valid selection of codec_flags")
-        format_flags = previous_flags
+        format_flags = (previous.format_flags or 0) if previous is not None else 0
         for key, enabled in codec_flags.items():
             if key not in options:
                 raise ValueError(f"Invalid codec flag {key!r}. Choose from {list(options)}")
@@ -180,9 +182,20 @@ def _sad(
         flags = format_flags if format_flags is not None else profile
         if flags is not None:
             info |= integer("format_flags", flags, 0, 7 if ext else 255)
-        if ext is not None and (issue := audio_extension_issue(ext, first, mask, info)):
-            raise ValueError(issue)
-    return bytes([first, mask, info])
+
+    # LPCM 3D uses both high bits for channels. AC-4 and Auro-Cx have no channel field.
+    if previous is not None and ext != 13:
+        first |= previous.raw[0] & (0x87 if ext in (12, 14) else 0x80)
+        mask |= previous.raw[1] & 0x80
+        if code in (1, 14):
+            info |= previous.raw[2] & 0xF8
+    data = bytes([first, mask, info])
+    # Only an exact replay can retain an unsupported coding-extension value.
+    if previous is not None and data == previous.raw:
+        return data
+    if ext is not None and (issue := audio_extension_issue(ext, first, mask, info)):
+        raise ValueError(issue)
+    return data
 
 
 def add_audio_format(
@@ -231,7 +244,7 @@ def set_audio_format(
         edid, code, channels, old.sample_rates_khz if sample_rates_khz is None else sample_rates_khz,
         max_bitrate_kbps=max_bitrate_kbps, bit_depths=bit_depths, profile=profile,
         format_code_extension=ext, format_flags=format_flags, level=level,
-        codec_flags=codec_flags, previous_flags=(old.format_flags or 0) if same_format else 0,
+        codec_flags=codec_flags, previous=old if same_format else None,
     )
     return replace_item(edid, 1, row, slot, data)
 
@@ -285,8 +298,47 @@ def set_room_configuration(
             raise ValueError("A display position requires coordinate maxima and speaker locations")
         flags |= 128
         extra += _coordinate(display_position)
-    data = bytes([19, flags]) + integer("speaker_mask", speaker_mask, 0, 0x7FFFF).to_bytes(3, "little") + extra
+    mask = integer("speaker_mask", speaker_mask, 0, 0xFFFFFF)
+    prior = int.from_bytes(match[1].payload[2:5], "little") if match else 0
+    if mask & ~prior & 0xF80000:
+        raise ValueError("Cannot add reserved Room Configuration speaker mask bits")
+    data = bytes([19, flags]) + mask.to_bytes(3, "little") + extra
     return write_record(edid, match[0] if match else None, 7, data)
+
+
+def _restore_speaker_locations(previous: bytes, rows: list[bytes]) -> bytes:
+    """Keep each surviving descriptor's original bits, including after a move."""
+    try:
+        original = list(speaker_location_descriptors(previous))
+    except ValueError:
+        # A truncated list can still be replaced with a valid one.
+        previous, original = b"", []
+    groups: dict[bytes, list[int]] = defaultdict(list)
+    for index, raw in enumerate(original):
+        key = bytes([raw[0] & 0x7F, raw[1] & 0x1F]) + raw[2:]
+        groups[key].append(index)
+    for key, sources in groups.items():
+        targets = [i for i, row in enumerate(rows) if row == key]
+        # Inactive rows with coordinates can repeat. If only some survive,
+        # positional edits can distinguish them but a deletion can be ambiguous.
+        if (
+            0 < len(targets) < len(sources)
+            and len({original[i] for i in sources}) > 1
+            and (len(rows) != len(original) or any(i not in sources for i in targets))
+        ):
+            raise ValueError("Matching speaker rows have different reserved bits. "
+                             "Use Edit raw bytes to choose which row to keep.")
+        # Keep stationary rows first. A new twin must not claim their reserved bits.
+        moved = (original[i] for i in sources if i not in targets)
+        for index in targets:
+            rows[index] = original[index] if index in sources else next(moved, rows[index])
+    payload = b"".join(rows)
+    issues = Counter(speaker_location_issues(payload, parse_speaker_locations(payload), set()))
+    if issues:
+        issues -= Counter(speaker_location_issues(previous, parse_speaker_locations(previous), set()))
+        if issues:
+            raise ValueError(next(iter(issues)))
+    return payload
 
 
 def set_speaker_locations(
@@ -297,7 +349,7 @@ def set_speaker_locations(
     match = find_record(edid, 7, b"\x14", record_index)
     if not isinstance(locations, (list, tuple)):
         raise ValueError("Expected a list of speaker locations")
-    data = bytearray([20])
+    rows = []
     active = set()
     for entry in locations:
         if not isinstance(entry, (list, tuple)) or len(entry) != 4:
@@ -309,13 +361,12 @@ def set_speaker_locations(
             if channel in active:
                 raise ValueError("More than one active speaker for a channel")
             active.add(channel)
-        data.extend([channel | int(enabled) << 5 | int(position is not None) << 6, speaker])
+        row = bytes([channel | int(enabled) << 5 | int(position is not None) << 6, speaker])
         if position is not None:
-            data.extend(_coordinate(position))
-    payload = bytes(data[1:])
-    if issue := next(speaker_location_issues(payload, parse_speaker_locations(payload), set()), None):
-        raise ValueError(issue)
-    return write_record(edid, match[0] if match else None, 7, bytes(data) if locations else None)
+            row += _coordinate(position)
+        rows.append(row)
+    payload = _restore_speaker_locations(match[1].payload[1:] if match else b"", rows)
+    return write_record(edid, match[0] if match else None, 7, b"\x14" + payload if rows else None)
 
 
 def set_hdmi_audio(

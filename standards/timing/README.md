@@ -47,6 +47,8 @@ The 1.2 constants in Tables 5-2 and 5-4 mention six lines. Sections 3.4.1(6) and
 
 RB2 preserves single-pixel widths and adds 80 horizontal blank pixels. Use 460 µs or, where the interface allows, 300 µs. There are no further adjustments to these minima. Use the nominal rate and round the clock down to whole kHz. For 1920 × 1080 at 60 Hz, 460 µs gives 2000 × 1111 at 133320 kHz. At 300 µs the result is 2000 × 1100 at 132000 kHz. The fractional-rate flag advertises an additional 1000/1001 rate without changing the nominal result.
 
+The [Unigraf DisplayPort test guide](https://www.unigraf.fi/app/uploads/2023/04/DP-CTS-Tool-Options-for-Unigraf-UCD-500-1.pdf#page=29) lists separate tests for blanking and the alternate minimum in byte 7 of an eight-byte descriptor. The index identifies the field. It does not establish that an interface permits 300 µs.
+
 ### RB3 calculation
 
 [CVT 2.1 §4.2](https://vesa.app.box.com/s/o5m4tqtyt1b1qx0138ridi6lb4gq5ch6/file/1405504624207) increases the nominal rate by 350 ppm before computing either the period or the clock. The direct calculator truncates width to eight pixels. A Type X RB3 descriptor must already specify an aligned width. Horizontal blanking ranges from 80 through 200 in steps of eight. It includes an eight-pixel front porch and a 32-pixel pulse.

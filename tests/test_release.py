@@ -48,6 +48,7 @@ def _check_wheel(path: Path, stage: Path, files: set[str]) -> None:
     with zipfile.ZipFile(path) as wheel:
         names = set(wheel.namelist())
         assert {name for name in names if name.startswith("edid_wizard/")} == files
+        assert {name for name in names if name.endswith(".json")} == {"edid_wizard/web/static/strings.json"}
         assert all(name in files or name.startswith(f"edid_wizard-{__version__}.dist-info/") for name in names)
         for name in files:
             assert wheel.read(name) == (stage / name).read_bytes()
@@ -79,6 +80,10 @@ def test_distribution_and_installed_entry_points(tmp_path):
         for p in (stage / "edid_wizard").rglob("*")
         if p.is_file() and not p.name.startswith(".")
     }
+    # A saved report beside an example, asset or reference must stay out of both archives.
+    for folder in ("examples", "edid_wizard/web/static", "standards"):
+        (stage / folder / "local-inspection.json").write_bytes(b'{"serial_number":3917286045}')
+    (stage / "fixtures/local-capture.bin").write_bytes(b"private sample")
     dist = tmp_path / "artifacts"
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
     env["PYTHONPATH"] = os.pathsep.join(
@@ -106,14 +111,34 @@ def test_distribution_and_installed_entry_points(tmp_path):
         names = {name.partition("/")[2] for name in source.getnames()}
         assert files.issubset(names)
         references = {
-            p.relative_to(stage).as_posix(): p.read_bytes()
-            for p in (stage / "standards").rglob("*")
+            p.relative_to(PROJECT).as_posix(): p.read_bytes()
+            for p in (PROJECT / "standards").rglob("*")
             if p.is_file() and p.suffix in {".py", ".md", ".json", ".csv"}
         }
         assert {"standards/check.py", "standards/fingerprints.json", "standards/README.md"} <= references.keys()
         assert {name for name in names if name.startswith("standards/") and Path(name).suffix} == references.keys()
+        # Only the two reviewed sample files belong in the source distribution.
+        samples = {
+            "fixtures/lg-g4-oled.bin": "30560364bfcb22e97d89d22912c13fbc2645a6e8f7c0816cfe3b18e938a99221",
+            "fixtures/lg-g4-oled.decode.txt": "39eac2c7cdd63a447f46bf01decfa2277fe08b1f03178d1ae0cf9e7de81dc190",
+        }
+        assert {name for name in names if name.startswith("fixtures/")} == samples.keys()
+        assert {name for name in names if name.startswith("examples/")} == {
+            "examples/edid-wizard.desktop",
+            "examples/add-timing.json",
+            "examples/limit-refresh.json",
+            "examples/limit-vrr.json",
+            "examples/vertical-total.json",
+        }
+        assert not any(name.endswith("local-inspection.json") for name in names)
         for member in source.getmembers():
             key = member.name.partition("/")[2]
+            if key in samples:
+                assert member.isfile()
+                payload = source.extractfile(member).read()
+                if key.endswith(".txt"):
+                    payload = payload.replace(b"\r\n", b"\n")
+                assert hashlib.sha256(payload).hexdigest() == samples[key], key
             if key in references:
                 assert member.isfile() and source.extractfile(member).read() == references[key]
         assert {
@@ -127,14 +152,9 @@ def test_distribution_and_installed_entry_points(tmp_path):
             "INSTALL.md",
             "CHANGELOG.md",
             "HOW-TO-RUN.txt",
-            "examples/edid-wizard.desktop",
-            "examples/add-timing.json",
-            "examples/limit-refresh.json",
-            "examples/limit-vrr.json",
             "tests/cross-distro/probe.py",
             "scripts/test-release",
             "scripts/test-cross-distro",
-            "fixtures/lg-g4-oled.bin",
             "tests/installed_probe.py",
             "scripts/test-e2e",
         } <= names
@@ -178,7 +198,9 @@ def test_published_commands_and_local_links():
 
     parser = build_parser()
     verbs = set()
-    removal_steps = set()
+    reviewed = {"write", "write-group", "persist", "persist-group", "unpersist-group"}
+    confirmations = set()
+    installations = set()
     guides = (
         "README.md",
         "QUICKSTART.md",
@@ -195,8 +217,9 @@ def test_published_commands_and_local_links():
         for ref in re.findall(r"\]\(([^)]+)\)", content):
             if not ref.startswith("https://"):
                 assert (PROJECT / ref.partition("#")[0]).exists(), (file, ref)
+        previews = {}
         for line in content.replace("\\\n", "").splitlines():
-            if not line.lstrip().startswith(("edid-wizard ", 'sudo "$ew" ')):
+            if not line.lstrip().startswith(("edid-wizard ", '"$ew" ', 'sudo "$ew" ')):
                 continue
             parts = shlex.split(line)
             args = parts[2:] if parts[0] == "sudo" else parts[1:]
@@ -204,13 +227,27 @@ def test_published_commands_and_local_links():
                 continue
             parsed = parser.parse_args(args)
             verbs.add(parsed.command)
+            if parsed.command in reviewed:
+                assert parsed.dry_run != parsed.confirm, (file, line)
+                assert parsed.review_sha256 == ("$review" if parsed.confirm else None), (file, line)
+                prior = getattr(parsed, "previous_installation_id", None)
+                options = {
+                    key: value for key, value in vars(parsed).items()
+                    if key not in {"dry_run", "confirm", "review_sha256", "previous_installation_id"}
+                }
+                if parsed.dry_run:
+                    assert prior is None, (file, line)
+                    previews[parsed.command] = options
+                else:
+                    assert previews.get(parsed.command) == options, (file, line)
+                    confirmations.add(parsed.command)
+                    if parsed.command == "persist":
+                        assert prior in (None, "$previous"), (file, line)
+                        installations.add((file, parsed.method, prior))
             if parsed.command in {"verify", "confirm", "unpersist"}:
                 assert parsed.installation_id == "$id"
             if parsed.command == "unpersist-group":
                 assert parsed.installation == [["$port", "$id"], ["$other", "$other_id"]]
-                assert parsed.dry_run != parsed.confirm
-                assert bool(parsed.review_sha256) == parsed.confirm
-                removal_steps.add(parsed.confirm)
             if hasattr(parsed, "connector"):
                 if parsed.connector == "$other":
                     assert parsed.command == "persist-status"
@@ -220,6 +257,11 @@ def test_published_commands_and_local_links():
         "read", "write", "write-group", "verify", "confirm", "persist", "persist-group",
         "unpersist", "unpersist-group", "restore-override",
     } <= verbs
-    assert removal_steps == {False, True}
+    assert confirmations == reviewed
+    assert {
+        ("INSTALL.md", "udev", "$previous"),
+        ("QUICKSTART.md", "firmware", None),
+        ("QUICKSTART.md", "firmware", "$previous"),
+    } <= installations
     launcher = (PROJECT / "examples/edid-wizard.desktop").read_text(encoding="utf-8")
     assert "Terminal=true" in launcher and "Exec=edid-wizard gui" in launcher

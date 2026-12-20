@@ -106,13 +106,17 @@ def _refresh(
     *, prior: tuple[EdidData, Inventory] | None = None,
 ) -> EdidData:
     link = link_limits(edid)
-    by_mode = achievable = previous = 0.0
+    by_mode = achievable = previous = alias_ceiling = 0.0
     if maximum and link.vrr_min:
-        listed = hdmi_vrr_signals(edid, inventory(edid), link)
+        modes = inventory(edid)
+        listed = hdmi_vrr_signals(edid, modes, link)
         by_mode = hdmi_vrr_ceiling(link, listed, by_mode=True)
         achievable = hdmi_vrr_ceiling(link, listed)
         previous = achievable if prior is None else hdmi_vrr_ceiling(link, hdmi_vrr_signals(*prior, link))
-    goal = RefreshGoal(minimum, maximum, by_mode, achievable, previous)
+        if minimum is None and 0 < link.vrr_max < maximum:
+            aliases = (s for _, s in drm_mode_aliases(edid, modes))
+            alias_ceiling = hdmi_vrr_ceiling(link, aliases, by_mode=True)
+    goal = RefreshGoal(minimum, maximum, by_mode, achievable, previous, hdmi_alias_ceiling=alias_ceiling)
     result = goal.apply(edid, prior=prior[1] if prior else None)
     if minimum is None:
         inference_limit = maximum

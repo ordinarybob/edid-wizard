@@ -93,20 +93,22 @@ def parse_room_configuration(payload: bytes) -> RoomConfiguration:
     )
 
 
-def parse_speaker_locations(payload: bytes) -> list[SpeakerLocation]:
-    result = []
+def speaker_location_descriptors(payload: bytes) -> Iterator[bytes]:
+    """Split the location list at its two- or five-byte descriptor boundaries."""
     pos = 0
     while pos < len(payload):
-        flags = payload[pos]
-        stop = pos + (5 if flags & 64 else 2)
+        stop = pos + (5 if payload[pos] & 64 else 2)
         if stop > len(payload):
             raise ValueError("Truncated Speaker Location descriptor")
-        result.append(SpeakerLocation(
-            flags & 31, payload[pos + 1] & 31, bool(flags & 32),
-            _coords(payload[pos + 2:stop]) if flags & 64 else None,
-        ))
+        yield payload[pos:stop]
         pos = stop
-    return result
+
+
+def parse_speaker_locations(payload: bytes) -> list[SpeakerLocation]:
+    return [
+        SpeakerLocation(raw[0] & 31, raw[1] & 31, bool(raw[0] & 32), _coords(raw[2:]) if raw[0] & 64 else None)
+        for raw in speaker_location_descriptors(payload)
+    ]
 
 
 def speaker_location_issues(
@@ -114,12 +116,8 @@ def speaker_location_issues(
     assigned: set[tuple[int, tuple[float, float, float] | None]],
 ) -> Iterator[str]:
     """CTA-861.7 §7.5.16. Check the entire room, which may span several SLDBs."""
-    offset = 0
-    for speaker in locations:
+    for raw, speaker in zip(speaker_location_descriptors(payload), locations, strict=True):
         sid, xyz = speaker.speaker_id, speaker.position
-        size = 2 if xyz is None else 5
-        raw = payload[offset:offset + size]
-        offset += size
         if raw[0] & 0x80 or raw[1] & 0xE0:
             yield f"Reserved speaker location bits in descriptor {raw.hex(' ')}"
         if sid not in SPEAKER_IDS:

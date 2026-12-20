@@ -301,6 +301,32 @@ def _at_rate(t: TimingParams, hz: Fraction, step: int) -> TimingParams:
     return replace(t, pixel_clock_khz=clock)
 
 
+def _recover_refresh_hz(
+    pixel_clock_khz: int, h_total: int, v_total: int, *, interlaced: bool, clock_step_khz: int,
+) -> float | None:
+    """Recover the field rate CRU will hold on subsequent manual geometry edits."""
+    pixels = h_total * v_total
+    if not pixels or pixel_clock_khz % clock_step_khz:
+        return None
+
+    # CRU 1.5.3 DetailedResolutionClass::Init truncates to millihertz before
+    # trying whole Hz, a fractional video rate, tenths and the measured rate.
+    scale = 2_000_000 if interlaced else 1_000_000
+    actual = pixel_clock_khz * scale // pixels
+    whole = (actual + 500) // 1000 * 1000
+    candidates = [whole]
+    if whole % 24000 == 0 or whole % 30000 == 0:
+        candidates.append(whole * 1000 // 1001)
+    candidates.append((actual + 50) // 100 * 100)
+    for rate in candidates:
+        # Invert _at_rate's ceiling exactly for each nominal candidate.
+        if rate > 0 and (pixel_clock_khz - clock_step_khz) * scale < rate * pixels <= pixel_clock_khz * scale:
+            return rate / 1000
+    # Init keeps the original clock but uses truncated millihertz on the
+    # next edit, even when that rate cannot reproduce the exact clock tick.
+    return actual / 1000 if actual else None
+
+
 def _standard(width: int, height: int, hz: Fraction, method: str, interlaced: bool, step: int) -> TimingParams:
     # Preserve the requested width and recalculate geometry at the rate shown
     # to three decimals after quantization. This can move a blanking boundary.

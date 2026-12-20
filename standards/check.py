@@ -43,11 +43,17 @@ def read_csv(path: Path, columns: list[str]) -> dict[str, dict[str, str]]:
 
 
 @cache
-def probes(script: Path) -> set[str]:
-    return {
-        node.name for node in ast.parse(script.read_text(encoding="utf-8-sig")).body
-        if isinstance(node, ast.FunctionDef)
-    }
+def probes(script: Path, *, tests: bool = False) -> set[str]:
+    names = set()
+    for node in ast.parse(script.read_text(encoding="utf-8-sig")).body:
+        if isinstance(node, ast.FunctionDef) and (not tests or node.name.startswith("test_")):
+            names.add(node.name)
+        elif tests and isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            names.update(
+                f"{node.name}::{method.name}" for method in node.body
+                if isinstance(method, ast.FunctionDef) and method.name.startswith("test_")
+            )
+    return names
 
 
 def inventory(folder: Path, source: Path) -> tuple[int, Counter[str]]:
@@ -67,11 +73,14 @@ def inventory(folder: Path, source: Path) -> tuple[int, Counter[str]]:
             require(target.is_relative_to(source) and target.is_file(), f"Missing code for {key}: {code}")
         test = row["check"]
         if test.startswith("tests/"):
-            target = (ROOT.parent / test).resolve()
+            filename, has_name, function = test.partition("::")
+            target = (ROOT.parent / filename).resolve()
             require(
                 target.is_relative_to(ROOT.parent / "tests") and target.is_file(),
                 f"Missing regression for {key}: {test}",
             )
+            if has_name:
+                require(function in probes(target, tests=True), f"Missing test for {key}: {test}")
         elif "#" in test or test.startswith(("check.py", "../")):
             script, _, probe = test.partition("#")
             require(script in scripts and probe in probes(scripts[script]), f"Missing probe for {key}: {test}")

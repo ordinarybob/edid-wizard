@@ -91,6 +91,58 @@ def test_distinct_drivers_can_stage_large_edids(live, drivers, sizes, driver):
     assert not device.node().read_bytes()
 
 
+@pytest.mark.parametrize("after_reset", [False, True])
+def test_driver_lookup_cannot_claim_an_unwritten_prefix(live, drivers, sizes, monkeypatch, after_reset):
+    drivers["card0"] = "i915"
+    device = live.device
+    device.candidate = sizes[1]
+    prefix = device.candidate[:7]
+    options = {}
+    if after_reset:
+        device.node().write_bytes(device.previous)
+        live.active.write_bytes(device.previous)
+        options.update(activate=True, expected_override=device.previous, expected_baseline=device.original)
+    readlink = Path.readlink
+
+    def claim(path):
+        if (
+            path == device.drm / "card0/device/driver" and device.backup.exists()
+            and (not after_reset or device.commands == [b"reset"])
+        ):
+            device.node().write_bytes(prefix)
+        return readlink(path)
+
+    monkeypatch.setattr(Path, "readlink", claim)
+    if after_reset:
+        with pytest.raises(system.OverrideRollbackError, match="newer override") as caught:
+            device.apply(**options)
+        saved, = caught.value.snapshots
+        assert system.load_override_snapshot(saved.backup_path) == saved
+    else:
+        with pytest.raises(ValueError, match="changed during preparation"):
+            device.apply()
+    assert device.commands == ([b"reset"] if after_reset else [])
+    assert device.node().read_bytes() == prefix and live.active.read_bytes() == device.original
+
+
+def test_real_short_write_replays_large_prior_over_the_exact_prefix(live, drivers, sizes, monkeypatch):
+    drivers["card0"] = "i915"
+    device = live.device
+    device.node().write_bytes(sizes[1])
+
+    def interrupt(fd, data):
+        if data == device.candidate:
+            device.program(fd, data[:7])
+            raise OSError("short payload")
+        device.program(fd, data)
+
+    monkeypatch.setattr(system, "_write_once", interrupt)
+    with pytest.raises(OSError, match="short payload"):
+        device.apply()
+    assert device.commands == [device.candidate[:7], sizes[1]]
+    assert device.node().read_bytes() == sizes[1] and not live.notices
+
+
 def test_driver_lookup_honors_the_supplied_drm_tree(tmp_path, monkeypatch, sizes):
     paths = []
 

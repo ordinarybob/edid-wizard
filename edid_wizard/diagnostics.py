@@ -7,12 +7,19 @@ as a side effect of opening, saving or modifying a different field.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 
 from . import _implicit
-from ._capabilities import cta_420_vics, declaration_issues, displayid_420_limit, drm_reads_vdb, sdr_bound_issues
-from .layout import cta_start, displayid_header_issue, displayid_order_issue
+from ._capabilities import (
+    cta_420_vics,
+    declaration_issues,
+    displayid_420_limit,
+    drm_reads_vdb,
+    hdmi_sink_profile,
+    sdr_bound_issues,
+)
+from .layout import displayid_header_issue, displayid_order_issue
 from .modes import CTA_MODES, DMT_MODES, DMT_STANDARD_CODES, VideoMode
 from .parser import CtaBlock, DisplayIdBlock, DisplayRangeLimits, EdidData, Y420CapabilityMap
 from .parser._common import SRGB_CHROMATICITY
@@ -25,7 +32,19 @@ from .parser.models import (
     HfVsdb,
     NativeVideoResolution,
 )
-from .signals import HDMI_VICS, Inventory, Mode, Signal, _table_signal, inventory, standard_signal, video_code
+from .signals import (
+    HDMI_VICS,
+    Inventory,
+    Mode,
+    Signal,
+    _table_signal,
+    _timing_descriptor,
+    displayid_aspect_code,
+    inventory,
+    standard_signal,
+    video_code,
+)
+from .timing import TimingParams
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +79,10 @@ def drm_mode_omission(document: EdidData, mode: Mode) -> str:
         return f"{name} timings"
     if name.endswith("VIC") and not name.endswith("HDMI VIC") and not drm_reads_vdb(document):
         return "regular CTA video entries for analog inputs or EDID before 1.3"
+    # drm_edid.c is_display_descriptor checks the third byte, but not byte 4.
+    descriptor = _timing_descriptor(document, mode)
+    if descriptor and descriptor[2]:
+        return f"{name} descriptors with a nonzero third header byte"
     revision = document.base.edid_revision
     if revision == 0 and name in ("Additional standard", "Established III"):
         return f"{name} descriptors in EDID 1.0"
@@ -96,12 +119,13 @@ def drm_mode_omission(document: EdidData, mode: Mode) -> str:
 
 def _cvt_aspect_code(document: EdidData, mode: Mode) -> int:
     """Read the F8 or VTB aspect before horizontal cell rounding can obscure it."""
-    block = document.extension(mode.block).raw if mode.block else document.base.raw
     if mode.source == "VTB CVT":
         # VTB-EXT §2.5. Three-byte codes immediately follow the detailed timings.
+        block = document.extension(mode.block).raw
         offset = 5 + 18 * block[2] + 3 * mode.record
     else:
-        offset = (cta_start(block) if mode.block else 54) + 18 * mode.record + 6 + 3 * (mode.slot // 8)
+        block = _timing_descriptor(document, mode)
+        offset = 6 + 3 * (mode.slot // 8)
     return (block[offset + 1] >> 2) & 3
 
 
@@ -225,8 +249,10 @@ def _matched_cea_clocks(
 
 def drm_mode_projections(
     document: EdidData, modes: Inventory, *, scan_limits: DisplayRangeLimits | None = None,
+    outside_range: Callable[[Signal], bool] | None = None,
 ) -> Iterator[tuple[Mode, Signal]]:
     """Yield the Linux interpretation of each slot after omissions and standard timing suppression."""
+    check_lower = scan_limits is not None or outside_range is not None
     # drm_mode_std suppresses an entry if a DTD, three-byte CVT or earlier
     # standard entry already supplies its resolution and rounded field rate.
     # Established timings and CTA VICs are added later in drm_edid.c.
@@ -247,14 +273,16 @@ def drm_mode_projections(
         yield mode, projected
         detailed = mode.source == "DTD"
         # add_alternate_cea_modes runs before add_displayid_detailed_modes.
-        # A lower clock matters here only if it crosses a scan floor. It
-        # cannot authorize a new mode or invalidate an unrelated edit.
-        if detailed or (scan_limits and has_cta and not mode.source.startswith("DisplayID ")):
+        # Only include lower clocks that breach a base or extension limit.
+        # In-range partners do not need a separate discrete timing claim.
+        if detailed or (check_lower and has_cta and not mode.source.startswith("DisplayID ")):
             for variant in _matched_cea_clocks(
-                projected, has_cta, detailed=detailed, include_lower=scan_limits is not None,
+                projected, has_cta, detailed=detailed, include_lower=check_lower,
             ):
-                if (variant.hz >= projected.hz or not scan_limits
-                        or variant.hz < scan_limits.min_v_rate_hz or variant.h_rate_khz < scan_limits.min_h_rate_khz):
+                below_floor = scan_limits is not None and (
+                    variant.hz < scan_limits.min_v_rate_hz or variant.h_rate_khz < scan_limits.min_h_rate_khz
+                )
+                if variant.hz >= projected.hz or below_floor or (outside_range is not None and outside_range(variant)):
                     yield mode, variant
         if alternate := _faster_vic_clock(mode):
             yield mode, alternate
@@ -395,6 +423,29 @@ def _brightness_ranges(sections: list[DisplayIdBlock], params: list[DisplayIdDis
                        "the expected brightness control limit of 16,777.215 cd/m².")
 
 
+def _legacy_compatibility(
+    document: EdidData, sections: list[DisplayIdBlock], timings: list[DisplayIdTiming | DisplayIdEnumeratedTiming],
+) -> Iterator[str]:
+    """Report edid-decode 1.32.0 expectations separately from mandatory 2.x requirements."""
+    physical = [e for e in document.extensions if e.tag == 0x70]
+    if physical[0].decoded is sections[0] and not sections[0].product_type:
+        yield (
+            "The first DisplayID 1.x section uses product type 0 (extension section). "
+            "edid-decode expects a nonzero type here."
+        )
+    # The decoder pools preferred timings across every DisplayID section. A
+    # mixed or incompletely decoded chain cannot support this inference.
+    if len(physical) != len(sections) or any(s.parse_warnings for s in sections):
+        return
+    # Only Types I, II, III, V and VI carry this bit. Codes and bitmaps cannot set it.
+    can_mark = any(t.timing_type in (1, "Type II", "Type III", "Type V", "Type VI") for t in timings)
+    if can_mark and not any(t.preferred for t in timings):
+        yield (
+            "No DisplayID 1.x timing is marked preferred. "
+            "edid-decode checks for a preferred timing separately from the base EDID."
+        )
+
+
 def _displayid(document: EdidData, sections: list[DisplayIdBlock], modes: Inventory) -> Iterator[str]:
     """Check the complete chain. An individual continuation can omit any of these records."""
     first = sections[0]
@@ -457,6 +508,8 @@ def _displayid(document: EdidData, sections: list[DisplayIdBlock], modes: Invent
     if display and not any(t.timing_type == (7 if v2 else 1) for t in detailed):
         yield f"DisplayID identifies a display but omits a Type {'VII' if v2 else 'I'} detailed timing."
     timings: list[DisplayIdTiming | DisplayIdEnumeratedTiming] = [*detailed, *others]
+    if not v2 and not issue:
+        yield from _legacy_compatibility(document, sections, timings)
     # The first timing in the base section has priority. Type VII revision
     # 2 uses the former preference bit to declare YCbCr 4:2:0 support.
     if display and not (first.timings or first.enumerated_timings or any(t.preferred for t in timings)):
@@ -497,6 +550,60 @@ def _type_x_preference(document: EdidData, t: DisplayIdEnumeratedTiming) -> byte
         if declared != signal or _drm_standard(document, signal) != signal:
             return None
     return pair
+
+
+def _type_i_fits_dtd(t: DisplayIdTiming) -> bool:
+    """Compare the signal only. DisplayID preference is a separate declaration."""
+    if t.interlaced or t.stereo or t.aspect_code not in (8, displayid_aspect_code(t.h_active, t.v_active)):
+        return False
+    timing = TimingParams(
+        t.pixel_clock_khz, t.h_active, t.h_blank, t.h_front_porch, t.h_sync_width,
+        t.v_active, t.v_blank, t.v_front_porch, t.v_sync_width,
+        t.h_sync_positive, t.v_sync_positive, t.interlaced,
+    )
+    try:
+        return timing.as_dtd()["pixel_clock_khz"] == t.pixel_clock_khz
+    except ValueError:
+        return False
+
+
+def _hdmi_profile_notes(document: EdidData) -> Iterator[str | _Observation]:
+    """HDMI 2.1b Amendment A2 §10.3.11. Check physical extensions, not CTA timing records."""
+    if not hdmi_sink_profile(document):
+        return
+    other = {ext.tag for ext in document.extensions} - {2, 0x70, 0xF0}
+    if other:
+        labels = ", ".join(f"{tag:02X}h" for tag in sorted(other))
+        yield (
+            "HDMI 2.1b A2 allows only CTA, block map and DisplayID extensions. "
+            f"HDMI sources may ignore other extension tags ({labels})."
+        )
+
+    unsupported: set[int] = set()
+    simple: list[int] = []
+    for ext in document.extensions:
+        block = ext.decoded
+        if not isinstance(block, DisplayIdBlock):
+            continue
+        tags = {record.tag for record in block.data_blocks}
+        unsupported.update(tags - {3, 7})
+        if (tags == {3} and block.timings and not block.parse_warnings
+                and all(_type_i_fits_dtd(t) for t in block.timings)):
+            simple.append(ext.index)
+    if unsupported:
+        labels = ", ".join(f"{tag:02X}h" for tag in sorted(unsupported))
+        yield (
+            "HDMI 2.1b A2 limits DisplayID extensions to Type I timings (03h) and VESA timing bitmaps (07h). "
+            f"HDMI sources may ignore other DisplayID tags ({labels})."
+        )
+    if simple:
+        label = "extension" if len(simple) == 1 else "extensions"
+        locations = ", ".join(map(str, simple))
+        yield _Observation(
+            f"All Type I timings in DisplayID {label} {locations} fit 18-byte detailed timing descriptors. "
+            "HDMI 2.1b A2 calls for listing them in CTA. Review any timing preference separately.",
+            ("HDMI Type I timings fit CTA", 0), above=len(simple),
+        )
 
 
 def _extensions(document: EdidData, modes: Inventory) -> Iterator[str | _Observation]:
@@ -617,6 +724,7 @@ def _extensions(document: EdidData, modes: Inventory) -> Iterator[str | _Observa
             )
     if issue := displayid_order_issue(e.raw for e in document.extensions):
         yield issue
+    yield from _hdmi_profile_notes(document)
     for sections in displayid.values():
         yield from _displayid(document, sections, modes)
 

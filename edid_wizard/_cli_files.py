@@ -11,8 +11,9 @@ from typing import Any
 from . import editor, system, validation
 from ._atomic import atomic_write
 from ._cli_common import EX_GENERIC, EX_OK, UsageError, command, emit, json_requested, logger, preview, preview_exit
-from .backup import create_backup, restore_backup
-from .diagnostics import observations
+from .backup import FILE_BACKUP_DIR, create_backup, restore_backup
+from .backup import _directory as _backup_directory
+from .diagnostics import compare_observations, observations
 from .diff import diff_edid_fields_text
 from .interchange import (
     DEFAULT_EXPORT_FORMATS,
@@ -53,6 +54,17 @@ def encode_output(data: bytes, encoding: str) -> bytes:
     if import_edid(wire, encoding) != data:
         raise ValueError(f"{encoding} export did not preserve the complete EDID")
     return wire
+
+
+def backup_location(directory: str | None, *, default: str = FILE_BACKUP_DIR) -> str:
+    """Check existing components without creating directories during a preview."""
+    name = default if directory is None else directory
+    try:
+        return str(_backup_directory(name, create=False))
+    except (ValueError, NotADirectoryError) as exc:
+        raise UsageError(str(exc)) from exc
+    except RuntimeError as exc:
+        raise UsageError("Cannot expand the backup directory") from exc
 
 
 def save_copy(data: bytes, args: argparse.Namespace, *, raw_capture: bool = False) -> None:
@@ -109,27 +121,52 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
 @command
 def cmd_validate(args: argparse.Namespace) -> int:
+    connector = getattr(args, "connector", None)
+    original = getattr(args, "original", None)
+    target: str | None
+    if connector is not None:
+        scope, target = "connector", str(connector)
+        label = f"Compatibility with the current DRM connector {target!r}"
+    elif original is not None:
+        scope, target = "original", str(original)
+        label = f"File export checks against the supplied original {target!r}"
+    else:
+        scope, target = "file", None
+        label = "File export checks only. No independent baseline"
+
     issues: list[str] = []
     warnings: list[str] = []
+    existing: set[str] | None = None
     try:
         data = load_edid(args.file, getattr(args, "input_format", "auto"))
         edid = parse_edid(data)
-        warnings = observations(edid)
-        if getattr(args, "connector", None) is not None:
-            system.validate_connector_candidate(args.connector, system.read_edid_from_drm(args.connector), data)
+        if scope == "file":
+            warnings = observations(edid)
+            validation.validate_export(data, data)
         else:
-            baseline = load_edid(args.original) if getattr(args, "original", None) is not None else data
-            validation.validate_export(baseline, data)
+            try:
+                baseline = system.read_edid_from_drm(connector) if connector is not None else load_edid(args.original)
+                before = parse_edid(baseline)
+            except (ValueError, OSError):
+                # Preserve the file's own warnings even when the comparison cannot start.
+                warnings = observations(edid)
+                raise
+            warnings, existing = compare_observations(before, edid)
+            warnings.extend(editor.validate_export_with_advice(before, edid))
+            if connector is not None:
+                system.validate_connector_candidate(connector, baseline, data)
     except (ValueError, OSError) as exc:
         issues.append(str(exc))
     if json_requested(args):
-        emit({"ok": not issues, "issues": issues, "warnings": warnings})
+        groups = editor.warning_groups(warnings, existing) if existing is not None else {}
+        emit({"scope": scope, "target": target, "ok": not issues, "issues": issues, "warnings": warnings, **groups})
     else:
-        print("FAIL" if issues else "PASS")
+        print(f"{'FAIL' if issues else 'PASS'} - {label}")
         for issue in issues:
             print(issue)
         for note in warnings:
-            print(f"Warning: {note}")
+            kind = "Warning" if existing is None else "Existing warning" if note in existing else "New warning"
+            print(f"{kind}: {note}")
     return EX_GENERIC if issues else EX_OK
 
 
@@ -238,6 +275,8 @@ def cmd_modify(args: argparse.Namespace) -> int:
     backup_dir = getattr(args, "backup_dir", None)
     if backup_dir is not None and not args.backup:
         raise UsageError("--backup-dir requires --backup")
+    if args.backup:
+        backup_dir = backup_location(backup_dir)
     target = new_path(args.output)
     original = load_document(args.file, getattr(args, "input_format", "auto"))
     restored: tuple[int, ...] = ()
@@ -267,6 +306,11 @@ def cmd_modify(args: argparse.Namespace) -> int:
     modified = parse_edid(candidate)
     review = editor.review_document(original.raw, candidate)
     result = {**review, "draft": draft, "output": str(target), "output_format": encoding, "written": False}
+    if draft:
+        reason = "OFFLINE DRAFT. This file is unsuitable for hardware activation."
+        result.update(can_activate=False, activation_errors=[reason, *review["activation_errors"]])
+        if not json_requested(args):
+            print(reason)
     if defaults is not None:
         indices = sorted(map(int, defaults))
         wire = encode_default_export(original.raw, candidate, indices, encoding)
@@ -293,8 +337,6 @@ def cmd_modify(args: argparse.Namespace) -> int:
         print(_build_change_summary(args, original, modified))
         for warning in review["warnings"]:
             print(f"Warning: {warning}")
-        if draft:
-            print("OFFLINE DRAFT. This file is unsuitable for hardware activation.")
         if not review["can_activate"]:
             for reason in review["activation_errors"]:
                 print(f"Device compatibility warning: {reason}")
@@ -309,9 +351,8 @@ def cmd_modify(args: argparse.Namespace) -> int:
         if json_requested(args):
             emit(result)
         return preview_exit(args)
-    if args.backup:
-        label = Path(args.file).stem
-        saved = create_backup(original.raw, label, backup_dir) if backup_dir else create_backup(original.raw, label)
+    if backup_dir is not None:
+        saved = create_backup(original.raw, Path(args.file).stem, backup_dir)
         result["backup_path"] = str(saved)
         if not json_requested(args):
             print(f"Backup saved to {saved}")

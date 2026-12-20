@@ -1,4 +1,4 @@
-EDID Wizard 0.2.0 on Linux
+EDID Wizard 0.2.1 on Linux
 ==========================
 
 From this source directory, use Python 3.10 or newer.
@@ -11,6 +11,9 @@ From this source directory, use Python 3.10 or newer.
 Select the connected display and choose Read display. In the status bar,
 choose Save original, then Download original. Store edid-original.bin
 privately. Linux may already be applying an override.
+To compare a saved edit with the connected display, choose Review file
+for display and then Compare file. Review the changes before applying
+them to the browser copy.
 Keep the launch link private. Stop the server with Ctrl+C in its terminal.
 For a wheel installation or administrator access, see INSTALL.md.
 

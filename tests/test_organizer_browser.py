@@ -15,6 +15,7 @@ from tests.persist_lab import DISPLAY
 from tests.test_base_extensions import _INTERLACED
 from tests.test_delivery import _display
 from tests.test_displayid_records import _record, _section, _timing
+from tests.test_list_editor import _displayid_panel_pair
 from tests.test_video_references import _TYPE7, _cta, _doc, _nested
 
 pytestmark = pytest.mark.e2e
@@ -92,6 +93,78 @@ def select_did(page):
     page.get_by_label("Resolution block", exact=True).select_option(label="Block 3 · DisplayID 1.2")
 
 
+@pytest.mark.parametrize(("tag", "operation", "label"), [
+    (0xFC, "set_monitor_name", "Monitor name"),
+    (0xFF, "set_monitor_serial", "Serial text descriptor"),
+    (0xFE, "set_display_text", "Display text descriptor"),
+    (0xFD, "set_display_range_limits", "Frequency limits"),
+    (0xF7, "set_established_timings_iii", "Established timings III"),
+])
+def test_repeated_base_descriptors_require_exact_slot_removal(display_page, tag, operation, label):
+    block = bytearray(_display())
+    header = bytes([0, 0, 0, tag, 0])
+    if tag == 0xFD:
+        block[90:108] = block[72:90]
+        block[96] = 120
+    else:
+        block[24] &= ~1
+        if tag == 0xF7:
+            block[72:90] = header + bytes([10, 128]) + bytes(11)
+            block[90:108] = header + bytes([10, 64]) + bytes(11)
+        else:
+            block[72:90] = header + b"First\n".ljust(13, b" ")
+            block[90:108] = header + b"Second\n".ljust(13, b" ")
+    dummy = b"\0\0\0\x10" + bytes(14)
+    block[108:126] = dummy
+    page = start(display_page, checksum_block(block))
+    warning = f"Descriptor 0x{tag:02X} appears in slots 2, 3"
+    assert warning in page.locator("#organizer").inner_text()
+    edit = control(page, operation)
+    assert edit.count() == (1 if tag == 0xF7 else 3 if tag == 0xFD else 2)
+    assert edit.evaluate_all("buttons => buttons.every(button => button.disabled)")
+    if tag != 0xF7:
+        menu = page.get_by_label("Edit properties…", exact=True)
+        assert menu.locator("option:disabled").all_text_contents() == [label]
+
+    fields = page.locator("#document-fields")
+    if tag in (0xFC, 0xFF, 0xFD):
+        if tag == 0xFD:
+            fields.get_by_text("Display range limits", exact=True).click()
+        heading = {0xFC: "Monitor name", 0xFF: "Monitor serial", 0xFD: "Max v rate hz"}[tag]
+        row = fields.get_by_role("rowheader", name=heading, exact=True).locator("..")
+        assert row.locator("td").inner_text() == ("144" if tag == 0xFD else "First")
+        row.focus()
+        assert fields.locator("tr:focus").get_attribute("title") == "Byte offsets 72–89"
+        assert page.locator("#hex-viewer .byte-focus").evaluate_all(
+            "bytes => bytes.map(b => Number(b.dataset.offset))"
+        ) == list(range(72, 90))
+    if tag in (0xFC, 0xFD):
+        view(page, "fields")
+        target = page.locator("#mod-monitor-name" if tag == 0xFC else "#mod-max-v-rate")
+        assert target.is_disabled() and target.input_value() == ("First" if tag == 0xFC else "144")
+        assert warning in page.locator("#mod-panels .mod-record-choice").inner_text()
+        assert page.locator("#mod-serial-number").is_enabled()
+        view(page, "timings")
+
+    page.get_by_text("Four descriptor slots", exact=True).click()
+    second = page.locator("#organizer .ew-row", has_text="Slot 3 ·")
+    assert "Bytes 90–107" in second.inner_text()
+    second.get_by_role("button", name="Remove", exact=True).click()
+    review(page, direct=True)
+    assert "from slot 3" in dialog(page).locator("h2").inner_text()
+    assert display_page.bodies("/api/modify")[-1]["modifications"] == [
+        {"type": "remove_display_descriptor", "params": {"slot": 2}},
+    ]
+    accept(page, draft=dialog(page).get_by_text("Keep as offline draft", exact=True).is_visible())
+    block[90:108] = dummy
+    assert current(page) == checksum_block(block)
+    assert edit.first.is_enabled()
+    assert warning not in page.locator("#organizer").inner_text()
+    if tag in (0xFC, 0xFD):
+        view(page, "fields")
+        assert target.is_enabled()
+
+
 def test_all_automatic_timing_choices_match_reviewed_bytes(display_page):
     page = start(display_page)
     select_did(page)
@@ -123,6 +196,9 @@ def test_manual_axes_preview_and_commit_are_identical(display_page):
     control(page, "program_timing").first.click()
     set_field(page, "method", "manual")
     page.get_by_label("Calculate from").select_option("pixel_clock_khz")
+    for axis in ("h", "v"):
+        assert dialog(page).locator(f"[data-field={axis}_constraint]").input_value() == "back_porch"
+        set_field(page, f"{axis}_constraint", "total")
     values = {
         "width": 2560, "height": 1440, "pixel_clock_khz": 398640,
         "h_front_porch": 8, "h_sync_width": 32, "h_total": 2640, "h_sync_positive": "+",
@@ -181,16 +257,20 @@ def test_timing_reset_restores_the_dialog_without_reverting_other_rows(display_p
         ])""")
 
     opening = fields()
+    assert d.locator("[data-field=h_back_porch]").input_value() == "148"
+    assert d.locator("[data-field=v_back_porch]").input_value() == "36"
     set_field(page, "h_constraint", "blanking")
-    set_field(page, "v_constraint", "back_porch")
+    set_field(page, "v_constraint", "total")
+    selected = fields()
     set_field(page, "width", "")
     d.get_by_role("button", name="Review changes").click()
     d.locator(".ew-error:visible").wait_for()
     reset.click()
-    assert fields() == opening
+    assert fields() == selected
     assert d.locator(".ew-error").is_hidden() and not d.locator("[aria-invalid]").count()
-    # The next conversion must start from the restored total, not the old blanking unit.
+    # The next conversion starts from the restored signal in the selected units.
     set_field(page, "h_constraint", "back_porch")
+    set_field(page, "v_constraint", "back_porch")
     assert d.locator("[data-field=h_back_porch]").input_value() == "148"
     set_field(page, "method", "cvt-rb2")
     d.get_by_role("checkbox", name="Use 1000/1001 video rate").check()
@@ -364,7 +444,8 @@ def test_physical_extension_add_edit_reorder_and_remove(display_page):
     d = dialog(page)
     assert "A single enclosure requires a pixel multiplier" in d.inner_text()
     assert "Columns *" in d.inner_text()
-    identity = dict(manufacturer="01-23-45", product_code=1, serial_number=1)
+    assert "0x1234 or 4660" in d.inner_text()
+    identity = dict(manufacturer="01-23-45", product_code=4660, serial_number=1)
     fields = dict(columns=2, rows=1, column=0, row=0, tile_width=1920, tile_height=1080,
                   single_enclosure="true", **identity)
     for key, value in fields.items():
@@ -381,18 +462,19 @@ def test_physical_extension_add_edit_reorder_and_remove(display_page):
 
     # The tile group identifier cannot substitute for the display's own identity.
     menu.select_option(label="DisplayID product")
-    for key, value in identity.items():
+    for key, value in dict(identity, product_code="0x1234").items():
         set_field(page, key, value)
     review(page)
     accept(page)
     menu.select_option(label="Tiled display layout")
-    for key, value in dict(fields, pixel_multiplier=1).items():
+    for key, value in dict(fields, product_code="0X1234", pixel_multiplier=1).items():
         set_field(page, key, value)
     review(page)
     accept(page)
     decoded = parse_edid(current(page)).displayid
     assert decoded.data_blocks[0].tag == 0x20 and decoded.product_identity.manufacturer == "01-23-45"
     tile = decoded.tiled_topology
+    assert decoded.product_identity.product_code == tile.product_code == 4660
     assert tile.single_enclosure and tile.pixel_multiplier == 1
     assert (tile.top_bezel, tile.bottom_bezel, tile.left_bezel, tile.right_bezel) == (0, 0, 0, 0)
 
@@ -562,6 +644,341 @@ def test_other_audio_refuses_overflow_invalid_bytes_and_assigned_formats(display
     assert not display_page.bodies("/api/modify")
     dismiss(page)
     assert current(page) == original
+
+
+def _check_unsupported_cta_fields(page, wire, message, shortcut, *, nested=False):
+    view(page, "extensions")
+    rows = page.locator("#organizer .ew-record")
+    if nested:
+        group = rows.filter(has_text="CTA collection")
+        group.locator("summary").first.click()
+        rows = group.locator(".ew-record")
+    row = rows.filter(has_text=message)
+    row.wait_for()
+    assert not row.get_by_label("Edit…", exact=True).count()
+    assert not row.get_by_role("button", name="Edit", exact=True).count()
+    menu = page.get_by_label("CTA controls…", exact=True)
+    assert menu.is_visible()
+    assert shortcut not in menu.locator("option").all_text_contents()
+    row.get_by_label("Record…", exact=True).select_option(label="Edit raw bytes")
+    assert dialog(page).locator("[data-field=wire]").input_value() == wire.hex()
+    dismiss(page)
+
+
+def _check_unavailable_quick_limit(page, task, reason):
+    page.locator(f'[data-wizard-id="{task}"]').click()
+    page.locator("#wiz-settings .wiz-warning", has_text=reason).wait_for()
+    assert page.locator("#wiz-next").is_hidden()
+    assert not page.locator("#wiz-settings input, #wiz-settings select").count()
+    page.keyboard.press("Escape")
+    page.locator("#wizard-dialog").wait_for(state="hidden")
+
+
+@pytest.mark.parametrize("scdb", [False, True], ids=["hf-vsdb", "hf-scdb"])
+def test_unknown_hdmi_forum_version_keeps_inspection_without_field_edits(display_page, scdb):
+    from edid_wizard.layout import cta_records
+    from tests.test_hdmi_scrambling import _forum_v2, _sink
+
+    supported = _sink(scdb=scdb, frl=6)
+    unknown = _forum_v2(supported)
+    page = start(display_page, supported.raw)
+    assert page.get_by_label("Limit…", exact=True).is_visible()
+    panel = page.locator("#mod-hf-vsdb")
+    rate, clock = page.locator("#mod-frl-rate"), page.locator("#mod-hf-tmds-rate")
+    assert panel.get_attribute("hidden") is None
+    assert rate.is_enabled() and rate.input_value() == "6"
+    assert clock.is_enabled() and clock.input_value() == "600"
+    view(page, "extensions")
+    menu = page.get_by_label("Edit…", exact=True).filter(has=page.locator("option", has_text="Max FRL rate"))
+    menu.select_option(label="Max FRL rate")
+    assert dialog(page).locator("[data-field=new_frl_rate]").input_value() == "6"
+    dismiss(page)
+
+    # Reuse the tab so stale version 1 controls and values would be visible.
+    display_page.upload(unknown.raw)
+    page.wait_for_function("hex => EDIDWIZ.workspace.snapshot()?.data.edid_hex === hex", arg=unknown.raw.hex())
+    assert panel.get_attribute("hidden") is not None
+    assert rate.is_disabled() and rate.input_value() == ""
+    assert clock.is_disabled() and clock.input_value() == ""
+    view(page, "timings")
+    assert not page.get_by_label("Limit…", exact=True).count()
+    wire = cta_records(unknown.cta.raw)[-1].wire
+    _check_unsupported_cta_fields(
+        page, wire, "Field editing is unavailable for HDMI Forum version 2", "Add HDMI Forum capabilities",
+    )
+
+    page.locator("#mode-toggle-quick").click()
+    for task in ("fix-vrr-range", "cap_refresh", "limit-color-depth"):
+        _check_unavailable_quick_limit(page, task, "HDMI Forum version 2")
+    assert current(page) == unknown.raw
+    assert not display_page.bodies("/api/modify") and not display_page.errors
+
+
+@pytest.mark.parametrize(("wire", "nested", "offset"), [
+    ("66 d8 5d c4 02 78 80", False, 14),
+    ("e6 79 00 00 02 78 80", False, 14),
+    ("66 d8 5d c4 02 78 80", True, 18),
+], ids=["hf-vsdb", "hf-scdb", "displayid-hf-vsdb"])
+def test_truncated_hdmi_forum_record_keeps_raw_access_and_blocks_limits(display_page, wire, nested, offset):
+    # The version byte is present, but the missing seventh byte leaves the row without decoded fields.
+    records = "41 10 67 03 0c 00 10 00 00 44 " + wire
+    original = _doc(clean(), _nested(records) if nested else _cta(records)).raw
+    page = start(display_page, original)
+    error = "HF-VSDB payload too short: 6 bytes (need 7)"
+    reason = f"repair the CTA record in block 1 at byte {offset}. {error}"
+    assert reason in page.locator("#organizer").inner_text()
+    assert not page.get_by_label("Limit…", exact=True).count()
+    _check_unsupported_cta_fields(page, bytes.fromhex(wire), error, "Add HDMI Forum capabilities", nested=nested)
+
+    page.locator("#mode-toggle-quick").click()
+    for task in ("fix-vrr-range", "cap_refresh", "limit-color-depth"):
+        _check_unavailable_quick_limit(page, task, reason)
+    assert current(page) == original
+    assert not display_page.bodies("/api/modify") and not display_page.errors
+
+
+@pytest.mark.parametrize(("version", "enabled", "size"), [
+    (1, True, 22), (2, True, 22), (3, True, 22), (3, False, 22), (3, True, 21),
+], ids=["v1", "v2", "v3", "inactive", "at-limit"])
+def test_oversized_freesync_blocks_refresh_limits_but_keeps_record_editing(display_page, version, enabled, size):
+    from tests.test_cru_interchange_parity import _edid
+
+    def document(minimum):
+        # The legacy and extended fields both say 120 Hz. Keep all bytes after the minimum intact.
+        payload = b"\x1a\0\0" + bytes([version, int(enabled), minimum])
+        payload += bytes.fromhex("78 42 c0 11 22 33 44 78 f0 11 22 33 44 55 00 77")
+        wire = bytes([0x60 | size]) + payload[:size]
+        return _edid(_cta("41 10 " + wire.hex()))
+
+    original = document(40)
+    page = start(display_page, original)
+    limits = page.get_by_label("Limit…", exact=True).locator("option").all_text_contents()
+    assert "Limit input color depth" in limits
+    reason = "Linux DRM ignores this 22-byte AMD FreeSync record"
+    if not enabled or size == 21:
+        assert "Limit refresh rate" in limits and "Limit variable refresh" in limits
+        assert reason not in page.locator("#organizer").inner_text()
+        page.locator("#mode-toggle-quick").click()
+        page.locator('[data-wizard-id="cap_refresh"]').click()
+        page.locator("#wiz-max-hz").wait_for()
+        assert page.locator("#wiz-next").is_enabled()
+        return
+
+    assert "Limit refresh rate" not in limits and "Limit variable refresh" not in limits
+    assert reason in page.locator("#organizer").inner_text()
+    page.locator("#mode-toggle-quick").click()
+    for task in ("cap_refresh", "fix-vrr-range"):
+        _check_unavailable_quick_limit(page, task, reason)
+    page.locator('[data-wizard-id="limit-color-depth"]').click()
+    page.locator("#wiz-max-bpc").wait_for()
+    page.keyboard.press("Escape")
+    page.locator("#wizard-dialog").wait_for(state="hidden")
+    assert not display_page.bodies("/api/modify")
+
+    page.locator("#mode-toggle-expert").click()
+    view(page, "extensions")
+    menu = page.get_by_label("CTA controls…", exact=True)
+    assert "FreeSync range" in menu.locator("option").all_text_contents()
+    control(page, "set_freesync_range").click()
+    assert dialog(page).locator("[data-field=min_hz]").input_value() == "40"
+    set_field(page, "min_hz", 48)
+    _check_and_apply(page, original, document(48))
+    assert not display_page.bodies("/api/write") and not display_page.errors
+
+
+@pytest.mark.parametrize(("record", "layout", "shortcut"), [
+    ("6f 1a0000 04 01 28 90 42 c4 10 20 30 40 68 01", "AMD FreeSync version 4", "FreeSync range"),
+    ("e6 11 46d000 01 00", "Dolby audio version 2", "Dolby audio capabilities"),
+    ("eb 01 46d000 60 00 00 00 00 00 00", "this Dolby Vision layout", "Dolby vision"),
+], ids=["amd-v4", "dolby-audio-v2", "dolby-vision"])
+def test_unknown_vendor_layout_keeps_raw_inspection_only(display_page, record, layout, shortcut):
+    original = _doc(clean(), _cta(record)).raw
+    page = start(display_page, original)
+    _check_unsupported_cta_fields(page, bytes.fromhex(record), f"Field editing is unavailable for {layout}", shortcut)
+    assert current(page) == original
+    assert not display_page.bodies("/api/modify") and not display_page.errors
+
+
+@pytest.mark.parametrize("scdb", [False, True], ids=["hf-vsdb", "hf-scdb"])
+def test_hdmi_vrr_off_help_matches_the_reviewed_flags(display_page, scdb):
+    from edid_wizard.modifier import set_hdmi_forum_features
+    from tests.test_delivery import _fva_sink
+
+    source = set_hdmi_forum_features(
+        _fva_sink(115, scdb=scdb), m_delta=True, cinema_vrr=True, qms=True, qms_tfr_min=True, qms_tfr_max=True,
+    )
+    payload = source.cta.hf_vsdb.raw_payload
+    assert payload[7:] == bytes.fromhex("7c 28 73 30")
+    page = start(display_page, source.raw)
+    view(page, "extensions")
+    menu = page.get_by_label("Edit…", exact=True).filter(has=page.locator("option", has_text="VRR range"))
+    menu.select_option(label="VRR range")
+    help_text = dialog(page).inner_text()
+    assert "With a positive minimum, 0 follows the active video mode" in help_text
+    assert "clears Cinema VRR, Negative M VRR, QMS and both QMS TFR flags" in help_text
+    assert "M Delta and FVA stay unchanged" in help_text
+    set_field(page, "min_hz", 0)
+    set_field(page, "max_hz", 0)
+    summary = review(page)
+    assert current(page) == source.raw
+    accept(page)
+    result = current(page)
+    assert hashlib.sha256(result).hexdigest() in summary
+    assert parse_edid(result).cta.hf_vsdb.raw_payload == payload[:7] + bytes.fromhex("24 00 00 00")
+    assert not display_page.bodies("/api/write") and not display_page.bodies("/api/persist")
+
+
+@pytest.mark.parametrize(("scdb", "action", "field"), [
+    (False, "Display stream compression 1.2", "enabled"),
+    (True, "HDMI Forum features", "dsc_1p2"),
+])
+def test_hdmi_dsc_off_help_matches_the_reviewed_flags(display_page, scdb, action, field):
+    from tests.test_hdmi_scrambling import _dsc_profile
+
+    original = _dsc_profile(scdb, "ff 65 c5")
+    page = start(display_page, original)
+    view(page, "extensions")
+    menu = page.get_by_label("Edit…", exact=True).filter(has=page.locator("option", has_text=action))
+    menu.select_option(label=action)
+    help_text = dialog(page).inner_text()
+    assert "clears its format flags, DSC FRL rate, slice count and chunk size" in help_text
+    assert "QMS and the main link rate stay unchanged" in help_text
+    assert "both FRL rates and the slice count must be nonzero" in help_text
+    set_field(page, field, "false")
+    if field == "dsc_1p2":
+        set_field(page, "dsc_all_bpp", "true")
+        dialog(page).get_by_role("button", name="Review changes").click()
+        dialog(page).locator(".ew-error:visible", has_text="while disabling DSC 1.2").wait_for()
+        assert current(page) == original
+        set_field(page, "dsc_all_bpp", "")
+    # Both QMS transition flags and the reserved bits beside the chunk code survive.
+    _check_and_apply(page, original, _dsc_profile(scdb, "30 00 c0"))
+    assert not display_page.bodies("/api/write") and not display_page.bodies("/api/persist")
+
+
+@pytest.mark.parametrize("scdb", [False, True], ids=["hf-vsdb", "hf-scdb"])
+def test_hdmi_fields_dsc_off_clears_staged_transport_edits(display_page, scdb):
+    from tests.test_hdmi_scrambling import _dsc_profile
+
+    original = _dsc_profile(scdb, "ff 65 c5")
+    page = start(display_page, original)
+    view(page, "fields")
+    toggle = page.locator("#mod-dsc-1p2")
+    slices = page.locator("#mod-dsc-max-slices")
+    chunk = page.locator("#mod-dsc-chunk-bytes")
+    rate = page.locator("#mod-dsc-frl-rate")
+    controls = (slices, chunk, rate)
+    page.locator("#mod-frl-rate").select_option("5")
+    slices.select_option("3")
+    chunk.fill("8")
+    rate.select_option("4")
+    toggle.uncheck()
+    assert all(item.is_disabled() and item.input_value() == "0" for item in controls)
+    toggle.check()
+    assert all(item.is_enabled() for item in controls)
+    assert [item.input_value() for item in controls] == ["3", "8", "4"]
+
+    toggle.uncheck()
+    page.locator("#mod-preview-btn").click()
+    apply = page.locator("#diff-apply-btn", has_text="Apply changes")
+    apply.wait_for()
+    assert current(page) == original
+    assert display_page.bodies("/api/modify")[-1]["modifications"] == [
+        {"type": "set_max_frl_rate", "extension": 1, "params": {"new_frl_rate": 5}},
+        {"type": "set_hdmi_forum_features", "extension": 1, "params": {"dsc_1p2": False}},
+    ]
+    apply.click()
+    page.locator("#workspace-dirty").wait_for(state="hidden")
+    disabled = _dsc_profile(scdb, "30 00 c0", frl=5)
+    assert current(page) == disabled
+
+    # On a fresh edit the user can still stage an incomplete DSC configuration as a draft.
+    assert all(item.is_enabled() and item.input_value() == "0" for item in controls)
+    slices.select_option("3")
+    page.locator("#mod-preview-btn").click()
+    page.locator("#diff-apply-btn", has_text="Keep as offline draft").wait_for()
+    assert display_page.bodies("/api/modify")[-1]["modifications"] == [
+        {"type": "set_dsc_max_slices", "extension": 1, "params": {"slices": 3}},
+    ]
+    page.keyboard.press("Escape")
+    page.locator("#modal-root").wait_for(state="hidden")
+    assert current(page) == disabled
+    assert not display_page.bodies("/api/write") and not display_page.bodies("/api/persist")
+
+
+@pytest.mark.parametrize("scdb", [False, True], ids=["hf-vsdb", "hf-scdb"])
+@pytest.mark.parametrize(("tail", "off", "on", "manual", "result"), [
+    ("30 00 c0", "0", "1", False, "b0 43 c0"),
+    ("30 00", "", "", False, "b0 43"),
+    ("30 00 c5", "6", "6", False, "b0 43 c5"),
+    ("30 00 00", "0", "1", True, "b0 43 07"),
+], ids=["reserved-zero", "missing", "positive", "manual"])
+def test_hdmi_fields_dsc_chunk_follows_activation_and_keeps_edits(display_page, scdb, tail, off, on, manual, result):
+    from tests.test_hdmi_scrambling import _dsc_profile
+
+    original = _dsc_profile(scdb, tail)
+    expected = _dsc_profile(scdb, result)
+    page = start(display_page, original)
+    view(page, "fields")
+    toggle = page.locator("#mod-dsc-1p2")
+    chunk = page.locator("#mod-dsc-chunk-bytes")
+    pending = page.locator("#workspace-dirty")
+    assert not toggle.is_checked() and chunk.input_value() == off
+    toggle.check()
+    assert chunk.input_value() == on and pending.is_visible()
+    toggle.uncheck()
+    assert chunk.input_value() == off and pending.is_hidden()
+
+    if manual:
+        chunk.fill("8")
+        toggle.check()
+        assert chunk.input_value() == "8"
+        toggle.uncheck()
+        assert chunk.input_value() == "8" and pending.is_visible()
+    toggle.check()
+    assert chunk.input_value() == ("8" if manual else on)
+    page.locator("#mod-dsc-max-slices").select_option("3")
+    page.locator("#mod-dsc-frl-rate").select_option("4")
+    page.locator("#mod-preview-btn").click()
+    page.locator("#modal-body .workspace-digest", has_text=hashlib.sha256(expected).hexdigest()).wait_for()
+    assert current(page) == original
+    steps = [
+        {"type": "set_hdmi_forum_features", "extension": 1, "params": {"dsc_1p2": True}},
+        {"type": "set_dsc_max_slices", "extension": 1, "params": {"slices": 3}},
+    ]
+    if manual:
+        steps.append({"type": "set_dsc_max_chunk_bytes", "extension": 1, "params": {"chunk_kb": 8}})
+    steps.append({"type": "set_dsc_frl_rate", "extension": 1, "params": {"rate": 4}})
+    assert display_page.bodies("/api/modify")[-1]["modifications"] == steps
+
+    # The original display did not advertise DSC, so this is an offline draft.
+    page.locator("#diff-apply-btn", has_text="Keep as offline draft").click()
+    pending.wait_for(state="hidden")
+    assert current(page) == expected
+    assert chunk.input_value() == ("8" if manual else on)
+    assert not display_page.bodies("/api/write") and not display_page.bodies("/api/persist")
+
+
+def test_hdmi_dsc_zero_selectors_explain_the_draft_before_review(display_page):
+    from tests.test_hdmi_scrambling import _dsc_profile
+
+    original = _dsc_profile(False, "ff 65 05")
+    page = start(display_page, original)
+    view(page, "extensions")
+    menu = page.get_by_label("Edit…", exact=True).filter(has=page.locator("option", has_text="DSC FRL rate"))
+    for action, field, hint, reason in (
+        ("Max FRL rate", "new_frl_rate", "Turn off DSC 1.2 before choosing No FRL", "HDMI Forum FRL"),
+        ("DSC FRL rate", "rate", "DSC FRL cannot exceed the main link rate", "nonzero DSC FRL"),
+        ("DSC max slices", "slices", "choose a nonzero slice count", "nonzero slice selector"),
+    ):
+        menu.select_option(label=action)
+        set_field(page, field, 0)
+        assert hint in dialog(page).inner_text()
+        assert reason in review(page)
+        assert dialog(page).get_by_role("button", name="Keep as offline draft", exact=True).is_visible()
+        dismiss(page)
+        assert current(page) == original
+    assert not display_page.bodies("/api/write") and not display_page.errors
 
 
 def test_hdmi_audio_streams_and_legacy_formats_round_trip(display_page):
@@ -805,6 +1222,8 @@ def test_interlaced_paste_rounds_only_at_the_dtd_and_expands_on_return(display_p
     rows.nth(1).select_option(label="Paste here")
     assert "vertical front porch from 5 to 4" in d.inner_text()
     assert d.locator("[data-field=v_front_porch]").input_value() == "4"
+    assert d.locator("[data-field=v_back_porch]").input_value() == "31"
+    set_field(page, "v_constraint", "total")
     assert d.locator("[data-field=v_total]").input_value() == "1125"
     summary = review(page)
     assert "Copied 5 lines per frame · Encoded 4 lines per frame" in summary
@@ -820,6 +1239,7 @@ def test_interlaced_paste_rounds_only_at_the_dtd_and_expands_on_return(display_p
     rows.nth(1).select_option(label="Copy")
     selector.select_option("1")
     edits.first.click()
+    set_field(page, "v_constraint", "total")
     d.get_by_role("button", name="Paste timing", exact=True).click()
     for field, count in (("height", 1080), ("v_front_porch", 4), ("v_sync_width", 10), ("v_total", 1125)):
         assert d.locator(f"[data-field={field}]").input_value() == str(count)
@@ -901,6 +1321,7 @@ def test_timing_dialog_clipboard_copies_unapplied_edits_and_compatible_flags(dis
     paste = d.get_by_role("button", name="Paste timing", exact=True)
     copy = d.get_by_role("button", name="Copy timing", exact=True)
     assert paste.is_disabled()
+    d.get_by_label("Calculate from").select_option("pixel_clock_khz")
     set_field(page, "pixel_clock_khz", 148510)
     copy.click()
     d.get_by_role("status").filter(has_text="148.510 MHz").wait_for()
@@ -1020,6 +1441,127 @@ def _check_and_apply(page, before, expected, *, direct=False):
     assert hashlib.sha256(expected).hexdigest() in summary
     accept(page)
     assert current(page) == expected
+
+
+def test_displayid_conversion_reviews_confirmed_panel_data_and_resets_in_place(display_page):
+    original, expected, fields = _displayid_panel_pair()
+    page = start(display_page, original)
+    view(page, "extensions")
+    convert = page.get_by_role("button", name="Convert to DisplayID 2.0", exact=True)
+    convert.click()
+    d = dialog(page)
+    initial = len(display_page.bodies("/api/modify"))
+    assert "0.6396484375" in d.inner_text()
+    assert "Reset block can undo" in d.inner_text()
+    d.get_by_label("Panel scan direction", exact=True).select_option("0")
+    d.get_by_label("Speakers", exact=True).select_option("128")
+    d.get_by_role("button", name="Review changes").click()
+    d.locator(".ew-error:visible", has_text="confirm the native display parameters").wait_for()
+    assert current(page) == original and len(display_page.bodies("/api/modify")) == initial
+    d.get_by_role("checkbox").check()
+    assert hashlib.sha256(expected).hexdigest() in review(page)
+    dismiss(page)
+    assert current(page) == original
+
+    convert.click()
+    d.get_by_label("Panel scan direction", exact=True).select_option("0")
+    d.get_by_label("Speakers", exact=True).select_option("128")
+    d.get_by_role("checkbox").check()
+    _check_and_apply(page, original, expected)
+    assert display_page.bodies("/api/modify")[-1]["modifications"] == [{
+        "type": "edit_list", "params": {"group": "extension", "action": "to-displayid-2", "block": 1, **fields},
+    }]
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [1]
+    assert not page.get_by_role("button", name="Convert to DisplayID 1.2", exact=True).count()
+    page.get_by_role("button", name="Reset block", exact=True).click()
+    _check_and_apply(page, expected, original, direct=True)
+    assert convert.is_visible() and not display_page.bodies("/api/write")
+
+
+def test_displayid_upgrade_after_timing_edit_recovers_earlier_copy_from_history(display_page):
+    original, _, _ = _displayid_panel_pair()
+    page = start(display_page, original)
+    page.get_by_label("Resolution block", exact=True).select_option("1")
+    page.locator('#organizer select[aria-label="More…"]').first.select_option(label="Edit raw fields")
+    # This panel has no range descriptor. One tick above 148500 kHz is draft-only.
+    set_field(page, "pixel_clock_khz", 148510)
+    assert "exceeds the modes of a display with no declared range" in review(page)
+    assert dialog(page).get_by_role("button", name="Keep as offline draft", exact=True).is_visible()
+    assert current(page) == original
+    dialog(page).get_by_role("button", name="Back", exact=True).click()
+
+    clock = 148360  # 1080p59.94 at Type I precision.
+    edited, upgraded, _ = _displayid_panel_pair(clock_khz=clock)
+    set_field(page, "pixel_clock_khz", clock)
+    _check_and_apply(page, original, edited)
+
+    view(page, "extensions")
+    page.get_by_role("button", name="Convert to DisplayID 2.0", exact=True).click()
+    d = dialog(page)
+    assert "Use History" in d.inner_text() and "Reset block" not in d.inner_text()
+    d.get_by_label("Panel scan direction", exact=True).select_option("0")
+    d.get_by_label("Speakers", exact=True).select_option("128")
+    d.get_by_role("checkbox").check()
+    _check_and_apply(page, edited, upgraded)
+
+    page.locator("#history-btn").click()
+    page.locator("#history-drawer[open] article").nth(1).get_by_text("Review and restore", exact=True).click()
+    page.locator("#modal-body .workspace-digest", has_text=hashlib.sha256(edited).hexdigest()).wait_for()
+    assert current(page) == upgraded
+    page.locator("#diff-apply-btn", has_text="Apply changes").click()
+    page.wait_for_function("hex => EDIDWIZ.workspace.snapshot()?.data.edid_hex === hex", arg=edited.hex())
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().original_hex") == original.hex()
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [1]
+    assert current(page) == edited and not display_page.bodies("/api/write")
+
+
+@pytest.mark.parametrize("invalid", [
+    pytest.param(bytes(10), id="missing"),
+    pytest.param(bytes(2) + b"\x40" * 8, id="duplicate"),
+    pytest.param(bytes.fromhex("00 00 c0 80 4c 99 26 0f 50 54"), id="outside-xy"),
+])
+def test_displayid_upgrade_offers_base_repair_for_unusable_colors(display_page, invalid):
+    original, _, fields = _displayid_panel_pair()
+    base = bytearray(original[:128])
+    base[24] &= ~4  # No sRGB declaration. Repairing the colors must keep it clear.
+    repaired = checksum_block(base) + original[128:]
+    base[25:35] = invalid
+    damaged = checksum_block(base) + original[128:]
+    page = start(display_page, damaged)
+    view(page, "extensions")
+    convert = page.get_by_role("button", name="Convert to DisplayID 2.0", exact=True)
+    assert not convert.count()
+    assert "Each xy pair must be distinct" in page.locator("#organizer").inner_text()
+    page.get_by_role("button", name="Edit base chromaticity", exact=True).click()
+    names = ("red_x", "red_y", "green_x", "green_y", "blue_x", "blue_y", "white_x", "white_y")
+    for name, value in zip(names, fields["confirmed_native_rgbw"], strict=True):
+        set_field(page, name, value)
+    _check_and_apply(page, damaged, repaired)
+    assert convert.is_visible() and not display_page.bodies("/api/write")
+
+
+@pytest.mark.parametrize(("horizontal", "vertical", "allowed"), [
+    (65535, 1125, True),
+    (65536, 1125, False),
+    (2200, 65536, False),
+])
+def test_displayid_upgrade_checks_linux_totals_on_every_timing(display_page, horizontal, vertical, allowed):
+    original, _, _ = _displayid_panel_pair()
+    second = bytearray(_timing(14850))
+    second[3] &= 127  # Only the first timing is preferred. Blanking counts are stored minus one.
+    second[6:8] = (horizontal - 1920 - 1).to_bytes(2, "little")
+    second[14:16] = (vertical - 1080 - 1).to_bytes(2, "little")
+    record = _record(3, _timing(14850) + second, 1)
+    source = original[:128] + _section(record.ljust(121, b"\0"), version=0x12, product=0)
+    page = start(display_page, source)
+    view(page, "extensions")
+    convert = page.get_by_role("button", name="Convert to DisplayID 2.0", exact=True)
+    if allowed:
+        assert convert.is_visible()
+    else:
+        assert not convert.count()
+        assert "65,535 or less" in page.locator("#organizer").inner_text()
+    assert current(page) == source and not display_page.bodies("/api/modify")
 
 
 def _nested_cta_pair(*vics):

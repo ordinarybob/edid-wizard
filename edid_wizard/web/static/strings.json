@@ -47,6 +47,10 @@
     "headline": "Check the picture",
     "body": "Linux reports the installed EDID. Keep or remove this trial under Installations."
   },
+  "oneshot_consumed": {
+    "headline": "One-shot trial already used",
+    "body": "This trial cannot run again. Remove it under Installations before starting a new trial."
+  },
   "trial_waiting": {
     "headline": "Trial awaiting verification",
     "body": "Keep is available once Linux reports the installed EDID and the trial checks pass."

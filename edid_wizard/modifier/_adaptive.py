@@ -45,6 +45,7 @@ class RefreshGoal:
     hdmi_base: float
     hdmi_ceiling: float
     prior_hdmi_ceiling: float
+    hdmi_alias_ceiling: float = 0.0
 
     def range(self, name: str, low: int, high: float, *, zero_floor: bool = False) -> tuple[int, int] | None:
         if not self.maximum:
@@ -71,7 +72,7 @@ class RefreshGoal:
         return (self.minimum, self.maximum) if adaptive else (low, high)
 
     def forum(self, payload: bytes, *, keep_short: bool = False) -> bytes:
-        hf = _parse_hf_vsdb(payload)
+        hf = _parse_hf_vsdb(payload, require_v1=True)
         low, high = hf.vrr_min_hz, hf.vrr_max_hz
         if not hf.vrr_enabled and (low or high) and self.maximum:
             raise ValueError("Resolve the invalid HDMI VRR range first")
@@ -119,8 +120,9 @@ class RefreshGoal:
                         "HDMI VRR below 100 Hz must follow the fastest eligible progressive mode. "
                         "Cap the refresh rate first or choose a higher maximum."
                     )
-                # A mode-relative limit must not widen an existing fixed limit.
-                if minimum > self.hdmi_base or (high and self.hdmi_base > high):
+                # Linux aliases can rule out a mode-relative fallback but
+                # cannot supply the listed timing needed for an explicit limit.
+                if minimum > self.hdmi_base or (high and max(self.hdmi_base, self.hdmi_alias_ceiling) > high):
                     requested = None
                 maximum = 0
             elif keep_short and len(payload) == 9 and not high:

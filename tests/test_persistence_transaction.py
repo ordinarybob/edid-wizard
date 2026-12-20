@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -38,6 +39,167 @@ def test_changed_baseline_rejected_before_publication(lab, method):
     assert not lab.roots.record(PORT).exists()
     assert not lab.roots.primary(PORT, method)[0].exists()
     assert not lab.loader.preflights and not lab.writes and not lab.services.run.called
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("change", ["property", "slot", "disconnected"])
+def test_single_install_rechecks_display_after_publication(lab, monkeypatch, method, change):
+    roots = lab.roots
+    record = roots.record(PORT)
+    fired = False
+
+    def drift():
+        nonlocal fired
+        fired = True
+        if change == "slot":
+            lab.override = display_variant(3)
+        elif change == "disconnected":
+            lab.connected = False
+        else:
+            lab.active = display_variant(4)
+
+    def dispatch(args, **kwargs):
+        result = lab.services.dispatch(args, **kwargs)
+        if not fired and (
+            (method == "systemd" and args[:2] == ["systemctl", "is-enabled"] and record.exists())
+            or (method == "udev" and args == ["udevadm", "control", "--reload-rules"])
+        ):
+            drift()
+        return result
+
+    regenerate = lab.image.regenerate
+
+    def rebuild():
+        regenerate()
+        drift()
+
+    lab.services.run.side_effect = dispatch
+    monkeypatch.setattr(lab.image, "regenerate", rebuild)
+    # Omit expected_original to exercise the installed API's own preflight pin.
+    with pytest.raises((ConfirmGateError, ValueError), match="changed|connected|override"):
+        lab.install(method, display_variant())
+    assert fired and not record.exists() and not roots.journal(PORT).exists()
+    assert not any(path.exists() for path in roots.primary(PORT, method))
+    assert not lab.services.enabled and not lab.writes and not lab.restores
+    assert not lab.loader.args and not lab.loader.recovery and not lab.image.registered and not lab.image.images
+    assert lab.override == (display_variant(3) if change == "slot" else None)
+    assert lab.active == (display_variant(4) if change == "property" else DISPLAY)
+
+
+@pytest.mark.parametrize("method", ["systemd", "udev"])
+@pytest.mark.parametrize("prior_staged", [False, True])
+def test_single_replacement_does_not_confuse_staged_and_saved_override(lab, monkeypatch, method, prior_staged):
+    owner = lab.install(method, display_variant())
+    roots = lab.roots
+    before = {p: p.read_bytes() for p in [*owner.paths, owner.backup_path, roots.record(PORT)]}
+    enabled = lab.services.enabled.copy()
+    lab.override = display_variant() if prior_staged else None
+    changed = None if prior_staged else display_variant()
+    publish = _state.Installation.publish
+
+    def stage(record, *args, **kwargs):
+        publish(record, *args, **kwargs)
+        lab.override = changed
+
+    monkeypatch.setattr(_state.Installation, "publish", stage)
+    with pytest.raises(ConfirmGateError, match="active override changed"):
+        lab.install(method, display_variant(2), install_grace=True, expected_original=DISPLAY)
+    assert lab.active == DISPLAY and lab.override == changed
+    assert {p: p.read_bytes() for p in before} == before
+    assert lab.services.enabled == enabled and not roots.journal(PORT).exists()
+    assert not any(path.exists() for path in roots.grace_files(PORT))
+    assert not lab.writes and not lab.restores
+
+
+def test_firmware_install_rechecks_selector_without_debugfs(lab, monkeypatch):
+    def unavailable(connector):
+        raise FileNotFoundError("debugfs unavailable")
+
+    regenerate = lab.image.regenerate
+
+    def rebuild():
+        regenerate()
+        lab.connectors.append("card2-HDMI-A-1")
+
+    monkeypatch.setattr(system, "override_status", unavailable)
+    monkeypatch.setattr(lab.image, "regenerate", rebuild)
+    with pytest.raises(ValueError, match="Ambiguous firmware selector"):
+        lab.install("firmware", display_variant())
+    assert not lab.loader.args and not lab.image.images and not lab.image.registered
+    assert not lab.roots.record(PORT).exists() and not lab.roots.journal(PORT).exists()
+    lab.connectors.remove("card2-HDMI-A-1")
+    monkeypatch.setattr(lab.image, "regenerate", regenerate)
+    assert lab.install("firmware", display_variant()).success
+
+
+def test_replacement_stops_if_the_prior_writer_disappears_during_review(lab, monkeypatch):
+    prior = lab.install("systemd", display_variant())
+    writer = lab.roots.primary(PORT, "systemd")[1]
+    files, enabled = _group_install_state(lab)
+    observe = system.override_status
+
+    def remove_writer(connector):
+        status = observe(connector)
+        writer.unlink()  # External removal after ownership was checked, before file capture.
+        return status
+
+    monkeypatch.setattr(system, "override_status", remove_writer)
+    lab.services.run.reset_mock()
+    with pytest.raises(ConfirmGateError, match="prior installation files changed"):
+        lab.install("systemd", display_variant(2), expected_previous_installation_id=prior.installation_id)
+    files.pop(writer)
+    assert _group_install_state(lab) == (files, enabled)
+    _assert_only_service_queries(lab)
+
+
+@pytest.mark.parametrize("change", ["backup", "record", "payload"])
+def test_replacement_rechecks_prior_owner_after_firmware_preflight(lab, monkeypatch, change):
+    prior = lab.install("firmware", display_variant())
+    owner = lab.roots.record(PORT)
+    images = lab.image.images.copy()
+    target = {"backup": prior.backup_path, "record": owner, "payload": prior.path}[change]
+
+    def interfere(arg):
+        if change == "backup":
+            target.unlink()
+        elif change == "record":
+            target.write_text(json.dumps({**json.loads(target.read_bytes()), "installation_id": uuid.uuid4().hex}))
+        else:
+            target.write_bytes(display_variant(3))
+
+    monkeypatch.setattr(lab.loader, "preflight", interfere)
+    with pytest.raises(ConfirmGateError, match="changed"):
+        lab.install("firmware", display_variant(2))
+    assert lab.image.regenerate_calls == 1 and lab.image.images == images
+    assert not lab.roots.journal(PORT).exists() and not lab.writes
+    if change == "backup":
+        assert not target.exists()
+    elif change == "record":
+        assert json.loads(target.read_bytes())["installation_id"] != prior.installation_id
+    else:
+        assert target.read_bytes() == display_variant(3)
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("grace", [False, True])
+def test_lost_predecessor_backup_before_commit_retains_journal(lab, monkeypatch, method, grace):
+    from edid_wizard._errors import PersistenceRollbackError
+
+    prior = lab.install(method, display_variant())
+    publish = _state.Installation.publish
+
+    def lose_backup(record, *args, **kwargs):
+        publish(record, *args, **kwargs)
+        prior.backup_path.unlink()
+
+    monkeypatch.setattr(_state.Installation, "publish", lose_backup)
+    with pytest.raises(PersistenceRollbackError, match="Rollback incomplete"):
+        lab.install(method, display_variant(2), install_grace=grace)
+    assert not prior.backup_path.exists() and prior.path.read_bytes() == display_variant()
+    journal = json.loads(lab.roots.journal(PORT).read_bytes())
+    assert str(prior.backup_path) not in journal["files"]
+    assert str(prior.backup_path) in journal["failure"]
+    assert lab.status()["transaction_pending"] and not lab.writes
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -156,6 +318,40 @@ def test_failed_grace_enable_undoes_methods_and_generated_outputs(lab, method):
 
 
 @pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("operation", ["remove", "recover"])
+def test_first_trial_retains_services_if_boot_witness_is_lost_during_query(lab, method, operation):
+    from edid_wizard._errors import PersistenceRollbackError
+
+    trial = lab.install(method, install_grace=True)
+    assert lab.reboot(trial) == "record-test-boot"
+    owner = _state.read_installation(PORT, lab.roots.state)
+    witness = lab.roots.grace_files(PORT)[2]
+    saved = {path: path.read_bytes() for path in [*owner.files, trial.backup_path]}
+    enabled = lab.services.enabled.copy()
+    builds = lab.image.regenerate_calls
+    lab.services.run.reset_mock()
+
+    def interfere(args, **kwargs):
+        result = lab.services.dispatch(args, **kwargs)
+        if args[:2] == ["systemctl", "is-enabled"] and witness.exists():
+            witness.unlink()
+        return result
+
+    lab.services.run.side_effect = interfere
+    with pytest.raises(PersistenceRollbackError, match="Rollback incomplete"):
+        if operation == "recover":
+            lab.reboot(trial)
+        else:
+            lab.remove(method, expected_installation_id=trial.installation_id)
+    _assert_only_service_queries(lab)
+    assert not witness.exists() and lab.services.enabled == enabled
+    assert all(path.read_bytes() == data for path, data in saved.items() if path != witness)
+    assert lab.image.regenerate_calls == builds and not lab.loader.remove_calls
+    journal = json.loads(lab.roots.journal(PORT).read_bytes())
+    assert journal["files"][str(witness)]["data"] == saved[witness].hex()
+
+
+@pytest.mark.parametrize("method", METHODS)
 def test_failed_grace_removal_is_retryable(lab, method):
     result = lab.install(method, install_grace=True)
     lab.reboot(result)
@@ -249,6 +445,34 @@ def test_udev_card_hotplug_excludes_drm_property_updates(oneshot, systemd):
     assert "/bin/grep -Fxq 'connector[$env{CONNECTOR}]: HDMI-A-1' /sys/kernel/debug/dri/0/state" in atomic
     assert sysfs.split("RUN+=")[1] == atomic.split("RUN+=")[1]
     assert f'ACTION=="add|change", KERNEL=="{PORT}", RUN+=' in rule
+
+
+def test_udev_rollback_rechecks_the_prior_backup_after_reloading_rules(lab):
+    from edid_wizard._errors import PersistenceRollbackError
+
+    prior = lab.install("udev", display_variant())
+    owner = lab.roots.record(PORT)
+    saved = {path: path.read_bytes() for path in [owner, *prior.paths]}
+    reloads = 0
+
+    def interfere(args, **kwargs):
+        nonlocal reloads
+        if args == ["udevadm", "control", "--reload-rules"]:
+            reloads += 1
+            if reloads == 1:
+                return subprocess.CompletedProcess(args, 1, "", "failed to reload replacement")
+            prior.backup_path.unlink()
+        return lab.services.dispatch(args, **kwargs)
+
+    lab.services.run.side_effect = interfere
+    with pytest.raises(PersistenceRollbackError, match="Rollback incomplete"):
+        lab.install("udev", display_variant(2))
+    assert reloads == 2 and not prior.backup_path.exists()
+    assert all(path.read_bytes() == data for path, data in saved.items())
+    journal = json.loads(lab.roots.journal(PORT).read_bytes())
+    assert str(prior.backup_path) in journal["failure"] and str(prior.backup_path) not in journal["files"]
+    assert "reload_id" not in journal and lab.status()["transaction_pending"]
+    assert not lab.writes and not lab.restores
 
 
 def test_udev_rule_upgrade_preserves_prior_owner_until_successful_reload(lab, monkeypatch):
@@ -795,6 +1019,35 @@ def test_pending_replacement_requires_the_prior_backup_before_apply_or_recovery(
     assert not lab.writes and not lab.restores
 
 
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("lost", ["trial", "prior"])
+def test_grace_recovery_does_not_commit_if_an_archive_disappears(lab, method, lost):
+    from edid_wizard._errors import PersistenceRollbackError
+
+    prior, trial = _replacement_trial(lab, method)
+    assert lab.reboot(trial) == "record-test-boot"
+    roots = lab.roots
+    path = trial.backup_path if lost == "trial" else roots.backup(PORT, prior)
+    images = lab.image.images.copy()
+    unit = roots.grace_files(PORT)[-1]
+
+    def interfere(args, **kwargs):
+        result = lab.services.dispatch(args, **kwargs)
+        if args == ["systemctl", "disable", unit.name]:
+            path.unlink()
+        return result
+
+    lab.services.run.side_effect = interfere
+    with pytest.raises(PersistenceRollbackError, match="Rollback incomplete"):
+        lab.reboot(trial)
+    journal = json.loads(roots.journal(PORT).read_bytes())
+    assert str(path) in journal["failure"] and str(path) not in journal["files"]
+    assert not path.exists() and unit.name not in lab.services.enabled
+    assert _state.read_installation(PORT, roots.state).installation_id == trial.installation_id
+    assert trial.path.read_bytes() == display_variant() and lab.image.images == images
+    assert not lab.writes and not lab.restores
+
+
 def test_confirmed_group_replacement_and_its_successor_do_not_depend_on_older_archives(lab):
     roots = lab.roots
     previous, kept = _replacement_trial(lab, "group")
@@ -873,6 +1126,29 @@ def test_group_replacement_preflight_requires_matching_confirmed_systemd_owners(
         persist.preflight_group(edits, previous_ids=owners, roots=lab.roots)
     _assert_only_service_queries(lab)
     assert _group_install_state(lab) == before
+
+
+def test_group_replacement_preview_requires_readable_prior_override(lab, monkeypatch):
+    edits = _pair()
+    owners = _install_group_predecessors(lab, edits[:1])
+    options = dict(previous_ids=owners, roots=lab.roots)
+    before = _group_install_state(lab)
+    lab.services.run.reset_mock()
+
+    def restricted(connector):
+        # The saved owner and debugfs directory entry are visible, but the slot cannot be read.
+        assert connector == PORT
+        raise PermissionError("Cannot read edid_override")
+
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    with monkeypatch.context() as denied:
+        denied.setattr(system, "override_status", restricted)
+        with pytest.raises(PermissionError, match=f"Cannot review the prior override on {PORT}"):
+            persist.preflight_group(edits, **options)
+    # A verified empty slot is distinct from an unreadable slot.
+    assert lab.override is None and persist.preflight_group(edits, **options)
+    assert _group_install_state(lab) == before
+    _assert_only_service_queries(lab)
 
 
 @pytest.mark.parametrize("change", ["staged-override", "disabled-writer"])
@@ -1066,6 +1342,35 @@ def test_failed_systemd_replacement_never_reenables_a_changed_unit(lab):
     assert bytes.fromhex(journal["files"][str(unit)]["data"]) == original
     assert first.backup_path.read_bytes() == backup and lab.status()["transaction_pending"]
     assert not lab.writes and not lab.restores
+
+
+def test_listing_omits_a_removal_completed_during_discovery(lab, monkeypatch):
+    owner = lab.install("systemd", display_variant())
+    peer = "card1-DP-2"
+    lab.install("systemd", display_variant(2), connector=peer)
+    journal = lab.roots.journal(PORT)
+    unlink, lstat = Path.unlink, Path.lstat
+    listings = []
+
+    def scan_at_commit(path, *args, **kwargs):
+        if path != journal:
+            return unlink(path, *args, **kwargs)
+
+        # The reader sees the journal name, then the writer finishes the
+        # removal before the reader can check the file. Use the real unlink.
+        def finish_before_stat(entry):
+            if entry == journal:
+                unlink(path, *args, **kwargs)
+            return lstat(entry)
+
+        with monkeypatch.context() as scan:
+            scan.setattr(Path, "lstat", finish_before_stat)
+            listings.append(persist.list_installations(state_dir=lab.roots.state))
+
+    monkeypatch.setattr(Path, "unlink", scan_at_commit)
+    assert lab.remove("systemd", expected_installation_id=owner.installation_id)
+    assert listings == [[peer]]
+    assert not journal.exists() and owner.backup_path.is_file()
 
 
 def test_disabled_systemd_removal_recovers_from_transient_reload_failure(lab):
@@ -1445,6 +1750,80 @@ def test_cross_connector_firmware_writers_share_a_lock(lab):
     assert not lab.loader.preflights
 
 
+@pytest.mark.parametrize("action", ["preview", "install", "replace", "remove", "recover"])
+def test_interrupted_first_firmware_install_blocks_shared_rebuild(lab, monkeypatch, action):
+    roots = lab.roots
+    peer = "card1-DP-2"
+    if action in {"replace", "remove", "recover"}:
+        owner = lab.install("firmware", install_grace=action == "recover")
+        if action == "recover":
+            assert lab.reboot(owner) == "record-test-boot"
+
+    # Leave a first install between registration and regeneration. Its EDID
+    # has no owner record and no member in the old image to compare against.
+    record = _state.Installation(peer, "firmware", roots, _state.digest(DISPLAY), _state.digest(DISPLAY), grace=True)
+    payload = record.primary[0]
+    tx = _manage.Transaction(roots, peer, [*record.files, record.backup], "firmware")
+    journal = roots.journal(peer)
+    raw = json.dumps(tx.serialize()).encode()
+    tx.save(record.backup, original=DISPLAY)
+    tx.publish(payload, DISPLAY)
+    lab.loader.add_kernel_arg(persist.get_firmware_kernel_param(peer))
+    lab.image.register_firmware_file(str(payload))
+    lab.loader.install_recovery_entry("drm.edid_firmware=")
+    assert not record.record.exists() and str(payload) not in lab.image.images
+    before = lab.loader.args.copy(), lab.image.registered.copy(), lab.image.images.copy(), lab.image.regenerate_calls
+    enabled = lab.services.enabled.copy()
+
+    @contextmanager
+    def acquired(path, *, wait=False):
+        assert path == Path(roots.state) / ".firmware-lock"
+        with advisory_lock(path, wait=wait):
+            journal.write_bytes(raw)  # The peer was interrupted just before this writer got the lock.
+            yield
+
+    monkeypatch.setattr(_manage, "advisory_lock", acquired)
+    with pytest.raises(PersistError, match=f"Incomplete firmware transaction for {peer}"):
+        if action == "preview":
+            journal.write_bytes(raw)
+            persist.preflight_candidate(PORT, DISPLAY, "firmware", expected_original=DISPLAY, roots=roots)
+        elif action == "remove":
+            lab.remove("firmware", expected_installation_id=owner.installation_id)
+        elif action == "recover":
+            lab.reboot(owner)
+        else:
+            lab.install("firmware", display_variant())
+    assert (lab.loader.args, lab.image.registered, lab.image.images, lab.image.regenerate_calls) == before
+    assert lab.services.enabled == enabled and not lab.loader.remove_calls
+    assert journal.read_bytes() == raw and payload.read_bytes() == DISPLAY
+    assert not roots.journal(PORT).exists() and not record.record.exists()
+    if action in {"replace", "remove", "recover"}:
+        assert _state.read_installation(PORT, roots.state).installation_id == owner.installation_id
+
+
+@pytest.mark.parametrize("method", ["systemd", "udev"])
+def test_local_peer_journal_does_not_block_firmware(lab, method):
+    peer = "card1-DP-2"
+    journal = lab.roots.journal(peer)
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    tx = _manage.Transaction(lab.roots, peer, lab.roots.primary(peer, method), method)
+    raw = json.dumps(tx.serialize()).encode()
+    journal.write_bytes(raw)
+    installed = lab.install("firmware")
+    assert lab.remove("firmware", expected_installation_id=installed.installation_id)
+    assert journal.read_bytes() == raw
+
+
+@pytest.mark.parametrize("content", [b"{", b'{"connector":"card0-DP-1","method":"udev"}', b"[]"])
+def test_uncertain_peer_journal_cannot_authorize_a_rebuild(lab, content):
+    journal = lab.roots.journal("card1-DP-2")
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_bytes(content)
+    with pytest.raises(PersistError, match="firmware transaction"):
+        lab.install("firmware")
+    assert not lab.loader.preflights and not lab.image.regenerate_calls and journal.read_bytes() == content
+
+
 def test_parallel_firmware_recoveries_both_finish_on_the_same_boot(lab, monkeypatch):
     import fcntl
 
@@ -1492,31 +1871,65 @@ def test_parallel_firmware_recoveries_both_finish_on_the_same_boot(lab, monkeypa
         assert not any(p.exists() for p in lab.roots.grace_files(connector))
 
 
+def test_firmware_removal_cannot_adopt_a_new_generation_during_discovery(lab, monkeypatch):
+    record = lab.roots.record(PORT)
+    first = lab.install("firmware")
+    approved = record.read_bytes()
+    second = lab.install("firmware")
+    replacement = record.read_bytes()
+    assert first.installation_id != second.installation_id and first.path == second.path
+    record.write_bytes(approved)
+    builds = lab.image.regenerate_calls
+
+    def discover(**kwargs):
+        record.write_bytes(replacement)
+        return lab.resolve(**kwargs)
+
+    monkeypatch.setattr(persist, "firmware_backends", discover)
+    with pytest.raises(ConfirmGateError, match="changed"):
+        lab.remove("firmware", expected_installation_id=first.installation_id)
+    assert record.read_bytes() == replacement and second.path.read_bytes() == DISPLAY
+    assert lab.image.regenerate_calls == builds and not lab.loader.remove_calls
+    assert lab.loader.has_kernel_arg(persist.get_firmware_kernel_param(PORT))
+    assert not lab.roots.journal(PORT).exists()
+
+
+@pytest.mark.parametrize("stage", ["lock", "discovery"])
 @pytest.mark.parametrize("changed", ["owner", "marker", "trial", "payload"])
-def test_firmware_recovery_rechecks_ownership_after_waiting(lab, monkeypatch, changed):
+def test_firmware_recovery_rechecks_ownership_after_waiting(lab, monkeypatch, changed, stage):
     install = lab.install("firmware", install_grace=True)
     assert lab.reboot(install) == "record-test-boot"
     marker, _, trial, _ = lab.roots.grace_files(PORT)
     owner = lab.roots.record(PORT)
     original = lab.image.regenerate_calls
 
+    def change():
+        if changed == "owner":
+            data = json.loads(owner.read_bytes())
+            data["installation_id"] = uuid.uuid4().hex
+            owner.write_text(json.dumps(data))
+        elif changed == "marker":
+            marker.write_bytes(b"{}")
+        elif changed == "trial":
+            trial.write_text(str(uuid.uuid4()))
+        else:
+            install.path.write_bytes(display_variant())
+
     @contextmanager
     def interfere(path, *, wait=False):
         assert path == Path(lab.roots.state) / ".firmware-lock" and wait
         with advisory_lock(path, wait=wait):
-            if changed == "owner":
-                data = json.loads(owner.read_bytes())
-                data["installation_id"] = uuid.uuid4().hex
-                owner.write_text(json.dumps(data))
-            elif changed == "marker":
-                marker.write_bytes(b"{}")
-            elif changed == "trial":
-                trial.write_text(str(uuid.uuid4()))
-            else:
-                install.path.write_bytes(display_variant())
+            change()
             yield
 
-    monkeypatch.setattr(_manage, "advisory_lock", interfere)
+    def discover(**kwargs):
+        change()
+        return lab.resolve(**kwargs)
+
+    if stage == "lock":
+        monkeypatch.setattr(_manage, "advisory_lock", interfere)
+    else:
+        monkeypatch.setattr(persist, "firmware_backends", discover)
     with pytest.raises(ConfirmGateError):
         lab.reboot(install)
     assert lab.image.regenerate_calls == original and not lab.loader.remove_calls
@@ -1697,6 +2110,121 @@ def test_conflicting_rule_during_publication_rolls_back_only_owned_files(lab, mo
     assert not lab.services.enabled and not lab.writes
 
 
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("after_read", [False, True], ids=["before-read", "after-read"])
+def test_competing_rule_during_last_service_check_rolls_back_every_install(lab, group, after_read, monkeypatch):
+    from edid_wizard.persist import _io
+
+    roots = lab.roots
+    edits = _pair() if group else _pair()[:1]
+    last = edits[-1].connector
+    unit = roots.grace_files(last)[-1] if group else roots.primary(last, "systemd")[1]
+    rule = roots.primary(PORT, "udev")[1]
+    service_enabled = _io.service_enabled
+    read = system.override_status
+    observed = False
+
+    def mark_read(connector):
+        nonlocal observed
+        status = read(connector)
+        if connector == last and roots.record(last).exists():
+            observed = True
+        return status
+
+    def interfere(name, **kwargs):
+        enabled = service_enabled(name, **kwargs)
+        # Exercise both activation checks around the final display observations.
+        if (
+            enabled and name == unit.name and observed == after_read
+            and roots.record(last).exists() and not rule.exists()
+        ):
+            assert roots.journal("group" if group else last).is_file()
+            assert all(roots.record(edit.connector).is_file() for edit in edits)
+            rule.parent.mkdir(parents=True, exist_ok=True)
+            rule.write_bytes(b"independent rule")
+        return enabled
+
+    monkeypatch.setattr(system, "override_status", mark_read)
+    monkeypatch.setattr(_io, "service_enabled", interfere)
+    with pytest.raises(ConfirmGateError, match="existing override"):
+        if group:
+            persist.install_group(edits, confirm=True, roots=roots)
+        else:
+            # Use the same isolated rules directory as the competing writer.
+            edit, = edits
+            _manage.install(
+                edit.connector, edit.candidate, "systemd", roots, confirm=True, grace=False,
+                expected_original=edit.original,
+            )
+    assert rule.read_bytes() == b"independent rule"
+    _assert_group_absent(lab, edits)
+
+
+@pytest.mark.parametrize("group", [False, True], ids=["single", "group"])
+@pytest.mark.parametrize("recovery", [False, True], ids=["writer", "grace"])
+def test_final_display_read_rechecks_activation_and_restores_prior_installation(lab, monkeypatch, group, recovery):
+    roots = lab.roots
+    edits = _pair() if group else _pair()[:1]
+    first, last = edits[0].connector, edits[-1].connector
+    owners = _install_group_predecessors(lab, edits[:1])
+    options = dict(roots=roots, previous_ids=owners)
+    review = persist.preflight_group(edits, **options) if group else None
+    before = _group_install_state(lab)
+    grace = roots.grace_files(first)[-1]
+    unit = grace if recovery else roots.primary(first, "systemd")[1]
+    read = system.override_status
+
+    def disable_during_read(connector):
+        status = read(connector)
+        if connector == last and grace.exists() and roots.record(last).exists():
+            assert _state.read_installation(first, roots.state).installation_id != owners[first]
+            assert unit.is_file() and roots.journal("group" if group else first).is_file()
+            lab.services.enabled.remove(unit.name)
+        return status
+
+    monkeypatch.setattr(system, "override_status", disable_during_read)
+    with pytest.raises(PersistError, match="Activation changed before commit") as exc:
+        if group:
+            persist.install_group(edits, confirm=True, review_sha256=review, **options)
+        else:
+            _manage.install(
+                first, edits[0].candidate, "systemd", roots, confirm=True, grace=True,
+                expected_original=DISPLAY, expected_previous_installation_id=owners[first],
+            )
+    assert unit.name in str(exc.value)
+    assert _group_install_state(lab) == before
+    assert _state.read_installation(first, roots.state).installation_id == owners[first]
+    assert not lab.writes and not lab.restores
+
+
+def test_last_group_display_read_cannot_hide_an_earlier_competing_writer(lab, monkeypatch):
+    roots, edits = lab.roots, _pair()[::-1]
+    first, last = (edit.connector for edit in edits)
+    owners = _install_group_predecessors(lab, edits[-1:])
+    options = dict(roots=roots, previous_ids=owners)
+    review = persist.preflight_group(edits, **options)
+    before, enabled = _group_install_state(lab)
+    rule = roots.primary(first, "udev")[1]
+    read = system.override_status
+
+    def interfere(connector):
+        observed = read(connector)
+        if connector == last and roots.record(first).exists() and not rule.exists():
+            assert _state.read_installation(last, roots.state).installation_id != owners[last]
+            rule.parent.mkdir(parents=True, exist_ok=True)
+            rule.write_bytes(b"independent rule")
+        return observed
+
+    monkeypatch.setattr(system, "override_status", interfere)
+    with pytest.raises(ConfirmGateError, match="existing override"):
+        persist.install_group(edits, confirm=True, review_sha256=review, **options)
+    after, current = _group_install_state(lab)
+    assert after.pop(rule)[1] == b"independent rule"
+    assert after == before and current == enabled
+    assert _state.read_installation(last, roots.state).installation_id == owners[last]
+    assert not lab.writes and not lab.restores
+
+
 def test_same_payload_directory_does_not_invent_a_firmware_writer(lab):
     from dataclasses import replace
 
@@ -1727,6 +2255,135 @@ def _removal_state(lab, selection):
             *roots.primary(port, "systemd"), *roots.grace_files(port),
         ])
     return {p: (p.stat().st_mode, p.read_bytes()) for p in files if p.exists()}, lab.services.enabled.copy()
+
+
+@pytest.mark.parametrize("operation", ["single", "group", "mixed"])
+def test_removal_rollback_refuses_to_reenable_an_owner_that_lost_its_backup(lab, monkeypatch, operation):
+    from edid_wizard._errors import PersistenceRollbackError
+
+    roots = lab.roots
+    if operation == "mixed":
+        edits, owners, removals = _mixed_request(lab, monkeypatch)
+        options = dict(previous_ids=owners, removals=removals, roots=roots)
+        review = persist.preflight_group(edits, **options)
+    else:
+        removals = _removal_pair(lab)
+        if operation == "group":
+            review = persist.preflight_removal(removals, roots=roots)
+    port, identifier = removals[0]
+    path = roots.backup(port, identifier)
+    writer = roots.primary(port, "systemd")[1]
+    enabled = lab.services.enabled.copy()
+
+    def interfere(args, **kwargs):
+        result = lab.services.dispatch(args, **kwargs)
+        if args == ["systemctl", "disable", writer.name]:
+            path.unlink()
+            return subprocess.CompletedProcess(args, 1, "", "injected failure during disable")
+        return result
+
+    lab.services.run.side_effect = interfere
+    with pytest.raises(PersistenceRollbackError, match="Rollback incomplete"):
+        if operation == "single":
+            lab.remove("systemd", connector=port)
+        elif operation == "group":
+            persist.remove_group(removals, confirm=True, review_sha256=review, roots=roots)
+        else:
+            persist.install_group(edits, confirm=True, review_sha256=review, **options)
+    journal = json.loads(roots.journal(port if operation == "single" else "group").read_bytes())
+    assert str(path) in journal["failure"] and str(path) not in journal["files"]
+    assert not path.exists() and writer.is_file()
+    assert lab.services.enabled == enabled - {writer.name}
+    assert _state.read_installation(port, roots.state).installation_id == identifier
+    assert not lab.writes and not lab.restores
+
+
+@pytest.mark.parametrize("group", [False, True])
+def test_removal_stops_if_verified_predecessor_backup_disappears_before_capture(lab, monkeypatch, group):
+    roots = lab.roots
+    prior, trial = _replacement_trial(lab, "systemd")
+    path = roots.backup(PORT, prior)
+    owners = [(PORT, trial.installation_id)]
+    if group:
+        peer = lab.install("systemd", display_variant(4), connector="card1-DP-2")
+        owners.append(("card1-DP-2", peer.installation_id))
+    review = persist.preflight_removal(owners, roots=roots) if group else None
+    before = _removal_state(lab, owners)
+    generation = _state.Installation.recovery_generation
+
+    def interfere(record):
+        backup, previous = generation(record)
+        if record.installation_id == trial.installation_id:
+            assert previous.installation_id == prior
+            path.unlink()
+        return backup, previous
+
+    def remove():
+        if review is not None:
+            persist.remove_group(owners, confirm=True, review_sha256=review, roots=roots)
+        else:
+            assert lab.remove("systemd", expected_installation_id=trial.installation_id)
+
+    monkeypatch.setattr(_state.Installation, "recovery_generation", interfere)
+    lab.services.run.reset_mock()
+    with pytest.raises(ConfirmGateError, match="Required installation backup changed"):
+        remove()
+    assert not path.exists() and _removal_state(lab, owners) == before
+    _assert_only_service_queries(lab)
+
+    # A fresh explicit cleanup remains possible with the archive already missing.
+    monkeypatch.setattr(_state.Installation, "recovery_generation", generation)
+    remove()
+    assert all(not roots.record(port).exists() for port, _ in owners)
+
+
+def test_group_removal_preserves_both_owners_on_backup_io_error(lab, monkeypatch):
+    selected = _removal_pair(lab)
+    roots = lab.roots
+    review = persist.preflight_removal(selected, roots=roots)
+    before = _group_install_state(lab)
+    archive = roots.backup(*selected[1])
+    open_file = os.open
+
+    def fail_archive_read(path, *args, **kwargs):
+        if Path(path) == archive:
+            raise OSError(errno.EIO, "Backup read failed", str(archive))
+        return open_file(path, *args, **kwargs)
+
+    lab.services.run.reset_mock()
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "open", fail_archive_read)
+        with pytest.raises(OSError) as failure:
+            persist.remove_group(selected, confirm=True, review_sha256=review, roots=roots)
+    assert failure.value.errno == errno.EIO and failure.value.filename == str(archive)
+    assert _group_install_state(lab) == before
+    _assert_only_service_queries(lab)
+
+
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("damage", ["missing", "corrupt", "link"])
+def test_explicit_removal_can_retire_an_already_damaged_owner(lab, group, damage):
+    removals = _removal_pair(lab)
+    roots = lab.roots
+    path, peer = (roots.backup(*item) for item in removals)
+    original = peer.read_bytes()
+    path.unlink()
+    if damage == "link":
+        path.symlink_to(peer)
+    elif damage == "corrupt":
+        path.write_bytes(b"invalid")
+    if group:
+        review = persist.preflight_removal(removals, roots=roots)
+        persist.remove_group(removals, confirm=True, review_sha256=review, roots=roots)
+    else:
+        assert lab.remove("systemd")
+    assert not roots.record(PORT).exists() and peer.read_bytes() == original
+    assert path.is_symlink() == (damage == "link")
+    if damage == "corrupt":
+        assert path.read_bytes() == b"invalid"
+    elif damage == "missing":
+        assert not path.exists()
+    assert not lab.writes and not lab.restores
 
 
 def test_group_removal_keeps_unselected_owner_backups_and_live_bytes(lab, monkeypatch):
@@ -2068,6 +2725,30 @@ def test_removal_rechecks_an_initially_disabled_writer_after_reload(lab, monkeyp
     assert all(c.args[0] != ["systemctl", "disable", writer.name] for c in lab.services.run.call_args_list)
     for name in [e.connector for e in edits] + [name for name, _ in removals]:
         assert lab.status(name)["transaction_pending"]
+    assert not lab.writes and not lab.restores
+
+
+def test_mixed_group_rechecks_retired_service_after_live_reads(lab, monkeypatch):
+    edits, owners, removals = _mixed_request(lab, monkeypatch)
+    roots = lab.roots
+    retiring = roots.primary(removals[0][0], "systemd")[1]
+    options = dict(previous_ids=owners, removals=removals, roots=roots)
+    review = persist.preflight_group(edits, **options)
+    before = _group_install_state(lab)
+    read = system.override_status
+
+    def reactivate_during_read(connector):
+        status = read(connector)
+        if connector == edits[-1].connector and not retiring.exists():
+            assert roots.journal("group").is_file() and retiring.name not in lab.services.enabled
+            lab.services.enabled.add(retiring.name)
+        return status
+
+    monkeypatch.setattr(system, "override_status", reactivate_during_read)
+    with pytest.raises(PersistError, match="Activation changed before commit") as exc:
+        persist.install_group(edits, confirm=True, review_sha256=review, **options)
+    assert retiring.name in str(exc.value)
+    assert _group_install_state(lab) == before
     assert not lab.writes and not lab.restores
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import threading
 from contextlib import contextmanager
 from pathlib import PurePosixPath
@@ -16,10 +17,12 @@ import pytest
 
 pytest.importorskip("flask")
 
-from edid_wizard import modifier, system  # noqa: E402
+from edid_wizard import interchange, modifier, system  # noqa: E402
 from edid_wizard.interchange import EXPORT_FORMATS, export_edid, import_edid  # noqa: E402
+from edid_wizard.parser import parse_edid  # noqa: E402
 from edid_wizard.web.app import create_app  # noqa: E402
-from tests.test_cru_interchange_parity import _cta, _dat, _edid, _reg  # noqa: E402
+from tests.test_cru_interchange_parity import _cta, _dat, _edid, _extension_table, _nested, _reg  # noqa: E402
+from tests.test_video_references import _TYPE7  # noqa: E402
 from tests.web_helpers import CONNECTOR, authenticated_client, delivery, device_delivery, local_client  # noqa: E402
 
 
@@ -70,8 +73,101 @@ def test_catalog_and_review_contract(client, payload):
     assert source["origin"]["connector"] == CONNECTOR
     assert source["origin"]["original_sha256"] == source["review"]["sha256"] == source["document"]["sha256"]
     assert source["warnings"] == source["document"]["warnings"]
+    assert source["review"]["existing_warnings"] == source["warnings"]
+    assert not source["review"]["new_warnings"]
     assert source["edid_hex"] == payload["original_hex"] == source["parsed"]["raw"]
     assert source["review"]["can_activate"] is True
+
+
+def _complete_upload(source, data, fmt="bin"):
+    packet = {"origin": source["origin"], "original_hex": source["original_hex"]}
+    return {
+        "complete": (io.BytesIO(json.dumps(packet).encode()), "complete.json"),
+        "file": (io.BytesIO(data), "candidate." + fmt),
+    }
+
+
+@pytest.mark.parametrize("fmt", EXPORT_FORMATS)
+def test_complete_file_review_binds_exact_bytes_to_a_fresh_read(client, payload, lg_g4, monkeypatch, fmt):
+    candidate = modifier.set_base_features(lg_g4, gamma=2.3).raw
+    reads = []
+
+    def read(connector):
+        reads.append(connector)
+        return lg_g4.raw
+
+    monkeypatch.setattr("edid_wizard.web.app.read_edid_from_drm", read)
+    upload = _complete_upload(payload, export_edid(candidate, fmt), fmt)
+    result = client.post("/api/import", data=upload)
+    assert result.status_code == 200 and reads == [CONNECTOR]
+    data = result.json
+    assert data["origin"] == payload["origin"] and data["edid_hex"] == candidate.hex()
+    assert data["review"]["can_activate"] and data["review"]["changed"]
+    assert data["diff"] == client.post("/api/diff", json={
+        "original_hex": lg_g4.raw.hex(), "modified_hex": candidate.hex(),
+    }).json
+    reviewed = delivery(data, payload["original_hex"])
+    assert client.post("/api/export", json=reviewed).data == candidate
+    assert client.post("/api/export", json={**reviewed, "edid_hex": payload["edid_hex"]}).status_code == 409
+
+
+def test_complete_file_requires_a_signed_live_origin_and_strict_input(app, client, payload, lg_g4_raw, monkeypatch):
+    offline = delivery(client.post("/api/parse", json={"edid_hex": lg_g4_raw.hex()}).json)
+    wrong = {**payload, "origin": {**payload["origin"], "connector": "card0-DP-1"}}
+    damaged = lg_g4_raw[:-1] + bytes([lg_g4_raw[-1] ^ 1])
+    monkeypatch.setattr("edid_wizard.web.app.read_edid_from_drm", lambda _: pytest.fail("Unexpected read"))
+
+    def upload(source=payload, data=lg_g4_raw):
+        return _complete_upload(source, data)
+
+    assert authenticated_client(app).post("/api/import", data=upload()).status_code == 409
+    assert client.post("/api/parse", data=upload()).status_code == 400
+    for request, status in (
+        (upload(offline), 400), (upload(wrong), 409), (upload({**payload, "original_hex": damaged.hex()}), 409),
+        (upload(data=damaged), 400), (upload(data=lg_g4_raw[:128]), 400),
+        ({**upload(), "defaults": upload()["complete"]}, 400),
+        ({**upload(), "complete": [upload()["complete"], upload()["complete"]]}, 400),
+    ):
+        result = client.post("/api/import", data=request)
+        assert result.status_code == status and "review_token" not in result.json
+
+
+@pytest.mark.parametrize("limit", ["identity", "frl", "driver"])
+def test_complete_file_obeys_delivery_limits(client, payload, effects, lg_g4, monkeypatch, limit):
+    if limit == "identity":
+        raw = modifier.set_serial_number(lg_g4, int.from_bytes(lg_g4.raw[12:16], "little") ^ 1).raw
+    elif limit == "frl":
+        raw = modifier.set_max_frl_rate(lg_g4, 6).raw
+    else:
+        raw = modifier.set_base_features(lg_g4, gamma=2.3).raw
+
+        def refuse(connector, candidate, **kwargs):
+            assert connector == CONNECTOR and candidate == raw
+            raise ValueError("Driver capacity exceeded")
+
+        monkeypatch.setattr(system, "validate_driver_capacity", refuse)
+    result = client.post("/api/import", data=_complete_upload(payload, raw)).json
+    review = result["review"]
+    assert result["edid_hex"] == raw.hex() and review["can_draft"] and not review["can_activate"]
+    assert review["valid_export"] == (limit != "frl")
+    ticket = delivery(result, payload["original_hex"])
+    assert client.post("/api/export", json=ticket).status_code == (400 if limit == "frl" else 200)
+    assert client.post("/api/export", json={**ticket, "draft": True}).data == raw
+    assert client.post("/api/write", json={**ticket, "connector": CONNECTOR, "confirm": True}).status_code == 400
+    assert not effects[0]
+
+
+def test_complete_file_trial_uses_the_read_for_backup_and_undo(client, payload, effects, lg_g4):
+    candidate = modifier.set_base_features(lg_g4, gamma=2.3).raw
+    result = client.post("/api/import", data=_complete_upload(payload, candidate)).json
+    ticket = delivery(result, payload["original_hex"])
+    calls, closed = effects
+    assert not calls
+    trial = client.post("/api/write", json={**ticket, "connector": CONNECTOR, "confirm": True}).json
+    assert trial["backup_path"] == "/mock/backup copy.bin"
+    undo = client.post("/api/trial", json={"trial_id": trial["trial_id"], "decision": "undo"})
+    assert undo.json["state"] == "reverted" and closed.is_set()
+    assert calls == [("apply", candidate, lg_g4.raw), "undo"]
 
 
 @pytest.mark.parametrize("fmt", EXPORT_FORMATS)
@@ -268,6 +364,7 @@ def test_copy_extensions_reviews_only_the_localized_candidate(client, monkeypatc
     reviewed = result.json
     assert reviewed["origin"] == source["origin"] and reviewed["edid_hex"] == expected.hex()
     assert reviewed["copied_blocks"] == [1, 2] and "restored_blocks" not in reviewed and "source" not in reviewed
+    assert reviewed["relinked_blocks"] == []
     assert reviewed["diff"] == client.post("/api/diff", json={
         "original_hex": raw.hex(), "modified_hex": expected.hex(),
     }).json
@@ -275,6 +372,74 @@ def test_copy_extensions_reviews_only_the_localized_candidate(client, monkeypatc
     assert client.post("/api/export", json=ticket).data == expected
     unlocalized = {**ticket, "edid_hex": _edid(first, second).hex()}
     assert client.post("/api/export", json=unlocalized).status_code == 409
+
+
+@pytest.mark.parametrize("fmt", ["inf", "dat"])
+def test_indexed_review_separates_supplied_rows_from_relinked_timing_references(client, fmt):
+    incoming = _cta(_TYPE7)
+    before = _edid(_cta(""), _cta(_TYPE7 + " e2 0d 91"), _nested("e2 08 91"))
+    expected = _edid(incoming, _cta(_TYPE7 + " e2 0d 92"), _nested("e2 08 92"))
+    source = client.post("/api/parse", json={"edid_hex": before.hex()}).json
+    rows = _reg(1, incoming) if fmt == "inf" else _extension_table(expected, 1)
+    result = client.post("/api/import", data=_copy_upload(source, rows, fmt))
+    assert result.status_code == 200
+    review = result.json
+    assert review["copied_blocks"] == [1] and review["relinked_blocks"] == [2, 3]
+    assert review["origin"] == source["origin"] and review["edid_hex"] == expected.hex()
+    ticket = delivery(review, before.hex())
+    assert client.post("/api/export", json={**ticket, "draft": True}).data == expected
+
+
+@pytest.mark.parametrize("single", [False, True], ids=["copy-extensions", "copy-from-inf"])
+@pytest.mark.parametrize(("local", "incoming", "expected"), [
+    ("41 04", "41 04 65 03 0c 00 20 00", None),
+    ("41 04 65 03 0c 00 10 00", "41 04", None),
+    ("41 10 65 03 0c 00 30 00", "41 04 65 03 0c 00 20 00", "41 04 65 03 0c 00 30 00"),
+    ("41 10", "41 04", "41 04"),
+], ids=["borrow-address", "drop-address", "keep-local-address", "no-address"])
+def test_inf_copy_matches_hdmi_addresses_by_physical_slot(client, single, local, incoming, expected):
+    sibling = _cta("65 03 0c 00 10 00")
+    original = _edid(_cta(local), sibling)
+    source = client.post("/api/parse", json={"edid_hex": original.hex()}).json
+    block = _cta(incoming)
+    upload = _extension_upload(original, block) if single else _copy_upload(source, _reg(1, block))
+    result = client.post("/api/import", data=upload)
+    if expected is None:
+        assert result.status_code == 400 and "physical address" in result.json["error"]
+        assert not {"review_token", "source", "edid_hex"}.intersection(result.json)
+        return
+
+    assert result.status_code == 200
+    if single:
+        assert result.json == {"source": _edid(block, sibling).hex()}
+        step = {"type": "copy_extension", "params": {**result.json, "source_index": 1, "index": 1}}
+        result = client.post("/api/modify", json={
+            "edid_hex": original.hex(), "original_hex": original.hex(), "origin": source["origin"],
+            "modifications": [step],
+        })
+        assert result.status_code == 200 and result.json["block_origins"] == [1, 2]
+    else:
+        assert result.json["copied_blocks"] == [1] and result.json["relinked_blocks"] == []
+    assert result.json["edid_hex"] == _edid(_cta(expected), sibling).hex()
+    assert result.json["origin"] == source["origin"]
+
+
+@pytest.mark.parametrize("single", [False, True])
+def test_indexed_import_rejects_an_unrelated_retained_change(client, monkeypatch, single):
+    original = _edid(_cta("41 04"), _cta("41 10"))
+    incoming = _cta("41 13")
+    unexpected = parse_edid(_edid(incoming, _cta("41 1f")))
+    if single:
+        upload = _extension_upload(original, incoming)
+        method = "copy_extension"
+    else:
+        source = client.post("/api/parse", json={"edid_hex": original.hex()}).json
+        upload = _copy_upload(source, _reg(1, incoming))
+        method = "copy_indexed_blocks"
+    monkeypatch.setattr(interchange, method, lambda *args, **kwargs: unexpected)
+    result = client.post("/api/import", data=upload)
+    assert result.status_code == 400 and "unrelated data in extension 2" in result.json["error"]
+    assert not {"review_token", "source", "edid_hex"}.intersection(result.json)
 
 
 def test_copy_extensions_requires_one_authenticated_original(app, client, monkeypatch):
@@ -452,6 +617,51 @@ def test_direct_trial_locked_until_exact_decision(app, client, payload, effects,
     assert closed.is_set()
     assert calls == [("apply", bytes.fromhex(payload["edid_hex"]), bytes.fromhex(payload["original_hex"])), decision]
     assert client.post("/api/trial", json={"trial_id": trial_id, "decision": "keep"}).status_code == 409
+
+
+def test_trial_observation_requires_consistent_readbacks(app, client, payload, effects, monkeypatch):
+    from unittest.mock import Mock
+
+    candidate = bytes.fromhex(payload["edid_hex"])
+    other = _edid(_cta("41 10"))
+    samples = [
+        (system.OverrideStatus(True, candidate, candidate), "active"),
+        (system.OverrideStatus(True, other, candidate), "staged"),
+        (system.OverrideStatus(True, candidate, other), "conflict"),
+        (system.OverrideStatus(True, candidate, None), "conflict"),
+        (system.OverrideStatus(True, candidate, candidate, "invalid override"), "unavailable"),
+        (system.OverrideStatus(True, b"", candidate), "unavailable"),
+        (system.OverrideStatus(False, b"", candidate), "disconnected"),
+        (FileNotFoundError(), "unavailable"),
+        (PermissionError(), "unavailable"),
+        (ValueError("changed during read"), "unavailable"),
+    ]
+    read = Mock(side_effect=[sample for sample, _ in samples])
+    monkeypatch.setattr(system, "override_status", read)
+    trial = client.post("/api/write", json=payload).json
+    request = {"trial_id": trial["trial_id"], "decision": "observe"}
+    assert client.post("/api/trial", json=request).status_code == 409
+    kept = client.post("/api/trial", json={**request, "decision": "keep"}).json
+    assert kept["activation"] == "active" and kept["apply_verified"]
+    assert shlex.split(kept["recovery_preview_command"])[-3:] == [
+        "restore-override", "/mock/backup copy.bin", "--dry-run",
+    ]
+    assert authenticated_client(app).post("/api/trial", json=request).status_code == 404
+    assert client.post("/api/trial", json={**request, "connector": CONNECTOR}).status_code == 400
+    history = client.get("/api/trials").json["trials"][0]
+    assert history == client.post("/api/trial", json={**request, "decision": "status"}).json
+    assert history["state"] == "kept" and history["verified_at_keep"]
+    assert history["activation"] == "not_checked" and not history["apply_verified"]
+    read.assert_not_called()
+    for _, expected in samples:
+        result = client.post("/api/trial", json=request)
+        assert result.status_code == 200 and result.json["trial_id"] == trial["trial_id"]
+        row, = result.json["observations"]
+        assert row["connector"] == CONNECTOR and row["sha256"] == kept["sha256"]
+        assert row["activation"] == expected
+        read.assert_called_with(CONNECTOR, allow_empty=True)
+    assert client.get("/api/trials").json["trials"] == [history]
+    assert read.call_count == len(samples) and len(effects[0]) == 2
 
 
 def test_abandoned_trial_restores_without_poll_or_client(client, payload, effects):

@@ -8,6 +8,7 @@ from edid_wizard.parser import parse_edid
 from edid_wizard.validation import validate_candidate, validate_draft, validate_export
 from tests.test_cta_auxiliary import _edid
 from tests.test_delivery import _display
+from tests.test_signal_limits_checks import block, displayid, edid
 from tests.test_video_references import _cta, _doc, _nested
 
 PAIR = "23 79 04 69 e5 13 61 01 00 00 "
@@ -76,6 +77,80 @@ def test_typed_locations_require_named_id_or_coordinates(lg_g4, sid):
     source = _edid(lg_g4)
     with pytest.raises(ValueError, match="speaker ID|requires coordinates"):
         set_speaker_locations(source, [(0, sid, True, None)])
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_speaker_locations_preserve_inherited_rows_on_reorder_and_edit(lg_g4, nested):
+    # The five-byte row has reserved bits in both headers. The other row uses a reserved ID.
+    source = _edid(lg_g4, LOCATED + "e8 14 e0 80 c0 00 40 21 1c", nested=nested)
+    left = (0, 0, True, (-1, 0, 1))
+    unknown = (1, 28, True, None)
+    assert set_speaker_locations(source, [left, unknown]) is source
+    moved = set_speaker_locations(source, [unknown, left])
+    assert moved.raw == _edid(lg_g4, LOCATED + "e8 14 21 1c e0 80 c0 00 40", nested=nested).raw
+    validate_candidate(source.raw, moved.raw)
+    # Repair either descriptor independently, without rewriting the other one.
+    repaired = set_speaker_locations(moved, [(1, 1, True, None), left])
+    assert repaired.raw == _edid(lg_g4, LOCATED + "e8 14 21 01 e0 80 c0 00 40", nested=nested).raw
+    validate_export(source.raw, repaired.raw)
+    changed = set_speaker_locations(source, [(0, 0, True, None), unknown])
+    assert changed.raw == _edid(lg_g4, LOCATED + "e5 14 20 00 21 1c", nested=nested).raw
+    validate_export(source.raw, changed.raw)
+
+
+def test_speaker_locations_cannot_duplicate_or_change_an_inherited_id(lg_g4):
+    source = _edid(lg_g4, LOCATED + "ea 14 20 00 21 01 42 1e 00 00 40")
+    unknown = (2, 30, False, (0, 0, 1))
+    pair = [(0, 0, True, None), (1, 1, True, None)]
+    assert set_speaker_locations(source, [*pair, unknown]) is source
+    for rows in ([unknown, unknown], [(3, 30, False, (0, 0, 1))], [(2, 30, False, (0, 1, 1))]):
+        with pytest.raises(ValueError, match="Reserved speaker ID 30"):
+            set_speaker_locations(source, [*pair, *rows])
+    cleaned = set_speaker_locations(source, pair)
+    validate_candidate(source.raw, cleaned.raw)
+    with pytest.raises(ValueError, match="Reserved speaker ID 30"):
+        set_speaker_locations(cleaned, [*pair, unknown])
+
+
+def test_inactive_speaker_twins_keep_distinct_reserved_bits(lg_g4):
+    source = _edid(lg_g4, LOCATED + "ef 14 20 00 21 01 42 01 01 02 03 c2 01 01 02 03")
+    pair = [(0, 0, True, None), (1, 1, True, None)]
+    point = (1 / 64, 2 / 64, 3 / 64)
+    twin, edited = (2, 1, False, point), (3, 1, False, point)
+    validate_candidate(source.raw, source.raw)
+    assert set_speaker_locations(source, [*pair, twin, twin]) is source
+    kept = set_speaker_locations(source, [*pair, edited, twin])
+    assert kept.raw == _edid(lg_g4, LOCATED + "ef 14 20 00 21 01 43 01 01 02 03 c2 01 01 02 03").raw
+    validate_candidate(source.raw, kept.raw)
+    # Recreating the first twin must leave the second descriptor untouched.
+    assert set_speaker_locations(kept, [*pair, twin, twin]).raw == source.raw
+    moved = set_speaker_locations(source, [twin, pair[0], twin, pair[1]])
+    assert moved.raw == _edid(lg_g4, LOCATED + "ef 14 c2 01 01 02 03 20 00 42 01 01 02 03 21 01").raw
+    with pytest.raises(ValueError, match="different reserved bits"):
+        set_speaker_locations(source, [*pair, twin])
+    assert set_speaker_locations(source, pair).raw == _edid(lg_g4, LOCATED + "e5 14 20 00 21 01").raw
+
+
+def test_truncated_speaker_list_can_be_replaced(lg_g4):
+    source = _edid(lg_g4, PAIR + "e5 14 20 00 61 01")
+    repaired = set_speaker_locations(source, [(0, 0, True, None), (1, 1, True, None)])
+    assert repaired.raw == _edid(lg_g4, PAIR + "e5 14 20 00 21 01").raw
+    validate_candidate(repaired.raw, repaired.raw)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_room_edits_retain_only_existing_reserved_speaker_bits(lg_g4, nested):
+    source = _edid(lg_g4, "23 79 04 69 e8 13 00 01 00 88 10 10 08", nested=nested)
+    resized = set_room_configuration(source, 0x880001, maximum_dm=(16, 18, 8))
+    assert resized.raw == _edid(lg_g4, "23 79 04 69 e8 13 00 01 00 88 10 12 08", nested=nested).raw
+    validate_candidate(source.raw, resized.raw)
+    narrowed = set_room_configuration(source, 0x80001)
+    assert narrowed.raw == _edid(lg_g4, "23 79 04 69 e5 13 00 01 00 08", nested=nested).raw
+    validate_candidate(source.raw, narrowed.raw)
+    with pytest.raises(ValueError, match="reserved Room Configuration"):
+        set_room_configuration(source, 0x980001)
+    with pytest.raises(ValueError, match="reserved Room Configuration"):
+        set_room_configuration(narrowed, 0x880001)
 
 
 def test_shared_ids_depend_on_coordinates_across_speaker_location_blocks(lg_g4):
@@ -192,11 +267,14 @@ def test_linux_eld_uses_only_the_low_byte_of_the_last_speaker_record(lg_g4, wide
         validate_candidate(original.raw, removed.raw)
 
 
-@pytest.mark.parametrize("interface,vsdb", [(0x82, ""), (0x83, ""), (0x80, "65 03 0c 00 10 00 ")])
-@pytest.mark.parametrize("audio,extra,reason", [
+_HDMI_AUDIO_CASES = [
     ("23 4d 02 00", "83 0f 00 00", "One Bit Audio requires"),
     ("23 79 04 69", "e5 13 00 01 00 00", "LPCM 3D audio requires"),
-])
+]
+
+
+@pytest.mark.parametrize("interface,vsdb", [(0x82, ""), (0x83, ""), (0x80, "65 03 0c 00 10 00 ")])
+@pytest.mark.parametrize("audio,extra,reason", _HDMI_AUDIO_CASES)
 def test_hdmi_audio_dependencies_are_interface_specific(lg_g4, interface, vsdb, audio, extra, reason):
     bare = _edid(lg_g4, vsdb, video_input=interface)
     new = _edid(lg_g4, vsdb + audio, video_input=interface)
@@ -204,6 +282,61 @@ def test_hdmi_audio_dependencies_are_interface_specific(lg_g4, interface, vsdb, 
     _new_issue(bare, new, reason)
     validate_export(bare.raw, complete.raw)
     validate_export(_edid(lg_g4).raw, _edid(lg_g4, audio).raw)
+
+
+def _legacy_interface(port):
+    return f"0f 00 0a {port:02x} 11 03 00 00 00 00 00 00 00 "
+
+
+@pytest.mark.parametrize(("interface", "vsdb", "records"), [
+    (0x82, "", ""),
+    (0x80, "65 03 0c 00 10 00 ", ""),
+    (0x80, "", "81 00 06 65 03 0c 00 10 00"),
+    (0x80, "", _legacy_interface(0x71)),
+    (0x80, "", _legacy_interface(0x82)),
+], ids=["base", "physical-vsdb", "embedded-vsdb", "displayid-hdmi-a", "displayid-hdmi-b"])
+@pytest.mark.parametrize("audio,extra,reason", _HDMI_AUDIO_CASES)
+def test_activation_keeps_hdmi_audio_rules_after_identity_removal(interface, vsdb, records, audio, extra, reason):
+    def panel(data, *, identified=True):
+        section = displayid(records if identified else "", version=0x12, product=3)
+        video = _cta("41 10 " + (vsdb if identified else "") + data)
+        return parse_edid(edid(block(b"\xf0\x02\x70"), video, section, interface=interface if identified else 0x80))
+
+    complete = panel(audio + " " + extra)
+    missing = panel(audio)
+    _new_issue(complete, missing, reason)
+    # Export follows the new interface. Only activation must remember the original sink.
+    stripped = panel(audio, identified=False)
+    validate_export(complete.raw, stripped.raw)
+    with pytest.raises(ValueError, match=reason):
+        validate_candidate(complete.raw, stripped.raw)
+    validate_candidate(complete.raw, panel(audio + " " + extra, identified=False).raw)
+    validate_candidate(missing.raw, stripped.raw)  # An inherited omission may remain.
+
+
+@pytest.mark.parametrize("port", [0x61, 0xA4], ids=["dvi-i", "displayport"])
+def test_non_hdmi_displayid_interface_does_not_require_hdmi_audio_blocks(port):
+    section = displayid(_legacy_interface(port), version=0x12, product=3)
+    complete = edid(_cta("26 4d 02 00 79 04 69 83 0f 00 00 e5 13 00 01 00 00"), section)
+    reduced = edid(_cta("26 4d 02 00 79 04 69"), section)
+    validate_export(complete, reduced)
+    validate_candidate(complete, reduced)
+
+
+@pytest.mark.parametrize("keep_interface", [True, False])
+def test_displayid_hdmi_audio_checks_the_first_linux_speaker_block(keep_interface):
+    # Keep an inherited DisplayID-before-CTA order. Only Linux reads the physical SADB first.
+    def panel(mask, *, identified=True):
+        interface = _legacy_interface(0x71) if identified else ""
+        section = displayid(interface + "81 00 04 83 0f 00 00", version=0x12, product=3)
+        return edid(block(b"\xf0\x70\x02"), section, _cta(f"23 4d 02 00 83 {mask} 00 00"))
+
+    source = panel("0f")
+    emptied = panel("00", identified=keep_interface)
+    validate_export(source, emptied)
+    with pytest.raises(ValueError, match="first Linux block.*One Bit Audio"):
+        validate_candidate(source, emptied)
+    validate_candidate(panel("00"), emptied)
 
 
 def test_inspect_labels_extensions_without_channel_count(lg_g4, tmp_path, capsys):

@@ -112,13 +112,18 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
     @app.post("/api/persist")
     def api_persist() -> tuple[Response, int]:
         data = body(*DELIVERY, "connector", optional=(
-            "dry_run", "method", "grace", "oneshot", "confirm", "previous_installation_id",
+            "dry_run", "method", "grace", "oneshot", "confirm", "previous_installation_id", "review_sha256",
         ))
         dry, grace, once = (flag(data, name) for name in ("dry_run", "grace", "oneshot"))
         if dry and flag(data, "confirm"):
             raise ValueError("Choose dry_run or confirmation, not both")
         if not dry:
             confirmed(data)
+        supplied = data.get("review_sha256")
+        if "review_sha256" in data and (
+            dry or not isinstance(supplied, str) or not re.fullmatch("[0-9a-f]{64}", supplied)
+        ):
+            raise ValueError("Supply the review_sha256 from the installation preview only when confirming")
         # Even older callers that omit the field must never replace an unreviewed installation.
         expected = ""
         if "previous_installation_id" in data:
@@ -142,22 +147,31 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
             if system.read_edid_from_drm(connector) != original:
                 abort(409, "The display changed since preview. Read the connector again.")
             resolved, loader, image, recovery = persist.preflight_install(connector, method)
-            paths = persist.planned_paths(connector, resolved, grace=grace, oneshot=once)
-            details = {
-                "connector": connector, "dry_run": dry, "method": resolved, "grace": grace, "oneshot": once,
-                "planned_paths": [str(path) for path in paths], "recovery_entry": recovery,
-            }
             if dry:
                 try:
-                    details["previous_installation_id"] = persist.preflight_candidate(
+                    previous = persist.preflight_candidate(
                         connector, candidate, resolved, grace=grace, oneshot=once, expected_original=original,
                         bootloader=loader, initramfs=image,
                     )
-                    if owner and details["previous_installation_id"] != owner:
+                    if owner and previous != owner:
                         abort(409, "The active installation changed. Read the connector again.")
                 except PermissionError:
                     abort(403, "Cannot verify the installation or its backup. Run the check as an administrator.")
-                return jsonify(**details), 200
+            else:
+                previous = expected or None
+            plan = persist.installation_review(
+                connector, original, candidate, previous=previous, method=resolved, grace=grace, oneshot=once,
+                loader=loader, image=image, recovery=recovery,
+            )
+            if supplied is not None and plan.sha256 != supplied:
+                abort(409, "The installation plan changed. Check the current display and review the plan again.")
+            details: dict[str, Any] = {
+                "connector": connector, "dry_run": dry, "method": resolved, "grace": grace, "oneshot": once,
+                "planned_paths": list(plan.paths), "recovery_entry": recovery, "boot_targets": list(plan.boot_targets),
+                "review_sha256": plan.sha256,
+            }
+            if dry:
+                return jsonify(**details, previous_installation_id=previous), 200
             # Consume under the connector reservation. The backend checks the
             # source again under its own process-wide installation lock.
             reviews.check(data, device=True, consume=True)

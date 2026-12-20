@@ -1,16 +1,19 @@
 """No kernel, display, bootloader or service changes. All evidence lives under tmp_path."""
 
 import gzip
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from edid_wizard import _initramfs_backends as images
 from edid_wizard import persist, system
+from edid_wizard._bootloader_backends import BootTarget
 from edid_wizard._errors import NoSupportedInitramfsError, PersistError
 from edid_wizard.persist import cascade
 from edid_wizard.persist.apply import apply_installed
 
-from .persist_lab import DISPLAY, PORT, Lab, display_variant
+from .persist_lab import DISPLAY, PORT, Image, Lab, display_variant
 
 _RUNNING = "6.18.0-lab"
 _TARGET = "6.19.2-next+1"
@@ -107,6 +110,89 @@ def test_all_boot_targets_checked_before_mutation_and_auto_selection(lab, monkey
     assert not status["firmware_install_effective"] and not status["apply_verified"]
     assert any(_TARGET in issue for issue in status["issues"])
     assert lab.remove("firmware")
+
+
+@pytest.mark.parametrize("order", ["default", "mixed", "running", "custom"])
+def test_firmware_disk_priority_tracks_each_entry_and_the_running_kernel(lab, monkeypatch, tmp_path, order):
+    class Builder(Image, images.DracutBackend):
+        # Bind real output/release pairs, keeping the lab's private image storage.
+        target_kernel_releases = images.DracutBackend.target_kernel_releases
+
+    root = tmp_path / "lib/firmware"
+    lab.roots = replace(lab.roots, firmware=str(root / "edid"))
+    live = _write(lab, "sys/module/firmware_class/parameters/path", b"\n")
+    _write(lab, f"boot/config-{_TARGET}", _YES)
+
+    def entry(release, first):
+        kernel = _write(lab, f"boot/vmlinuz-{release}", b"kernel")
+        output = _write(lab, f"boot/initramfs-{release}.img", b"image")
+        return BootTarget(kernel, output, (), canonical_first=first)
+
+    canonical = entry(_TARGET, True)
+    normal = canonical._replace(canonical_first=False)
+    other = entry(_RUNNING, False)
+    entries = []
+    monkeypatch.setattr(lab.loader, "boot_targets", lambda: tuple(entries), raising=False)
+    lab.image = Builder()
+    prefix = root / "updates" / (_RUNNING if order == "running" else _TARGET)
+    if order == "custom":
+        prefix = tmp_path / "custom"
+    conflict = prefix / "edid" / f"{PORT}.bin"
+    conflict.parent.mkdir(parents=True)
+    conflict.write_bytes(DISPLAY)
+
+    def select(*, shadow):
+        entries[:] = [normal if shadow and order == "default" else canonical]
+        if order == "default":
+            entries.append(other)  # This release never selects the conflicting file.
+        if shadow and order == "mixed":
+            entries.append(normal)
+        directory = str(root) + "/"
+        if shadow and order in {"running", "custom"}:
+            directory = "" if order == "running" else str(prefix)
+        live.write_text(directory + "\n")
+        images.select_image_backend(lab.loader, [lab.image])
+
+    select(shadow=True)
+    with pytest.raises(PersistError, match="takes precedence"):
+        lab.install("firmware", display_variant())
+    assert not lab.loader.preflights and not lab.image.regenerate_calls
+
+    select(shadow=False)
+    trial = lab.install("firmware", display_variant(), install_grace=True)
+    assert lab.reboot(trial) == "record-test-boot"
+    lab.active = display_variant()
+    assert lab.status()["apply_verified"]
+    select(shadow=True)
+    status = lab.status()
+    assert not status["firmware_install_effective"] and any(str(conflict) in issue for issue in status["issues"])
+
+    select(shadow=False)
+    unit = lab.roots.grace_files(PORT)[-1]
+    options = dict(confirm=True, state_dir=lab.roots.state, expected_installation_id=trial.installation_id)
+
+    def change_at_commit(args, **kwargs):
+        result = lab.services.dispatch(args, **kwargs)
+        if args == ["systemctl", "is-enabled", unit.name] and not unit.exists():
+            select(shadow=True)
+        return result
+
+    lab.services.run.side_effect = change_at_commit
+    with pytest.raises(persist.ConfirmGateError, match="takes precedence"):
+        persist.confirm_grace(PORT, **options)
+    assert unit.exists() and unit.name in lab.services.enabled
+    lab.services.run.side_effect = lab.services.dispatch
+    select(shadow=False)
+    assert persist.confirm_grace(PORT, **options)
+    assert conflict.read_bytes() == DISPLAY and lab.image.regenerate_calls == 1
+
+
+def test_unlisted_fallback_keeps_default_disk_search_for_its_release(tmp_path):
+    image = images.DracutBackend(conf_d=str(tmp_path / "hooks"))
+    output = tmp_path / "primary"
+    target = BootTarget(tmp_path / "kernel", output, (), canonical_first=True)
+    image._binding = images._Binding((target,), {output: _TARGET, tmp_path / "fallback": _TARGET}, {})
+    assert images.default_search_releases(image, (_TARGET,)) == (_TARGET,)
 
 
 def test_running_kernel_disabled_cannot_claim_active_next_kernel_firmware(lab):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 from collections.abc import Callable
@@ -15,7 +16,8 @@ from typing import Any
 from ._errors import ConfirmGateError, PersistError
 from ._lockdown import is_lockdown_permission_error, lockdown_diagnostic_text
 from ._logging import get_logger
-from .persist._state import admin_cli
+from .persist._io import encode_json
+from .persist._state import admin_cli, digest
 
 logger = get_logger("edid_wizard.cli")
 
@@ -75,6 +77,34 @@ def preview(args: argparse.Namespace) -> bool:
     if getattr(args, "dry_run", False) and getattr(args, "confirm", False):
         raise UsageError("--dry-run and --confirm are mutually exclusive")
     return not getattr(args, "confirm", False)
+
+
+def review_request(args: argparse.Namespace, *, required: bool = False) -> tuple[bool, str | None]:
+    """Validate review arguments before privilege checks or input reads."""
+    dry = preview(args)
+    key = getattr(args, "review_sha256", None)
+    if key is not None:
+        if dry:
+            raise UsageError("Use --review-sha256 only with --confirm after a dry run")
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
+            raise UsageError("Supply the 64 lowercase hexadecimal digits shown after --review-sha256")
+    elif required and not dry:
+        raise UsageError("Supply the --review-sha256 from the group dry run")
+    return dry, key
+
+
+def check_review(
+    supplied: str | None, operation: str, displays: list[tuple[str, str, str]], **options: object,
+) -> str:
+    """Bind ordered display hashes and effective options. Ownership checks still run under lock."""
+    current = digest(encode_json(["cli-review-v1", operation, displays, options]))
+    if supplied is not None and supplied != current:
+        raise UsageError("The reviewed EDIDs or delivery options changed. Repeat the dry run and check the result.")
+    return current
+
+
+def review_hint(review: str) -> str:
+    return f"To require these EDIDs and options, replace --dry-run with --review-sha256 {review} --confirm"
 
 
 def preview_exit(args: argparse.Namespace) -> int:

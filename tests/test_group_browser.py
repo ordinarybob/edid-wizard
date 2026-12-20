@@ -1,5 +1,6 @@
 """Exercise group confirmation through the browser, authenticated HTTP and simulated DRM endpoints."""
 
+import hashlib
 from functools import partial
 
 import pytest
@@ -52,6 +53,11 @@ def _review(screen):
     assert reviews.count() == 2
     for name in candidate:
         section = reviews.filter(has_text=name)
+        digest = hashlib.sha256(bytes.fromhex(candidate[name])).hexdigest()
+        assert digest in section.locator(".workspace-digest").inner_text()
+        inherited = section.locator(".workspace-review details", has_text="Warnings from the original")
+        assert not inherited.evaluate("el => el.open")
+        assert inherited.text_content().count("horizontal rates span") == 1
         assert section.locator(".diff-row-changed").count() > 0
         assert section.locator(".diff-byte-pane").count() == 1
     assert not screen.bodies("/api/write-group")
@@ -59,8 +65,9 @@ def _review(screen):
 
 
 @pytest.mark.parametrize("decision", ["undo", "keep"])
-def test_group_trial_round_trip(group, live, decision):
+def test_group_trial_round_trip(group, live, decision, monkeypatch):
     page, device = group.page, live.device
+    monkeypatch.setattr(system, "override_status", partial(system.override_status, **device.options))
     expected = _review(group)
     page.locator("#trial-timeout").fill("45")
     page.locator("#start-group-trial").click()
@@ -93,7 +100,34 @@ def test_group_trial_round_trip(group, live, decision):
         assert device.node(name).read_bytes() == (current if decision == "keep" else b"")
     commands = panel.locator("code.workspace-command")
     assert commands.count() == (2 if decision == "keep" else 0)
-    assert all("restore-override" in text for text in commands.all_inner_texts())
+    assert all("restore-override" in text and "--dry-run" in text for text in commands.all_inner_texts())
+    if decision == "keep":
+        assert "--confirm" not in panel.inner_text() and "Recorded backup" in panel.inner_text()
+        writes, scans = device.commands.copy(), live.notices.copy()
+        check = panel.get_by_role("button", name="Check current state")
+        check.click()
+        matches = panel.locator("p", has_text="both the reported EDID and the staged override matched")
+        matches.first.wait_for()
+        assert matches.count() == 2
+        device.node(DP).write_bytes(b"")
+        check.click()
+        panel.locator("p", has_text="staged override was missing or different").wait_for()
+        assert matches.count() == 1 and writes == device.commands and scans == live.notices
+        (device.drm / HDMI / "status").write_bytes(b"unknown\n")
+        (device.drm / DP / "status").write_bytes(b"disconnected\n")
+        check.click()
+        unknown = panel.locator("p", has_text="could not determine whether the display was connected")
+        unknown.wait_for()
+        assert HDMI in unknown.inner_text() and "The staged override matched this trial." in unknown.inner_text()
+        disconnected = panel.locator("p", has_text="The display was disconnected.")
+        assert DP in disconnected.inner_text() and "No override was staged." in disconnected.inner_text()
+        assert not matches.count() and writes == device.commands and scans == live.notices
+        requests = group.bodies("/api/trial")
+        assert requests[1:] == [{"trial_id": requests[0]["trial_id"], "decision": "observe"}] * 3
+        page.keyboard.press("Escape")
+        page.locator("#trial-status-btn").click()
+        panel.wait_for()
+        assert "Checked at" not in panel.inner_text()
 
 
 @pytest.mark.parametrize("action", ["cancel", "fraction", "changed"])

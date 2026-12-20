@@ -45,6 +45,59 @@
         }
     }
 
+    api.baseDescriptorConflict = function (base, tag) {
+        const slots = base.descriptors.flatMap((d, i) => d.tag === tag ? [i + 1] : []);
+        if (slots.length < 2) return "";
+        return "Descriptor 0x" + tag.toString(16).toUpperCase() + " appears in slots " + slots.join(", ") +
+            ". In Resolutions → Base EDID → Four descriptor slots, review the copies and remove extras before editing.";
+    };
+
+    api.isForumRecord = row => (row.tag === 3 && row.payload.startsWith("d85dc4")) ||
+        (row.tag === 7 && row.payload.startsWith("79"));
+
+    // Inspect unknown layouts without treating their decoded hints as editable fields.
+    api.unsupportedVendor = function (row) {
+        const d = row?.decoded;
+        if (!d) return "";
+        if (api.isForumRecord(row) && d.version !== 1) return "HDMI Forum version " + d.version;
+        if (row.tag === 3 && row.payload.startsWith("1a0000") && d.version > 3)
+            return "AMD FreeSync version " + d.version;
+        if (row.tag === 7 && row.payload.startsWith("1146d000") && d.version !== 1)
+            return "Dolby audio version " + d.version;
+        if (row.tag === 7 && row.payload.startsWith("0146d000") && !d.profile)
+            return "this Dolby Vision layout";
+        return "";
+    };
+
+    // Whole-document limits visit physical and embedded CTA records. A row edit targets just one.
+    api.limitRestrictions = function (doc) {
+        const reasons = (refresh, depth = refresh) => ({
+            cap_refresh: refresh, set_vrr_goal: refresh, limit_color_depth: depth,
+        });
+        let refresh = "", depth = "";
+        for (const {index, decoded} of doc.extensions) {
+            for (const row of decoded?.records || decoded?.nested_cta_records || []) {
+                if (row.error) {
+                    return reasons(`Before setting limits, repair the CTA record in block ${index} at byte ${row.offset}. ${row.error}`);
+                }
+                const unsupported = api.unsupportedVendor(row);
+                if (unsupported && api.isForumRecord(row)) {
+                    refresh = depth = "Refresh and color depth limits are unavailable for " + unsupported + ".";
+                } else if (!refresh && row.decoded?.freesync_supported) {
+                    // AMD_DRM_MAX_LENGTH includes the OUI and excludes the CTA header. Payloads are hex.
+                    const bytes = row.payload.length / 2;
+                    if (bytes > 21) {
+                        refresh = "Refresh limits are unavailable because Linux DRM ignores this " +
+                            bytes + "-byte AMD FreeSync record.";
+                    } else if (unsupported) {
+                        refresh = "Refresh limits are unavailable for " + unsupported + ".";
+                    }
+                }
+            }
+        }
+        return reasons(refresh, depth);
+    };
+
     api.createWorkspaceUI = function ({run, notify, recall, toggleSections}) {
         const modal = byId("modal-root");
         const drawer = byId("history-drawer");
@@ -158,13 +211,18 @@
                     "Device use is blocked", "workspace-warning"));
                 for (const issue of notices) block.append(node("p", issue, "workspace-warning"));
             }
-            if (review.warnings.length) {
+            // A blocking reason may also appear among the warnings. Keep it visible above.
+            for (const [title, warnings, expanded] of [
+                ["New warnings", review.new_warnings, true],
+                ["Warnings from the original", review.existing_warnings, false],
+            ]) {
+                const messages = warnings.filter(item => !notices.has(item));
+                if (!messages.length) continue;
                 const details = node("details");
-                const fresh = review.new_warnings.length;
-                details.open = fresh > 0;
-                details.append(node("summary", `${review.warnings.length} warnings · ${fresh} new`));
-                const list = node("ul");
-                for (const item of review.warnings) list.append(node("li", item));
+                details.open = expanded;
+                details.append(node("summary", `${title} (${messages.length})`));
+                const list = node("ul", null, expanded ? "workspace-warning" : null);
+                for (const item of messages) list.append(node("li", item));
                 details.append(list);
                 block.append(details);
             }
@@ -214,20 +272,25 @@
             return wrapper;
         }
 
-        async function showPreview(preview) {
+        async function showPreview(preview, fileName) {
             const {changed, resetNotice} = preview;
             const applicable = changed && preview.data.review.can_draft;
             const {valid_export, replacement_id} = preview.data.review;
             const label = valid_export || replacement_id ? "Apply changes" : "Keep as offline draft";
             const content = comparison(preview.data, preview.data.diff);
+            if (fileName) {
+                content.prepend(node("p", fileName),
+                    node("p", "Display read · SHA-256 " + preview.origin.original_sha256, "workspace-digest"));
+            }
             if (preview.overallDiff && preview.overallDiff !== preview.data.diff) {
                 const details = node("details");
                 details.append(node("summary", "Compare all changes with the original"),
-                    comparison(preview.data, preview.overallDiff));
+                    comparison(null, preview.overallDiff));
                 content.append(details);
             }
             const value = await dialog({
-                title: changed ? "Review pending changes" : "Current EDID",
+                title: fileName ? "Compare with " + preview.origin.connector :
+                    changed ? "Review pending changes" : "Current EDID",
                 message: resetNotice || (changed ? "Apply updates the browser copy only." :
                     "No pending changes to apply."),
                 content, wide: true, actions: applicable ? [
@@ -296,7 +359,8 @@
             const prompt = node("label", "File format ");
             prompt.htmlFor = select.id;
             prompt.append(select);
-            content.append(prompt);
+            content.append(node("p",
+                "Keep this file private. It may contain a serial number or other display identifiers."), prompt);
             const draft = node("input");
             draft.type = "checkbox";
             draft.id = "mod-export-draft";
@@ -412,6 +476,11 @@
             }
         }
 
+        function standardRanges(timings, block = 0) {
+            // The parser skips empty and invalid slots. A row's list index can differ from its wire slot.
+            return timings.map(({offset}) => ({start: block + offset, end: block + offset + 1}));
+        }
+
         function display(snapshot, loading = false) {
             hideTip();
             if (drawer.open) drawer.close();
@@ -449,20 +518,22 @@
                 manufacture_week: r["Manufacture Date"], manufacture_year: r["Manufacture Date"],
                 screen_width_cm: r["Screen Size"], screen_height_cm: r["Screen Size"], gamma: r.Gamma,
                 chromaticity: r.Chromaticity, checksum: r.Checksum, extension_count: r["Extension Count"],
-                standard_timings: Array.from({length: 8}, (_, i) => ({start: 38 + i * 2, end: 39 + i * 2})),
+                standard_timings: standardRanges(base.standard_timings),
+                additional_standard_timings: standardRanges(base.additional_standard_timings),
             };
-            const descriptors = [];
-            for (let i = 0; i < 4; i++) {
+            // The parser exposes the first name, serial and limits, then keeps repeats in other_descriptors.
+            const aliases = {0xfc: "monitor_name", 0xfd: "display_range_limits", 0xff: "monitor_serial"};
+            range.detailed_timings = [];
+            range.other_descriptors = [];
+            range.descriptors = base.descriptors.map((descriptor, i) => {
                 const start = 54 + i * 18;
-                const slot = data.edid_hex.slice(start * 2, (start + 18) * 2);
                 const span = {start, end: start + 17};
-                if (!slot.startsWith("0000")) descriptors.push(span);
-                else {
-                    const key = {"fc": "monitor_name", "fd": "display_range_limits", "ff": "monitor_serial"}[slot.slice(6, 8)];
-                    if (key) range[key] = span;
-                }
-            }
-            range.detailed_timings = descriptors;
+                const key = aliases[descriptor.tag];
+                if (descriptor.tag == null) range.detailed_timings.push(span);
+                else if (key && !range[key] && base[key] != null) range[key] = span;
+                else range.other_descriptors.push(span);
+                return span;
+            });
             addFields(section(fragment, "Base block", true), base, range);
             for (const ext of doc.extensions) {
                 const group = section(fragment, `Extension ${ext.index} · ${ext.name}`);
@@ -470,7 +541,9 @@
                 const span = {start: block, end: block + 127};
                 const {brightness_ranges = [], ...decoded} = ext.decoded ||
                     {error: ext.error || "Preserved as raw bytes"};
-                addFields(group, decoded, {}, span);
+                const extensionRanges = decoded.standard_timings
+                    ? {standard_timings: standardRanges(decoded.standard_timings, block)} : {};
+                addFields(group, decoded, extensionRanges, span);
                 for (const item of brightness_ranges) {
                     const record = ext.records[item.record_index];
                     const values = {};
@@ -606,7 +679,8 @@
             }, true);
         }
         return {
-            node, button, dialog, display, comparison, remember, showHistory, settings, showPreview, chooseExport, download, init,
+            node, button, dialog, display, renderReview, comparison, remember, showHistory, settings,
+            showPreview, chooseExport, download, init,
             forgetHistory: key => histories.delete(key),
             collapsed: () => preferences.collapse,
         };

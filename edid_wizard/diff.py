@@ -8,6 +8,7 @@ from dataclasses import fields, is_dataclass
 from typing import Any
 
 from .format import _audio_codec_name, format_all_fields
+from .parser.displayid import _VESA_OUI
 from .parser.models import (
     BaseBlock,
     CtaBlock,
@@ -83,6 +84,32 @@ def _record_name(row: CtaRecord) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
 
 
+def _displayid_payload_indices(value: DisplayIdBlock) -> set[int]:
+    """Physical records kept as payloads in the structured comparison."""
+    represented = {t.record_index for t in value.timings}
+    represented.update(t.record_index for t in value.enumerated_timings)
+    represented.update(t.record_index for t in value.code_lists)
+    represented.update(t.record_index for t in value.nested_cta_records)
+    metadata = {
+        0: value.product_identity,
+        0x20: value.product_identity,
+        1: value.display_params,
+        0x21: value.display_params,
+        0x09: value.timing_ranges,
+        0x25: value.timing_ranges,
+        0x0E: value.eotf,
+        0x0F: value.interface_features,
+        0x26: value.interface_features,
+        0x12: value.tiled_topology,
+        0x28: value.tiled_topology,
+        0x2B: value.adaptive_sync,
+    }
+    return {
+        i for i, record in enumerate(value.data_blocks)
+        if i not in represented and not metadata.get(record.tag)
+    }
+
+
 def _leaves(path: str, value: Any) -> Iterator[tuple[str, Any]]:
     """Emit native, JSON-safe scalar values even when adding or removing a whole section."""
     if value is None:
@@ -141,29 +168,12 @@ def _leaves(path: str, value: Any) -> Iterator[tuple[str, Any]]:
             yield f"{path}.frame_v_active", value.frame_v_active
             yield f"{path}.frame_v_total", value.frame_v_total
         if isinstance(value, DisplayIdBlock):
-            represented = {t.record_index for t in value.timings}
-            represented.update(t.record_index for t in value.enumerated_timings)
-            represented.update(t.record_index for t in value.code_lists)
-            represented.update(t.record_index for t in value.nested_cta_records)
-            metadata = {
-                0: value.product_identity,
-                0x20: value.product_identity,
-                1: value.display_params,
-                0x21: value.display_params,
-                0x09: value.timing_ranges,
-                0x25: value.timing_ranges,
-                0x0E: value.eotf,
-                0x0F: value.interface_features,
-                0x26: value.interface_features,
-                0x12: value.tiled_topology,
-                0x28: value.tiled_topology,
-                0x2B: value.adaptive_sync,
-            }
+            payloads = _displayid_payload_indices(value)
             for index, record in enumerate(value.data_blocks):
                 prefix = f"{path}.records[{index}]"
                 yield f"{prefix}.tag", record.tag
                 yield f"{prefix}.revision", record.revision
-                if index not in represented and not metadata.get(record.tag):
+                if index in payloads:
                     yield f"{prefix}.payload", record.payload.hex()
             groups: tuple[Sequence[DisplayIdTiming | DisplayIdEnumeratedTiming], ...] = (
                 value.timings,
@@ -258,6 +268,31 @@ def _fields_to_ordered_dict(pairs: list[tuple[str, str]]) -> dict[str, str]:
     return result
 
 
+def _opaque_displayid_changes(original: EdidData, modified: EdidData) -> Iterator[str]:
+    """Report payload edits hidden by identical tag, revision and length summaries."""
+    for left, right in zip(original.extensions, modified.extensions, strict=False):
+        a, b = left.decoded, right.decoded
+        if left.raw == right.raw or not isinstance(a, DisplayIdBlock) or not isinstance(b, DisplayIdBlock):
+            continue
+        opaque = _displayid_payload_indices(a) & _displayid_payload_indices(b)
+        # These records carry raw data in JSON alongside named fields in the text summary.
+        opaque.difference_update(row.record_index for block in (a, b) for row in block.brightness_ranges)
+        for index in sorted(opaque):
+            old, new = a.data_blocks[index], b.data_blocks[index]
+            x, y = old.payload, new.payload
+            if old.tag != new.tag or old.revision != new.revision or len(x) != len(y) or x == y:
+                continue
+            if old.tag == 0x7E and not old.revision and (
+                (a.displayport and x.startswith(_VESA_OUI)) or (b.displayport and y.startswith(_VESA_OUI))
+            ):
+                continue
+            offsets = [i for i, byte in enumerate(x) if byte != y[i]]
+            before = bytes(x[i] for i in offsets).hex(" ").upper()
+            after = bytes(y[i] for i in offsets).hex(" ").upper()
+            label = f"Extension {left.index} · DID Record {index} (0x{old.tag:02X})"
+            yield f"{label} · payload bytes {offsets}: {before} -> {after}"
+
+
 def diff_edid_fields_text(edid1: EdidData, edid2: EdidData) -> list[str]:
     """Report human-readable field changes. Never parse these lines to reconstruct JSON."""
     before = _fields_to_ordered_dict(format_all_fields(edid1))
@@ -266,7 +301,9 @@ def diff_edid_fields_text(edid1: EdidData, edid2: EdidData) -> list[str]:
     for key in dict.fromkeys((*before, *after)):
         if key != "Checksum" and before.get(key) != after.get(key):
             result.append(f"{key}: {before.get(key, '(absent)')} -> {after.get(key, '(absent)')}")
-    if not result and edid1.raw != edid2.raw:
+    if result:
+        result.extend(_opaque_displayid_changes(edid1, edid2))
+    elif edid1.raw != edid2.raw:
         for row in _field_changes(edid1, edid2):
             result.append(f"{row['field']}: {row['original']} -> {row['modified']}")
     return result

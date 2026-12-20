@@ -286,18 +286,12 @@ def maps():
     assert serialize(parse_edid(bad)) == bad
     full = base(4, 255) + b"".join(block(bytes([255, 1, n])) for n in range(1, 256))
     blocks = physical_blocks(full)
-    assert len(blocks) == 256
-    for n, segment, offset in (
-        (0, 0, 0),
-        (1, 0, 128),
-        (2, 1, 0),
-        (127, 63, 128),
-        (128, 64, 0),
-        (254, 127, 0),
-        (255, 127, 128),
-    ):
-        pos = 256 * segment + offset
-        assert blocks[n] == full[pos : pos + 128]
+    # DisplayPort 2.0 §2.12.5.1 and E-DDC 1.2 §§2.2.5–6. Check the assembled bytes only.
+    assert len(full) == 32 * 1024 and len(blocks) == 256
+    for segment in range(128):
+        page = full[256 * segment : 256 * (segment + 1)]
+        assert blocks[2 * segment] == page[:128], segment
+        assert blocks[2 * segment + 1] == page[128:], segment
     rejects(validate_complete_edid, full + CTA)
     # Linux DRM 06bb2e5c. Segment zero repeated in slot 2. The count and all
     # three checksums remain valid, but an extension cannot be a base EDID.

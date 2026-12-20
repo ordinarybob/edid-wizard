@@ -635,7 +635,9 @@ def format_displayid(edid: EdidData) -> dict[str, str]:
     }
     products = _PRODUCT_TYPES.get(did.version_major, ())
     if products:
-        if not did.product_type:
+        if not did.product_type and did.version_major == 1:
+            name = "Extension section"
+        elif not did.product_type:
             continuation = any(
                 e.tag == 0x70 and e.index < (edid.displayid_index or 0) and e.raw[1] >> 4 == did.version_major
                 for e in edid.extensions

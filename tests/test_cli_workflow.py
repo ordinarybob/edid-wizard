@@ -372,6 +372,8 @@ def test_ordinary_export_cannot_inflate_device_limits_even_with_yes(source, targ
     assert cli.main([*args, "--draft"]) == 0
     draft = as_json(capsys)
     assert draft["draft"] and draft["written"] and not draft["can_activate"]
+    assert draft["activation_errors"][0].startswith("OFFLINE DRAFT")
+    assert any("exceeds" in issue for issue in draft["activation_errors"][1:])
     monkeypatch.setattr(system, "read_edid_from_drm", lambda c: DISPLAY)
     assert cli.main(["validate", target, "--connector", PORT, "--json"]) == 1
     assert not as_json(capsys)["ok"]
@@ -384,6 +386,21 @@ def test_abbreviations_cannot_authorize_output(source, target, flag):
     with pytest.raises(SystemExit):
         cli.main(["modify", source, "-o", target, flag])
     assert not Path(target).exists()
+
+
+def test_modify_checks_backup_directory_before_preview_or_write(source, target, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    occupied = tmp_path / ".edid-wizard"
+    occupied.write_bytes(b"occupied")
+    args = ["modify", source, "-o", target, "--gamma", "2.4", "--backup", "--json"]
+    for directory in (None, str(occupied), str(occupied / "child"), ""):
+        extra = [] if directory is None else ["--backup-dir", directory]
+        for action in ("--dry-run", "--confirm"):
+            assert cli.main([*args, *extra, action]) == 64
+            assert "backup" in as_json(capsys)["error"].lower()
+            assert not Path(target).exists()
+            assert occupied.read_bytes() == b"occupied" and Path(source).read_bytes() == DISPLAY
 
 
 def test_backup_restore_preserve_exact_bytes_and_never_clobber_existing(source, target, tmp_path, capsys):
@@ -436,6 +453,7 @@ def test_live_staging_and_recovery_are_bound_to_the_exact_snapshot(source, targe
     snapshot = system.OverrideSnapshot(PORT, DISPLAY, display_variant(), backup, DISPLAY)
     monkeypatch.setattr(system, "require_root", lambda operation: None)
     monkeypatch.setattr(system, "read_edid_from_drm", lambda connector: DISPLAY)
+    monkeypatch.setattr(system, "override_status", lambda connector: system.OverrideStatus(True, DISPLAY, None))
     write = Mock(return_value=snapshot)
     reset = Mock(return_value=snapshot)
     restore = Mock()
@@ -459,7 +477,7 @@ def test_live_staging_and_recovery_are_bound_to_the_exact_snapshot(source, targe
     assert warning in preview and "skips the mode scan" in preview
     assert cli.main(["write", PORT, source, "--stage", "--confirm", "--backup-dir", str(tmp_path)]) == 0
     write.assert_called_once_with(PORT, DISPLAY, activate=False, confirm=True,
-                                  backup_dir=str(tmp_path), expected_original=DISPLAY)
+                                  backup_dir=str(tmp_path), expected_original=DISPLAY, expected_override=None)
     staged = capsys.readouterr().out
     assert warning in staged and "Check the picture" in staged and f"override-status {PORT}" in staged
     with pytest.raises(SystemExit) as undo_help:
@@ -567,3 +585,58 @@ def test_gui_browser_failure_closes_server_and_hides_secret_from_logs(server, mo
     assert cli.main(["gui", "--port", "0"]) != 0
     assert events == ["bind", "close", "settled"]
     assert app.config["EDID_WIZARD_AUTH_TOKEN"] not in capsys.readouterr().err
+
+
+def test_validate_file_has_no_independent_baseline(source, tmp_path, monkeypatch, capsys):
+    read = Mock(side_effect=OSError("Display unavailable"))
+    monkeypatch.setattr(system, "read_edid_from_drm", read)
+    args = ["validate", source]
+    assert cli.main(args) == 0
+    output = capsys.readouterr().out
+    assert "PASS - File export checks only. No independent baseline" in output and "Warning:" in output
+    assert cli.main([*args, "--json"]) == 0
+    result = as_json(capsys)
+    assert result["ok"] and result["scope"] == "file" and result["target"] is None and result["warnings"]
+    assert "new_warnings" not in result and "existing_warnings" not in result
+    read.assert_not_called()
+
+    for scope, value in (("original", str(tmp_path / "missing.bin")), ("connector", PORT)):
+        assert cli.main([*args, "--" + scope, value, "--json"]) == 1
+        failed = as_json(capsys)
+        assert not failed["ok"] and failed["scope"] == scope and failed["target"] == value and failed["issues"]
+        assert failed["warnings"] == result["warnings"]
+        assert "new_warnings" not in failed and "existing_warnings" not in failed
+    read.assert_called_once_with(PORT)
+
+
+def test_validation_and_serial_help_describe_scope(capsys):
+    for command, phrases in (
+        ("validate", ("its own baseline", "new warnings", "does not certify standards compliance", "without writing")),
+        ("modify", ("numeric EDID serial", "text descriptors and extension identifiers", "offline draft")),
+    ):
+        with pytest.raises(SystemExit) as exit_info:
+            cli.build_parser().parse_args([command, "--help"])
+        assert exit_info.value.code == 0
+        help_text = " ".join(capsys.readouterr().out.split())
+        for phrase in phrases:
+            assert phrase in help_text
+
+
+def test_explicit_draft_never_reports_activation_even_for_a_compatible_edit(source, target, capsys):
+    args = ["modify", source, "-o", target, "--gamma", "2.3"]
+    assert cli.main([*args, "--dry-run", "--json"]) == 0
+    normal = as_json(capsys)
+    assert not normal["draft"] and normal["valid_export"] and normal["can_activate"]
+    assert cli.main([*args, "--dry-run", "--draft"]) == 0
+    preview = capsys.readouterr().out
+    assert preview.count("OFFLINE DRAFT") == 1
+    for action in ("--dry-run", "--confirm"):
+        assert cli.main([*args, action, "--draft", "--json"]) == 0
+        draft = as_json(capsys)
+        assert draft["draft"] and draft["valid_export"] and not draft["can_activate"]
+        reason, = draft["activation_errors"]
+        assert reason.startswith("OFFLINE DRAFT") and reason in preview
+        assert draft["sha256"] == normal["sha256"]
+        assert draft["written"] == Path(target).exists() == (action == "--confirm")
+    assert Path(target).read_bytes() == display_variant(130)
+    assert Path(source).read_bytes() == DISPLAY

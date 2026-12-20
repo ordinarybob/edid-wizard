@@ -3,7 +3,9 @@
 import pytest
 
 from edid_wizard import modifier as mod
+from edid_wizard.editor import review_document
 from edid_wizard.format import format_hf_vsdb
+from edid_wizard.interchange import copy_indexed_extensions
 from edid_wizard.layout import checksum_block, cta_records, encode_cta
 from edid_wizard.parser import EdidData, parse_edid
 from edid_wizard.signals import Signal
@@ -15,6 +17,7 @@ from edid_wizard.validation import (
     validate_draft,
     validate_export,
 )
+from tests.test_cru_interchange_parity import _reg
 from tests.test_delivery import _display
 from tests.test_hdmi_records import cta
 
@@ -36,6 +39,137 @@ def _sink(
         encode_cta(3, bytes.fromhex("03 0c 00 10 00 00 44")),
         encode_cta(7 if scdb else 3, forum),
     ))
+
+
+def _forum_v2(source):
+    """Change just the version byte and the CTA checksum, independently of the field editors."""
+    video, hdmi, forum = cta_records(source.cta.raw)
+    payload = forum.payload[:3] + b"\x02" + forum.payload[4:]
+    return parse_edid(source.raw[:128] + cta(video.wire, hdmi.wire, encode_cta(forum.tag, payload)))
+
+
+@pytest.mark.parametrize("scdb", [False, True])
+def test_unknown_forum_version_stays_offline_even_when_preserved_or_repaired(scdb):
+    supported = _sink(scdb=scdb, frl=6)
+    source = _forum_v2(supported)
+    prefix = "79 00 00" if scdb else "d8 5d c4"
+    assert source.cta.hf_vsdb.raw_payload == bytes.fromhex(prefix + " 02 78 80 60")
+    assert any("Unsupported HDMI Forum version 2" in warning for warning in source.parse_warnings)
+    edited = mod.set_base_features(source, gamma=2.3)
+    assert edited.raw[:128] != source.raw[:128] and edited.raw[128:] == source.raw[128:]
+    # An unknown source cannot establish the limits for a replacement version 1 block.
+    for before, after in ((source, source), (source, edited), (supported, source), (source, supported)):
+        validate_draft(after.raw)
+        for validate in (validate_export, validate_candidate):
+            with pytest.raises(ValueError, match="Unsupported HDMI Forum version 2"):
+                validate(before.raw, after.raw)
+
+
+@pytest.mark.parametrize("scdb", [False, True])
+def test_unknown_forum_version_refuses_frl_edits_and_keeps_narrowed_copies_offline(scdb):
+    # VIC 16 fits either rate. Only the unknown layout prevents this apparent reduction.
+    original = _sink(scdb=scdb, frl=6)
+    reduced = _sink(scdb=scdb, frl=3)
+    assert mod.set_max_frl_rate(original, 3).raw == reduced.raw
+    source, donor = _forum_v2(original), _forum_v2(reduced)
+    with pytest.raises(ValueError, match="Unsupported HDMI Forum version 2"):
+        mod.set_max_frl_rate(source, 3)
+
+    edited, copied = copy_indexed_extensions(source.raw, _reg(1, donor.raw[128:]), "inf")
+    assert copied == (1,) and edited == donor.raw
+    review = review_document(source.raw, edited)
+    assert review["changed"] and review["can_draft"]
+    assert not review["valid_export"] and not review["can_activate"]
+    for validate in (validate_export, validate_candidate):
+        validate(original.raw, reduced.raw)
+        with pytest.raises(ValueError, match="Unsupported HDMI Forum version 2"):
+            validate(source.raw, edited)
+
+
+@pytest.mark.parametrize("scdb", [False, True])
+def test_unknown_forum_version_refuses_indirect_refresh_and_depth_edits(scdb):
+    original = _sink(scdb=scdb, frl=6)
+    variable = mod.set_vrr_range(original, 40, 0)
+    disabled = mod.set_vrr_goal(variable, 0, 0)
+    assert disabled.raw != variable.raw and disabled.raw == mod.set_vrr_range(variable, 0, 0).raw
+    with pytest.raises(ValueError, match="Unsupported HDMI Forum version 2"):
+        mod.set_vrr_goal(_forum_v2(variable), 0, 0)
+
+    deep = mod.set_hdmi_forum_features(original, dc_420_30bit=True)
+    assert deep.raw != original.raw and mod.limit_color_depth(deep, 8).raw == original.raw
+    with pytest.raises(ValueError, match="Unsupported HDMI Forum version 2"):
+        mod.limit_color_depth(_forum_v2(deep), 8)
+
+
+def _dsc_profile(scdb, tail, frl=6):
+    # Independent HF-VSDB and HF-SCDB vectors. VIC 16 fits even without FRL or DSC.
+    sink = _sink(scdb=scdb, frl=frl)
+    video, hdmi, forum = cta_records(sink.cta.raw)
+    payload = forum.payload + bytes.fromhex("40 00 00 " + tail)
+    return sink.raw[:128] + cta(video.wire, hdmi.wire, encode_cta(forum.tag, payload))
+
+
+@pytest.mark.parametrize("scdb", [False, True])
+@pytest.mark.parametrize(("frl", "tail", "issue"), [
+    (0, "80 05 00", "nonzero HDMI Forum FRL"),
+    (6, "80 05 00", "nonzero DSC FRL"),
+    (6, "80 60 00", "nonzero slice selector"),
+    (6, "80", "nonzero DSC FRL"),
+    (6, "40 00 00", "DSC format flags"),
+    (6, "08 00 00", "DSC format flags"),
+    (6, "07 00 00", "DSC format flags"),
+    (6, "00 60 00", "DSC FRL rate 6"),
+    (6, "00 05 00", "slice selector is 5"),
+    (6, "00 00 05", "DSC chunk code 5"),
+])
+def test_copied_dsc_companions_require_a_coherent_final_record(scdb, frl, tail, issue):
+    original = _dsc_profile(scdb, "ff 65 05")
+    donor = _dsc_profile(scdb, tail, frl)
+    edited, copied = copy_indexed_extensions(original, _reg(1, donor[128:]), "inf")
+    assert copied == (1,) and edited == donor
+    validate_draft(edited)
+    malformed = parse_edid(edited)
+    inherited = mod.set_base_features(malformed, gamma=2.3)
+    repaired = mod.set_dsc_1p2(malformed, False)
+    assert not repaired.cta.hf_vsdb.issues
+    for validate in (validate_export, validate_candidate):
+        with pytest.raises(ValueError, match=issue):
+            validate(original, edited)
+        validate(edited, inherited.raw)
+        validate(edited, repaired.raw)
+
+
+@pytest.mark.parametrize("scdb", [False, True])
+def test_disabling_dsc_clears_companions_and_preserves_qms(scdb):
+    original = _dsc_profile(scdb, "ff 65 c5")
+    source = parse_edid(original)
+    disabled = mod.set_hdmi_forum_features(source, dsc_1p2=False)
+    assert disabled.raw == _dsc_profile(scdb, "30 00 c0")
+    assert mod.set_dsc_1p2(source, False).raw == disabled.raw
+    assert mod.set_dsc_1p2(disabled, False).raw == disabled.raw
+    assert not disabled.cta.hf_vsdb.issues
+    assert mod.set_hdmi_forum_features(source, dsc_1p2=False, qms_tfr_max=False).raw == _dsc_profile(scdb, "10 00 c0")
+    with pytest.raises(ValueError, match="disabling DSC"):
+        mod.set_hdmi_forum_features(source, dsc_1p2=False, dsc_all_bpp=True)
+    short = _sink(scdb=scdb)
+    assert mod.set_dsc_1p2(short, False).raw == short.raw
+    for validate in (validate_export, validate_candidate):
+        validate(original, disabled.raw)
+        validate(_dsc_profile(scdb, "7f 65 c5"), disabled.raw)
+
+
+@pytest.mark.parametrize("scdb", [False, True])
+def test_active_dsc_zero_chunk_is_one_kib_and_missing_is_unclaimed(scdb):
+    short = parse_edid(_dsc_profile(scdb, "80 65"))
+    active = mod.set_dsc_max_chunk_bytes(short, 1)
+    assert active.raw == _dsc_profile(scdb, "80 65 00")
+    assert mod.set_dsc_max_chunk_bytes(active, 0).raw == active.raw
+    assert active.cta.hf_vsdb.dsc_max_chunk_bytes == 1024 and not active.cta.hf_vsdb.issues
+    assert short.cta.hf_vsdb.dsc_max_chunk_kib is None
+    for validate in (validate_export, validate_candidate):
+        validate(_dsc_profile(scdb, "80 65 05"), active.raw)
+        with pytest.raises(ValueError, match="DSC chunk limit"):
+            validate(short.raw, active.raw)
 
 
 @pytest.mark.parametrize("scdb", [False, True])

@@ -192,6 +192,14 @@ def test_clear_does_not_recommend_an_unavailable_restore(tmp_path, large, guard,
     assert str(saved) in text and MESSAGE in text and "restore-override" not in text
 
 
-def test_unconfirmed_recovery_does_not_offer_an_unknown_flag(caplog):
-    assert main(["restore-override", "saved.bin"]) != 0
+def test_unconfirmed_recovery_does_not_offer_an_unknown_flag(guard, caplog, capsys):
+    assert main(["clear-override", PORT]) == 1
     assert "--confirm" in caplog.text and "--dry-run" not in caplog.text
+
+    caplog.clear()
+    args = ["restore-override", "saved.bin"]
+    assert main(args) == 1
+    assert "--dry-run to preview" in caplog.text and "--confirm" in caplog.text
+    assert main([*args, "--json"]) == 1
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert "--dry-run to preview" in error and "--confirm to restore" in error

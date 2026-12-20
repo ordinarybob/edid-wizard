@@ -20,7 +20,8 @@ def witnessed(record: Installation, current_boot: str) -> bool:
     pending, installed, applied, _, claim = record.roots.trial_files(record.connector)
     expected = witness(record, current_boot)
     return (
-        regular_file(pending) is None and regular_file(claim) is None
+        current_boot == record.boot
+        and regular_file(pending) is None and regular_file(claim) is None
         and all(regular_file(p) is not None and p.read_bytes() == expected for p in (installed, applied))
     )
 

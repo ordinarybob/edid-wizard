@@ -268,6 +268,78 @@ def test_expert_speaker_presets_reset_and_reserved_metadata(display_page):
 
 
 @pytest.mark.e2e
+@pytest.mark.parametrize(("code", "ext", "channels", "rates", "fields", "wire"), [
+    (1, None, 8, [32, 44.1, 48, 88.2, 96, 176.4, 192], {"bit_depths": [16, 20, 24]}, "0f 7f 07"),
+    (2, None, 8, [32, 44.1, 48, 88.2, 96, 176.4, 192], {"max_bitrate_kbps": 640}, "17 7f 50"),
+    (15, 6, 8, [32, 44.1, 48, 88.2, 96],
+     {"codec_flags": {"frame_length_960": True, "frame_length_1024": True, "system_h": False}}, "7f 1f 36"),
+    (15, 11, None, [32, 44.1, 48, 88.2, 96, 176.4, 192],
+     {"level": 0, "codec_flags": {"low_complexity": True, "baseline": True}}, "78 7f 5b"),
+    (15, 12, None, [44.1, 48, 96, 192], {"format_flags": 0}, "78 56 60"),
+])
+def test_expert_cru_audio_defaults_review_only_selected_fields(display_page, code, ext, channels, rates, fields, wire):
+    source = _source("83 0f 08 00").raw
+    page = ui.start(display_page, source)
+    ui.view(page, "extensions")
+    page.get_by_label("CTA controls…", exact=True).select_option(label="Add audio format")
+    d = ui.dialog(page)
+    defaults = d.get_by_role("button", name="Use CRU defaults", exact=True)
+    assert defaults.is_disabled()
+    ui.set_field(page, "list_target", "new")
+    ui.set_field(page, "channels", 2)
+    ui.set_field(page, "sample_rates_khz", 48)
+    ui.set_field(page, "format_code", code)
+    expected = {"create": True, "format_code": code, "channels": channels, "sample_rates_khz": rates, **fields}
+    if ext is not None:
+        assert defaults.is_disabled()
+        ui.set_field(page, "format_code_extension", ext)
+        expected["format_code_extension"] = ext
+    assert d.locator("[data-field=sample_rates_khz]").input_value() == "48"
+    defaults.click()
+    assert d.locator("[data-field=channels]").input_value() == ("2" if channels is None else "8")
+    assert ui.current(page) == source and not display_page.bodies("/api/modify")
+    ui.review(page)
+    (operation,) = display_page.bodies("/api/modify")[-1]["modifications"]
+    assert operation == {"type": "add_audio_format", "extension": 1, "params": expected}
+    ui.accept(page)
+    assert parse_edid(ui.current(page)).cta.audio_data_block[0].raw == bytes.fromhex(wire)
+    assert not display_page.bodies("/api/write")
+
+
+def _audio_control_order(dialog):
+    controls = dialog.locator('[data-field]:visible, button:visible:has-text("Use CRU defaults")')
+    return controls.evaluate_all("items => items.map(item => item.dataset.field || item.textContent)")
+
+
+@pytest.mark.e2e
+def test_expert_cru_audio_defaults_keep_speaker_check_and_manual_edits(display_page):
+    source = _source().raw
+    page = ui.start(display_page, source)
+    ui.view(page, "extensions")
+    page.get_by_label("CTA controls…", exact=True).select_option(label="Add audio format")
+    d = ui.dialog(page)
+    defaults = d.get_by_role("button", name="Use CRU defaults", exact=True)
+    ui.set_field(page, "format_code", 15)
+    ui.set_field(page, "format_code_extension", 7)  # DRA has no CRU preset.
+    assert defaults.is_disabled()
+    ui.set_field(page, "format_code", 1)
+    assert _audio_control_order(d) == [
+        "list_target", "format_code", "Use CRU defaults", "channels", "sample_rates_khz", "bit_depths", "position",
+    ]
+    defaults.click()
+    d.get_by_role("button", name="Review changes", exact=True).click()
+    error = d.locator(".ew-error")
+    error.wait_for()
+    assert "Speaker Allocation Data Block" in error.inner_text()
+    assert ui.current(page) == source
+    ui.set_field(page, "channels", 2)
+    ui.review(page)
+    ui.accept(page)
+    assert parse_edid(ui.current(page)).cta.audio_data_block[0].raw == bytes.fromhex("09 7f 07")
+    assert not display_page.bodies("/api/write")
+
+
+@pytest.mark.e2e
 def test_expert_audio_only_sends_fields_for_the_selected_codec(display_page):
     page = ui.start(display_page, _source().raw)
     ui.view(page, "extensions")
@@ -275,6 +347,10 @@ def test_expert_audio_only_sends_fields_for_the_selected_codec(display_page):
     d = ui.dialog(page)
     ui.set_field(page, "format_code", 15)
     ui.set_field(page, "format_code_extension", 6)
+    assert _audio_control_order(d) == [
+        "list_target", "format_code", "format_code_extension", "Use CRU defaults", "channels", "sample_rates_khz",
+        "frame_length_960", "frame_length_1024", "system_h", "position",
+    ]
     ui.set_field(page, "channels", 2)
     ui.set_field(page, "system_h", "true")
     ui.set_field(page, "format_code_extension", 11)
@@ -287,6 +363,10 @@ def test_expert_audio_only_sends_fields_for_the_selected_codec(display_page):
     assert parse_edid(ui.current(page)).cta.audio_data_block[0].raw == bytes.fromhex("7d 04 5b")
     page.locator("#organizer .ew-record summary").first.click()
     ui.control(page, "set_audio_format").click()
+    assert d.get_by_role("button", name="Use CRU defaults", exact=True).count() == 0
+    assert _audio_control_order(d) == [
+        "format_code", "format_code_extension", "level", "sample_rates_khz", "low_complexity", "baseline",
+    ]
     ui.set_field(page, "baseline", "false")
     ui.review(page)
     ui.accept(page)
@@ -438,6 +518,42 @@ def test_room_dimensions_focus_first_missing_axis_and_clear_stale_errors(display
 
 
 @pytest.mark.e2e
+def test_cta_shortcuts_preserve_room_and_speaker_metadata(display_page):
+    audio = "23 79 04 69"
+    room = "eb 13 e1 01 00 00 10 10 08 00 40 00"
+    locations = "e8 14 20 00 61 1f 40 40 00"
+    page = ui.start(display_page, _source(audio, room, locations).raw)
+    ui.view(page, "extensions")
+    menu = page.get_by_label("CTA controls…", exact=True)
+    menu.select_option(label="Room configuration")
+    ui.set_field(page, "y_max", "18")
+    ui.review(page)
+    ui.accept(page)
+    resized = "eb 13 e1 01 00 00 10 12 08 00 40 00"
+    assert ui.current(page) == _source(audio, resized, locations).raw
+
+    menu.select_option(label="Speaker locations")
+    ids = ui.dialog(page).locator("select[data-field=speaker_id]")
+    assert ids.count() == 2
+    ids.last.select_option("1")
+    ui.review(page)
+    ui.accept(page)
+    assert ui.current(page) == _source(audio, resized, "e8 14 20 00 61 01 40 40 00").raw
+
+
+@pytest.mark.e2e
+def test_repeated_speaker_locations_require_a_record_selection(display_page):
+    source = _source("23 79 04 69", "e5 13 61 01 00 00", "e3 14 20 00", "e3 14 21 01")
+    page = ui.start(display_page, source.raw)
+    ui.view(page, "extensions")
+    menu = page.get_by_label("CTA controls…", exact=True)
+    assert "Speaker locations" not in menu.locator("option").all_text_contents()
+    ui.control(page, "set_speaker_locations").nth(1).click()
+    assert ui.dialog(page).locator("select[data-field=speaker_id]").input_value() == "1"
+    ui.dismiss(page)
+
+
+@pytest.mark.e2e
 def test_speaker_location_menu_uses_individual_ids_and_keeps_xyz(display_page):
     source = _source("23 79 04 69", "e8 13 61 01 00 00 10 10 08", "e8 14 20 00 61 1f 40 40 00")
     page = ui.start(display_page, source.raw)
@@ -454,6 +570,26 @@ def test_speaker_location_menu_uses_individual_ids_and_keeps_xyz(display_page):
         [0, 0, True, None], [1, 1, True, [1, 1, 0]],
     ]
     ui.dismiss(page)
+
+
+@pytest.mark.e2e
+def test_speaker_location_reorder_keeps_reserved_values_in_their_rows(display_page):
+    records = ("23 79 04 69", "e8 13 61 01 00 00 10 10 08")
+    source = _source(*records, "e8 14 e0 80 c0 00 40 21 1c").raw
+    page = ui.start(display_page, source)
+    ui.view(page, "extensions")
+    ui.control(page, "set_speaker_locations").click()
+    d = ui.dialog(page)
+    ids = d.locator("select[data-field=speaker_id]")
+    assert ids.first.locator("option[value='28']").count() == 0
+    assert ids.last.input_value() == "28"
+    assert "Reserved" in ids.last.locator("option:checked").inner_text()
+    d.get_by_role("button", name="Move row 2 up", exact=True).click()
+    assert ids.first.input_value() == "28"
+    ui.review(page)
+    assert ui.current(page) == source
+    ui.accept(page)
+    assert ui.current(page) == _source(*records, "e8 14 21 1c e0 80 c0 00 40").raw
 
 
 @pytest.mark.e2e

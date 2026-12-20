@@ -6,6 +6,7 @@ import pytest
 
 from edid_wizard.editor import inspect_document
 from edid_wizard.format import format_all_fields
+from edid_wizard.modifier.blocks import add_extension
 from edid_wizard.modifier.goals import cap_refresh, limit_color_depth
 from edid_wizard.parser import DisplayInfoBlock, DisplayInfoCurve, parse_displayinfo_block, parse_edid
 from edid_wizard.parser.displayinfo import check_displayinfo_timing
@@ -257,6 +258,25 @@ def test_delivery_checks_against_original_interface_and_modes() -> None:
         validate_candidate(_edid(), source)
     # An untouched timing can survive an existing reporting discrepancy.
     validate_candidate(_edid(_PROJECTOR), _edid(_PROJECTOR))
+
+
+def test_first_cta_exposes_lower_clock_below_di_ext_minimum() -> None:
+    # VIC 83 in standards/cta/vic.csv. 1680×720p60, totals 2200×750, positive sync.
+    # The first CTA makes Linux pair the 99,000 kHz DTD with 98,901 kHz (59.940 Hz).
+    dtd = bytes.fromhex("ac 26 90 08 62 d0 1e 20 04 28 55 40 08 22 21 00 00 1e")
+
+    def pair(minimum_mhz: int) -> tuple[bytes, bytes]:
+        info = _change(_CRT, 9, bytes([minimum_mhz]))
+        original = _change(_edid(info), 54, dtd)
+        return original, add_extension(parse_edid(original), "cta").raw
+
+    original, with_cta = pair(99)
+    validate_export(original, with_cta)
+    with pytest.raises(ValueError, match=r"1680×720p 59\.940 Hz conflicts with DI-EXT per-link"):
+        validate_candidate(original, with_cta)
+    validate_candidate(*pair(98))
+    # A gamma edit inherits the same out-of-range clock without exposing a new one.
+    validate_candidate(with_cta, _change(with_cta, 23, b"\x79"))
 
 
 def test_refresh_cap_keeps_legacy_flag_and_scaler_metadata() -> None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from .._capabilities import _rows
 from ..layout import Record, collections, encode_cta
 from ..parser import OUI_HDMI, OUI_HF_VSDB, DisplayIdBlock, DisplayInfoBlock, EdidData
@@ -15,6 +17,7 @@ from ..parser.cta import (
     _parse_dolby_vision_vsvdb,
     _parse_hdmi_vsdb,
     _parse_hf_vsdb,
+    forum_version_issue,
 )
 from ..parser.models import HdmiVsdb, HfVsdb
 from ..signals import HDMI_VICS, video_code
@@ -98,7 +101,7 @@ def _forum(edid: EdidData, record_index: int | None) -> tuple[int, bytearray]:
     if not matches:
         raise ValueError("No HF-VSDB or SCDB in CTA block or selected record")
     index, record = matches[0]
-    _parse_hf_vsdb(record.payload)
+    _parse_hf_vsdb(record.payload, require_v1=True)
     return index, bytearray(record.payload)
 
 
@@ -153,12 +156,14 @@ def add_hdmi_forum(edid: EdidData, *, scdb: bool = False) -> EdidData:
 def validate_frl_rate(edid: EdidData, proposed_rate: int) -> list[str]:
     """Warn about increases. The final hardware gate compares the complete documents."""
     warnings: list[str] = []
-    if edid.cta and edid.cta.hf_vsdb and proposed_rate > edid.cta.hf_vsdb.max_frl_rate:
-        current = edid.cta.hf_vsdb.max_frl_rate
-        warnings.append(
-            f"Proposed FRL rate {proposed_rate} exceeds display's current max ({current}). "
-            "Display Protection requires the original link limit."
-        )
+    if edid.cta and (hf := edid.cta.hf_vsdb):
+        if issue := forum_version_issue(hf.version):
+            warnings.append(issue)
+        elif proposed_rate > hf.max_frl_rate:
+            warnings.append(
+                f"Proposed FRL rate {proposed_rate} exceeds display's current max ({hf.max_frl_rate}). "
+                "Display Protection requires the original link limit."
+            )
     if proposed_rate > 0 and edid.cta and edid.cta.hdmi_vsdb and edid.cta.hdmi_vsdb.max_tmds_clock_mhz < 340:
         clock = edid.cta.hdmi_vsdb.max_tmds_clock_mhz
         warnings.append(
@@ -241,16 +246,23 @@ def set_hdmi_forum_features(
     dsc_10bpc: bool | None = None,
     record_index: int | None = None,
 ) -> EdidData:
-    """Edit SCDC, 4:2:0 deep color, gaming and DSC flags independently."""
+    """Edit Forum flags. Turning DSC off clears its format and transport fields."""
     index, data = _forum(edid, record_index)
     fields = locals()
     for name, (offset, mask) in HF_FLAGS.items():
         _bit(data, offset, mask, fields[name])
+    if dsc_1p2 is False:
+        if any((dsc_native_420, dsc_all_bpp, dsc_16bpc, dsc_12bpc, dsc_10bpc)):
+            raise ValueError("Cannot enable DSC format flags while disabling DSC 1.2")
+        # Leave QMS transition flags, reserved chunk bits and short records intact.
+        _put(data, 10, 0x4F, 0)
+        _put(data, 11, 0xFF, 0)
+        _put(data, 12, 0x3F, 0)
     return _replace(edid, index, data)
 
 
 def set_dsc_1p2(edid: EdidData, enabled: bool, *, record_index: int | None = None) -> EdidData:
-    """Set DSC 1.2a support."""
+    """Set DSC 1.2a support. Disabling it also clears DSC flags, FRL rate, slices and chunk size."""
     return set_hdmi_forum_features(edid, dsc_1p2=_boolean(enabled, "enabled"), record_index=record_index)
 
 
@@ -293,27 +305,33 @@ def set_dsc_frl_rate(edid: EdidData, rate: int, *, record_index: int | None = No
     return _replace(edid, index, data)
 
 
-def _tmds(value: int, *, forum: bool) -> int:
+def _tmds(value: int, *, forum: bool, allow_unassigned: bool) -> int:
     label = "TMDS character rate" if forum else "TMDS clock"
+    _boolean(allow_unassigned, "Allow unassigned TMDS codes")
     if type(value) is int and value >= 0 and value % 5:
         raise ValueError(f"{label} must be a multiple of 5 MHz")
-    _number(value, 0, 600 if forum else 340, label)
-    if forum and 0 < value <= 340:
+    maximum = 600 if forum else 340
+    _number(value, 0, 1275 if allow_unassigned else maximum, label)
+    if forum and not allow_unassigned and 0 < value <= 340:
         raise ValueError("Forum TMDS character rate must be 0 or 345-600 MHz")
     return value // 5
 
 
-def set_max_tmds_character_rate(edid: EdidData, rate_mhz: int, *, record_index: int | None = None) -> EdidData:
-    """Set the HDMI Forum TMDS character rate in exact 5 MHz units."""
-    value = _tmds(rate_mhz, forum=True)
+def set_max_tmds_character_rate(
+    edid: EdidData, rate_mhz: int, *, allow_unassigned: bool = False, record_index: int | None = None,
+) -> EdidData:
+    """Set the Forum TMDS rate in 5 MHz steps. Unassigned codes are for offline drafts."""
+    value = _tmds(rate_mhz, forum=True, allow_unassigned=allow_unassigned)
     index, data = _forum(edid, record_index)
     _put(data, 4, 255, value)
     return _replace(edid, index, data)
 
 
-def set_hdmi_tmds_clock(edid: EdidData, clock_mhz: int, *, record_index: int | None = None) -> EdidData:
-    """Set the legacy HDMI TMDS clock from 0 to 340 MHz in exact 5 MHz units."""
-    value = _tmds(clock_mhz, forum=False)
+def set_hdmi_tmds_clock(
+    edid: EdidData, clock_mhz: int, *, allow_unassigned: bool = False, record_index: int | None = None,
+) -> EdidData:
+    """Set the legacy TMDS clock in 5 MHz steps. Unassigned codes are for offline drafts."""
+    value = _tmds(clock_mhz, forum=False, allow_unassigned=allow_unassigned)
     index, data = _legacy(edid, record_index)
     _put(data, 6, 255, value)
     return _replace(edid, index, data)
@@ -398,19 +416,30 @@ def set_hdmi_latency(
     audio_supported: bool | None = None,
     interlaced_video_supported: bool | None = None,
     interlaced_audio_supported: bool | None = None,
+    unknown: list[Literal["video", "audio", "interlaced_video", "interlaced_audio"]] | None = None,
     record_index: int | None = None,
 ) -> EdidData:
-    """Insert, update or remove latency pairs without consuming following HDMI video bytes."""
+    """Edit latency pairs. Names in unknown write code 0 without changing the other times."""
     values = (video_ms, audio_ms, interlaced_video_ms, interlaced_audio_ms)
     support = (video_supported, audio_supported, interlaced_video_supported, interlaced_audio_supported)
     for value in (include, include_interlaced, *support):
         if value is not None:
             _boolean(value, "Latency flag")
-    names = ("video_ms", "audio_ms", "interlaced_video_ms", "interlaced_audio_ms")
-    for name, duration in zip(names, values, strict=True):
-        if duration is not None and _number(duration, 0, 500, name) % 2:
-            raise ValueError(f"{name} must be a multiple of 2 ms")
-    requested = [ms is not None or flag is not None for ms, flag in zip(values, support, strict=True)]
+    channels = ("video", "audio", "interlaced_video", "interlaced_audio")
+    if unknown is None:
+        unknown = []
+    if not isinstance(unknown, list) or any(key not in channels for key in unknown):
+        raise ValueError("Unknown latency channels must be video, audio, interlaced_video or interlaced_audio")
+    if len(set(unknown)) != len(unknown):
+        raise ValueError("Duplicate unknown latency channel")
+    requested = []
+    for key, duration, flag in zip(channels, values, support, strict=True):
+        if duration is not None and _number(duration, 0, 500, key + "_ms") % 2:
+            raise ValueError(f"{key}_ms must be a multiple of 2 ms")
+        supplied = duration is not None or flag is not None
+        if key in unknown and supplied:
+            raise ValueError(f"Cannot mark {key} latency unknown while setting its duration or support")
+        requested.append(supplied or key in unknown)
     if not any(requested) and include is None and include_interlaced is None:
         return edid
     if include is False and (any(requested) or include_interlaced):
@@ -435,7 +464,7 @@ def set_hdmi_latency(
             pairs[slot] = 255
         elif ms is not None:
             pairs[slot] = ms // 2 + 1
-        elif flag and pairs[slot] == 255:
+        elif channels[slot] in unknown or (flag and pairs[slot] == 255):
             pairs[slot] = 0
     _put(data, 7, 192, {0: 0, 2: 128, 4: 192}[size])
     data[8 : 8 + old_length] = pairs
