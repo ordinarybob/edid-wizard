@@ -92,6 +92,51 @@ def check_identifiers():
     assert all(record.decoded is None for record in mixed.cta.records)
 
 
+def check_cids():
+    examples = {row["id"]: wire for wire, row in rows("vendors") if row["registry"] == "CID"}
+    assert set(examples) == {"CA125C", "1ABBFB"}
+    assert examples["CA125C"][:4] == hx("75 5c12ca")
+    assert examples["1ABBFB"] == hx("65 fbbb1a 01 02")
+    for wire in (examples["1ABBFB"], hx("65 fbbb1a a5 5a")):
+        doc = sink(wire, VIDEO)
+        first, second = doc.cta.records
+        assert first.decoded is None and first.payload[3:] == wire[4:]
+        assert second.decoded[0].vic == 16
+        entry = inspect_document(doc)["extensions"][0]["records"][0]
+        assert entry["name"] == "UHD Alliance capabilities" and "summary" not in entry
+        assert hx(entry["wire"]) == wire
+
+    # ETSI Table E.3 supplies just the prefix here. Complete its declared
+    # length with opaque filler, without assigning the misnumbered flags.
+    prefix = hx("e5 01 b19fea")
+    for filler in (b"\0", b"\xff"):
+        wire = prefix + filler
+        first, second = sink(wire, VIDEO).cta.records
+        assert first.tag == 7 and first.payload[0] == 1 and first.decoded is None
+        assert int.from_bytes(first.payload[1:4], "little") == 0xEA9FB1
+        assert encode_cta(first.tag, first.payload) == wire and second.decoded[0].vic == 16
+
+
+def check_microsoft():
+    identifier = hx("00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff")
+    for version, flags, expected in (
+        (1, 0x07, "Virtual reality (0x07)"),
+        (2, 0x08, "Augmented reality (0x08)"),
+        (3, 0x44, "Desktop productivity (0x04) · Desktop · Requests Windows compositor only"),
+        (3, 0x30, "Video wall (0x10) · Outside desktop · Allows other compositors on Windows"),
+    ):
+        wire = hx("75 5c12ca") + bytes([version, flags]) + identifier
+        doc = sink(wire)
+        item = inspect_document(doc)["extensions"][0]["records"][0]
+        assert item["name"] == "Microsoft capabilities"
+        assert item["summary"] == f"Microsoft v{version} · {expected}"
+        assert hx(item["wire"]) == wire and doc.cta.records[0].payload[5:] == identifier
+    # An unfamiliar version or truncated ID cannot establish display usage.
+    for wire in (hx("75 5c12ca 04 44") + identifier, hx("74 5c12ca 03 44") + identifier[:-1]):
+        item = inspect_document(sink(wire))["extensions"][0]["records"][0]
+        assert "summary" not in item and hx(item["wire"]) == wire
+
+
 def check_framing():
     for tag, ext in ((3, b""), (7, b"\x01"), (7, b"\x11")):
         for count in (0, 1, 2, 3, 31 - len(ext)):
@@ -165,13 +210,19 @@ def check_amd_lengths():
     for size in range(15, 32):
         wire = bytes([96 + size]) + AMD[1:] + bytes([3] * (size - 15))
         doc = sink(wire)
-        assert doc.cta.amd_vsdb.raw_payload == wire[1:]
+        amd = doc.cta.amd_vsdb
+        assert amd.raw_payload == wire[1:]
+        # CRU FreeSyncRangeClass reads only these ten bits even on longer records.
+        cru_max = wire[14] + 256 * (wire[15] & 3)
+        assert cru_max == 360 and amd.legacy_max_refresh_rate_hz == 144
+        assert amd.max_refresh_rate_hz == cru_max + (3072 if size >= 21 else 0)
         if size <= 21:
             assert link_limits(doc).amd_max == (360 if size < 21 else 3432)
         else:
             assert "Linux DRM ignores" in doc.cta.amd_vsdb.issues[0]
-            assert link_limits(doc).amd_max == 0
+            assert (link_limits(doc).amd_min, link_limits(doc).amd_max) == (0, 0)
             validate_candidate(doc.raw, doc.raw)
+            validate_candidate(doc.raw, document())
             edit = set_freesync_range(doc, 48, 120)
             assert edit.cta.amd_vsdb.raw_payload[21:] == wire[22:]
             validate_export(doc.raw, edit.raw)
@@ -181,11 +232,68 @@ def check_amd_lengths():
     narrow = set_freesync_range(old, 48, 300)
     assert narrow.raw == document(hx("6f 1a0000 03 41 30 90 42 c4 10 20 30 40 2c f1"))
     validate_candidate(old.raw, narrow.raw)
+    fields = dict(format_all_fields(narrow))
+    assert fields["AMD Legacy Max (Hz)"] == "144" and fields["AMD FreeSync Max (Hz)"] == "300"
+    assert fields["AMD Luminance Codes"] == "16, 32, 48, 64"
+    reduced = set_freesync_range(narrow, 48, 120)
+    assert reduced.cta.amd_vsdb.legacy_max_refresh_rate_hz == 120
+    validate_candidate(narrow.raw, reduced.raw)
+    higher_legacy = hx("6f 1a0000 03 41 30 91 42 c4 10 20 30 40 2c f1")
+    rejected("AMD display", validate_candidate, old.raw, document(higher_legacy))
     rejected("legacy fallback", set_freesync_range, old, 150, 300)
     rejected("FreeSync", validate_export, old.raw, set_freesync_range(old, 40, 361).raw)
     for position, value in ((7, 255), (8, 3), (9, 0), (10, 99), (15, 5)):
         changed = AMD[:position] + bytes([value]) + AMD[position + 1:]
         rejected("AMD display", validate_candidate, old.raw, document(changed))
+
+
+def check_amd_vcp():
+    # This probe concerns the declaration. The active driver can still apply a filter.
+    for vcp in (0, 0x42):
+        doc = sink(AMD[:8] + bytes([vcp]) + AMD[9:])
+        amd = doc.cta.amd_vsdb
+        assert amd.freesync_supported and amd.freesync_vcp_code == vcp
+        assert (link_limits(doc).amd_min, link_limits(doc).amd_max) == (40, 360)
+
+    # October connector fixture with the control code varied alone.
+    # This record provides the parsed inputs to the Linux decision check.
+    example = hx("6f 1a0000 03 01 18 00 00 00 00 00 00 00 3c 00")
+    for code in (0, 0xe3):
+        doc = sink(example[:8] + bytes([code]) + example[9:])
+        amd = doc.cta.amd_vsdb
+        assert (amd.version, amd.freesync_supported, amd.freesync_vcp_code) == (3, True, code)
+        assert (link_limits(doc).amd_min, link_limits(doc).amd_max) == (24, 60)
+
+    # AMD/Xilinx HDMI PassThrough SampleEdid_2 at offsets 180–193.
+    sample = hx("6d 1a0000 02 1b 1e 90 00 04 64 32 14 00")
+    example = parse_edid(document(sample, embedded=False, flags=0))
+    (record,) = example.cta.records
+    assert encode_cta(record.tag, record.payload) == sample
+    declared = record.decoded
+    assert (declared.version, declared.feature_caps) == (2, 0x1B)
+    assert declared.freesync_supported and declared.freesync_vcp_code == 0
+    assert bytes(declared.luminance_codes) == hx("64 32 14 00")
+    advertised = link_limits(example)
+    assert (advertised.amd_min, advertised.amd_max) == (30, 144)
+
+    # Isolate SDC4197 and LG in DisplayID CTA collections and Innolux and Samsung in CTA extensions.
+    for wire, embedded, version, low, high, luminance in (
+        (hx("73 1a0000 03 03 30 78 00 a0 74 02 60 02 78 00 00 00 00 8d"), True, 3, 48, 120, hx("74 02 60 02")),
+        (hx("6f 1a0000 03 01 28 3c 00 00 53 51 53 51 3c 00"), True, 3, 40, 60, hx("53 51 53 51")),
+        (hx("68 1a0000 01 01 28 3c 00"), False, 1, 40, 60, b""),  # N140JCA-ELK, 84h–8Ch
+        (hx("68 1a0000 01 01 30 4b 00"), False, 1, 48, 75, b""),  # Samsung S22C31x HDMI, offset 147
+        (hx("72 1a0000 03 01 30 78 00 00 00 00 00 00 78 00 00 00 00"), False, 3, 48, 120, bytes(4)),  # N160JME-GL2
+        (hx("72 1a0000 03 01 3c a5 00 00 00 00 00 00 a5 00 00 00 00"), False, 3, 60, 165, bytes(4)),  # N160JME-GE2
+    ):
+        doc = parse_edid(document(wire, embedded=embedded, flags=0))
+        (record,) = doc.displayid.nested_cta_records if embedded else doc.cta.records
+        assert encode_cta(record.tag, record.payload) == wire
+        amd = record.decoded
+        assert amd.version == version and amd.feature_caps == wire[5] and amd.freesync_supported
+        assert amd.freesync_vcp_code == 0 and bytes(amd.luminance_codes) == luminance
+        assert (amd.min_refresh_rate_hz, amd.legacy_max_refresh_rate_hz, amd.max_refresh_rate_hz) == (low, high, high)
+        link = link_limits(doc)
+        assert (link.amd_min, link.amd_max) == (low, high)
 
 
 def check_vision():
@@ -244,14 +352,27 @@ def check_vision_v2():
             assert bool(dv.issues) == (depth == 3)
     rejected("exactly", set_dolby_vision, base, target_min_pq=1)
     rejected("exactly", set_dolby_vision, base, target_max_pq=4095)
-    # These plausible prefixes have unsupported lengths or versions.
-    for version, size in ((0, 16), (0, 18), (0, 21), (1, 8), (1, 9), (1, 11), (2, 2), (3, 7)):
-        raw = bytes([228 + size]) + hx("01 46d000") + bytes([32 * version]) + bytes(size - 1)
-        doc = sink(raw)
-        dv = doc.cta.dolby_vision_vsdb
-        assert dv.issues and not dv.profile and dv.raw_payload == raw[2:]
-        rejected("Unsupported", set_dolby_vision, doc, global_dimming=True)
-        validate_candidate(doc.raw, doc.raw)
+
+
+def check_vision_sizes():
+    # Subtract the extended tag and the three identifier bytes from the 31-byte limit.
+    for version, supported in ((0, (17,)), (1, (7, 10)), (2, range(7, 28)), (3, ())):
+        for size in range(1, 28):
+            raw = bytes([228 + size]) + hx("01 46d000") + bytes([32 * version]) + bytes(size - 1)
+            if version == 0 and size == 21:
+                raw = raw[:-4] + hx("a5 5a 12 34")
+            doc = sink(raw)
+            dv = doc.cta.dolby_vision_vsdb
+            assert dv.version == version and dv.raw_payload == raw[2:]
+            if size in supported:
+                assert dv.profile and dv.profile.version == version
+                dim = bytearray(raw)
+                dim[5 if version == 0 else 6] |= 1 if version == 1 else 4
+                assert set_dolby_vision(doc, global_dimming=True).raw == document(dim)
+            else:
+                assert dv.issues and dv.profile is None
+                rejected("Unsupported", set_dolby_vision, doc, global_dimming=True)
+                validate_candidate(doc.raw, doc.raw)
 
 
 def check_hdr10():
@@ -267,6 +388,13 @@ def check_hdr10():
                         obj.extra) == (version, full, peak, hx("aa bb"))
                 assert set_hdr10_plus(src, version, full_frame_peak_luminance_index=full,
                                       peak_luminance_index=peak).raw == document(wire)
+    # Synthetic version 1 with peak 7 and full-frame 1 from the libdisplay-info conversion functions.
+    # Samsung LS49AG95 and QCQ95S keep the same application version at two different peak indices.
+    for code, version, full, peak in ((0x75, 1, 1, 7), (0x01, 1, 0, 0), (0x81, 1, 0, 8), (0x76, 2, 1, 7)):
+        fields = dict(format_all_fields(sink(HDR[:-1] + bytes([code]))))
+        assert fields["HDR10+ (CTA record 0)"] == (
+            f"Application version {version}, full-frame peak index {full}, peak index {peak}"
+        )
     rejected("requires", validate_draft, document(hx("e4 01 8b8490")))
     rejected("application_version", set_hdr10_plus, src, 4)
     rejected("peak_luminance_index", set_hdr10_plus, src, 1, peak_luminance_index=16)
@@ -283,9 +411,17 @@ def check_audio():
         assert decoder.version == 1 and decoder.extra == b"\x5a"
         assert all(getattr(decoder, name) is value for name, value in wanted.items())
         assert set_dolby_audio(src, **wanted).raw == document(wire)
+    all_set = hx("e8 11 46d000 f8 ff 5a a5")
+    bits = ((5, 16), (5, 32), (5, 64), (5, 128), (6, 1))
+    for name, (index, mask) in zip(names, bits, strict=True):
+        wire = bytearray(all_set)
+        wire[index] ^= mask
+        assert set_dolby_audio(sink(all_set), **{name: False}).raw == document(wire)
     for code in range(1, 8):
-        doc = sink(hx("e6 11 46d000") + bytes([code, 0]))
-        assert doc.cta.records[0].decoded.version == code + 1
+        doc = sink(hx("e7 11 46d000") + bytes([0x88 | code, 0xFE, 0x5A]))
+        audio = doc.cta.records[0].decoded
+        assert audio.version == code + 1 and audio.extra == b"\x5a"
+        assert f"Version {code + 1}," in dict(format_all_fields(doc))["Dolby Audio (CTA record 0)"]
         rejected("version 1", set_dolby_audio, doc, center_zone=True)
     rejected("requires", validate_draft, document(hx("e5 11 46d000 70")))
     mute = parse_edid(document(flags=0))
@@ -371,6 +507,15 @@ def check_activation():
         edited = document(*altered, VISION, AMD)
         validate_export(src, edited)
         rejected("vendor-specific", validate_candidate, src, edited)
+    # Each record can be removed. Editing it offline does not establish device support.
+    for embedded in (False, True):
+        for wire in (HDR, AUDIO, hx("64 563412 a5"), hx("e5 01 563412 a5"), hx("e5 11 563412 a5")):
+            original = document(VIDEO, wire, embedded=embedded)
+            changed = document(VIDEO, wire[:-1] + bytes([wire[-1] ^ 0x10]), embedded=embedded)
+            validate_candidate(original, original)
+            validate_candidate(original, document(VIDEO, embedded=embedded))
+            validate_export(original, changed)
+            rejected("vendor-specific", validate_candidate, original, changed)
     for pos, mask in ((5, 1), (5, 2), (6, 4), (7, 1), (7, 2)):
         reduced = VISION[:pos] + bytes([VISION[pos] & ~mask]) + VISION[pos + 1:]
         validate_candidate(document(VISION), document(reduced))
@@ -387,6 +532,20 @@ def check_activation():
     rejected("Dolby Vision", validate_candidate, shorter.raw, document(VISION))
     tail = document(hx("ec") + VISION[1:] + b"\x01")
     rejected("Dolby Vision", validate_candidate, document(VISION), tail)
+    replaced = document(hx("ec") + VISION[1:] + b"\x02")
+    rejected("Dolby Vision", validate_candidate, tail, replaced)
+
+    # One profile supplies low latency and the other standard mode.
+    # No single original supplies both, even in a later repeated declaration.
+    def modes(bits):
+        return VISION[:7] + bytes([0x80 | bits]) + VISION[8:]
+
+    source = document(modes(1), modes(2))
+    validate_candidate(source, source)
+    validate_candidate(source, document(modes(1)))
+    for combined in (document(modes(2)), document(modes(1), modes(3))):
+        validate_export(source, combined)
+        rejected("Dolby Vision", validate_candidate, source, combined)
 
 
 if __name__ == "__main__":
@@ -407,11 +566,15 @@ if __name__ == "__main__":
     from edid_wizard.validation import link_limits, validate_candidate, validate_draft, validate_export
 
     check_identifiers()
+    check_cids()
+    check_microsoft()
     check_framing()
     check_amd()
     check_amd_lengths()
+    check_amd_vcp()
     check_vision()
     check_vision_v2()
+    check_vision_sizes()
     check_hdr10()
     check_audio()
     check_mixed()

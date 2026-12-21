@@ -18,7 +18,7 @@ python -m pip install ".[gui]"
 If you have **only a wheel**, use this command instead and adjust the path to your copy. The example files and [installation guide](INSTALL.md#personal-installation) are in the source archive.
 
 ```bash
-python -m pip install "./dist/edid_wizard-0.3.0-py3-none-any.whl[gui]"
+python -m pip install "./dist/edid_wizard-0.3.1-py3-none-any.whl[gui]"
 ```
 
 After installation, check the version, list the displays and start the editor.

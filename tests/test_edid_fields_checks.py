@@ -247,8 +247,8 @@ def test_inverted_range_is_no_evidence_for_an_expanded_operating_range(offset, d
 
 
 def test_displayid_sampled_transfer_supports_unspecified_base_gamma():
-    # Legacy 13h header with one 0Eh sampled transfer curve and an implicit final point.
-    section = bytes.fromhex("13 08 02 00 0e 00 05 00 04 00 40 80")
+    # The 0Eh record uses revision 0 and declares a white curve with its final sample implicit.
+    section = bytes.fromhex("13 08 02 00 0e 00 05 80 04 00 40 80")
     displayid = _block(b"\x70" + section + bytes([-sum(section) % 256]))
     source = _source(extensions=(displayid,))
     assert source.displayid.eotf.curves == (b"\x00\x40\x80",)

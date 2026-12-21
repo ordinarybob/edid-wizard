@@ -28,6 +28,7 @@ from .base import parse_base_block, parse_cvt_timing, parse_standard_timing, par
 from .cta import link_cta_records, parse_cta_block, resolve_vic
 from .displayid import parse_displayid_block
 from .displayinfo import parse_displayinfo_block
+from .dpvl import parse_dpvl_block
 from .localized import localized_issues, parse_localized_block
 from .models import (
     AmdVsdb,
@@ -61,6 +62,7 @@ from .models import (
     DisplayRangeLimits,
     DolbyVisionProfile,
     DolbyVisionVsdb,
+    DpvlBlock,
     EdidData,
     Extension,
     HdmiAudio,
@@ -113,6 +115,7 @@ __all__ = [
     "parse_cta_block",
     "parse_displayid_block",
     "parse_displayinfo_block",
+    "parse_dpvl_block",
     "AmdVsdb",
     "BaseBlock",
     "BaseBlockFeatures",
@@ -148,6 +151,7 @@ __all__ = [
     "DisplayRangeLimits",
     "DolbyVisionProfile",
     "DolbyVisionVsdb",
+    "DpvlBlock",
     "EdidData",
     "Extension",
     "HdmiVsdb",
@@ -189,7 +193,7 @@ def parse_edid(data: bytes) -> EdidData:
     extensions = []
     extra_blocks: list[bytes] = []
     for index, raw in enumerate(blocks[1:], 1):
-        decoded: CtaBlock | DisplayIdBlock | DisplayInfoBlock | VtbBlock | LocalizedBlock | None = None
+        decoded: CtaBlock | DisplayIdBlock | DisplayInfoBlock | VtbBlock | LocalizedBlock | DpvlBlock | None = None
         error: str | None = None
         try:
             if raw[0] == 0x02:
@@ -200,6 +204,9 @@ def parse_edid(data: bytes) -> EdidData:
                 decoded = parse_displayinfo_block(raw, base=base)
             elif raw[0] == 0x50:
                 decoded = parse_localized_block(raw)
+            elif raw[0] == 0x60 and (not raw[1] or raw[1] == 0x10 and raw[2] in (0, 0x10)):
+                # A zero version is invalid. Preserve later layouts without interpreting their fields.
+                decoded = parse_dpvl_block(raw)
             elif raw[0] == 0x70:
                 decoded = parse_displayid_block(raw)
             elif not validate_checksum(raw):

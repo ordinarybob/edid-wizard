@@ -55,6 +55,7 @@ from . import (
     set_cta_type10,
     set_cvt_timings,
     set_detailed_timing,
+    set_display_color_management,
     set_display_device,
     set_display_range_limits,
     set_display_text,
@@ -398,6 +399,7 @@ _GROUPS: dict[str, tuple[Setter, ...]] = {
     "base": (
         set_manufacturer_id, set_model_code, set_serial_number, set_monitor_name, set_monitor_serial,
         set_property_inclusion, set_display_text, remove_display_descriptor, set_base_features, set_chromaticity,
+        set_display_color_management,
         set_display_range_limits, set_established_timings, set_established_timings_iii,
     ),
     "timing": (

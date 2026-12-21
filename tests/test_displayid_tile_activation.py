@@ -51,6 +51,18 @@ def test_tile_removal_exposes_previous_record(version: int) -> None:
     _offline_only(original, removed)
 
 
+def test_legacy_zero_serial_survives_but_cannot_change_linux_group() -> None:
+    original = _pair(0x12)
+    zero = _plan(original, "set_displayid_tiled_topology", extension=2, serial_number=0)
+    assert displayid_records(zero[256:])[0].payload[-4:] == bytes(4)
+    validate_candidate(zero, _plan(zero, "set_monitor_name", name="Zero serial"))
+    with pytest.raises(ValueError, match="changed DisplayID record"):
+        validate_candidate(original, zero)
+    with pytest.raises(ValueError, match="changed DisplayID record"):
+        validate_candidate(zero, original)
+    _offline_only(zero, _plan(zero, "edit_record", index=2, action="remove", position=0))
+
+
 def test_tile_reorder_changes_geometry() -> None:
     original = _plan(_pair(0x13), "set_displayid_tiled_topology", extension=2, column=1)
     moved = _plan(original, "move_extension", index=2, destination=1)
@@ -58,6 +70,22 @@ def test_tile_reorder_changes_geometry() -> None:
     after = displayid_records(moved[256:])[0].payload
     assert before[13:] == after[13:] and (before[2], after[2]) == (0x10, 0)
     _offline_only(original, moved)
+
+
+def test_shadowed_tile_contributes_single_monitor_flag() -> None:
+    operation = "set_displayid_tiled_topology"
+    original = _plan(_pair(0x20), operation, extension=1, single_enclosure=True, pixel_multiplier=1)
+    removed = _plan(original, "edit_record", index=1, action="remove", position=1)
+    assert displayid_records(original[128:256])[1].payload[0] & 0x80
+    assert not displayid_records(original[256:])[0].payload[0] & 0x80
+    assert removed[256:] == original[256:]
+    _offline_only(original, removed)
+
+    # If both tiles set the bit, an identical fallback keeps it. With no tile, DRM clears TILE.
+    both = _plan(original, operation, extension=2, single_enclosure=True, pixel_multiplier=1)
+    one = _plan(both, "remove_extension", index=2)
+    validate_candidate(both, one)
+    validate_candidate(one, _plan(one, "edit_record", index=1, action="remove", position=1))
 
 
 def test_tile_removal_without_substitution() -> None:

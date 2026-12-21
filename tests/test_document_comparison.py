@@ -6,6 +6,7 @@ import pytest
 
 from edid_wizard import cli
 from edid_wizard.diff import compare_documents, diff_edid_fields_text
+from edid_wizard.editor import editor_catalog
 from edid_wizard.format import (
     format_all_fields,
     format_audio_block,
@@ -30,6 +31,7 @@ from edid_wizard.modifier.hdmi import set_allm
 from edid_wizard.parser import parse_edid
 from tests.test_cru_interchange_parity import _cta as _cta_block
 from tests.test_cru_interchange_parity import _edid
+from tests.test_displayid_controls import _AS, _IF1, _IF2, _RANGE1, _RANGE2
 from tests.test_displayid_records import _section
 
 
@@ -199,6 +201,36 @@ def test_unsupported_audio_shows_exact_bytes_without_assuming_a_codec(lg_g4):
     }]
 
 
+def test_cta_timing_options_keep_one_entry_per_video_code(lg_g4):
+    vics = [8, 12, 23, 27, 29, 36, 16]
+    source = _document(lg_g4, _cta(encode_cta(2, bytes(vics))))
+    modes = format_video_modes(source)
+    catalog = editor_catalog()["cta_modes"]
+    assert len(modes) == len(vics)
+    assert catalog["16"]["transmission"] == ""
+    for vic in vics[:-1]:
+        note = catalog[str(vic)]["transmission"]
+        assert note and note in modes[f"VIC {vic}"]
+    assert "262 lines at 60.054 Hz, 263 lines at 59.826 Hz" in modes["VIC 8"]
+    assert "Each pixel sent twice" in modes["VIC 8"]
+    assert "312 lines at 50.080 Hz, 313 lines at 49.920 Hz, 314 lines at 49.761 Hz" in modes["VIC 23"]
+    assert "54 MHz" in modes["VIC 12"]
+    assert "AVI must specify a pixel repetition code (0–9)" in modes["VIC 27"]
+    assert "AVI must specify a pixel repetition code (0, 1)" in modes["VIC 29"]
+    assert "AVI must specify a pixel repetition code (0, 1, 3)" in modes["VIC 36"]
+
+
+def test_cta_transmission_notes_distinguish_source_and_display_requirements():
+    notes = {int(vic): mode["transmission"] for vic, mode in editor_catalog()["cta_modes"].items()}
+    # CTA-861-I §4, Table 1 note q and §6.4.1 Table 16 have different scopes.
+    assert {v for v, note in notes.items() if "all listed line counts at 4:3" in note} == {8, 12, 23, 27}
+    assert {v for v, note in notes.items() if "all listed line counts at 16:9" in note} == {9, 13, 24, 28}
+    required = {10, 11, 12, 13, 14, 15, 25, 26, 27, 28}
+    sink = "support AVI InfoFrames and every listed repetition code"
+    assert {v for v, note in notes.items() if sink in note} == required
+    assert {v for v, note in notes.items() if "AVI must specify" in note} == required | {29, 30, 35, 36, 37, 38}
+
+
 def test_duplicate_vics_and_audio_profiles_survive_presentation(lg_g4):
     source = _document(lg_g4, _cta(encode_cta(2, bytes([0x90, 16])), encode_cta(1, bytes.fromhex("79 04 21 71 04 01"))))
     modes = format_video_modes(source)
@@ -305,6 +337,80 @@ def test_cli_diff_and_modify_preview_show_displayid_vendor_edit(tmp_path, capsys
         "  " + line.replace(" -> ", " → ") for line in expected
     ]
     assert source.read_bytes() == original and not target.exists()
+
+
+def _transfer_record(flags, sample, control=0x80):
+    return encode_displayid(0x0E, flags, bytes([control, 4, 0, sample, 0x80]))
+
+
+def test_displayid_transfer_diff_keeps_single_path_and_unchanged_first_record():
+    def document(*records):
+        return parse_edid(_edid(_section(*records, version=0x12)))
+
+    first = _transfer_record(0, 0x40)
+    old = document(first)
+    changed = document(_transfer_record(0, 0x41))
+    assert _compare(old, changed)["field_diffs"] == [
+        {"field": "extensions[1].displayid.eotf.curves[0]", "original": "004080", "modified": "004180"},
+    ]
+    assert "DID Transfer Curves" in format_displayid(old)
+    line, = diff_edid_fields_text(old, changed)
+    assert line.startswith("DID Transfer Curves: ")
+    for flags, suffix in ((0x11, "eotf.curves[0]"), (0x02, "payload")):
+        added = document(first, _transfer_record(flags, 0x30))
+        for source, target in ((old, added), (added, old)):
+            fields = [row["field"] for row in _compare(source, target)["field_diffs"]]
+            assert f"extensions[1].displayid.records[1].{suffix}" in fields
+            assert not any(".records[0]." in field or ".displayid.eotf" in field for field in fields)
+            lines = diff_edid_fields_text(source, target)
+            curve, = [line for line in lines if "DID Transfer Curves" in line]
+            assert curve.startswith("DID Transfer Curves · Record 1: ")
+
+
+def test_displayid_transfer_diff_reports_decoded_and_opaque_records_once():
+    def document(delta):
+        return parse_edid(_edid(_section(
+            _transfer_record(0, 0x40 + delta),
+            _transfer_record(2, 0x20 + delta),  # Unsupported revision.
+            _transfer_record(0x11, 0x30 + delta),
+            _transfer_record(0x21, 0x40, 0 if delta else 0x80),  # Same samples, white selector removed.
+            version=0x12,
+        )))
+
+    old, new = document(0), document(1)
+    changes = _compare(old, new)["field_diffs"]
+    assert len(changes) == 4
+    assert {row["field"]: (row["original"], row["modified"]) for row in changes} == {
+        "extensions[1].displayid.records[0].eotf.curves[0]": ("004080", "004180"),
+        "extensions[1].displayid.records[1].payload": ("8004002080", "8004002180"),
+        "extensions[1].displayid.records[2].eotf.curves[0]": ("003080", "003180"),
+        "extensions[1].displayid.records[3].eotf.control": (0x80, 0),
+    }
+    lines = diff_edid_fields_text(old, new)
+    assert len(lines) == 4
+    for i in range(4):
+        assert any(f"DID Transfer Curves · Record {i}" in line for line in lines)
+
+
+@pytest.mark.parametrize("tag,flags,payload", [
+    (0x09, 1, _RANGE1), (0x0F, 1, _IF1), (0x25, 2, _RANGE2), (0x26, 1, _IF2), (0x2B, 1, _AS),
+])
+def test_displayid_opaque_metadata_beside_a_decoded_peer(tag, flags, payload):
+    def document(product, raw):
+        return parse_edid(_edid(_section(
+            encode_displayid(tag, flags, raw), encode_displayid(tag, 0, payload),
+            version=0x12 if tag < 0x20 else 0x20, product=product,
+        )))
+
+    # A named change in the same section disables the generic byte fallback.
+    revised = bytes([payload[0] ^ 1]) + payload[1:]
+    old, new = document(2, payload), document(3, revised)
+    changes = _compare(old, new)["field_diffs"]
+    assert changes == [
+        {"field": "extensions[1].displayid.product_type", "original": 2, "modified": 3},
+        {"field": "extensions[1].displayid.records[0].payload", "original": payload.hex(), "modified": revised.hex()},
+    ]
+    assert any(f"DID Record 0 (0x{tag:02X}) · payload bytes [0]" in line for line in diff_edid_fields_text(old, new))
 
 
 def test_opaque_diff_skips_decoded_displayid_fields_and_unchanged_bytes():

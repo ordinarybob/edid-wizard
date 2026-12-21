@@ -6,7 +6,7 @@ from collections.abc import Mapping
 
 from ..parser import DetailedTiming, DisplayIdTiming, EdidData
 from ..parser.base import _parse_detailed_timing
-from ..timing import TimingParams, _calculate_signal
+from ..timing import MarginTiming, TimingParams, _calculate_signal
 from ._common import rebind
 from .dtd import _location, _position, _timings, add_detailed_timing, set_detailed_timing
 
@@ -46,7 +46,13 @@ def _program_signal(
     width: int, height: int, refresh_hz: float | None, *, method: str,
     interlaced: bool, video_optimized: bool, manual: Mapping[str, object] | None,
     polarity: tuple[bool, bool] | None, clipboard: bool, cru_image_size: bool,
-) -> TimingParams:
+    h_rate_khz: float | None, pixel_clock_khz: int | None, margins: bool, separate_borders: bool,
+    h_border: int | None, v_border: int | None,
+) -> tuple[TimingParams, int | None, int | None]:
+    if margins and not separate_borders:
+        raise ValueError("Calculated margins require a base EDID 1.4 timing")
+    if margins and (h_border is not None or v_border is not None):
+        raise ValueError("Choose calculated margins or explicit borders, not both")
     # Both the calculator and the descriptor writer produce separate sync.
     composite = previous if isinstance(previous, DetailedTiming) and previous.sync_type != 3 else None
     if composite is not None and not cru_image_size:
@@ -58,11 +64,23 @@ def _program_signal(
             polarity = (h if h is not None else not composite.sync_on_green), bool(composite.serrated)
         elif previous.h_sync_positive is not None and previous.v_sync_positive is not None:
             polarity = previous.h_sync_positive, previous.v_sync_positive
-    return _calculate_signal(
+    timing = _calculate_signal(
         width, height, refresh_hz, method=method, interlaced=interlaced, dtd=kind == 0,
         clock_step_khz=1 if kind == 7 else 10, video_optimized=video_optimized,
         manual=manual, polarity=polarity, clipboard=clipboard,
+        h_rate_khz=h_rate_khz, pixel_clock_khz=pixel_clock_khz, margins=margins,
     )
+    if isinstance(timing, MarginTiming):
+        h_border = timing.h_margin
+        v_border = timing.v_margin // (2 if interlaced else 1)
+    elif kind == 0 and (method == "cvt-rb2" or separate_borders and method in ("gtf", "cvt", "cvt-rb")):
+        # CVT 1.2 Errata E2 §3.4.3 item 3 rules out margins in every RB2 timing.
+        if method == "cvt-rb2" and (h_border or v_border):
+            raise ValueError("CVT-RB2 requires zero borders. Use Manual to specify borders.")
+        # Inheriting an old border would change the requested rate and calculated totals.
+        h_border = 0 if h_border is None else h_border
+        v_border = 0 if v_border is None else v_border
+    return timing, h_border, v_border
 
 
 def _check_cru_size(target: str, enabled: bool, width_mm: int | None, height_mm: int | None) -> None:
@@ -77,6 +95,7 @@ def program_timing(
     *, method: str = "cvt-rb2", target: str = "base", interlaced: bool = False,
     extension_index: int | None = None, position: int | None = None, replace_index: int | None = None,
     video_optimized: bool = False, manual: Mapping[str, object] | None = None,
+    h_rate_khz: float | None = None, pixel_clock_khz: int | None = None, margins: bool = False,
     polarity: tuple[bool, bool] | None = None,
     h_image_size_mm: int | None = None, v_image_size_mm: int | None = None, cru_image_size: bool = False,
     preferred: bool | None = None, ycbcr420: bool | None = None,
@@ -88,6 +107,9 @@ def program_timing(
 
     A replacement occupies the exact original slot, including in a full list.
     Calculations use the final format's actual pixel clock increment.
+    Direct GTF also accepts a line rate or fixed clock. GTF, CVT and CVT-RB
+    margins replace both borders and require an EDID 1.4 base descriptor.
+    Direct CVT-RB2 clears inherited borders and requires zero border values.
     Exact and Exact reduced retain the replaced timing's separate sync
     polarities unless an explicit pair is supplied. EDID stereo_mode and
     DisplayID stereo use separate encodings. Omission preserves existing flags.
@@ -123,10 +145,12 @@ def program_timing(
     elif preferred is not None or ycbcr420 is not None:
         raise ValueError("Use the native list order for an EDID detailed timing")
     edid, kind, previous = _timing_source(edid, target, extension_index, replace_index, record_index)
-    timing = _program_signal(
+    timing, h_border, v_border = _program_signal(
         kind, previous, width, height, refresh_hz, method=method, interlaced=interlaced,
         video_optimized=video_optimized, manual=manual, polarity=polarity, clipboard=False,
-        cru_image_size=cru_image_size,
+        cru_image_size=cru_image_size, h_rate_khz=h_rate_khz, pixel_clock_khz=pixel_clock_khz,
+        margins=margins, separate_borders=target == "base" and edid.base.raw[18:20] == b"\x01\x04",
+        h_border=h_border, v_border=v_border,
     )
     if displayid:
         from ..signals import displayid_aspect_code
@@ -151,7 +175,8 @@ def program_timing(
                 aspect_code=aspect_code, record_index=record_index, create=create, cru_type_i=cru_type_i,
             )
         return rebind(before, result) if extension_index is not None else result
-    fields = timing.as_dtd()
+    # The two border arguments are passed separately, including on replacement.
+    fields = TimingParams.as_dtd(timing)
     if cru_image_size:
         h_image_size_mm = fields["h_active"] // 4
         v_image_size_mm = fields["v_active"] // 4

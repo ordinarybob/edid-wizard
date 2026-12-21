@@ -1826,6 +1826,73 @@ def test_displayid_range_and_interface_preserve_each_other(display_page):
     assert not display_page.bodies("/api/write")
 
 
+@pytest.mark.parametrize(("flags", "extra"), [(0, b""), (0x10, b"\xaa")], ids=["standard", "extended"])
+def test_displayid_adaptive_sync_insertion_requires_a_known_layout(display_page, flags, extra):
+    timing = _record(0x2A, bytes.fromhex("03 7f07 3704 3b"))  # 60 Hz CVT-RB3
+    band = _record(0x2B, bytes.fromhex("10 00 30 3b 00 00") + extra, flags)
+    original = _displayid_bytes(timing, band)
+    page = start(display_page, original)
+    view(page, "extensions")
+    menu = page.get_by_label("DisplayID controls…", exact=True)
+    assert "Adaptive-Sync range" not in menu.locator("option").all_text_contents()
+    record = page.locator("#organizer .ew-record").filter(has_text="Adaptive-Sync range")
+    record.locator("summary").click()
+    add = record.get_by_role("button", name="Add Adaptive-Sync range", exact=True)
+    assert add.is_disabled() == bool(extra)
+    if extra:
+        assert "unknown trailing bytes" in record.inner_text()
+    record.get_by_role("button", name="Edit", exact=True).click()
+    set_field(page, "min_hz", 50)
+    updated = _record(0x2B, bytes.fromhex("10 00 32 3b 00 00") + extra, flags)
+    _check_and_apply(page, original, _displayid_bytes(timing, updated))
+    assert not display_page.errors
+
+
+@pytest.mark.parametrize("maximum", [120, 100], ids=["matched", "unmatched"])
+def test_displayid_adaptive_sync_readout_in_expert_and_quick_fix(display_page, maximum):
+    timings = _record(0x2A, bytes.fromhex("03 ff0e 6f08 77 03 ff0e 6f08 3b"))
+    band = _record(0x2B, bytes([1, 0, 48, maximum - 1, 0, 0]))
+    original = _displayid_bytes(timings, band)
+    page = start(display_page, original)
+    view(page, "extensions")
+    record = page.locator("#organizer .ew-record").filter(has_text="Adaptive-Sync range")
+    record.locator("summary").click()
+    expert = record.inner_text()
+    assert f"48–{maximum} Hz" in expert
+    page.locator("#mode-toggle-quick").click()
+    page.locator('[data-wizard-id="fix-vrr-range"]').click()
+    page.locator("#wiz-vrr-min").wait_for()
+    guided = page.locator("#wiz-settings").inner_text()
+    assert f"DisplayID 1 Adaptive-Sync · 48 Hz to {maximum} Hz" in guided
+    for text in (expert, guided):
+        if maximum == 100:
+            assert "Calculated rates" not in text
+        else:
+            assert "Calculated rates" in text and "descriptor upper 120.078 Hz" in text
+            assert "RB3 3840×2160 @ 120 Hz" in text and "min 47.931 Hz" in text
+            assert "RB3 3840×2160 @ 60 Hz" in text and "min 47.925 Hz" in text
+            assert "base cap 60 Hz" in text
+    assert current(page) == original and not display_page.bodies("/api/modify")
+    assert not display_page.errors
+
+
+def test_displayid_undecodable_adaptive_sync_ranges_keep_raw_controls_only(display_page):
+    # An unknown revision and a partially decoded record with an inverted range.
+    band = bytes.fromhex("10 00 30 3b 00 00")
+    future = _record(0x2B, band + b"\xaa", 0x11)
+    partial = _record(0x2B, band + bytes.fromhex("10 00 40 3b 00 00"))
+    original = _displayid_bytes(future, partial)
+    page = start(display_page, original)
+    view(page, "extensions")
+    assert control(page, "set_displayid_adaptive_sync").count() == 0
+    assert control(page, "remove_displayid_descriptor").count() == 0
+    page.get_by_label("Record…", exact=True).last.select_option(label="Edit raw bytes")
+    assert dialog(page).locator("[data-field=wire]").input_value() == partial.hex()
+    dismiss(page)
+    assert current(page) == original and not display_page.bodies("/api/modify")
+    assert not display_page.errors
+
+
 def test_displayid_brightness_reviews_each_independent_limit(display_page):
     timing = bytes.fromhex("25 00 09 ff 00 00 ff ff 0f 30 78 00")
     original = _displayid_bytes(timing)

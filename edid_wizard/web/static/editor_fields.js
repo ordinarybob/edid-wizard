@@ -89,6 +89,7 @@
         set_cta_header: "Shared CTA header", set_speaker_allocation: "Speaker setup",
         add_localized_table: "Add localized text", set_localized_strings: "Edit localized text",
         remove_localized_table: "Remove localized text",
+        set_display_color_management: "Display color management",
         set_display_text: "Display text descriptor", set_monitor_serial: "Serial text descriptor",
         set_vrr_goal: "Limit variable refresh", cap_refresh: "Limit refresh rate",
         limit_color_depth: "Limit input color depth",
@@ -198,9 +199,12 @@
     const dscRateHelp = "With DSC on, both FRL rates must be nonzero. DSC FRL cannot exceed the main link rate. "
         + "Turn off DSC 1.2 before choosing No FRL.";
     const explain = {
-        set_displayid_interface: "Use comma-separated color depths in bits per component. Removing every value clears that list.",
+        set_displayid_interface: "Use comma-separated color depths in bits per component. Removing every value clears that list. New custom color spaces or transfer curves need a separate definition. Keep them in an offline draft.",
         set_displayid_range: "DisplayID 2.x uses absolute dynamic limits of 0–255 Hz and 0–1023 Hz. Use positive rates for 1.x.",
-        set_displayid_adaptive_sync: "Enter a base minimum of 0–255 Hz and a maximum of 1–1024 Hz. A new maximum needs a matching CVT-RB3 timing. Transition times use 0.25 ms steps.",
+        set_displayid_adaptive_sync: "Enter a base minimum of 0–255 Hz and a maximum of 1–1024 Hz. " +
+            "For a new or changed range, the maximum must match the nominal rate of a listed CVT-RB3 timing. " +
+            "Transition times use 0.25 ms steps. Records with unknown trailing bytes can be edited " +
+            "but cannot take new rows.",
         set_displayid_compact_timing: "Enter the active area, blanking, front porch and sync width. Type II uses 8-pixel horizontal units and a 10 kHz clock step.",
         set_displayid_formula: "CVT and CVT-RB use multiples of 8 pixels. Type III derives its height from the selected aspect ratio.",
         set_infoframes: "List InfoFrames in priority order. Only vendor-specific entries use an OUI. Extra data is optional.",
@@ -240,13 +244,15 @@
         set_native_video_resolution: "Select an existing video reference. Supply both physical dimensions to define a size.",
         set_video_formats: "Pick a resolution ID and its frame rates. Each row is encoded as a Video Format Descriptor.",
         add_audio_format: "For LPCM choose sample sizes. Compressed formats use bitrate, profile or format-specific flags.",
-        set_hdmi_audio: "Leave the list empty for multistream audio. Legacy HDMI 3D rows use 9–32 channels and a shared speaker layout.",
+        set_hdmi_audio: "Leave the list empty for multistream audio. Legacy HDMI 3D rows use a shared speaker layout. Enter 9–12 channels for layout 1, 9–24 for layout 2 or 9–32 for layout 3.",
         set_hdr_static: "Enter luminance in cd/m² or provide the raw codes. Review the encoded values before accepting.",
         set_cta_header: "All physical CTA sections share this header. The native count includes base detailed timings.",
         edit_record: "A record includes its header. Editing raw data requires valid field lengths. Check every change before saving.",
         copy_resolutions: "Review the imported timing lists, ranges and extensions. Local product identity and HDMI address are retained.",
         set_cta_type8: "Enter decimal DMT IDs in order. For two-byte timing codes the editor looks up the corresponding VESA pair. Use the base slots or CTA video list first.",
         set_displayid_codes: "Choose a code family. Enter decimal IDs in order. DisplayID 1.x supports DMT and CTA bitmaps. DisplayID 2.x can store a DMT standard pair for each eligible ID.",
+        set_display_color_management: "Use the display’s red, green and blue a3 and a2 coefficients. " +
+            "Enter decimal values from −327.68 to 327.67. EDID stores each value in signed hundredths.",
         set_chromaticity: "Use CIE xy coordinates between 0 and 1. Review the stored 10-bit values.",
         remove_display_descriptor: "The base block has four slots, numbered 0 to 3. Remove timings through the resolutions list.",
         set_displayid_tiled_topology: "Describe one tile in a larger display. Row and column numbers start at 0.",
@@ -1180,7 +1186,8 @@
                 return n;
             });
         };
-        el.append(hint("A blank serial writes zero. Values that fail display checks can be saved only as an offline draft."));
+        el.append(hint("A blank serial writes zero." + (modern ?
+            " Enter a positive serial for checked export." : " DisplayID 1.x allows zero.")));
         if (creating && !first)
             el.append(hint("No detailed timing in the base EDID. Check CRU’s default size of 1024 × 768 before saving."));
         if (creating && !letters)
@@ -1217,7 +1224,8 @@
         integer("tile_width","Tile width (pixels)",t.tile_width,1,65536);
         integer("tile_height","Tile height (pixels)",t.tile_height,1,65536);
         el.append(hint("Bezel width in pixels equals the value times the multiplier divided by 10."+
-            (modern ? " A single enclosure requires a pixel multiplier for checked export." : "")));
+            (modern ? " A single enclosure requires a pixel multiplier for checked export." :
+                " Multiple enclosures require a pixel multiplier for checked export.")));
         integer("pixel_multiplier","Pixel multiplier",t.pixel_multiplier,0,255);
         for (const edge of ["top","bottom","left","right"]) {
             const key = edge+"_bezel";
@@ -1307,9 +1315,11 @@
         const tile = operation === "set_displayid_tiled_topology";
         if (tile) {
             el.append(hint(ctx.ext?.decoded?.version_major === 2 ?
-                "Use a manufacturer OUI such as 01-23-45. A single enclosure requires a pixel multiplier of 1–255, even with zero bezels." :
-                "Enter three uppercase letters for the manufacturer."));
-            el.append(hint("The serial number must be positive. Each bezel width in pixels equals its value times the pixel multiplier divided by 10."));
+                "Use a manufacturer OUI such as 01-23-45. The serial number must be positive. " +
+                "A single enclosure requires a pixel multiplier of 1–255, even with zero bezels." :
+                "Enter three uppercase letters for the manufacturer. DisplayID 1.x allows a serial number of zero. " +
+                "Multiple enclosures require a pixel multiplier of 1–255, even with zero bezels."));
+            el.append(hint("Bezel width in pixels equals the value times the multiplier divided by 10."));
         }
         const replace = operation === "replace_extensions";
         const extensions = operation === "copy_extensions" || replace;
@@ -1592,6 +1602,19 @@
             v_sync_positive:timing.serrated};
     }
 
+    const marginMethods = ["gtf","cvt","cvt-rb"];
+    const directFormula = method => marginMethods.includes(method) || method === "cvt-rb2";
+    function countsBorders(base, target) {
+        return target === "base" && base.edid_version === 1 && base.edid_revision === 4;
+    }
+    function hasSeparateBorders(t) {
+        return t.timing_type == null && (t.h_total > t.h_active + t.h_blanking ||
+            t.frame_v_total > t.frame_v_active + t.frame_v_blanking);
+    }
+    function supportsMargins(base, target, method) {
+        return countsBorders(base, target) && marginMethods.includes(method);
+    }
+
     function timingForm(ctx) {
         const {fixed, catalog, timing: destination, copiedTiming, ext} = ctx;
         // Copy the signal. The selected slot determines clock precision and metadata.
@@ -1601,6 +1624,12 @@
         const replace = fixed.replace_index != null;
         const type7 = did && (replace ? destination.timing_type === 7 : ext?.decoded?.version_major === 2);
         const sameType = (t?.timing_type ?? 0) === (did ? type7 ? 7 : 1 : 0);
+        // The dialog can copy an unsaved calculation with no source slot. Its
+        // totals identify the border convention even after loading another EDID.
+        if (ctx.pasteFlags === true && (t.h_border || t.v_border) &&
+                hasSeparateBorders(t) !== countsBorders(ctx.doc.base, fixed.target))
+            throw new Error("Pasting these borders here would change the totals and refresh rate. " +
+                "Choose Paste as CRU 1.5.3 to review the conversion.");
         if (cru && t.interlaced && !sameType) {
             const height = t.frame_v_active ?? t.v_active;
             const sync = t.frame_v_sync_width ?? t.v_sync_width;
@@ -1645,6 +1674,9 @@
         const clockModeLabel = labelled("After calculating vertical total", clockMode);
         const reduced = node("input", {type:"checkbox"});
         const optimized = node("label",{class:"ew-toggle"}, reduced, "Use 1000/1001 video rate");
+        const margins = node("input", {type:"checkbox"});
+        margins.dataset.field = "margins";
+        const marginLabel = node("label",{class:"ew-toggle"}, margins, "Calculate 1.8% borders on each side");
         const convertDestination = cru && replace && destination.sync_type != null && destination.sync_type !== 3;
         const initialSync = convertDestination ? cruPolarity(destination) : t?.cru_start ? t : null;
         const polarityDefault = t?.cru_start ? "Use starting sync polarity" :
@@ -1710,7 +1742,7 @@
         const fieldLabel = node("label",{class:"ew-toggle"},fieldLines,"Lines per field");
         const geometry = node("div",{class:"ew-axes"},...axes.map(x=>x.el));
         const fields = node("div",{class:"ew-fields"},labelled("Calculation",method),labelled("Scan",scan),
-            w.el,h.el,fieldLabel,ratesLabel,...Object.values(rates).map(v => v.el),clockModeLabel,exactLabel,optimized,linkLabel,geometry);
+            w.el,h.el,fieldLabel,ratesLabel,...Object.values(rates).map(v => v.el),clockModeLabel,exactLabel,optimized,marginLabel,linkLabel,geometry);
         const list = did ? listDestination(ctx) : null;
         if (list) fields.prepend(list.el);
         const extras = {};
@@ -1754,7 +1786,7 @@
         const info = hint("");
         const update = () => {
             const solve = method.value === "manual-vtotal";
-            const direct = method.value === "manual";
+            const direct = method.value === "manual" || method.value === "gtf";
             const source = direct ? rateSource.value : "refresh_hz";
             if (did && !replace) {
                 const index = fixed.record_index ?? list?.read().record_index;
@@ -1771,6 +1803,7 @@
             h.control.setAttribute("aria-label",title);
             axes[1].el.querySelector("legend").textContent = fieldLines.checked ? "Vertical · lines per field" : "Vertical · lines";
             optimized.hidden = method.value !== "cvt-rb2";
+            marginLabel.hidden = !supportsMargins(ctx.doc.base, fixed.target, method.value);
             exactLabel.hidden = !["exact","exact-reduced"].includes(method.value);
             axes.forEach(part => part.update(solve));
             for (const [key, column] of Object.entries(rates))
@@ -1801,7 +1834,7 @@
                 ...t, pixel_clock_khz:clock, edit_refresh_hz:editRate,
                 v_front_porch:alignFront ? t.v_front_porch - 1 : t.v_front_porch,
             } : t,
-            dependencies:[reduced, exactSync],
+            dependencies:[reduced, exactSync, margins],
         });
         const lockTiming = flag => { method.disabled = rateSource.disabled = scan.disabled = probe.trigger.disabled = flag; };
         const timingConstraints = () => ({linked:linked.checked, fieldLines:fieldLines.checked, units:axes.map(a => a.style.value)});
@@ -1809,8 +1842,9 @@
             const params = {...fixed,...list?.read(),method:method.value,
                 width:w.read(),height:h.read(),interlaced:scan.value==="i"};
             const solve = method.value === "manual-vtotal";
-            const source = method.value === "manual" ? transition.manualSource() : "refresh_hz";
+            const source = transition.rateSource();
             if (source === "refresh_hz") params.refresh_hz = rates.refresh_hz.read();
+            else if (method.value === "gtf") params[source] = rates[source].read();
             if (manual.includes(method.value)) {
                 params.manual = {};
                 axes.forEach(axis => axis.read(params.manual,solve));
@@ -1844,7 +1878,8 @@
                     if (fromDid === did) params[name] = sourceStereo;
                     else if (mono) params[name] = 0;
                 }
-                if (!did) {
+                // Pasted borders belong to the copied signal. A new VESA formula sets its own.
+                if (!did && !directFormula(params.method)) {
                     params.h_border = t.h_border ?? 0;
                     params.v_border = t.v_border ?? 0;
                 }
@@ -1854,6 +1889,7 @@
                 const value = part.read();
                 if (value !== undefined) params[name] = value;
             }
+            transition.applyBorders(params, !marginLabel.hidden && margins.checked);
             return params;
         }};
     }
@@ -1978,7 +2014,7 @@
 
     // Show the same signal before and after packing. CRU's actual frequencies
     // truncate to three decimals. The pixel clock remains exact in kHz.
-    function timingReadout(t) {
+    function timingReadout(t, method) {
         const axis = (active, front, sync, blank) => [active,front,sync,blank-front-sync,blank,active+blank];
         const h = axis(t.h_active,t.h_front_porch,t.h_sync_width,t.h_blanking ?? t.h_blank);
         const v = axis(t.frame_v_active ?? t.v_active,t.frame_v_front_porch ?? t.v_front_porch,
@@ -1987,6 +2023,7 @@
             v[0] % 2 === 0 && v[1] % 2 === 0 && v[2] % 2 === 0 && v[4] % 2 === 1;
         const clock = t.pixel_clock_khz;
         const rate = (scale, total) => total > 0 ? (Math.floor(clock * scale / total) / 1000).toFixed(3) : "—";
+        const separate = hasSeparateBorders(t);
         const pixels = h[5]*v[5];
         const vertical = (factor, label) => {
             const cru = rate(1e6*factor,pixels);
@@ -2005,6 +2042,13 @@
         const polarity = (name, sign) => sign == null ? "" : " · " + (sign ? "+" : "−") + name;
         return node("div",{class:"ew-signal"},
             node("strong",{},h[0]+" × "+v[0]+scan),
+            t.interlaced && method === "cvt-rb2" ? hint(
+                "Interlaced CVT-RB2 uses the legacy calculation for compatibility only. " +
+                "CVT 2.0 and 2.1 require progressive scan for RB2.") : null,
+            separate ? hint("EDID 1.4 includes borders of " + t.h_border + " pixels per side and " +
+                t.v_border + " lines per edge" + (t.interlaced ? " per field" : "") + ". Wire totals are " +
+                t.h_total + " × " + t.frame_v_total + " at " + Number(t.refresh_rate.toFixed(5)) +
+                " Hz. The CRU and Linux counts below exclude these borders.") : null,
             node("p",{},clock+" kHz pixel clock ("+(clock/1000).toFixed(3)+" MHz) · "+
                 rate(1000,h[5])+" kHz horizontal"),
             node("p",{},h[5]+" × "+v[5]+" total"+polarity("H",t.h_sync_positive)+polarity("V",t.v_sync_positive)),
@@ -2031,7 +2075,7 @@
             return () => {
                 check();
                 if (revision !== ticket || !el.isConnected) throw new Error("The timing changed. Calculate it again.");
-                output.replaceChildren(timingReadout(timing),
+                output.replaceChildren(timingReadout(timing, operation.params.method),
                     hint("Calculation only. Review changes checks whether the timing fits the chosen slot."));
                 output.hidden = false;
                 el.scrollIntoView({block:"nearest"});
@@ -2103,8 +2147,14 @@
             if (scan.type === "checkbox") scan.checked = value;
             else scan.value = value ? "i" : "p";
         };
-        let mode = method.value, source = driver.value, current = initial;
+        let mode = method.value, source = driver.value, current = initial, carried = null;
         let started = Boolean(initial), interlaced = readScan(), alternate = null;
+        const rb2 = method.querySelector('option[value="cvt-rb2"]');
+        const progressiveLabel = rb2.text;
+        const labelScan = () => {
+            rb2.text = interlaced ? "CVT-RB2 (interlaced compatibility only)" : progressiveLabel;
+        };
+        labelScan();
         // A geometry edit rebuilds the progressive timing from the full interlaced height.
         let doubledFrom = null;
         // CRU uses one frequency choice across manual and QFT. A horizontal
@@ -2134,7 +2184,10 @@
                 scanNotice.hidden = true;
                 scanNotice.textContent = "";
             }
-            interlaced = readScan();
+            if (interlaced !== readScan()) {
+                interlaced = readScan();
+                labelScan();
+            }
         });
         const vertical = axes[1];
         const swapped = [vertical.front, vertical.sync, vertical.size, ...frequencies];
@@ -2159,8 +2212,13 @@
             const toManual = next === "manual" || next === "manual-vtotal";
             // A wide 1080-line preset also needs its current porches to identify the exception.
             const check1080 = requested && lines === 1080 && nextHeight !== lines;
-            const needsSignal = switching ? direct || solve || check1080 :
-                direct ? !current && (toManual || source !== "refresh_hz") : toManual;
+            // A refresh-only preset hides the GTF driver. Recompute that input from
+            // the visible timing on return instead of reusing an old clock or line rate.
+            const changeGtfRate = mode === "gtf" && source !== selected ||
+                (mode === "gtf" || next === "gtf") && source !== "refresh_hz" && next !== mode;
+            const restoreMargins = carried?.request.margins && target() === "base" && marginMethods.includes(next);
+            const needsSignal = restoreMargins ? !current : switching ? direct || solve || check1080 :
+                direct ? !current && (toManual || source !== "refresh_hz") : toManual || changeGtfRate;
             const previous = switching && capture();
             const nextRate = rate => alternate?.rate ? Number(alternate.rate) :
                 requested && rate < 45 ? rate * 2 : rate;
@@ -2181,6 +2239,16 @@
                 }
                 alternate = switching ? previous : next === mode ? pairedGeometry() : null;
                 setScan(interlaced = requested);
+                if (switching) labelScan();
+                if (restoreMargins && current) {
+                    // Return to the requested VESA rates, or the wire rates after a manual edit.
+                    const original = current === carried.signal ? carried.request : {};
+                    rates.refresh_hz.value = original.refresh_hz ?? rateInput(current.refresh_rate);
+                    const total = current.h_total ?? current.h_active + current.h_blanking;
+                    rates.h_rate_khz.value = original.h_rate_khz ?? rateInput(current.pixel_clock_khz / total);
+                    current = null;
+                }
+                if (!toManual) carried = null;
                 method.value = mode = next;
                 driver.value = source = selected;
                 syncClockMode();
@@ -2197,7 +2265,7 @@
                 return finish(true);
             }
             // Incomplete new rows have no signal to convert yet.
-            const required = [width, height, rates[direct ? source : "refresh_hz"]];
+            const required = [width, height, rates[direct || mode === "gtf" ? source : "refresh_hz"]];
             if (solve) required.push(rates.pixel_clock_khz);
             if (direct || solve) for (const a of axes) {
                 required.push(a.front, a.sync, a.sign);
@@ -2210,7 +2278,7 @@
                     driver.value = source;
                     return;
                 }
-                if (!direct || next !== "manual") current = null;
+                if (!restoreMargins && (!direct || next !== "manual")) current = null;
                 if (switching && !check1080 && nextHeight !== lines && Number.isSafeInteger(nextHeight))
                     height.value = nextHeight;
                 const rate = Number(rates.refresh_hz.value);
@@ -2239,19 +2307,29 @@
                 const t = await calculateTiming(operation, baseline);
                 return () => {
                     const ht = t.h_active + (t.h_blanking ?? t.h_blank);
-                    const vt = t.frame_v_total ?? (t.v_active + t.v_blank);
+                    const vt = t.frame_v_active == null ? t.v_active + t.v_blank : t.frame_v_active + t.frame_v_blanking;
                     const p = operation.params;
+                    const vesa = directFormula(mode);
+                    // Keep zeros too. A replacement or a paste could otherwise restore
+                    // the previous borders when switching to Manual or QFT.
+                    if (toManual && vesa && p.target !== "displayid")
+                        carried = {signal:t, request:p, borders:{h_border:t.h_border, v_border:t.v_border}};
                     width.value = t.h_active;
                     height.value = t.frame_v_active ?? t.v_active;
                     rates.pixel_clock_khz.value = switching && solve ? p.manual.pixel_clock_khz : t.pixel_clock_khz;
                     // CRU retains a requested rate and truncates derived rates to three decimals.
                     // Direct VESA formulas can intentionally encode a different video rate.
-                    const vesa = ["cvt","cvt-rb","cvt-rb2","gtf"].includes(mode);
                     const holdTarget = switching || next === "manual-vtotal" || (source === "refresh_hz" && !vesa);
                     const actual = Math.floor(t.pixel_clock_khz * (t.interlaced ? 2e6 : 1e6) / (ht * vt)) / 1000;
-                    rates.refresh_hz.value = holdTarget && p.refresh_hz != null ? p.refresh_hz :
-                        vesa ? rateInput(t.refresh_rate) : actual;
-                    rates.h_rate_khz.value = p.manual?.h_rate_khz ?? Math.floor(t.pixel_clock_khz * 1000 / ht) / 1000;
+                    // Manual and QFT solve with the stored active and blank counts. A wire
+                    // target here would count EDID 1.4 borders a second time when packing.
+                    const separate = toManual && hasSeparateBorders(t);
+                    rates.refresh_hz.value = separate && vesa ? t.edit_refresh_hz ?? actual :
+                        holdTarget && p.refresh_hz != null ? p.refresh_hz : vesa ? rateInput(t.refresh_rate) : actual;
+                    const lineTotal = toManual ? ht : t.h_total ?? ht;
+                    const lineRate = Math.floor(t.pixel_clock_khz * 1000 / lineTotal) / 1000;
+                    rates.h_rate_khz.value = separate && p.margins ? lineRate :
+                        p.manual?.h_rate_khz ?? p.h_rate_khz ?? lineRate;
                     for (const {axis,front,sync,sign,size,style} of axes) {
                         const v = axis === "v";
                         const count = Number((v ? height : width).value);
@@ -2269,7 +2347,14 @@
         };
         // A millihertz can span multiple ticks. Opening a signal or selecting
         // a different driver alone keeps the exact tick until an input changes.
-        transition.manualSource = () => current ? "pixel_clock_khz" : source;
+        transition.rateSource = () => method.value === "manual" ? (current ? "pixel_clock_khz" : source) :
+            method.value === "gtf" ? source : "refresh_hz";
+        transition.applyBorders = (params, calculate) => {
+            if (calculate) params.margins = true;
+            else if (carried && params.target === carried.request.target &&
+                     params.extension_index === carried.request.extension_index && params.method.startsWith("manual"))
+                Object.assign(params, carried.borders);
+        };
         return transition;
     }
 
@@ -2294,6 +2379,7 @@
         audioRateMask: extension => cruExtensionRates[extension] ?? 127,
         otherVideoModes, videoParams, standardSize,
         timingUnits, timingLineUnits, timingTransition, timingProbe, timingReadout, calculateTiming, encodedTiming,
+        supportsMargins,
         listDestination, ctaListSpace,
         form:ctx=>ctx.plan ? planForm() : ctx.operation === "program_timing" ? timingForm(ctx) :
             ctx.operation === "set_displayid_tiled_topology" ? tileForm(ctx) : genericForm(ctx)});

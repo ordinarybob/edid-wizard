@@ -26,7 +26,7 @@ from edid_wizard.parser.models import (
     DisplayIdDisplayParams,
     DisplayIdTiming,
 )
-from tests.test_displayid_records import _UNRELATED, _did, _record
+from tests.test_displayid_records import _UNRELATED, _did, _document, _record, _section
 
 # ---------------------------------------------------------------------------
 # hex_dump (moved from edid_wizard.web.app._hex_dump)
@@ -209,6 +209,33 @@ def test_displayid_values_can_be_reused_in_single_field_edits(basis, tmp_path, c
         patch = bytes.fromhex(new)
         expected[offset:offset + len(patch)] = patch
         assert set_displayid_parameters(original, **edit).raw == profile(bytes(expected)).raw
+
+
+def test_displayid_adaptive_readout_uses_rb3_timings_from_a_continuation():
+    band = _record(0x2B, bytes.fromhex("10 00 30 77 00 00"))
+    rates = (60, 72, 75, 85, 90, 100, 120)
+    timings = _record(0x2A, b"".join(bytes.fromhex("03 7f07 3704") + bytes([hz - 1]) for hz in rates))
+    doc = _document(_section(band), _section(timings, product=0))
+
+    label = "DID Adaptive Sync 1 calculated rates"
+    fields = fmt.format_displayid(doc)
+    assert fields["DID Record 0"] == "tag 0x2B, revision 0x00, 6 bytes"
+    summary = fields[label]
+    upper, *shown, omitted = summary.split(" · ")
+    assert upper == "descriptor upper 120.078 Hz"
+    assert len(shown) == 6 and shown[0].startswith("RB3 1920×1080 @ 120 Hz")
+    assert omitted == "1 more RB3 timing"
+    assert [(key, value) for key, value in fmt.format_all_fields(doc) if key.endswith(label)] == [
+        (f"Extension 1 · {label}", summary),
+    ]
+
+
+def test_truncated_adaptive_descriptor_keeps_its_size_without_calculated_rates():
+    doc = _did(_record(0x2B, b"\x10"))
+    assert fmt.displayid_adaptive_rates(doc) == {}
+    fields = fmt.format_displayid(doc)
+    assert fields["DID Record 0"] == "tag 0x2B, revision 0x00, 1 byte"
+    assert not any("Adaptive Sync" in key for key in fields)
 
 
 def test_absent_sdr_brightness_adds_no_luminance_fields():

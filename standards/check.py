@@ -18,7 +18,7 @@ FAMILIES = (
     "edid", "identity", "timing", "cta", "displayid", "audio", "color", "hdmi", "displayport", "vendor", "linux",
 )
 SOURCES = ["id", "authority", "designation", "edition", "title", "url", "access", "coverage"]
-RULES = ["id", "source", "locator", "rule", "code", "check", "status"]
+RULES = ["id", "source", "locator", "rule", "code", "check", "status", "supporting_sources"]
 STATES = ("normative", "implementation", "partial", "unavailable")
 DIGESTS = ROOT / "fingerprints.json"
 
@@ -64,8 +64,15 @@ def inventory(folder: Path, source: Path) -> tuple[int, Counter[str]]:
     for key, entry in sources.items():
         url = urlsplit(entry["url"])
         require(url.scheme == "https" and url.hostname and not url.username, f"Expected public source URL for {key}")
+    cited: set[str] = set()
     for key, row in rules.items():
-        require(row["source"] in sources, f"Unknown reference in {folder.name}/{key}")
+        refs = [row["source"]]
+        if row["supporting_sources"] != "none":
+            refs.extend(row["supporting_sources"].split(";"))
+        require(len(set(refs)) == len(refs), f"Repeated reference in {folder.name}/{key}")
+        for ref in refs:
+            require(ref in sources, f"Unknown reference {ref} in {folder.name}/{key}")
+        cited.update(refs)
         require(row["status"] in STATES, f"Unknown status for {key}")
         code = row["code"]
         if code != "none":
@@ -88,6 +95,8 @@ def inventory(folder: Path, source: Path) -> tuple[int, Counter[str]]:
             require(row["status"] in ("partial", "unavailable") and
                     (test == "none" or row["status"] == "unavailable" and "/" not in test and ".py" not in test),
                     f"Unchecked rule {key}")
+    missing = sorted(sources.keys() - cited)
+    require(not missing, f"Uncited {folder.name} sources: {', '.join(missing)}")
     return len(sources), Counter(row["status"] for row in rules.values())
 
 

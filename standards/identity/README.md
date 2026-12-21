@@ -26,11 +26,13 @@ To compare another snapshot, save the five CSV exports linked by the `download` 
 
 Registry membership can change. These snapshots serve as evidence for the decoder. The app never silently rewrites IDs from company names. It rejects changes of CTA manufacturer identifier during activation. It cannot establish that two unrelated labels belong to the same legal entity or that a particular company authorized a particular EDID.
 
+The [UEFI PNP list](https://uefi.org/PNP_ID_List) records `ADV` for Advanced Micro Devices Inc. The IEEE snapshot lists `00-00-1A` for Advanced Micro Devices. The check pairs `04 96` in the base with `1A 00 00` in the PIDB, then substitutes another assigned OUI while keeping the base fixed. Activation refuses the substitution. A spelling comparison cannot enforce the same-manufacturer rule for arbitrary files. [The IEEE assignment FAQ](https://standards.ieee.org/faqs/regauth/) explains that private listings can hide the assignee, related companies can share an assignment and a sale can transfer it.
+
 See [the source index](sources.csv) and [the field checks](rules.csv) for edition and clause details.
 
 ## Localized strings
 
-[LS-EXT Release A](https://glenwing.github.io/docs/VESA-EEDID-LS-EXT-A.pdf#page=11) gives each language and country a 15-bit field. Its references on page 5 point to ISO 3166-1 numeric codes. The later text mentions part 3, which [ISO defines for former names](https://www.iso.org/iso-3166-country-codes.html). The editor uses the stated numeric representation. It retains older, private and unrecognized codes and reports unlisted values.
+[LS-EXT Release A](https://vesa.app.box.com/s/vcocw3z73ta09txiskj7cnk6289j356b/file/93518364940#page=11) gives each language and country a 15-bit field. Its references on page 5 point to ISO 3166-1 numeric codes. The later text mentions part 3, which covers former names according to [Statistics Canada, pp.4 and 33](https://www.statcan.gc.ca/en/media/3216#page=4). The editor uses the stated numeric representation. It retains older, private and unrecognized codes and reports unlisted values.
 
 - [Language codes and compressed bytes](languages.csv) cover the 506 distinct three-letter spellings in the [Library of Congress export](https://www.loc.gov/standards/iso639-2/ascii_8bits.html). [Twenty pairs](aliases.csv) have bibliographic and terminology forms. The private range QAA through QTZ is allowed separately.
 - [Numeric country codes](countries.csv) include every row with ISO codes in the [UN M49 overview](https://unstats.un.org/unsd/methodology/m49/overview/) plus code 158 from the [UN methodology notes](https://unstats.un.org/unsd/methodology/m49/), confirmed alongside TW and TWN by [Statistics Canada](https://www.statcan.gc.ca/en/media/3216#page=7). The reference includes leading zeros.

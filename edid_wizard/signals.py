@@ -16,8 +16,14 @@ from fractions import Fraction
 from . import _implicit
 from .layout import Record, cta_collection, cta_descriptors, cta_start, displayid_records, vtb_sections
 from .modes import CTA_MODES, DMT_MODES, ESTABLISHED_III, VideoMode, dmt_id_from_standard
-from .parser import ESTABLISHED_TIMINGS, BaseBlock, EdidData
-from .parser.base import _header_issue, _parse_detailed_timing, parse_cvt_timing, parse_standard_timing
+from .parser import ESTABLISHED_TIMINGS, BaseBlock, EdidData, parse_dpvl_block
+from .parser.base import (
+    _BorderedBaseTiming,
+    _header_issue,
+    _parse_detailed_timing,
+    parse_cvt_timing,
+    parse_standard_timing,
+)
 from .parser.displayid import (
     displayid_code,
     displayid_tag_issue,
@@ -42,6 +48,19 @@ class Signal:
     nominal_hz: float | None = None
     # Do not conflate the same total with a changed sync position or polarity.
     sync: tuple[int, ...] = ()
+
+    @property
+    def transmitted_width(self) -> int:
+        """Active samples including both borders of a bordered EDID 1.4 base timing."""
+        return self.h_total - self.h_blanking
+
+    @property
+    def h_blanking(self) -> int:
+        return self.h_total - self.width
+
+    @property
+    def v_blanking(self) -> int:
+        return self.v_total - self.height
 
     @property
     def whole_clock_khz(self) -> int:
@@ -74,6 +93,20 @@ class Signal:
     def ceiling_hz(self) -> float:
         """Bound both the named rate and the rate delivered by the encoded clock."""
         return max(self.hz, self.rate)
+
+
+class _BorderedBaseSignal(Signal):
+    """Only an EDID 1.4 base DTD adds separate borders to its totals."""
+
+    __slots__ = ()
+
+    @property
+    def h_blanking(self) -> int:
+        return super().h_blanking - 2 * self.sync[4]
+
+    @property
+    def v_blanking(self) -> int:
+        return super().v_blanking - (4 if self.interlaced else 2) * self.sync[5]
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,24 +248,30 @@ def cvt_signals(code: bytes, *, vtb: bool = False) -> Iterator[tuple[int, Signal
             yield bit, _formula(timing.h_active, timing.v_active, rate, "cvt")
 
 
-def _detailed(
-    w: int, h: int, hb: int, vb: int, clock: int, interlaced: bool, fp: int, sw: int,
-    vfp: int, vsw: int, flags: tuple[int, ...] = (), *, fields: bool = False,
-) -> Signal:
+def _check_geometry(
+    w: int, h: int, hb: int, vb: int, clock: int, fp: int, sw: int, vfp: int, vsw: int,
+) -> None:
     if min(w, h, hb, vb, clock, sw, vsw) <= 0 or fp + sw > hb or vfp + vsw > vb:
         raise ValueError(f"Invalid timing geometry (blanking, sync or porch) for {w}×{h}")
-    if fields and interlaced:
-        h, vb = h * 2, 2 * vb + 1
+
+
+def _detailed(
+    w: int, h: int, hb: int, vb: int, clock: int, interlaced: bool, fp: int, sw: int,
+    vfp: int, vsw: int, flags: tuple[int, ...] = (),
+) -> Signal:
+    _check_geometry(w, h, hb, vb, clock, fp, sw, vfp, vsw)
     total = (w + hb) * (h + vb)
     rate = clock * (2000 if interlaced else 1000) / total
     return Signal(w, h, rate, interlaced, clock, w + hb, h + vb, None, (fp, sw, vfp, vsw, *flags))
 
 
-def detailed_signal(raw: bytes) -> Signal:
-    t = _parse_detailed_timing(raw)
-    return _detailed(t.h_active, t.v_active, t.h_blanking, t.v_blanking, t.pixel_clock_khz,
-                     t.interlaced, t.h_front_porch, t.h_sync_width, t.v_front_porch, t.v_sync_width,
-                     (raw[15], raw[16], raw[17]), fields=True)
+def detailed_signal(raw: bytes, *, base: bytes = b"") -> Signal:
+    t = _parse_detailed_timing(raw, base=base)
+    pulses = (t.h_front_porch, t.h_sync_width, t.v_front_porch, t.v_sync_width)
+    _check_geometry(t.h_active, t.v_active, t.h_blanking, t.v_blanking, t.pixel_clock_khz, *pulses)
+    signal = _BorderedBaseSignal if isinstance(t, _BorderedBaseTiming) else Signal
+    return signal(t.h_active, t.frame_v_active, t.refresh_rate, t.interlaced, t.pixel_clock_khz,
+                  t.h_total, t.frame_v_total, sync=(*pulses, t.h_border, t.v_border, raw[17]))
 
 
 def displayid_signal(raw: bytes, type7: bool) -> Signal:
@@ -538,7 +577,7 @@ def _descriptor_modes(
         # VTB-EXT A §1.1 only permits detailed timings in its counted slots.
         if vtb or d[:2] != b"\0\0":
             with _timing_entry(issues, f"DTD at byte {pos}"):
-                yield Mode(index, "DTD", row, 0, detailed_signal(d))
+                yield Mode(index, "DTD", row, 0, detailed_signal(d, base=base.raw if index == 0 else b""))
         elif d[3] == 0xFA:
             for slot, pair in enumerate(_chunks(d[5:17], 2)):
                 with _timing_entry(issues, f"Additional standard timing at byte {pos + 5 + slot * 2}"):
@@ -625,6 +664,10 @@ def _modes(
                         if displayid_tag_issue(raw[1], r.tag):
                             result.misplaced[mode] = bytes((raw[1], r.tag, flags)) + r.payload
                         yield mode
+    elif raw[:3] == b"\x60\x10\x10":
+        # DPVL 1.0 Tables 5-6 to 5-8 describe a panel, a packet link and a buffer.
+        # None of those is a host-selectable raster mode.
+        parse_dpvl_block(raw)
     elif raw[0] not in (0x50, 0xF0):  # LS-EXT identity strings and block maps carry no modes.
         raise ValueError(f"Unrecognized timing content in extension 0x{raw[0]:02x}")
 

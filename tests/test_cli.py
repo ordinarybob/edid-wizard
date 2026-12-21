@@ -654,6 +654,48 @@ class TestDiffSubcommand:
         assert "Max FRL Rate" in output
         assert "->" in output
 
+    def test_complete_import_and_diff_show_name_padding_bytes(self, tmp_path, capsys):
+        from edid_wizard._cli_files import load_document
+        from edid_wizard.cli import main
+        from edid_wizard.interchange import export_edid
+        from tests.test_interchange import _doc
+
+        # Swapping the name's final LF and space preserves the displayed name and checksum.
+        original = _doc()
+        changed = original[:88] + b" \n" + original[90:]
+        source, donor, output = tmp_path / "original.bin", tmp_path / "donor.csv", tmp_path / "copy.bin"
+        source.write_bytes(original)
+        donor.write_bytes(export_edid(changed, "csv"))
+        assert load_document(str(donor), "csv").raw == changed
+        with pytest.raises(ValueError, match="Invalid DAT header"):
+            load_document(str(donor), "dat")
+
+        assert main(["modify", str(source), "--import-complete", str(donor), "-o", str(output), "--confirm"]) == 0
+        summary = capsys.readouterr().out.splitlines()
+        assert output.read_bytes() == changed
+        assert main(["diff", str(source), str(output)]) == 0
+        diff = capsys.readouterr().out.splitlines()
+        for offset, before, after in ((88, 10, 32), (89, 32, 10)):
+            assert f"  base.bytes[{offset}]: {before} → {after}" in summary
+            assert f"base.bytes[{offset}]: {before} -> {after}" in diff
+
+
+@pytest.mark.parametrize("options", [("--cru-mask",), ("--cru-file-layout", "--draft")])
+def test_cru_copy_refuses_to_rebuild_reserved_range_formula(tmp_path, capsys, options):
+    from edid_wizard.cli import main
+    from tests.test_interchange import _DTD, _NAME, _RANGE, _SERIAL, _doc
+
+    # Valid numeric limits cannot justify silently replacing a reserved formula.
+    limits = _RANGE[:10] + b"\x03" + _RANGE[11:]
+    source, donor, output = tmp_path / "original.bin", tmp_path / "donor.bin", tmp_path / "copy.bin"
+    source.write_bytes(_doc())
+    donor.write_bytes(_doc(slots=[_DTD, limits, _NAME, _SERIAL], donor=True))
+    assert main(["modify", str(source), "--copy-resolutions", str(donor), *options,
+                 "-o", str(output), "--json", "--confirm"]) == 1
+    assert "Reserved display range formula 0x03" in json.loads(capsys.readouterr().out)["error"]
+    assert not output.exists()
+    assert source.read_bytes() == _doc()
+
 
 class TestInspectJsonFormat:
     def test_inspect_json_format(self, capsys):

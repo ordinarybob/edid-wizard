@@ -9,7 +9,7 @@ https://vesa.app.box.com/s/o5m4tqtyt1b1qx0138ridi6lb4gq5ch6/file/93518784646
 VESA CVT 1.2 Errata E2 and CVT 2.1 §§2.4, 3 and 4 (RB3)
 https://vesa.app.box.com/s/o5m4tqtyt1b1qx0138ridi6lb4gq5ch6/file/835868677851
 https://vesa.app.box.com/s/o5m4tqtyt1b1qx0138ridi6lb4gq5ch6/file/1405504624207
-VESA GTF 1.1 §§7.3 and 7.6
+VESA GTF 1.1 §§7.2–7.6
 https://glenwing.github.io/docs/VESA-GTF-1.1.pdf
 CRU timing option descriptions
 https://www.monitortests.com/forum/Thread-Custom-Resolution-Utility-CRU
@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 __all__ = [
     "PRESET_METHODS",
     "TIMING_METHODS",
+    "MarginDtdFields",
+    "MarginTiming",
     "TimingFields",
     "TimingParams",
     "calculate_cvt",
@@ -167,6 +169,45 @@ class TimingParams:
         return self._fields(10 if timing_type == 1 else 1, dtd=False)
 
 
+class MarginDtdFields(TimingFields):
+    """EDID addressable area and blanking with separate one-sided borders."""
+
+    h_border: int
+    v_border: int
+
+
+@dataclass(frozen=True)
+class MarginTiming(TimingParams):
+    """GTF or CVT overscan. Each margin is per edge, in pixels or full-frame lines."""
+
+    h_margin: int
+    v_margin: int
+
+    @property
+    def h_total(self) -> int:
+        return super().h_total + 2 * self.h_margin
+
+    @property
+    def v_total(self) -> int:
+        return super().v_total + 2 * self.v_margin
+
+    def as_dtd(self) -> MarginDtdFields:
+        """Preserve the addressable image, clock and borders exactly (E-EDID A2 §3.12)."""
+        if self.pixel_clock_khz % 10:
+            raise ValueError("Lossless border conversion requires a multiple of 10 kHz")
+        fields = 2 if self.interlaced else 1
+        if self.v_margin % fields:
+            raise ValueError("Interlaced timing requires an even full-frame vertical margin")
+        return MarginDtdFields(
+            **self._fields(10, dtd=True),
+            h_border=_integer("h_border", self.h_margin, 255, 0),
+            v_border=_integer("v_border", self.v_margin // fields, 255, 0),
+        )
+
+    def as_displayid(self, timing_type: int) -> TimingFields:
+        raise ValueError("DisplayID Type I and VII cannot encode separate margins")
+
+
 def _integer(name: str, value: object, maximum: int = 65536, minimum: int = 1) -> int:
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
@@ -230,7 +271,7 @@ def _nearest(value: Fraction) -> int:
 
 def _formula(
     width: int, height: int, hz: Fraction, method: str, interlaced: bool,
-    *, preserve_width: bool = False, video_optimized: bool = False,
+    *, preserve_width: bool = False, video_optimized: bool = False, margins: bool = False, gtf_step: int = 1,
 ) -> TimingParams:
     """Use exact rational periods in microseconds, counting lines per field."""
     fields = 2 if interlaced else 1
@@ -242,6 +283,15 @@ def _formula(
         if not width:
             raise ValueError("h_active is below the character-cell width")
     vsync = 3 if gtf else 8 if rb2 else _v_sync_lines(width, height, approximate=preserve_width)
+    # CVT 1.2 §5.2. Sync encodes the addressable aspect ratio. Add the borders
+    # only after selecting it, rounding down to whole cells and field lines.
+    h_active, v_active = width, height
+    hm = vm = 0
+    if margins:
+        hm = width * 18 // 8000 * 8
+        vm = height * 18 // (1000 * fields) * fields
+        width += 2 * hm
+        height += 2 * vm
     field_us = 1_000_000 / hz
     vfront = 1 if gtf else 3
     reserved = 460 if reduced else 550
@@ -288,14 +338,16 @@ def _formula(
     pixels = width + hblank
     raw = hz * pixels * (height + vblank) / (1000 * fields)
     if gtf:
-        clock = _nearest(raw)
+        # Round directly to the output tick. Rounding to kHz first can move a 10 kHz tie.
+        clock = _nearest(raw / gtf_step) * gtf_step
     elif rb2:
         clock = math.floor(raw * 1000 / 1001 if video_optimized else raw)
     else:
         # Standard CVT §5.3 uses the *estimated* period. RB1 §5.4 uses totals.
         clock = (raw if reduced else pixels * 1000 / period) // 250 * 250
-    return TimingParams(clock, width, hblank, hfront, hsync, height, vblank, vfront * fields,
-                        vsync * fields, reduced, not reduced, interlaced)
+    geometry = (clock, h_active, hblank, hfront, hsync, v_active, vblank, vfront * fields,
+                vsync * fields, reduced, not reduced, interlaced)
+    return MarginTiming(*geometry, hm, vm) if margins else TimingParams(*geometry)
 
 
 def _at_rate(t: TimingParams, hz: Fraction, step: int) -> TimingParams:
@@ -539,13 +591,20 @@ def calculate_timing(
     *, method: str = "cvt-rb2", interlaced: bool = False,
     manual: Mapping[str, object] | None = None, video_optimized: bool = False,
     clock_step_khz: int = 1, dtd: bool = False, polarity: tuple[bool, bool] | None = None,
+    h_rate_khz: _Rate | None = None, pixel_clock_khz: int | None = None, margins: bool = False,
 ) -> TimingParams:
     """Calculate frame timings, with refresh_hz measured in fields per second.
 
-    Direct VESA methods apply specification rounding. The "-standard"
+    Direct VESA methods apply specification rounding. Interlaced CVT-RB2
+    retains the legacy arithmetic for compatibility only. The "-standard"
     profiles use the entered width and target refresh, like CRU. Set dtd=True
     for a 10 kHz EDID clock and field capacity checks, or clock_step_khz=10
     for DisplayID Type I. Results always use the actual quantized clock.
+
+    GTF also accepts a horizontal rate or a fixed pixel clock instead of refresh_hz.
+    Only standard CVT, CVT-RB version 1 and GTF have a margins option. The
+    returned blanking excludes those margins. Calculated clocks use the destination
+    precision. An explicitly chosen pixel clock must already be representable.
 
     Manual accepts each axis's front porch, sync width, sync polarity and
     one of back porch, blanking or total. Set exactly one vertical rate,
@@ -557,7 +616,7 @@ def calculate_timing(
     return _calculate_signal(
         h_active, v_active, refresh_hz, method=method, interlaced=interlaced, manual=manual,
         video_optimized=video_optimized, clock_step_khz=clock_step_khz, dtd=dtd, polarity=polarity,
-        clipboard=False,
+        clipboard=False, h_rate_khz=h_rate_khz, pixel_clock_khz=pixel_clock_khz, margins=margins,
     )
 
 
@@ -565,6 +624,7 @@ def _calculate_signal(
     h_active: int, v_active: int, refresh_hz: _Rate | None, *, method: str, interlaced: bool,
     manual: Mapping[str, object] | None, video_optimized: bool, clock_step_khz: int,
     dtd: bool, polarity: tuple[bool, bool] | None, clipboard: bool,
+    h_rate_khz: _Rate | None = None, pixel_clock_khz: int | None = None, margins: bool = False,
 ) -> TimingParams:
     """A clipboard calculation uses the source precision but needs no slot in the source list."""
     if not isinstance(method, str) or method not in TIMING_METHODS:
@@ -586,14 +646,27 @@ def _calculate_signal(
         raise ValueError("An H/V polarity pair is supported by Exact and Exact reduced")
     step = 10 if _boolean("dtd", dtd) else clock_step_khz
     hz = _rate("refresh_hz", refresh_hz) if refresh_hz is not None else None
+    alternate = h_rate_khz is not None or pixel_clock_khz is not None
+    if alternate and method != "gtf":
+        raise ValueError("Only GTF takes a direct horizontal rate or pixel clock outside the manual fields")
+    if _boolean("margins", margins) and method not in ("gtf", "cvt", "cvt-rb"):
+        raise ValueError("Margins require GTF, standard CVT or CVT-RB v1")
     # CRU DetailedResolutionClass::IsSupportedActualPClock uses the Type I
     # range even for a Type VII calculation, retaining the finer clock tick.
     limit_step = 10 if clipboard else step
+    max_clock = (1 << 24) * limit_step
     if method in ("manual", "manual-vtotal"):
         timing = _manual(
             h_active, v_active, hz, manual, interlaced, step,
-            solve_total=method == "manual-vtotal", max_clock=(1 << 24) * limit_step,
+            solve_total=method == "manual-vtotal", max_clock=max_clock,
         )
+    elif method == "gtf":
+        timing = _gtf_signal(
+            h_active, v_active, hz, interlaced=interlaced, h_rate_khz=h_rate_khz,
+            pixel_clock_khz=pixel_clock_khz, margins=margins, step=step, max_clock=max_clock,
+        )
+        if pixel_clock_khz is not None and pixel_clock_khz % step:
+            raise ValueError(f"An explicit GTF pixel clock must be a multiple of {step} kHz")
     elif hz is None:
         raise ValueError("refresh_hz is required for a timing preset")
     elif method.startswith(("automatic-", "native-")):
@@ -603,9 +676,11 @@ def _calculate_signal(
     elif method.endswith("-standard"):
         timing = _standard(h_active, v_active, hz, method.removesuffix("-standard"), interlaced, step)
     else:
-        timing = _formula(h_active, v_active, hz, method, interlaced, video_optimized=video_optimized)
-        if step > 1:
-            timing = replace(timing, pixel_clock_khz=(timing.pixel_clock_khz + step // 2) // step * step)
+        timing = _formula(
+            h_active, v_active, hz, method, interlaced, video_optimized=video_optimized, margins=margins,
+        )
+    if step > 1 and method in ("cvt", "cvt-rb", "cvt-rb2"):
+        timing = replace(timing, pixel_clock_khz=(timing.pixel_clock_khz + step // 2) // step * step)
     if dtd and not clipboard:
         timing.as_dtd()
     else:
@@ -613,28 +688,106 @@ def _calculate_signal(
     return timing
 
 
-def calculate_cvt(h_active: int, v_active: int, refresh_hz: _Rate, *, interlaced: bool = False) -> TimingParams:
-    """VESA CVT 1.2 standard blanking."""
-    return calculate_timing(h_active, v_active, refresh_hz, method="cvt", interlaced=interlaced)
+def calculate_cvt(
+    h_active: int, v_active: int, refresh_hz: _Rate, *, interlaced: bool = False, margins: bool = False,
+) -> TimingParams:
+    """VESA CVT 1.2 standard blanking with optional 1.8% margins per edge."""
+    return calculate_timing(
+        h_active, v_active, refresh_hz, method="cvt", interlaced=interlaced, margins=margins,
+    )
 
 
-def calculate_cvt_rb(h_active: int, v_active: int, refresh_hz: _Rate, *, interlaced: bool = False) -> TimingParams:
-    """VESA CVT 1.2 reduced blanking version 1."""
-    return calculate_timing(h_active, v_active, refresh_hz, method="cvt-rb", interlaced=interlaced)
+def calculate_cvt_rb(
+    h_active: int, v_active: int, refresh_hz: _Rate, *, interlaced: bool = False, margins: bool = False,
+) -> TimingParams:
+    """VESA CVT 1.2 reduced blanking version 1 with optional 1.8% margins per edge."""
+    return calculate_timing(
+        h_active, v_active, refresh_hz, method="cvt-rb", interlaced=interlaced, margins=margins,
+    )
 
 
 def calculate_cvt_rb2(
     h_active: int, v_active: int, refresh_hz: _Rate, *, interlaced: bool = False, video_optimized: bool = False,
 ) -> TimingParams:
-    """VESA CVT 1.2 reduced blanking version 2 with optional 1000/1001 clock scaling."""
+    """CVT 1.2 reduced blanking version 2 with optional 1000/1001 clock scaling.
+
+    Interlaced input uses the legacy field equations for compatibility only.
+    CVT 2.0 and 2.1 require progressive scan for RB2.
+    """
     return calculate_timing(
         h_active, v_active, refresh_hz, method="cvt-rb2", interlaced=interlaced, video_optimized=video_optimized,
     )
 
 
-def calculate_gtf(h_active: int, v_active: int, refresh_hz: _Rate, *, interlaced: bool = False) -> TimingParams:
-    """VESA GTF 1.1 default curve."""
-    return calculate_timing(h_active, v_active, refresh_hz, method="gtf", interlaced=interlaced)
+def _gtf_clock_blank(active: int, margin: int, clock: int) -> int:
+    """GTF §7.5 steps 6–9, with clock in kHz. Round only the final double-cell count."""
+    # Step 7 adds both margins again inside the root. Substitution into the duty equation
+    # gives a*T² + b*T - c = 0 for the ideal total T. The final cell boundary is integral,
+    # so flooring the square root before the integer division keeps half-cell ties exact.
+    a = 300 * (active + 2 * margin)
+    b = 70 * active * clock
+    c = 100 * active * active * clock
+    total = (math.isqrt(b * b + 4 * a * c) - b) // (2 * a)
+    return (total - active + 8) // 16 * 16
+
+
+def calculate_gtf(
+    h_active: int, v_active: int, refresh_hz: _Rate | None = None, *, interlaced: bool = False,
+    h_rate_khz: _Rate | None = None, pixel_clock_khz: int | None = None, margins: bool = False,
+) -> TimingParams:
+    """GTF 1.1 default curve. Supply one of field Hz, line kHz or integer pixel-clock kHz.
+
+    With margins=True the result is a MarginTiming. Its addressable image and blanking
+    exclude the 1.8% borders. Totals include both sides and interlaced counts span a frame.
+    """
+    return calculate_timing(
+        h_active, v_active, refresh_hz, method="gtf", interlaced=interlaced, h_rate_khz=h_rate_khz,
+        pixel_clock_khz=pixel_clock_khz, margins=margins,
+    )
+
+
+def _gtf_signal(
+    h_active: int, v_active: int, refresh_hz: Fraction | None, *, interlaced: bool,
+    h_rate_khz: _Rate | None, pixel_clock_khz: int | None, margins: bool, step: int, max_clock: int,
+) -> TimingParams:
+    if sum(value is not None for value in (refresh_hz, h_rate_khz, pixel_clock_khz)) != 1:
+        raise ValueError("Provide exactly one of refresh_hz, h_rate_khz and pixel_clock_khz")
+    if not margins and refresh_hz is not None:
+        return _formula(h_active, v_active, refresh_hz, "gtf", interlaced, gtf_step=step)
+
+    width = (_integer("h_active", h_active) + 4) // 8 * 8
+    if not width:
+        raise ValueError("h_active is below the character-cell width")
+    fields = 2 if _boolean("interlaced", interlaced) else 1
+    if _integer("v_active", v_active) % fields:
+        raise ValueError("Interlaced v_active must be even")
+    # Round each side independently in character cells and each vertical edge in field lines.
+    hm = 8 * _nearest(Fraction(width * 18, 8000)) if margins else 0
+    vm = fields * _nearest(Fraction(v_active * 18, 1000 * fields)) if margins else 0
+    active = width + 2 * hm
+    if refresh_hz is not None:
+        # §7.3 estimates the period from the full active raster, including both margins.
+        base = _formula(active, v_active + 2 * vm, refresh_hz, "gtf", interlaced, gtf_step=step)
+        clock, hb, vb = base.pixel_clock_khz, base.h_blanking, base.v_blanking
+    else:
+        if pixel_clock_khz is not None:
+            clock = _integer("pixel_clock_khz", pixel_clock_khz, max_clock)
+            hb = _gtf_clock_blank(active, hm, clock)
+            if hb <= 0:
+                raise ValueError("pixel_clock_khz gives non-positive horizontal blanking")
+            line = Fraction(clock, active + hb)
+        else:
+            # §7.4 holds the input line rate through the vertical rounding step.
+            line = _rate("h_rate_khz", h_rate_khz)
+            duty = 30 - 300 / line
+            if duty <= 0:
+                raise ValueError("h_rate_khz gives non-positive horizontal blanking")
+            hb = 16 * _nearest(active * duty / (100 - duty) / 16)
+            clock = _nearest((active + hb) * line / step) * step
+        vb = fields * (1 + _nearest(550 * line / 1000)) + int(interlaced)
+    hs = 8 * ((active + hb + 50) // 100)
+    geometry = (clock, width, hb, hb // 2 - hs, hs, v_active, vb, fields, 3 * fields, False, True, interlaced)
+    return MarginTiming(*geometry, hm, vm) if margins else TimingParams(*geometry)
 
 
 def calculate_cvt_rb3(

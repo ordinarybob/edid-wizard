@@ -16,7 +16,13 @@ from typing import Any
 
 from ._invariants import validate_complete_edid
 from .diagnostics import compare_observations, observations
-from .format import cta_record_summary
+from .format import (
+    cta_record_summary,
+    cta_transmission_note,
+    displayid_adaptive_rates,
+    displayid_transfer_summaries,
+    dpvl_fields,
+)
 from .layout import (
     EXTENSIONS,
     Record,
@@ -48,7 +54,10 @@ from .parser import (
     CvtTiming,
     DetailedTiming,
     DisplayDescriptor,
+    DisplayIdBlock,
+    DisplayIdEotf,
     DisplayIdTiming,
+    DpvlBlock,
     EdidData,
     Extension,
     LocalizedBlock,
@@ -57,7 +66,7 @@ from .parser import (
 )
 from .parser._common import AUDIO_CODEC_FLAGS, SPEAKER_IDS, SPEAKER_LAYOUTS
 from .parser.displayid import displayid_version_issue, tile_fields
-from .signals import HDMI_VICS, Mode, Signal, displayid_aspect_code, inventory
+from .signals import HDMI_VICS, Inventory, Mode, Signal, displayid_aspect_code, inventory
 from .timing import TIMING_METHODS, TimingParams, _cru_starting_signal, _recover_refresh_hz
 from .validation import (
     DSC_SLICES,
@@ -113,7 +122,10 @@ _VENDOR_NAMES = {
 def _edit_rates(timing: DetailedTiming | DisplayIdTiming) -> dict[str, float | None]:
     """Recover manual targets for opening and for a paste across clock precisions."""
     if isinstance(timing, DetailedTiming):
-        ht, vt, step = timing.h_total, timing.frame_v_total, 10
+        # CRU recovers edit targets from the stored active and blank counts.
+        # A 1.4 base timing's wire rate also includes the separate borders.
+        ht = timing.h_active + timing.h_blanking
+        vt, step = timing.frame_v_active + timing.frame_v_blanking, 10
     else:
         ht, vt = timing.h_active + timing.h_blank, timing.v_active + timing.v_blank
         step = 1 if timing.timing_type == 7 else 10
@@ -131,13 +143,14 @@ def _signal_rates(clock_khz: int, ht: int, vt: int, interlaced: bool, step: int)
 
 def _preview_signal(t: TimingParams, kind: int) -> dict[str, Any]:
     result: dict[str, Any] = _json_value(t)
-    result.update(_signal_rates(t.pixel_clock_khz, t.h_total, t.v_total, t.interlaced, 1 if kind == 7 else 10))
+    ht, vt = t.h_active + t.h_blanking, t.v_active + t.v_blanking
+    result.update(_signal_rates(t.pixel_clock_khz, ht, vt, t.interlaced, 1 if kind == 7 else 10))
     result.update(refresh_rate=t.refresh_rate, frame_rate=t.frame_rate)
     if not kind:
         # Frame units are explicit even when a source DTD could not hold this calculation.
         for field in ("v_active", "v_blanking", "v_front_porch", "v_sync_width"):
             result["frame_" + field] = result.pop(field)
-        result.update(sync_type=3, frame_v_total=t.v_total)
+        result.update(sync_type=3, h_total=t.h_total, h_rate_khz=t.h_rate_khz, frame_v_total=t.v_total)
     return result
 
 
@@ -181,18 +194,29 @@ def preview_timing(raw: bytes, operation: dict[str, Any]) -> dict[str, Any]:
     if target != "displayid" and (record is not None or p.get("create")):
         raise ValueError("A timing record requires a DisplayID target")
     edid, kind, previous = _timing_source(edid, target, p.get("extension_index"), replace, record)
-    t = _program_signal(
+    separate = target == "base" and edid.base.raw[18:20] == b"\x01\x04"
+    t, h_border, v_border = _program_signal(
         kind, previous, p["width"], p["height"], p.get("refresh_hz"), method=p.get("method", "cvt-rb2"),
         interlaced=p.get("interlaced", False), video_optimized=p.get("video_optimized", False),
         manual=p.get("manual"), polarity=p.get("polarity"), clipboard=True,
-        cru_image_size=p.get("cru_image_size", False),
+        cru_image_size=p.get("cru_image_size", False), h_rate_khz=p.get("h_rate_khz"),
+        pixel_clock_khz=p.get("pixel_clock_khz"), margins=p.get("margins", False), separate_borders=separate,
+        h_border=p.get("h_border"), v_border=p.get("v_border"),
     )
     result = _preview_signal(t, kind)
     if not kind:
         if p.keys() & {"preferred", "ycbcr420", "stereo", "aspect_code"}:
             raise ValueError("DisplayID flags do not apply to an EDID timing")
-        for field, maximum in (("h_border", 255), ("v_border", 255), ("stereo_mode", 7)):
-            result[field] = integer(field, p.get(field, getattr(previous, field, 0)), 0, maximum)
+        for field, value, maximum in (("h_border", h_border, 255), ("v_border", v_border, 255),
+                                      ("stereo_mode", p.get("stereo_mode"), 7)):
+            result[field] = integer(field, getattr(previous, field, 0) if value is None else value, 0, maximum)
+        if separate and (result["h_border"] or result["v_border"]):
+            # Keep preview and encoded EDID 1.4 totals identical, including inherited borders.
+            ht = t.h_active + t.h_blanking + 2 * result["h_border"]
+            vt = t.v_active + t.v_blanking + (4 if t.interlaced else 2) * result["v_border"]
+            frame = t.pixel_clock_khz * 1000 / (ht * vt)
+            result.update(h_total=ht, frame_v_total=vt, h_rate_khz=t.pixel_clock_khz / ht,
+                          frame_rate=frame, refresh_rate=frame * (2 if t.interlaced else 1))
         return result
     if p.keys() & {"h_border", "v_border", "stereo_mode", "h_image_size_mm", "v_image_size_mm"}:
         raise ValueError("EDID descriptor fields do not apply to a DisplayID timing")
@@ -245,6 +269,10 @@ def _json_value(value: Any) -> Any:
             result["h_active"] = value.h_active
         if isinstance(value, DisplayDescriptor):
             result["text"] = value.text
+            if value.dcm_coefficients is None:
+                del result["dcm_coefficients"]
+        if isinstance(value, DisplayIdEotf):
+            result["has_transfer_data"] = value.has_transfer_data
         if isinstance(value, DisplayIdTiming):
             result.update(refresh_rate=value.refresh_rate, frame_rate=value.frame_rate)
         if isinstance(value, Mode):
@@ -302,7 +330,7 @@ def _records(records: Sequence[Record], base_offset: int = 0) -> list[dict[str, 
     return rows
 
 
-def _extension(section: Extension) -> dict[str, Any]:
+def _extension(section: Extension, calculated_rates: Mapping[tuple[int, int], str]) -> dict[str, Any]:
     tag, raw = section.tag, section.raw
     result: dict[str, Any] = {
         "index": section.index, "tag": tag, "name": EXTENSIONS.get(tag, f"Unknown extension 0x{tag:02X}"),
@@ -327,6 +355,8 @@ def _extension(section: Extension) -> dict[str, Any]:
                 }
         if tag == 0x10:
             result["free"] = 122 - sum(len(r) for group in vtb_sections(raw) for r in group)
+        if isinstance(section.decoded, DpvlBlock):
+            result["dpvl_fields"] = dpvl_fields(section.decoded)
         if isinstance(section.decoded, LocalizedBlock):
             result["free"] = 122 - sum(t.size for t in section.decoded.tables)
         if tag == 0x70:
@@ -336,6 +366,13 @@ def _extension(section: Extension) -> dict[str, Any]:
             result["records"] = _records(rows)
             result["name"] = f"DisplayID {raw[1] >> 4}.{raw[1] & 15}"
             result["free"] = 121 - sum(len(r.wire) for r in rows)
+            if isinstance(section.decoded, DisplayIdBlock):
+                for index, summary in displayid_transfer_summaries(section.decoded).items():
+                    result["records"][index]["summary"] = summary
+            if calculated_rates and result["decoded"]:
+                for item in result["decoded"]["adaptive_sync"]:
+                    if text := calculated_rates.get((item["min_hz"], item["max_hz"])):
+                        item["calculated_rates"] = text
         if tag == 0xF0:
             result["map"] = [n for n in raw[1:127] if n]
     except ValueError as exc:
@@ -355,9 +392,15 @@ def _property_text(edid: EdidData) -> dict[str, str]:
     return values
 
 
-def inspect_document(edid: EdidData) -> dict[str, Any]:
+def inspect_document(
+    edid: EdidData, *, modes: Inventory | None = None,
+    calculated_rates: Mapping[tuple[int, int], str] | None = None,
+) -> dict[str, Any]:
     """Return the same physical inventory for file, device and operation results."""
-    modes = inventory(edid)
+    if modes is None:
+        modes = inventory(edid)
+    if calculated_rates is None:
+        calculated_rates = displayid_adaptive_rates(edid, modes)
     warnings = observations(edid, modes)
     limits = None
     drm_range = None
@@ -372,7 +415,7 @@ def inspect_document(edid: EdidData) -> dict[str, Any]:
         "display_name": edid.display_name, "product_information": _json_value(edid.product_information),
         "property_text": _property_text(edid),
         "base": _json_value(edid.base), "free_descriptors": sum(is_padding(s) for s in base_slots(edid.base.raw)),
-        "extensions": [_extension(e) for e in edid.extensions],
+        "extensions": [_extension(e, calculated_rates) for e in edid.extensions],
         "extension_override": extension_override(edid.raw),
         "effective_extension_count": edid.effective_extension_count,
         "modes": _json_value(modes.modes), "limits": limits, "drm_vrr_range": drm_range,
@@ -391,7 +434,9 @@ def editor_catalog() -> dict[str, Any]:
         "timing_methods": dict(TIMING_METHODS), "extensions": dict(EXTENSION_KINDS),
         "established": [item[2] for item in ESTABLISHED_TIMINGS], "established_iii": list(ESTABLISHED_III),
         "cru_established": list(CRU_ESTABLISHED_TIMINGS),
-        "cta_modes": _json_value(CTA_MODES), "dmt_modes": _json_value(DMT_MODES),
+        "cta_modes": {str(k): {**_json_value(v), "transmission": cta_transmission_note(k)}
+                      for k, v in CTA_MODES.items()},
+        "dmt_modes": _json_value(DMT_MODES),
         "hdmi_vics": _json_value(HDMI_VICS),
         "dmt_standard_codes": _json_value(DMT_STANDARD_CODES),
         "formats": _json_value(AUDIO_FORMAT_NAMES), "sample_rates": list(SAMPLE_RATES_KHZ),

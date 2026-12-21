@@ -2,7 +2,7 @@
 
 import pytest
 
-from edid_wizard.modifier.cta import set_audio_format
+from edid_wizard.modifier.cta import set_audio_format, set_hdmi_audio
 from edid_wizard.validation import validate_candidate, validate_draft, validate_export
 from tests.test_cta_auxiliary import _edid
 
@@ -76,3 +76,24 @@ def test_he_aac_keeps_an_inherited_reserved_flag_only_on_an_exact_replay(lg_g4, 
         validate(source.raw, source.raw)
         with pytest.raises(ValueError, match="Reserved flag"):
             validate(repaired.raw, source.raw)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("offset,mask", [
+    (4, 0xF0), (5, 0xE0), (6, 0x80),  # One Bit Audio uses all eight bits of its fourth byte.
+    (8, 0xF0), (9, 0xE0), (10, 0x80), (11, 0xF8), (15, 0x0F),
+])
+def test_hdmi_audio_form_preserves_hidden_bits_until_raw_repair(lg_g4, nested, offset, mask):
+    wire = bytearray.fromhex("ef 12 07 02 09 09 04 f5 01 0b 14 05 0f 00 00 10")
+    fields = dict(descriptors=[(9, 10, [48], 0xF5), (1, 12, [48, 96], 5)], speaker_mask=15, layout=1)
+    clean = _edid(lg_g4, wire.hex(), nested=nested)
+    wire[offset] |= mask
+    source = _edid(lg_g4, wire.hex(), nested=nested)
+    assert set_hdmi_audio(source, 4, non_mixed=True).raw == source.raw
+    assert set_hdmi_audio(source, 4, non_mixed=True, **fields).raw == source.raw
+    for params in ({}, fields, {"descriptors": []}):
+        with pytest.raises(ValueError, match="Reserved HDMI audio descriptor or layout bits.*Edit raw bytes"):
+            set_hdmi_audio(source, 3, non_mixed=True, **params)
+    wire[offset] &= ~mask
+    wire[2] = 6
+    assert set_hdmi_audio(clean, 3, non_mixed=True, **fields).raw == _edid(lg_g4, wire.hex(), nested=nested).raw

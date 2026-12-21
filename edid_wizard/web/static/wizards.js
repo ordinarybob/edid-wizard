@@ -163,6 +163,7 @@
                 const label = "DisplayID " + ext.index + " Adaptive-Sync";
                 if (band.min_hz === 0) rows.push(label + " · minimum code 0, maximum " + band.max_hz + " Hz");
                 else append(label, band.min_hz, band.max_hz);
+                if (band.calculated_rates) rows.push("Calculated rates · " + band.calculated_rates);
             }
             for (const band of ext.decoded.timing_ranges.filter(r => r.min_h_khz === null)) {
                 rows.push("DisplayID " + ext.index + " dynamic video · " + band.min_hz

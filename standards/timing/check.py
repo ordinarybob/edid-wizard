@@ -93,7 +93,8 @@ def codes(row, doc):
     triple = bytes.fromhex(row["f8_hex"])
     printed = bytes.fromhex(row["table_cvt_hex"])
     if code in (0x31, 0x3C):
-        assert triple == printed[:2] + b"\x62" and printed[2] == 0x68, row
+        assert printed == bytes.fromhex("c11868" if code == 0x31 else "0c2868"), row
+        assert triple == printed[:2] + b"\x62", row
         reject(parse_cvt_timing, printed)
     else:
         assert triple == printed, row
@@ -237,22 +238,205 @@ def type_x():
     return count
 
 
+def standard_rates():
+    from edid_wizard.timing import MarginTiming, calculate_cvt, calculate_cvt_rb, calculate_timing
+
+    # CVT 1.2 §3.3. Nominal CRT rates, before clock quantization.
+    for rate, ht, vt, clock in ((50, 2544, 1114, 141500), (60, 2576, 1120, 173000),
+                                (75, 2608, 1130, 220750), (85, 2624, 1137, 253250)):
+        mode = calculate_cvt(1920, 1080, rate)
+        assert (mode.h_total, mode.v_total, mode.pixel_clock_khz) == (ht, vt, clock), rate
+
+    # §§5.2–5.4 at 1.8% per edge. 540 lines per field yield nine border lines.
+    # Store one border per field in the DTD. Keep addressable pixels separate.
+    for calculate, interlaced, ht, vt, clock, vb in (
+        (calculate_cvt, False, 2656, 1160, 184500, 42),
+        (calculate_cvt_rb, False, 2144, 1150, 147750, 32),
+        (calculate_cvt, True, 2512, 1163, 87500, 23),
+        (calculate_cvt_rb, True, 2144, 1149, 73750, 16),
+    ):
+        mode = calculate(1920, 1080, 60, interlaced=interlaced, margins=True)
+        assert isinstance(mode, MarginTiming)
+        assert (mode.h_margin, mode.v_margin) == (32, 18 if interlaced else 19)
+        assert (mode.h_total, mode.v_total, mode.pixel_clock_khz) == (ht, vt, clock)
+        wire = mode.as_dtd()
+        assert (wire["h_active"], wire["h_border"]) == (1920, 32)
+        assert (wire["v_active"], wire["v_border"]) == ((540, 9) if interlaced else (1080, 19))
+        assert (wire["v_blanking"], wire["v_sync_width"]) == (vb, 5)
+    # CVT 1.2 Errata E2 §3.4.3 item 3 requires zero margins on RB2.
+    reject(calculate_timing, 1920, 1080, 60, method="cvt-rb2", margins=True)
+
+
+def gtf_inputs():
+    """GTF 1.1 §§7.3–7.6. The vertical-rate vectors in formulas() also cover fractional rates."""
+    from edid_wizard.timing import MarginTiming, calculate_gtf, calculate_timing
+
+    # NVIDIA DRIVE OS, Headless Mode, printed p.746. The clock is displayed in MHz to two decimals.
+    # Solving the printed 67.08 kHz gives 172798.08 kHz before rounding to kHz.
+    for options, clock in (({"refresh_hz": 60}, 172798), ({"h_rate_khz": Fraction(1677, 25)}, 172798),
+                           ({"pixel_clock_khz": 172800}, 172800)):
+        t = calculate_gtf(1920, 1080, **options)
+        assert t.pixel_clock_khz == clock
+        assert (t.h_total, t.v_total, t.h_sync_positive, t.v_sync_positive) == (2576, 1118, False, True)
+        assert (t.h_active + t.h_front_porch, t.h_total - t.h_back_porch) == (2040, 2248)
+        assert (t.v_active + t.v_front_porch, t.v_total - t.v_back_porch) == (1081, 1084)
+
+    # Appendix A. If a synthesizer offers a 10 kHz grid, use the nearest
+    # achievable clock as the sole defining input for the second pass.
+    first = calculate_timing(1920, 1080, 60, method="gtf", dtd=True)
+    second = calculate_gtf(1920, 1080, pixel_clock_khz=first.pixel_clock_khz)
+    assert first.pixel_clock_khz == 172800 and (second.h_total, second.v_total) == (2576, 1118)
+    assert second.refresh_rate == 172800000 / (2576 * 1118) and second.refresh_rate != 60
+
+    # §7.5 steps 6 and 7 repeat the margins in the root. The two input paths
+    # select different totals at the same final line frequency of 62.5 kHz.
+    for options, ht, clock, sync in (({"h_rate_khz": Fraction(125, 2)}, 2656, 166000, 216),
+                                     ({"pixel_clock_khz": 165000}, 2640, 165000, 208)):
+        t = calculate_gtf(1920, 1080, margins=True, **options)
+        assert isinstance(t, MarginTiming)
+        assert (t.h_margin, t.v_margin, t.h_total, t.v_total) == (32, 19, ht, 1153)
+        assert (t.h_sync_width, t.h_front_porch, t.v_blanking) == (sync, 120, 35)
+        assert t.pixel_clock_khz == clock and 2 * clock == 125 * ht
+        assert (t.as_dtd()["h_border"], t.as_dtd()["v_border"]) == (32, 19)
+        reject(t.as_displayid, 7)
+
+    # At 52.272 MHz, 1024 active plus 296 ideal blank pixels exactly reaches
+    # the midpoint between 18 and 19 double cells. §7.2 rounds the tie up.
+    for clock, ht in ((52271, 1312), (52272, 1328), (52273, 1328)):
+        assert calculate_gtf(1024, 768, pixel_clock_khz=clock).h_total == ht
+
+    # Interlaced API rates are per field. §7.6 adds one full-frame line across
+    # the two fields. E-EDID Table 3.21 stores one border per side per field.
+    for options, ht, vt, clock in (({"refresh_hz": 60}, 2528, 1161, 88050),
+                                   ({"h_rate_khz": Fraction(135, 4)}, 2512, 1161, 84780),
+                                   ({"pixel_clock_khz": 74250}, 2464, 1157, 74250)):
+        t = calculate_gtf(1920, 1080, interlaced=True, margins=True, **options)
+        assert isinstance(t, MarginTiming)
+        assert (t.h_margin, t.v_margin, t.h_total, t.v_total, t.pixel_clock_khz) == (32, 20, ht, vt, clock)
+        wire = t.as_dtd()
+        assert (wire["v_active"], wire["v_border"], wire["v_front_porch"], wire["v_sync_width"]) == (540, 10, 1, 3)
+        assert 2 * (wire["v_active"] + wire["v_blanking"] + 2 * wire["v_border"]) + 1 == vt
+
+
+def secondary_gtf():
+    from edid_wizard import _implicit
+    from edid_wizard.parser.base import parse_range_limits
+
+    # E-EDID A2 Table 3.27. Exercise descriptor offsets, including the reserved byte.
+    prefix = bytes.fromhex("00 00 00 fd 00 1e 82 14 b4 1e 02 00")
+    # GTF 1.1 §6 example coefficients. The example's 85 kHz is not a whole number of 2 kHz steps.
+    curve = bytes.fromhex("50 10 0e 80 46")  # C = 40, M = 3600, K = 128, J = 35
+
+    # E-EDID A1 §6.1 p.27, descriptor at 6Ch. The breakpoint here is exactly 80 kHz.
+    sample = parse_range_limits(bytes.fromhex("00 00 00 fd 00 30 a0 1e 79 1c 02 00 28 50 10 0e 80 46"), 3)
+    assert (sample.min_v_rate_hz, sample.max_v_rate_hz, sample.min_h_rate_khz,
+            sample.max_h_rate_khz, sample.max_pixel_clock_mhz) == (48, 160, 30, 121, 280)
+    assert (sample.timing_support, sample.formula_data) == (2, bytes((0, 40)) + curve)
+    mode = _implicit.standard(1600, 900, 100, 3, sample, True, drm=True)
+    assert (mode.pixel_clock_khz, mode.h_total, mode.v_total) == (186109, 1952, 953)
+
+    def resolve(revision, start, coefficients, rate=100):
+        raw = prefix + bytes([start]) + coefficients
+        limits = parse_range_limits(raw, revision)
+        assert (limits.timing_support, limits.formula_data) == (2, raw[11:])
+        return _implicit.standard(1600, 900, rate, revision, limits, True, drm=True)
+
+    for revision in (3, 4):
+        # DRM rounds to 93, 94 and 95 kHz. Equality at 94 stays on the default curve.
+        for rate, start, clk, pixels, hf, hs, vt, second in (
+            (98, 47, 204596, 2192, 120, 176, 952, False),
+            (99, 47, 206793, 2192, 120, 176, 953, False),
+            (100, 47, 186109, 1952, 16, 160, 953, True),
+            (100, 48, 208991, 2192, 120, 176, 953, False),
+        ):
+            m = resolve(revision, start, curve, rate)
+            assert (m.pixel_clock_khz, m.h_total, m.h_front_porch, m.h_sync_width, m.v_total,
+                    m.h_sync_positive, m.v_sync_positive) == (clk, pixels, hf, hs, vt, second, not second)
+        # Table 3.27 permits a zero breakpoint, K and M. GTF 1.1 p.11 gives C'=J when K=0.
+        flat = bytes.fromhex("50 10 0e 00 28")
+        zero = resolve(revision, 0, flat)
+        assert (zero.pixel_clock_khz, zero.h_total) == ((208991, 2192) if revision == 3 else (190686, 2000))
+        for coefficients in (flat, bytes.fromhex("3c 00 00 80 14"), bytes.fromhex("2d 58 02 80 2e")):
+            m = resolve(revision, 47, coefficients)
+            assert (m.pixel_clock_khz, m.h_total, m.h_front_porch, m.h_sync_width, m.v_total,
+                    m.h_sync_positive, m.v_sync_positive) == (190686, 2000, 40, 160, 953, True, False)
+        # Figure 4 allows J above C. K=0 and J=40 yield 40 percent blanking.
+        high = resolve(revision, 47, bytes.fromhex("3c 58 02 00 50"))
+        assert (high.pixel_clock_khz, high.h_total, high.h_front_porch, high.h_sync_width) == (254756, 2672, 320, 216)
+        # Halving either 2C or 2J too early changes the first clock. The next vector uses K = 183.
+        for data, clk, pixels in (("51 10 0e 80 47", 189160, 1984), ("53 2b 08 b7 39", 193736, 2032)):
+            m = resolve(revision, 47, bytes.fromhex(data))
+            assert (m.pixel_clock_khz, m.h_total, m.h_sync_positive, m.v_sync_positive) == (clk, pixels, True, False)
+
+    # D1 28 at a 126 kHz breakpoint. Separate the EDID arithmetic from Linux's 32-bit product.
+    wide = parse_range_limits(bytes.fromhex("00 00 00 fd 00 1e 82 14 b4 3c 02 00 3f 63 28 23 80 78"), 4)
+    for linux, clock, total in ((False, 302980, 2384), (True, 522589, 4112)):
+        observed = _implicit.standard(1920, 1200, 100, 4, wide, True, drm=linux)
+        assert (observed.pixel_clock_khz, observed.h_total, observed.v_total) == (clock, total, 1271)
+
+
+def rb2_minimum():
+    from edid_wizard.modifier._displayid_formula import type10_descriptor
+    from edid_wizard.signals import displayid_signals
+
+    # DisplayID 2.1a Table 4-23. Keep the same raster, rate and stride while flipping byte 7 bit 0.
+    start = bytes.fromhex("02 7f 07 37 04 3b")
+    options = dict(width=None, height=None, refresh_hz=None, method=None, h_blank=None,
+                   early_vsync=None, video_optimized=None, ycbcr420=None, stereo=None)
+    for bit, minimum, lines, clock in ((0, 460, 1111, 133320), (1, 300, 1100, 132000)):
+        raw = start + bytes([0, bit])
+        for prior in (start, start + bytes([0, 1 - bit])):
+            actual = type10_descriptor(prior, cta=False, min_vblank_us=minimum, **options)
+            assert actual == (raw if bit or len(prior) == 8 else start)
+            (_, mode, _), = displayid_signals(0x2A, (len(actual) - 6) << 4, actual)
+            assert (mode.h_total, mode.v_total, mode.pixel_clock_khz) == (2000, lines, clock)
+    reject(type10_descriptor, start, cta=True, min_vblank_us=300, **options)
+    reject(type10_descriptor, start, cta=False, min_vblank_us=320, **options)
+
+
+def generator_differences():
+    from math import ceil
+
+    from edid_wizard.modes import DMT_MODES, DMT_STANDARD_CODES, dmt_id_from_standard
+    from edid_wizard.timing import calculate_cvt_rb3
+
+    # v4l-utils 1.32.0 parse-base-block.cpp. Compare the published entries to the decoder's pulse edges.
+    assert DMT_STANDARD_CODES[0x11] == bytes.fromhex("614a")
+    assert dmt_id_from_standard(bytes.fromhex("614c")) is None
+    for code, decoder, difference in ((0x43, (1395, 1399, 1473), (0, 0, 1)),
+                                      (0x4B, (1442, 1445, 1523), (1, 2, 2))):
+        m = DMT_MODES[code]
+        start = m.height + m.v_front_porch
+        actual = (start, start + m.v_sync_width, m.v_total)
+        assert tuple(a - b for a, b in zip(actual, decoder, strict=True)) == difference
+
+    # CVTv2.1 U29, U77, U32, U37 versus CVT 2.1 §4.2 steps 4–7.
+    rate = 240 * Fraction(20007, 20000)
+    period = 1_000_000 / rate
+    workbook = 2160 + ceil(565 * 2160 / (period - 565))
+    written = 2160 + ceil(565 * 2160 / (period - 460))
+    assert (workbook, ceil(3920 * workbook * rate / 1000)) == (2499, 2351883)
+    assert (written, ceil(3920 * written * rate / 1000)) == (2490, 2343412)
+
+    # calc-gtf-cvt.cpp uses the nominal rate and floor-plus-one for RB3.
+    for w, h, hz, blank, decoder, standard in (
+        (1920, 1080, 60, 460, (1111, 133320), (1111, 133367)),
+        (3840, 2160, 240, 565, (2499, 2351060), (2490, 2343412)),
+    ):
+        lines = h + blank * h * hz // (1_000_000 - blank * hz) + 1
+        assert (lines, ceil(Fraction((w + 80) * lines * hz, 1000))) == decoder
+        mode = calculate_cvt_rb3(w, h, hz, h_blank=80, min_vblank_us=blank)
+        assert (mode.v_total, mode.pixel_clock_khz) == standard
+
+
 def implementations():
     from edid_wizard import _implicit
-    from edid_wizard.parser.models import DisplayRangeLimits
     from edid_wizard.timing import calculate_timing
 
     # The same raster has different sync polarities in VESA and Linux DRM v6.16.
     for drm in (False, True):
         hd = _implicit.standard(1920, 1080, 60, 4, None, True, drm=drm)
         assert hd.code == 0x52 and (hd.h_sync_positive, hd.v_sync_positive) == (not drm, not drm)
-    # Same secondary curve, opposite sides of the 95 kHz rounded line frequency.
-    for start, clk, pixels, hf, hs, second in [(47, 186109, 1952, 16, 160, True), (48, 208991, 2192, 120, 176, False)]:
-        curve = bytes([0, start, 80, 16, 14, 128, 70])
-        limits = DisplayRangeLimits(30, 130, 20, 180, 300, 2, curve)
-        m = _implicit.standard(1600, 900, 100, 3, limits, True, drm=True)
-        assert (m.pixel_clock_khz, m.h_total, m.h_front_porch, m.h_sync_width, m.v_total,
-                m.h_sync_positive, m.v_sync_positive) == (clk, pixels, hf, hs, 953, second, not second)
     for name in ("cvt", "cvt-rb"):
         assert calculate_timing(640, 480, 30, method=name).v_back_porch == 7
         assert calculate_timing(640, 480, 30, method=name + "-standard").v_back_porch == 6
@@ -272,7 +456,12 @@ def main():
     sys.path.insert(0, str(source))
     dmt()
     vectors = formulas()
+    standard_rates()
+    gtf_inputs()
+    secondary_gtf()
+    rb2_minimum()
     cases = type_x()
+    generator_differences()
     implementations()
     print(f"Timing OK. 88 DMT modes, 49 pairs, 28 F8 codes, 46 DMT formula matches, "
           f"{vectors} formula vectors and {cases} RB3 combinations.")

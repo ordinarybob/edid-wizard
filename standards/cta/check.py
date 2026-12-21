@@ -2,6 +2,7 @@
 import csv
 import hashlib
 import sys
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -14,7 +15,7 @@ if not (SOURCE / "edid_wizard" / "parser" / "cta.py").is_file():
 sys.path.insert(0, str(SOURCE))
 from edid_wizard import layout
 from edid_wizard import video_formats as vf
-from edid_wizard.modes import CTA_MODES
+from edid_wizard.modes import CTA_MODES, cta_avi_pr_codes, cta_timing_variants
 from edid_wizard.modifier import cta as edit
 from edid_wizard.modifier._cta_video import _svd
 from edid_wizard.parser import parse_cta_block, parse_edid
@@ -78,6 +79,42 @@ def check_vics():
                   m.width, h_start, h_start + m.h_sync_width, m.h_total,
                   m.height, v_start, v_start + m.v_sync_width, m.v_total)
         assert tuple(map(str, result)) == tuple(row.values()), (n, row, result)
+    # CTA-861-I Table 1 notes b, c, k and w. The listed clock gives different
+    # frame rates as vertical blanking changes, even within one nominal family.
+    v240 = ((262, 4, 60.054), (263, 5, 59.826))
+    v288 = ((312, 2, 50.080), (313, 3, 49.920), (314, 4, 49.761))
+    porches = dict.fromkeys((8, 9, 12, 13), v240)
+    porches.update(dict.fromkeys((23, 24, 27, 28), v288))
+
+    # Tables 15 and 16 specify counts on the wire. The four-bit AVI field
+    # encodes one less. Codes 10–15 are reserved for every timing.
+    doubled = {6, 7, 8, 9, 21, 22, 23, 24, 44, 45, 50, 51, 54, 55, 58, 59}
+    variable = dict.fromkeys((10, 11, 12, 13, 25, 26, 27, 28), tuple(range(1, 11)))
+    variable.update(dict.fromkeys((14, 15, 29, 30), (1, 2)))
+    variable.update(dict.fromkeys((35, 36, 37, 38), (1, 2, 4)))
+    choices = set()
+    for n in assigned:
+        m = CTA_MODES[n]
+        assert m.pixel_repetition == (2 if n in doubled else 1), n
+        if n in doubled:
+            assert m.width == 1440, n
+        timings = cta_timing_variants(n)
+        if n in porches:
+            measured = tuple((v.v_total, v.v_front_porch, round(v.actual_refresh_hz, 3)) for v in timings)
+            assert measured == porches[n], n
+            for v, (total, front, _) in zip(timings, porches[n], strict=True):
+                assert v == replace(m, v_total=total, v_front_porch=front), n
+        else:
+            assert timings == (m,), n
+        codes = cta_avi_pr_codes(n)
+        expected = variable.get(n, (2,) if n in doubled else (1,))
+        assert tuple(pr + 1 for pr in codes) == expected, n
+        assert (len(codes) > 1) == (n in variable), n
+        choices.update((n, v.v_total, pr) for v in timings for pr in codes)
+    assert len({(n, total) for n, total, _ in choices}) == 166
+    assert len({(n, pr) for n, _, pr in choices}) == 238
+    assert len(choices) == 304
+
     for code in range(256):
         native = 129 <= code <= 192
         vic = code - 128 if native else code
@@ -311,17 +348,40 @@ def check_reference_codes():
 
 
 def check_type_x():
+    from edid_wizard._capabilities import check_declarations
     from edid_wizard.diagnostics import observations
-    # DMT 45h matches D1 00. Its RB1 counterpart 44h has no assigned pair.
-    before = document(block())
-    for options, advise in ((0, True), (1, False), (0x80, False)):
-        data = unhex("e8 2a 00") + bytes([options]) + unhex("7f07 af04 3b")
+    from edid_wizard.parser.displayid import displayid_timing_issue
+
+    # CTA-861.7 §6 retains the one-to-four, uniform-size descriptor layout.
+    before = parse_edid(document(block()))
+    timing = unhex("00 7f07 af04 3b")
+    for header in range(256):
+        issue = displayid_timing_issue(0x2A, header, cta=True)
+        assert (issue is None) == (header in (0, 0x10)), header
+    for header, descriptor in ((0, timing), (0x10, timing + bytes(1))):
+        for count in range(1, 5):
+            data = layout.encode_cta(7, bytes([42, header]) + descriptor * count)
+            doc = validated_document(document(block(data)))
+            slots = doc.cta.displayid_enumerated_timings
+            assert [(t.slot, t.h_active, t.v_active) for t in slots] == [
+                (n, 1920, 1200) for n in range(count)
+            ]
+        mixed = layout.encode_cta(7, bytes([42, header]) + timing * 2 + bytes(1))
+        rejects("mixed six- and seven-byte Type X entries", validated_document, document(block(mixed)))
+
+    # DMT 45h matches D1 00. RB1, stereo or extra 4:2:0 support would lose information.
+    for options in (0, 1, 0x20, 0x80):
+        data = unhex("e8 2a 00") + bytes([options]) + timing[1:]
         raw = document(block(data))
         doc = parse_edid(raw)
-        assert any("Standard Timing ID D1 00" in line for line in observations(doc)) == advise
-        if advise:
-            from edid_wizard._capabilities import check_declarations
-            check_declarations(parse_edid(before), doc)
+        advice = [s for s in observations(doc) if "Standard Timing ID D1 00" in s]
+        assert bool(advice) == (options == 0)
+        if advice:
+            check_declarations(before, doc)
+            assert "in the base block" in advice[0]
+            full = unhex("3140 314c 314f 3159 4540 454c 454f 4559")
+            filled = parse_edid(checksum(raw[:38] + full + raw[54:127]) + raw[128:])
+            assert any("Standard Timing ID D1 00" in s and "in CTA Type VIII" in s for s in observations(filled))
 
 
 def check_fields():
@@ -340,6 +400,20 @@ def check_fields():
     vc = edit.set_video_capability(d, qs=True, qy=False, ce_overunderscan=1,
                                    it_overunderscan=2, pt_overunderscan=3)
     assert vc.cta.raw == block(unhex("e2 00 79"))
+    # A scan edit must not claim either selectable range for a legacy display.
+    for colors in (0, 0x10, 0x20, 0x30):
+        previous = document(block(unhex("41 01 e2 00 0a"), flags=colors))
+        legacy = parse_edid(previous)
+        scan = edit.set_video_capability(legacy, pt_overunderscan=1)
+        assert scan.cta.raw == block(unhex("41 01 e2 00 1a"), flags=colors)
+        validate_candidate(previous, scan.raw)
+        design = edit.set_video_capability(legacy, qs=True, qy=bool(colors))
+        expected = 0xCA if colors else 0x4A
+        assert design.cta.raw == block(unhex("41 01 e2 00") + bytes([expected]), flags=colors)
+        validate_export(previous, design.raw)
+        for choice in ({"qs": True}, {"qy": True}):
+            changed = edit.set_video_capability(legacy, **choice)
+            rejects("unverified selectable range", validate_candidate, previous, changed.raw)
     names = ("xvycc601", "xvycc709", "sycc601", "opycc601", "oprgb", "bt2020_cycc",
              "bt2020_ycc", "bt2020_rgb", "md0", "md1", "md2", "md3",
              "default_rgb", "srgb", "ictcp", "dci_p3")
@@ -381,6 +455,22 @@ def check_fields():
 
 
 def check_dynamic():
+    from edid_wizard.format import cta_record_summary
+
+    # CTA-861-I Table 101 invokes ETSI TS 103 433-1 V1.4.1, Annex G.2 Table G.1.
+    # Check actual labels independently of raw flag retention.
+    for value in range(256):
+        payload = unhex("07 03 02 00") + bytes([value])
+        summary = cta_record_summary(7, payload)
+        if value >= 128:
+            assert summary is None
+        elif value % 16 == 0:
+            assert summary == "SL-HDR version 0 (legacy, ignore mode bits)"
+        else:
+            labels = [name for bit, name in ((16, "SL-HDR1"), (32, "SL-HDR2"), (64, "SL-HDR3")) if value & bit]
+            expected = ", ".join(labels) or "No modes indicated"
+            assert summary == f"SL-HDR version {value % 16} · {expected}", value
+
     baseline = document(block(unhex("41 01")))
     valid = [(1, b"\x00"), (2, b"\x71"), (3, b""), (4, b"\x0f"), (256, b"\x01")]
     hdr = edit.set_hdr_dynamic(parse_edid(baseline), valid)
@@ -404,6 +494,23 @@ def check_dynamic():
 
 
 def check_product():
+    from edid_wizard._capabilities import _CTA_EXTENDED_SINGLETONS, _CTA_SINGLETONS, declaration_issues
+
+    # Compare both the reference registry and the validator with amended Table 123.
+    singles = [row for row in read("tags.csv") if row["multiplicity"] == "one"]
+    assert {int(r["tag"]) for r in singles if r["tag"] != "7"} == set(_CTA_SINGLETONS) == {4, 5}
+    assert {int(r["extended_first"]) for r in singles if r["tag"] == "7"} == set(_CTA_EXTENDED_SINGLETONS) == {
+        0, 2, 5, 6, 8, 13, 15, 18, 19, 33, 120, 121, 122,
+    }
+    first = unhex("42 01 04 e2 0f 01 e6 21 56 34 12 00 41")
+    later = unhex("e2 0f 02 e6 21 56 34 12 00 42")
+    duplicate = parse_edid(document(block(first), block(later)))
+    assert duplicate.display_name == "A"
+    assert [v.y420_capable for v in duplicate.extensions[0].decoded.video_data_block] == [True, False]
+    issues = declaration_issues(duplicate)
+    for kind in ("product information", "4:2:0 capability map"):
+        assert f"Duplicate CTA {kind} data block" in issues
+
     # The PNP sentinel 'CID' delegates identity to PIDB.
     def with_product(wire):
         raw = bytearray(document(block(unhex("41 01 " + wire))))
@@ -412,8 +519,20 @@ def check_product():
 
     compact = "e4 21 56 34 12"
     baseline = with_product(compact)
-    validated_document(baseline)
-    validated_document(with_product("fe 21 56 34 12 00" + " 61" * 25))
+    product = validated_document(baseline).product_information
+    assert (product.identifier, product.version, product.name) == ("12-34-56", None, None)
+    for count in range(26):
+        wire = bytes([0xE5 + count, 33, 0x56, 0x34, 0x12, 0]) + b"a" * count
+        doc = validated_document(with_product(wire.hex()))
+        product = doc.product_information
+        assert (product.identifier, product.version, product.name) == ("12-34-56", 0, "a" * count or None)
+        assert doc.display_name == (product.name or doc.base.monitor_name)
+    for value in range(256):
+        doc = parse_edid(with_product(f"e6 21 56 34 12 00 {value:02x}"))
+        product = doc.product_information
+        assert product.identifier == "12-34-56"
+        assert bool(product.issue) == (value >= 128), value
+        assert product.name == (chr(value) if value < 128 else None), value
     for wire, detail in [(compact + " " + compact, "duplicate"), ("e3 21 56 34", "short ID"),
                          ("e6 21 56 34 12 00 80", "non-ASCII"),
                          ("ff 21 56 34 12 00" + " 61" * 26, "26-byte name")]:

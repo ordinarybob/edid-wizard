@@ -1,4 +1,4 @@
-"""VESA timing vectors checked from CVT 1.2 §§3.4, 5.3–5.4 and GTF 1.1 §7.3.
+"""VESA timing vectors checked from CVT 1.2 §§3.4, 5.2–5.4 and GTF 1.1 §§7.2–7.6.
 
 https://glenwing.github.io/docs/VESA-CVT-1.2.pdf
 https://glenwing.github.io/docs/VESA-GTF-1.1.pdf
@@ -9,6 +9,7 @@ import math
 import pytest
 
 from edid_wizard.timing import (
+    MarginTiming,
     TimingParams,
     calculate_cvt,
     calculate_cvt_rb,
@@ -88,7 +89,56 @@ class TestCVTRB:
         assert tp.pixel_clock_khz > 0
 
 
+class TestCVTMargins:
+    @pytest.mark.parametrize("calculate,clock,ht,vt,hblank,vblank", [
+        (calculate_cvt, 79250, 1712, 773, 400, 29),
+        (calculate_cvt_rb, 67500, 1472, 766, 160, 22),
+    ])
+    def test_margins_preserve_addressable_aspect(self, calculate, clock, ht, vt, hblank, vblank):
+        # The 1312 by 744 raster with margins would select the wrong sync width.
+        timing = calculate(1280, 720, 60, margins=True)
+        assert isinstance(timing, MarginTiming)
+        assert (timing.h_active, timing.v_active, timing.v_sync_width) == (1280, 720, 5)
+        assert (timing.h_margin, timing.v_margin) == (16, 12)
+        assert (timing.pixel_clock_khz, timing.h_total, timing.v_total) == (clock, ht, vt)
+        assert (timing.h_blanking, timing.v_blanking) == (hblank, vblank)
+        wire = timing.as_dtd()
+        assert (wire["h_border"], wire["v_border"]) == (16, 12)
+        assert (wire["h_blanking"], wire["v_blanking"]) == (hblank, vblank)
+
+    @pytest.mark.parametrize("calculate,clock,ht,vt,vblank", [
+        (calculate_cvt, 87500, 2512, 1163, 23),
+        (calculate_cvt_rb, 73750, 2144, 1149, 16),
+    ])
+    def test_interlaced_margins_floor_per_field(self, calculate, clock, ht, vt, vblank):
+        timing = calculate(1920, 1080, 60, interlaced=True, margins=True)
+        assert isinstance(timing, MarginTiming)
+        assert (timing.h_margin, timing.v_margin, timing.v_blanking) == (32, 18, 2 * vblank + 1)
+        assert (timing.pixel_clock_khz, timing.h_total, timing.v_total) == (clock, ht, vt)
+        wire = timing.as_dtd()
+        assert (wire["v_active"], wire["v_border"], wire["v_blanking"]) == (540, 9, vblank)
+        assert (wire["v_front_porch"], wire["v_sync_width"]) == (3, 5)
+
+    def test_round_addressable_width_before_margin(self):
+        # The unrounded width would give 16 margin pixels on each side.
+        timing = calculate_cvt(895, 500, 60, margins=True)
+        assert isinstance(timing, MarginTiming)
+        assert (timing.h_active, timing.h_margin, timing.v_margin) == (888, 8, 9)
+
+    @pytest.mark.parametrize("method", ["cvt-rb2", "cvt-standard", "cvt-rb-standard", "gtf-standard"])
+    def test_margin_option_requires_a_supported_direct_method(self, method):
+        with pytest.raises(ValueError, match="Margins"):
+            calculate_timing(1920, 1080, 60, method=method, margins=True)
+
+
 class TestCVTRB2:
+    def test_legacy_interlaced_rates_are_fields_per_second(self):
+        # Compatibility calculation only. CVT 2.0 and 2.1 restrict RB2 to progressive scan.
+        timing = calculate_cvt_rb2(1920, 1080, 60, interlaced=True)
+        assert (timing.h_total, timing.v_total, timing.pixel_clock_khz) == (2000, 1113, 66780)
+        assert (timing.refresh_rate, timing.frame_rate) == (60, 30)
+        assert timing.as_dtd()["v_blanking"] == 16
+
     def test_1920x1080_60(self):
         tp = calculate_cvt_rb2(1920, 1080, 60.0)
         assert tp.h_active == 1920
@@ -123,6 +173,94 @@ class TestGTF:
         """GTF always uses 3-line V sync."""
         tp = calculate_gtf(1920, 1080, 60.0)
         assert tp.v_sync_width == 3
+
+    def test_line_rate_and_clock_inputs(self):
+        # 67.08 kHz is the line rate of the unrounded 1920x1080 GTF modeline.
+        line = calculate_gtf(1920, 1080, h_rate_khz=67.08)
+        assert line == calculate_gtf(1920, 1080, 60)
+        assert line.pixel_clock_khz == 172798
+        fixed = calculate_gtf(1920, 1080, pixel_clock_khz=172800)
+        assert (fixed.h_total, fixed.v_total, fixed.pixel_clock_khz) == (2576, 1118, 172800)
+        assert fixed.as_displayid(7)["pixel_clock_khz"] == 172800
+
+    @pytest.mark.parametrize("clock,blank", [(52271, 288), (52272, 304), (52273, 304)])
+    def test_clock_double_cell_boundary(self, clock, blank):
+        # At 52.272 MHz the ideal total is exactly 1320. A blank of 18.5 double cells rounds up.
+        result = calculate_gtf(1024, 768, pixel_clock_khz=clock)
+        assert result.pixel_clock_khz == clock
+        assert (result.h_blanking, result.v_blanking) == (blank, 23)
+
+    def test_line_rate_holds_input_through_rounding(self):
+        # 550 us at 30 kHz is exactly 16.5 lines. Margins round per field.
+        timing = calculate_gtf(1024, 768, h_rate_khz=30, interlaced=True, margins=True)
+        assert isinstance(timing, MarginTiming)
+        assert (timing.h_margin, timing.v_margin, timing.v_blanking) == (16, 14, 37)
+        assert (timing.h_total, timing.v_total, timing.pixel_clock_khz) == (1328, 833, 39840)
+        assert timing.h_rate_khz == 30
+        assert timing.refresh_rate == pytest.approx(60000 / 833)
+
+    def test_margin_half_cells_and_half_lines_round_up(self):
+        timing = calculate_gtf(2000, 1250, h_rate_khz=45, margins=True)
+        assert isinstance(timing, MarginTiming)
+        assert (timing.h_margin, timing.v_margin) == (40, 23)
+        assert (timing.h_active, timing.v_active, timing.h_total, timing.v_total) == (2000, 1250, 2720, 1322)
+        assert (timing.h_front_porch, timing.h_sync_width, timing.h_back_porch) == (104, 216, 320)
+        assert (timing.v_front_porch, timing.v_sync_width, timing.v_back_porch) == (1, 3, 22)
+        assert timing.pixel_clock_khz == 122400
+
+    @pytest.mark.parametrize("interlaced,clock,ht,vt,vm", [
+        (False, 185490, 2672, 1157, 19), (True, 88050, 2528, 1161, 20),
+    ])
+    def test_margins_at_requested_field_rate(self, interlaced, clock, ht, vt, vm):
+        timing = calculate_gtf(1920, 1080, 60, interlaced=interlaced, margins=True)
+        assert isinstance(timing, MarginTiming)
+        assert (timing.pixel_clock_khz, timing.h_total, timing.v_total) == (clock, ht, vt)
+        assert (timing.h_margin, timing.v_margin) == (32, vm)
+        assert timing.refresh_rate == pytest.approx(60, abs=0.001)
+
+    def test_margins_are_encoded_separately_per_field(self):
+        from edid_wizard.modifier.dtd import _encode_dtd
+
+        timing = calculate_gtf(1920, 1080, pixel_clock_khz=74250, interlaced=True, margins=True)
+        assert isinstance(timing, MarginTiming)
+        assert (timing.h_margin, timing.v_margin, timing.h_total, timing.v_total) == (32, 20, 2464, 1157)
+        assert (timing.v_front_porch, timing.v_sync_width, timing.v_blanking) == (2, 6, 37)
+        assert _encode_dtd(**timing.as_dtd()) == bytes.fromhex(
+            "01 1d 80 e0 71 1c 12 20 28 c8 13 00 00 00 00 20 0a 9c"
+        )
+
+    def test_margin_conversion_refuses_lost_precision(self):
+        from dataclasses import replace
+
+        timing = calculate_gtf(1920, 1080, pixel_clock_khz=74250, interlaced=True, margins=True)
+        assert isinstance(timing, MarginTiming)
+        with pytest.raises(ValueError, match="10 kHz"):
+            replace(timing, pixel_clock_khz=74251).as_dtd()
+        with pytest.raises(ValueError, match="even"):
+            replace(timing, v_margin=19).as_dtd()
+        with pytest.raises(ValueError, match="h_border"):
+            replace(timing, h_margin=256).as_dtd()
+        with pytest.raises(ValueError, match="v_border"):
+            replace(timing, v_margin=512).as_dtd()
+        for kind in (1, 7):
+            with pytest.raises(ValueError, match="margins"):
+                timing.as_displayid(kind)
+
+    @pytest.mark.parametrize("options", [
+        {}, {"refresh_hz": 60, "h_rate_khz": 67}, {"h_rate_khz": 60, "pixel_clock_khz": 165000},
+        {"refresh_hz": 60, "pixel_clock_khz": 165000}, {"h_rate_khz": True}, {"h_rate_khz": 10},
+        {"pixel_clock_khz": 1}, {"pixel_clock_khz": 0}, {"pixel_clock_khz": 65000.5},
+        {"h_rate_khz": 60, "interlaced": 1}, {"refresh_hz": 60, "margins": 1},
+    ])
+    def test_invalid_inputs(self, options):
+        with pytest.raises(ValueError):
+            calculate_gtf(1920, 1080, **options)
+
+    def test_invalid_inverse_geometry(self):
+        with pytest.raises(ValueError, match="character-cell"):
+            calculate_gtf(3, 768, h_rate_khz=45)
+        with pytest.raises(ValueError, match="even"):
+            calculate_gtf(1024, 769, pixel_clock_khz=65000, interlaced=True)
 
 
 class TestPixelClockQuantization:
@@ -172,6 +310,27 @@ class TestPixelClockQuantization:
 
 
 class TestDispatcher:
+    @pytest.mark.parametrize("inputs,raw,coarse", [
+        ({"refresh_hz": 60.008}, 185515, 185510),  # 185514.972032 kHz
+        ({"h_rate_khz": 60.017}, 158445, 158440),  # 158444.88 kHz
+    ])
+    def test_gtf_quantizes_the_exact_clock_only_once(self, inputs, raw, coarse):
+        args = dict(method="gtf", margins=True, **inputs)
+        assert calculate_timing(1920, 1080, **args).pixel_clock_khz == raw
+        assert calculate_timing(1920, 1080, dtd=True, **args).pixel_clock_khz == coarse
+        assert calculate_timing(1920, 1080, clock_step_khz=10, **args).pixel_clock_khz == coarse
+
+    def test_gtf_destination_precision_with_margins(self):
+        raw = calculate_gtf(1024, 768, h_rate_khz=30.005, margins=True)
+        assert raw.pixel_clock_khz == 39847
+        with pytest.raises(ValueError, match="10 kHz"):
+            raw.as_dtd()
+        dtd = calculate_timing(1024, 768, method="gtf", h_rate_khz=30.005, margins=True, dtd=True)
+        assert isinstance(dtd, MarginTiming)
+        assert dtd.as_dtd()["pixel_clock_khz"] == 39850
+        with pytest.raises(ValueError, match="multiple of 10 kHz"):
+            calculate_timing(1024, 768, method="gtf", pixel_clock_khz=39847, margins=True, dtd=True)
+
     def test_valid_methods(self):
         for method in ("cvt", "cvt-rb", "cvt-rb2", "gtf"):
             tp = calculate_timing(1920, 1080, 60.0, method=method)

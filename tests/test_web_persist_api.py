@@ -14,11 +14,13 @@ pytest.importorskip("flask")
 
 from edid_wizard import persist, system  # noqa: E402
 from edid_wizard._errors import LockdownActiveError, NoSupportedBootloaderError  # noqa: E402
+from edid_wizard.persist import cascade  # noqa: E402
 from edid_wizard.web.app import create_app  # noqa: E402
 from tests.web_helpers import (  # noqa: E402
     CONNECTOR,
     INSTALLATION_ID,
     authenticated_client,
+    delivery,
     device_delivery,
     installation,
 )
@@ -50,10 +52,12 @@ def simulated(monkeypatch):
         "auto_select_method", "install_firmware_edid", "install_systemd_override", "install_udev_override",
         "confirm_grace", "confirm_oneshot", "remove_firmware_edid", "remove_udev_override",
         "remove_systemd_override", "get_persistence_status", "preflight_install", "preflight_candidate",
+        "preflight_group", "install_group",
     ):
         monkeypatch.setattr(persist, name, blocked)
     monkeypatch.setattr(system, "require_root", lambda action: calls.append(action))
     monkeypatch.setattr(system, "read_edid_from_drm", blocked)
+    monkeypatch.setattr(system, "write_group_trial", blocked)
     monkeypatch.setattr(persist, "planned_paths", lambda connector, method, **kw: [Path(method)])
     return calls
 
@@ -96,6 +100,44 @@ def test_explicit_consent_and_non_root_refusal(client, proposed, monkeypatch, ro
 def test_validate_before_privilege(client, proposed, simulated, overrides):
     response = client.post("/api/persist", json={**proposed, **overrides})
     assert response.status_code == 400 and not simulated
+
+
+def test_group_requires_a_connector_read_for_every_review(client, proposed, simulated):
+    # Identical EDID bytes from a file cannot stand in for a read of a second display.
+    parsed = client.post("/api/parse", json={"edid_hex": proposed["original_hex"]})
+    assert parsed.status_code == 200 and parsed.json["origin"]["connector"] is None
+    live, offline = delivery(proposed), delivery(parsed.json)
+    displays = [{**live, "connector": CONNECTOR}, {**offline, "connector": "card0-DP-1"}]
+    for route, option in (("write-group", "confirm"), ("persist-group", "dry_run")):
+        result = client.post("/api/" + route, json={"displays": displays, option: True})
+        assert result.status_code == 409 and "Read this connector" in result.json["error"]
+    assert not simulated and not client.get("/api/trials").json["trials"]
+    for review in (live, offline):
+        assert client.post("/api/export", json=review).data == bytes.fromhex(proposed["edid_hex"])
+
+
+def test_auto_install_without_any_backend_keeps_the_review(client, proposed, monkeypatch, simulated):
+    # Exercise real selection with neither live service available and no bootloader.
+    probes = []
+
+    def unavailable(command):
+        probes.append(command[0])
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(persist, "preflight_install", cascade.preflight_install)
+    monkeypatch.setattr(persist, "auto_select_method", cascade.auto_select_method)
+    monkeypatch.setattr(persist, "detect_lockdown_mode", lambda: None)
+    monkeypatch.setattr(persist, "probe_debugfs_writable", lambda path: True)
+    monkeypatch.setattr(persist, "_run", unavailable)
+    monkeypatch.setattr(cascade, "_BOOTLOADER_BACKEND_CASCADE", ())
+    # A failed confirmation must leave the same ticket valid for another preview.
+    for flags in ({}, {"dry_run": True, "confirm": False}):
+        probes.clear()
+        result = client.post("/api/persist", json={**proposed, **flags})
+        assert result.status_code == 409 and result.json["code"] == "unsupported_backend"
+        assert "No supported bootloader manager" in result.json["error"]
+        assert set(probes) == {"udevadm", "systemctl"}
+    assert simulated == ["persist"]
 
 
 @pytest.mark.parametrize("drift", ["target", "recovery", "files", "replacement", "method"])

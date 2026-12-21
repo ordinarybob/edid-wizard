@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from edid_wizard.editor import inspect_document
+from edid_wizard.editor import inspect_document, review_document
 from edid_wizard.format import format_all_fields
 from edid_wizard.modifier.blocks import add_extension
 from edid_wizard.modifier.goals import cap_refresh, limit_color_depth
@@ -258,6 +258,46 @@ def test_delivery_checks_against_original_interface_and_modes() -> None:
         validate_candidate(_edid(), source)
     # An untouched timing can survive an existing reporting discrepancy.
     validate_candidate(_edid(_PROJECTOR), _edid(_PROJECTOR))
+
+
+@pytest.mark.parametrize("legacy", [_PROJECTOR, _TV])
+def test_digital_zero_crossover_can_be_preserved_or_repaired_but_not_authored(legacy: bytes) -> None:
+    example = _edid(legacy)
+    corrected = _edid(_change(legacy, 12, b"\xff\xff"))
+    message = "DI-EXT crossover 0000h"
+    assert any(message in w for w in inspect_document(parse_edid(example))["warnings"])
+    assert not any(message in w for w in inspect_document(parse_edid(corrected))["warnings"])
+    validate_candidate(example, example)
+    validate_export(example, corrected)
+    validate_export(example, _change(example, 23, b"\x79"))
+    for source, target in ((corrected, example), (_edid(), example), (example, _edid(legacy, legacy))):
+        with pytest.raises(ValueError, match=message):
+            validate_export(source, target)
+    with pytest.raises(ValueError, match="DI-EXT"):
+        validate_candidate(example, corrected)
+
+
+@pytest.mark.parametrize(
+    "before,after,existing,added",
+    [
+        pytest.param((_PROJECTOR,), (_PROJECTOR, _PROJECTOR), (1,), (2,), id="duplicate"),
+        pytest.param((_PROJECTOR,), (_TV,), (), (1,), id="changed-interface"),
+        pytest.param((_TV,), (_change(_TV, 8, b"\x15"),), (), (1,), id="changed-mapping"),
+        pytest.param((_PROJECTOR, _CRT), (_CRT, _PROJECTOR), (2,), (), id="moved"),
+    ],
+)
+def test_digital_zero_advice_follows_each_interface_and_mapping(before, after, existing, added) -> None:
+    report = review_document(_edid(*before), _edid(*after))
+    assert report["valid_export"] == (not added)
+    for field, indices in (("existing_warnings", existing), ("new_warnings", added)):
+        messages = [w for w in report[field] if "DI-EXT crossover 0000h" in w]
+        assert [w.partition(":")[0] for w in messages] == [f"Extension {i}" for i in indices]
+
+
+def test_crossover_is_explicit_for_single_link_data_even_on_consumer_interface() -> None:
+    assert not parse_displayinfo_block(_change(_TV, 12, b"\xff\xff")).parse_warnings
+    assert any("crossover" in w for w in parse_displayinfo_block(_change(_TV, 12, b"\xa5\0")).parse_warnings)
+    assert not any("DI-EXT crossover" in w for w in inspect_document(parse_edid(_edid(_LCD)))["warnings"])
 
 
 def test_first_cta_exposes_lower_clock_below_di_ext_minimum() -> None:

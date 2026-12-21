@@ -65,7 +65,7 @@ def cta_extension_override(block: bytes) -> int | None:
 
 
 def extension_override(data: bytes) -> int | None:
-    """HDMI 2.1 §10.3.6. Only the first record of block one can override."""
+    """Like Linux DRM, read an override only in the first record of block one."""
     return cta_extension_override(data[128:256]) if len(data) >= 256 and data[126] else None
 
 

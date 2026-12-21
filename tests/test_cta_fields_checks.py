@@ -2,10 +2,12 @@
 
 import pytest
 
+from edid_wizard.diagnostics import _vic_wire_signals
 from edid_wizard.editor import edit_document
+from edid_wizard.modes import CTA_MODES, cta_avi_pr_codes, cta_timing_variants
 from edid_wizard.modifier import cta, hdmi
 from edid_wizard.parser import parse_edid
-from edid_wizard.validation import validate_draft
+from edid_wizard.validation import validate_candidate, validate_draft, validate_export
 
 
 def _block(prefix):
@@ -34,6 +36,52 @@ VIDEO = "42 10 04 "
 HDMI = "65 03 0c 00 10 00 "
 SOUND = "23 09 07 07 "
 TAIL = "65 ab cd ef 56 78 "
+
+
+@pytest.mark.parametrize("vic,clocks,totals,fronts", [
+    # DRM rounds at half the sample clock for double-clocked 240p.
+    (8, (27000, 27028), (262, 263), (4, 5)),
+    (13, (54000, 54054), (262, 263), (4, 5)),
+    (23, (27000,), (312, 313, 314), (2, 3, 4)),
+    (28, (54000,), (312, 313, 314), (2, 3, 4)),
+])
+def test_vic_porch_choices_preserve_timing_and_drm_clock_rounding(vic, clocks, totals, fronts):
+    base = CTA_MODES[vic]
+    alternatives = cta_timing_variants(vic)
+    assert alternatives[0] == base
+    assert tuple(m.v_total for m in alternatives) == totals
+    assert tuple(m.v_front_porch for m in alternatives) == fronts
+    assert all(m.v_back_porch == base.v_back_porch and m.pixel_clock_khz == clocks[0] for m in alternatives)
+    signals = list(_vic_wire_signals(vic))
+    assert [(s.pixel_clock_khz, s.v_total, s.sync[2]) for s in signals] == [
+        (clock, total, front) for clock in clocks for total, front in zip(totals, fronts, strict=True)
+    ]
+    for signal in signals:
+        assert signal.hz == signal.pixel_clock_khz * 1000 / (base.h_total * signal.v_total)
+        assert signal.nominal_hz is None
+
+
+@pytest.mark.parametrize("vic,width,sends", [
+    (8, 1440, (2,)), (12, 2880, tuple(range(1, 11))), (14, 1440, (1, 2)),
+    (16, 1920, (1,)), (27, 2880, tuple(range(1, 11))), (38, 2880, (1, 2, 4)),
+])
+def test_avi_repetition_choices_do_not_add_edid_modes(vic, width, sends):
+    doc = cta.set_video_mode(_doc("41 01"), 0, vic=vic, native=True)
+    descriptor, = doc.cta.video_data_block
+    assert descriptor.vic == vic and descriptor.native
+    codes = cta_avi_pr_codes(descriptor.vic)
+    assert tuple(code + 1 for code in codes) == sends
+    assert all(mode.width == width for mode in cta_timing_variants(descriptor.vic))
+    assert doc.raw == _wire(f"41 {vic | 0x80:02x}")
+
+
+@pytest.mark.parametrize("code", [0, 128, 136, 192, 220, 255])
+def test_transmission_options_require_an_assigned_vic(code):
+    # Decode the native flag first. Descriptor byte 136 means native VIC 8.
+    with pytest.raises(KeyError):
+        cta_timing_variants(code)
+    with pytest.raises(KeyError):
+        cta_avi_pr_codes(code)
 
 
 def test_duplicate_vic_identity_and_slot_links_survive_distinct_removals():
@@ -127,6 +175,27 @@ def test_room_axes_and_signed_coordinates_round_trip():
 def test_reject_incoherent_room_declarations(wire, message):
     with pytest.raises(ValueError, match=message):
         validate_draft(_wire(SOUND + wire, 64))
+
+
+@pytest.mark.parametrize(("original", "repaired"), [
+    ("e2 12 09", "e2 12 01"),
+    ("e3 12 81 00", "e3 12 01 00"),
+    ("e3 12 01 08", "e3 12 01 00"),
+    ("eb 12 01 81 01 0b 04 05 0f 00 00 10", "eb 12 01 01 01 0b 04 05 0f 00 00 10"),
+])
+def test_hdmi_audio_reserved_header_requires_explicit_record_repair(original, repaired):
+    prefix = VIDEO + HDMI + SOUND
+    source = _doc(prefix + original + " " + TAIL, 64)
+    assert cta.set_hdmi_audio(source, 2).raw == source.raw
+    for entries in (None, []):
+        with pytest.raises(ValueError, match="Reserved HDMI audio header bits.*Edit raw bytes"):
+            cta.set_hdmi_audio(source, 1, descriptors=entries)
+    params = {"index": 1, "action": "replace", "position": 3, "wire": repaired.replace(" ", "")}
+    fixed = edit_document(source.raw, [{"type": "edit_record", "params": params}])
+    assert fixed.raw == _wire(prefix + repaired + " " + TAIL, 64)
+    for validate in (validate_export, validate_candidate):
+        validate(source.raw, source.raw)
+        validate(source.raw, fixed.raw)
 
 
 def test_hdmi_audio_maximum_record_preserves_legacy_count_until_clear():

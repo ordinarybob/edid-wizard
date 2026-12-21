@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from ..layout import Record, displayid_records, pack_displayid
 from ..parser.displayid import (
+    _BITMAP_BYTES,
     _opaque_metadata,
     decode_displayid_timing,
     displayid_timing_issue,
@@ -49,6 +50,13 @@ def _find_displayid_block_index(edid: EdidData) -> int:
     if ext.error or ext.raw != edid.displayid.raw or ext.tag != 0x70:
         raise ValueError("DisplayID selection no longer matches its source")
     return ext.index
+
+
+def pad_changed_bitmap(version: int, original: Record, data: bytes) -> bytes:
+    """Use full 1.3 bitmap widths only when an editor changes the physical flags."""
+    if version == 0x12 and original.tag in _BITMAP_BYTES and not original.revision and data != original.payload:
+        return data.ljust(_BITMAP_BYTES[original.tag], b"\0")
+    return data
 
 
 class _Section:
@@ -102,7 +110,8 @@ class _Section:
         return row, bytearray(record.payload), False
 
     def update(self, row: int, data: bytearray) -> EdidData:
-        entry = replace(self.records[row], payload=bytes(data))
+        original = self.records[row]
+        entry = replace(original, payload=pad_changed_bitmap(self.raw[1], original, bytes(data)))
         validate_displayid_record(entry, content=True)
         self.records[row] = entry
         return self.commit()

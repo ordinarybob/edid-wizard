@@ -33,6 +33,236 @@ def _manual(width=4096, clock=700000):
     )
 
 
+def _border_display(revision=4):
+    raw = bytearray(expert.clean().raw)
+    raw[18:20] = bytes([1, revision])
+    raw[54:72] = _DTD
+    return checksum_block(raw)
+
+
+@pytest.mark.parametrize(("method", "inputs"), [
+    ("gtf", {"h_rate_khz": 60}), ("gtf", {"pixel_clock_khz": 74250, "interlaced": True}),
+    ("gtf", {"refresh_hz": 60}), ("cvt", {"refresh_hz": 60}), ("cvt-rb", {"refresh_hz": 60}),
+])
+def test_vesa_margin_calculator_preview_matches_encoded_base_dtd(method, inputs):
+    raw = _border_display()
+    params = dict(method=method, target="base", replace_index=0, width=1920, height=1080, margins=True, **inputs)
+    op = {"type": "program_timing", "params": params}
+    preview = preview_timing(raw, op)
+    changed = program_timing(parse_edid(raw), **params)
+    dtd = changed.base.detailed_timings[0]
+    for name in ("h_active", "h_border", "v_border", "h_total", "frame_v_total", "pixel_clock_khz",
+                 "refresh_rate", "frame_rate", "h_rate_khz"):
+        assert preview[name] == getattr(dtd, name)
+    assert dtd.h_border and dtd.v_border
+    assert changed.raw[:54] == raw[:54] and changed.raw[72:127] == raw[72:127]
+    if "h_rate_khz" in inputs:
+        assert (dtd.h_border, dtd.v_border, dtd.h_total, dtd.frame_v_total) == (32, 19, 2640, 1152)
+        inherited = preview_timing(changed.raw, {"type": "program_timing",
+                                                "params": dict(_manual(1920, 148500), replace_index=0)})
+        assert (inherited["h_total"], inherited["frame_v_total"]) == (2264, 1163)
+        assert inherited["edit_refresh_hz"] == 60
+
+
+@pytest.mark.parametrize(("extra", "revision", "reason"), [
+    ({}, 3, "base EDID 1.4"), ({"h_border": 0}, 4, "explicit borders"),
+    ({"v_border": 3}, 4, "explicit borders"), ({"refresh_hz": 60}, 4, "exactly one"),
+    ({"pixel_clock_khz": 148500}, 4, "exactly one"), ({"method": "cvt"}, 4, "Only GTF"),
+])
+def test_margin_plan_and_preview_reject_competing_inputs(extra, revision, reason):
+    raw = _border_display(revision)
+    params = dict(target="base", replace_index=0, width=1920, height=1080, method="gtf", margins=True, h_rate_khz=60)
+    params.update(extra)
+    with pytest.raises(ValueError, match=reason):
+        preview_timing(raw, {"type": "program_timing", "params": params})
+    with pytest.raises(ValueError, match=reason):
+        program_timing(parse_edid(raw), **params)
+
+
+@pytest.mark.parametrize("border", ["h_border", "v_border"])
+def test_direct_rb2_rejects_explicit_borders_in_preview_and_programming(border):
+    raw = _border_display()
+    params = dict(width=1920, height=1080, refresh_hz=60, method="cvt-rb2", replace_index=0)
+    params[border] = 1
+    op = {"type": "program_timing", "params": params}
+    with pytest.raises(ValueError, match="CVT-RB2 requires zero borders"):
+        preview_timing(raw, op)
+    with pytest.raises(ValueError, match="CVT-RB2 requires zero borders"):
+        program_timing(parse_edid(raw), **params)
+
+
+def test_direct_rb2_clears_inherited_cta_borders_in_preview_and_programming():
+    raw = bytearray(browser_workspace.display_with_cta_timing())
+    raw[128 + 4 + 15:128 + 4 + 17] = bytes([3, 2])
+    original = bytes(raw[:128]) + checksum_block(raw[128:])
+    doc = parse_edid(original)
+    old = doc.cta.detailed_timings[0]
+    assert (old.h_border, old.v_border) == (3, 2)
+    params = dict(target="cta", width=1920, height=1080, refresh_hz=60, method="cvt-rb2", replace_index=0)
+    preview = preview_timing(original, {"type": "program_timing", "params": params})
+    timing = program_timing(doc, **params).cta.detailed_timings[0]
+    assert (timing.h_border, timing.v_border) == (preview["h_border"], preview["v_border"]) == (0, 0)
+    assert (timing.h_total, timing.frame_v_total, timing.refresh_rate) == (2000, 1111, 60)
+
+
+@pytest.mark.parametrize("method", ["gtf", "cvt", "cvt-rb", "cvt-rb2-standard"])
+def test_explicit_borders_still_apply_to_margin_capable_formulas_and_cru(method):
+    raw = _border_display()
+    params = dict(width=1920, height=1080, refresh_hz=60, method=method, replace_index=0, h_border=3, v_border=2)
+    preview = preview_timing(raw, {"type": "program_timing", "params": params})
+    timing = program_timing(parse_edid(raw), **params).base.detailed_timings[0]
+    assert (timing.h_border, timing.v_border) == (preview["h_border"], preview["v_border"]) == (3, 2)
+    assert (timing.h_total, timing.frame_v_total) == (preview["h_total"], preview["frame_v_total"])
+
+
+def test_unrepresentable_fixed_gtf_clock_is_not_rounded_to_a_different_request():
+    params = dict(target="base", replace_index=0, width=1920, height=1080, method="gtf", pixel_clock_khz=148503)
+    raw = _border_display()
+    with pytest.raises(ValueError, match="multiple of 10"):
+        preview_timing(raw, {"type": "program_timing", "params": params})
+    with pytest.raises(ValueError, match="multiple of 10"):
+        program_timing(parse_edid(raw), **params)
+
+
+def _bordered_gtf_calculator(display_page, original, wizard):
+    page = expert.start(display_page, original)
+    if wizard:
+        guided._launch(display_page, "custom-resolution")
+        page.locator("#wiz-timing-list").select_option("0")
+        page.locator("#wiz-timing-action").select_option("replace-0")
+        page.locator("#wiz-width").fill("1920")
+        page.locator("#wiz-height").fill("1080")
+        page.locator("#wiz-method").select_option("gtf")
+        page.locator("#wiz-rate-source").select_option("h_rate_khz")
+        page.locator("#wiz-h-rate").fill("60")
+        page.locator("#wiz-margins").check()
+    else:
+        expert.control(page, "program_timing").filter(has_text="Edit").first.click()
+        dialog = expert.dialog(page)
+        dialog.locator("[data-field=method]").select_option("gtf")
+        dialog.get_by_label("Calculate from", exact=True).select_option("h_rate_khz")
+        dialog.locator("[data-field=h_rate_khz]").fill("60")
+        dialog.locator("[data-field=margins]").check()
+    return page
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("wizard", [False, True], ids=["expert", "guided"])
+def test_user_can_calculate_gtf_from_horizontal_rate_with_margins(display_page, wizard):
+    original = _border_display()
+    page = _bordered_gtf_calculator(display_page, original, wizard)
+    output = _calculate(page)
+    assert "2640 × 1152" in output.inner_text() and "2576 × 1114" in output.inner_text()
+    assert not display_page.bodies("/api/modify")
+    if wizard:
+        steps = guided._review(display_page)
+    else:
+        expert.review(page)
+        steps = display_page.bodies("/api/modify")[-1]["modifications"]
+    params = steps[0]["params"]
+    assert params["margins"] and params["h_rate_khz"] == 60
+    assert not params.keys() & {"refresh_hz", "manual", "pixel_clock_khz"}
+    assert "2640 × 1152" in page.locator(".ew-signal:visible").inner_text()
+    assert expert.current(page) == original and not display_page.bodies("/api/write")
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("wizard", [False, True], ids=["expert", "guided"])
+def test_bordered_gtf_manual_and_qft_keep_the_clock_and_wire_totals(display_page, wizard):
+    original = _border_display()
+    page = _bordered_gtf_calculator(display_page, original, wizard)
+
+    def field(key, control):
+        return page.locator("#wiz-" + control) if wizard else expert.dialog(page).locator(f"[data-field={key}]")
+
+    method = field("method", "method")
+    driver = page.get_by_label("Calculate from", exact=True)
+    horizontal = field("h_rate_khz", "h-rate")
+    pixel = field("pixel_clock_khz", "pixel-clock")
+
+    # QFT solves the raw 2576 × 1114 geometry, then adds the borders once.
+    method.select_option("manual-vtotal")
+    field("adjust_pixel_clock", "clock-mode").wait_for()
+    assert field("refresh_hz", "refresh").input_value() == "55.198"
+    assert pixel.input_value() == "158400"
+    assert "2640 × 1152" in _calculate(page).inner_text()
+
+    method.select_option("gtf")
+    horizontal.wait_for()
+    assert horizontal.input_value() == "60"
+    driver.select_option("pixel_clock_khz")
+    pixel.wait_for()
+    assert pixel.input_value() == "158400"
+
+    # Shift one line from back to front to force a fresh manual calculation.
+    method.select_option("manual")
+    front = field("v_front_porch", "v-front")
+    front.wait_for()
+    driver.select_option("h_rate_khz")
+    horizontal.wait_for()
+    assert horizontal.input_value() == "61.49"
+    front.fill("2")
+    field("v_back_porch", "v-size").fill("29")
+    if wizard:
+        steps = guided._review(display_page)
+    else:
+        expert.review(page)
+        steps = display_page.bodies("/api/modify")[-1]["modifications"]
+    params = steps[0]["params"]
+    assert params["manual"]["h_rate_khz"] == 61.49
+    assert (params["h_border"], params["v_border"]) == (32, 19)
+    signal = page.locator(".ew-signal:visible").inner_text()
+    assert "158400 kHz pixel clock" in signal and "2640 × 1152" in signal
+    assert expert.current(page) == original and not display_page.bodies("/api/write")
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize(("wizard", "next_method"), [(False, "manual"), (True, "manual-vtotal")])
+def test_manual_keeps_cleared_gtf_borders_on_replacement(display_page, wizard, next_method):
+    raw = bytearray(_border_display())
+    raw[69:71] = bytes([32, 19])
+    original = checksum_block(raw)
+    page = _bordered_gtf_calculator(display_page, original, wizard)
+    page.locator("#wiz-margins" if wizard else ".ew-dialog [data-field=margins]").uncheck()
+    method = page.locator("#wiz-method" if wizard else ".ew-dialog [data-field=method]")
+    before = _calculate(page).inner_text()
+    assert "2560 × 1114 total" in before and "153600 kHz pixel clock" in before
+    method.select_option(next_method)
+    assert _calculate(page).inner_text() == before
+    if wizard:
+        steps = guided._review(display_page)
+    else:
+        expert.review(page)
+        steps = display_page.bodies("/api/modify")[-1]["modifications"]
+    params = steps[0]["params"]
+    assert params["h_border"] == params["v_border"] == 0
+    assert "Wire totals" not in page.locator(".ew-signal:visible").inner_text()
+    assert expert.current(page) == original and not display_page.bodies("/api/write")
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("wizard", [False, True], ids=["horizontal", "clock"])
+def test_return_to_gtf_recomputes_hidden_rate_after_cvt_edit(display_page, wizard):
+    page = _bordered_gtf_calculator(display_page, _border_display(), wizard)
+    if wizard:
+        page.locator("#wiz-rate-source").select_option("pixel_clock_khz")
+        driver = page.locator("#wiz-pixel-clock")
+        method, refresh = page.locator("#wiz-method"), page.locator("#wiz-refresh")
+    else:
+        dialog = expert.dialog(page)
+        driver = dialog.locator("[data-field=h_rate_khz]")
+        method, refresh = dialog.locator("[data-field=method]"), dialog.locator("[data-field=refresh_hz]")
+    driver.wait_for()
+    assert driver.input_value() == ("158400" if wizard else "60")
+    method.select_option("cvt-rb2")
+    refresh.fill("60")
+    method.select_option("gtf")
+    driver.wait_for()
+    # 1920×1080 CVT-RB2 at 60 Hz uses 2000 × 1111, with no separate borders.
+    assert driver.input_value() == ("133320" if wizard else "66.66")
+    assert not display_page.bodies("/api/modify")
+
+
 def test_calculation_only_preview_needs_no_source_slot_or_descriptor_capacity():
     doc = expert.clean()
     params = _manual()
@@ -560,6 +790,153 @@ def test_cru_paste_retains_receiver_stereo_unless_mono_and_separates_bit_seven(
     review = expert.review(page)
     assert ("4:2:0 on" if destination == 3 else "Preferred on") in review
     assert "Picture aspect 1:1" in review and hashlib.sha256(expected).hexdigest() in review
+    assert expert.current(page) == original and not display_page.bodies("/api/write")
+
+
+def _bordered_copy_source(extension="cta"):
+    raw = bytearray(_border_display())
+    raw[69:71] = bytes([32, 19])
+    return add_extension(parse_edid(checksum_block(raw)), extension).raw
+
+
+@pytest.mark.e2e
+def test_paste_here_reviews_the_borders_retained_by_the_destination(display_page):
+    doc = parse_edid(_bordered_copy_source())
+    original = program_timing(doc, 1920, 1080, 60, method="cvt-rb2", target="cta").raw
+    page = expert.start(display_page, original)
+    selector = page.get_by_label("Resolution block", exact=True)
+    rows = page.locator('#organizer select[aria-label="More…"]')
+    selector.select_option("1")
+    rows.first.select_option(label="Copy")
+    selector.select_option("0")
+    rows.first.select_option(label="Paste here")
+    summary = expert.review(page)
+    assert "Copied clock" not in summary
+    assert "Copied totals 2000 × 1111 at 60 Hz · Encoded totals 2064 × 1149 at 56.21673 Hz" in summary
+    params = display_page.bodies("/api/modify")[-1]["modifications"][0]["params"]
+    assert params["replace_index"] == 0 and not params.keys() & {"h_border", "v_border"}
+    assert expert.current(page) == original and not display_page.bodies("/api/write")
+
+
+@pytest.mark.e2e
+def test_manual_list_paste_reviews_the_borders_lost_on_displayid(display_page):
+    original = _bordered_copy_source("displayid-2")
+    page = expert.start(display_page, original)
+    page.locator('#organizer select[aria-label="More…"]').first.select_option(label="Copy")
+    page.get_by_label("Resolution block", exact=True).select_option("1")
+    page.get_by_role("button", name="Paste", exact=True).click()
+    assert expert.dialog(page).locator("#ew-title").inner_text() == "Paste as a manual resolution"
+    summary = expert.review(page)
+    assert "Copied clock" not in summary
+    assert "Copied totals 2264 × 1163 at 56.39886 Hz · Encoded totals 2200 × 1125 at 60 Hz" in summary
+    assert expert.current(page) == original and not display_page.bodies("/api/write")
+
+
+@pytest.mark.e2e
+def test_copy_bordered_base_timing_to_cta_explains_why_the_rate_would_change(display_page):
+    original = _bordered_copy_source()
+    page = expert.start(display_page, original)
+    page.locator('#organizer select[aria-label="More…"]').first.select_option(label="Copy")
+    page.get_by_label("Resolution block", exact=True).select_option("1")
+    page.get_by_role("button", name="Paste", exact=True).click()
+    dialog = expert.dialog(page)
+    dialog.locator(".ew-error:visible", has_text="totals and refresh rate would change").wait_for()
+    assert dialog.locator(".ew-review").is_hidden()
+    assert expert.current(page) == original and not display_page.bodies("/api/write")
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize(("extension", "from_base"), [
+    ("cta", True), ("vtb", True), ("displayid-2", True), ("cta", False),
+])
+def test_dialog_paste_checks_border_convention_before_replacing_inputs(display_page, extension, from_base):
+    doc = add_extension(parse_edid(_border_display()), extension)
+    source = dict(target="base", replace_index=0, h_border=3) if from_base else dict(target="cta", v_border=2)
+    original = program_timing(doc, 1920, 1080, 60, method="gtf", **source).raw
+    page = expert.start(display_page, original)
+    selector = page.get_by_label("Resolution block", exact=True)
+    selector.select_option("0" if from_base else "1")
+    page.locator('#organizer select[aria-label="More…"]').first.select_option(label="Copy")
+    selector.select_option("1" if from_base else "0")
+    expert.control(page, "program_timing").filter(has_text="+ Add").first.click()
+    expert.set_field(page, "width", 1280)
+    dialog = expert.dialog(page)
+    dialog.get_by_role("button", name="Paste timing", exact=True).click()
+    dialog.locator(".ew-error:visible", has_text="change the totals and refresh rate").wait_for()
+    assert dialog.locator("[data-field=width]").input_value() == "1280"
+    _paste(dialog)
+    assert dialog.locator(".ew-error").is_hidden()
+    assert dialog.locator("[data-field=width]").input_value() == "1920"
+    assert "1920 × 1080p" in _calculate(page).inner_text()
+    assert expert.current(page) == original and not display_page.bodies("/api/modify")
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize(("paste", "target"), [("Paste timing", "0"), ("Paste as CRU 1.5.3", "1")])
+def test_pasted_borders_do_not_override_a_new_direct_formula(display_page, paste, target):
+    original = _bordered_copy_source()
+    page = expert.start(display_page, original)
+    page.locator('#organizer select[aria-label="More…"]').first.select_option(label="Copy")
+    page.get_by_label("Resolution block", exact=True).select_option(target)
+    expert.control(page, "program_timing").filter(has_text="+ Add").first.click()
+    dialog = expert.dialog(page)
+    dialog.get_by_role("button", name=paste, exact=True).click()
+    _calculate(page)
+    params = display_page.bodies(_PREVIEW)[-1]["operation"]["params"]
+    assert (params["h_border"], params["v_border"]) == (32, 19)
+    for method in ("cvt", "gtf", "cvt-rb", "cvt-rb2"):
+        expert.set_field(page, "method", method)
+        expert.set_field(page, "refresh_hz", 60)
+        output = _calculate(page).inner_text()
+        params = display_page.bodies(_PREVIEW)[-1]["operation"]["params"]
+        assert params["method"] == method
+        assert not params.keys() & {"h_border", "v_border", "margins"}
+        assert "Wire totals" not in output
+    assert "2000 × 1111 total" in output and "60.000 Hz" in output
+    expert.set_field(page, "method", "manual" if target == "0" else "manual-vtotal")
+    dialog.locator("[data-field=h_front_porch]:visible").wait_for()
+    assert _calculate(page).inner_text() == output
+    params = display_page.bodies(_PREVIEW)[-1]["operation"]["params"]
+    assert params["h_border"] == params["v_border"] == 0
+    assert expert.current(page) == original and not display_page.bodies("/api/write")
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("wizard", [False, True], ids=["expert", "guided"])
+def test_direct_interlaced_rb2_explains_compatibility_in_preview_and_review(display_page, wizard):
+    original = _border_display()
+    page = expert.start(display_page, original)
+    if wizard:
+        guided._launch(display_page, "custom-resolution")
+        page.locator("#wiz-timing-list").select_option("0")
+        page.locator("#wiz-timing-action").select_option("replace-0")
+        page.locator(".wiz-chip").first.click()
+        method = page.locator("#wiz-method")
+        scan = page.locator("#wiz-interlaced")
+    else:
+        expert.control(page, "program_timing").filter(has_text="Edit").first.click()
+        method = expert.dialog(page).locator("[data-field=method]")
+        scan = expert.dialog(page).locator("[data-field=scan]")
+        method.select_option("cvt-rb2")
+        expert.set_field(page, "refresh_hz", 60)
+    rb2 = method.locator('option[value="cvt-rb2"]')
+    assert rb2.text_content() == "VESA CVT-RB2"
+    if wizard:
+        scan.check()
+    else:
+        scan.select_option("i")
+    assert "compatibility only" in rb2.text_content()
+    notice = "CVT 2.0 and 2.1 require progressive scan for RB2."
+    output = _calculate(page).inner_text()
+    assert notice in output and "66780 kHz pixel clock" in output
+    method.select_option("cvt-rb2-standard")
+    assert notice not in _calculate(page).inner_text()
+    method.select_option("cvt-rb2")
+    if wizard:
+        guided._review(display_page)
+    else:
+        expert.review(page)
+    assert notice in page.locator(".ew-signal:visible").inner_text()
     assert expert.current(page) == original and not display_page.bodies("/api/write")
 
 

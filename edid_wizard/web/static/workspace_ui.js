@@ -45,6 +45,16 @@
         }
     }
 
+    api.dcmValues = coefficients => {
+        const values = {};
+        ["red", "green", "blue"].forEach((color, i) => {
+            const [a3, a2] = coefficients[i];
+            values[color + "_a3"] = (a3 / 100).toFixed(2);
+            values[color + "_a2"] = (a2 / 100).toFixed(2);
+        });
+        return values;
+    };
+
     api.baseDescriptorConflict = function (base, tag) {
         const slots = base.descriptors.flatMap((d, i) => d.tag === tag ? [i + 1] : []);
         if (slots.length < 2) return "";
@@ -600,6 +610,16 @@
             }
             if (body.rows.length) container.append(table);
             for (const [name, value] of groups) {
+                if (name === "dcm_coefficients") {
+                    const values = api.dcmValues(value);
+                    const offsets = {};
+                    Object.keys(values).forEach((key, i) => {
+                        const start = fallback.start + 6 + i * 2;
+                        offsets[key] = {start, end: start + 1};
+                    });
+                    addFields(section(container, "Display color management"), values, offsets);
+                    continue;
+                }
                 const summary = Array.isArray(value) ? `${label(name)} (${value.length})` : label(name);
                 const nested = section(container, summary);
                 if (Array.isArray(value)) {
@@ -676,10 +696,31 @@
                 const group = section(fragment, `Extension ${ext.index} · ${ext.name}`);
                 const block = ext.index * 128;
                 const span = {start: block, end: block + 127};
+                if (ext.dpvl_fields) {
+                    const values = {}, ranges = {};
+                    for (const [key, [value, start, end]] of Object.entries(ext.dpvl_fields)) {
+                        values[key] = value;
+                        ranges[key] = {start: block + start, end: block + end};
+                    }
+                    addFields(group, values, ranges);
+                    continue;
+                }
                 const {brightness_ranges = [], ...decoded} = ext.decoded ||
                     {error: ext.error || "Preserved as raw bytes"};
                 const extensionRanges = decoded.standard_timings
                     ? {standard_timings: standardRanges(decoded.standard_timings, block)} : {};
+                if (ext.tag === 0x70 && decoded.eotfs) {
+                    // The singular field aliases the last decoded transfer record.
+                    delete decoded.eotf;
+                    delete decoded.eotfs;
+                    for (const record of ext.records) {
+                        if (record.tag !== 0x0e || !record.summary) continue;
+                        const heading = `Transfer curves · Record ${record.index}`;
+                        const start = block + record.offset;
+                        decoded[heading] = record.summary;
+                        extensionRanges[heading] = {start, end: start + record.size - 1};
+                    }
+                }
                 addFields(group, decoded, extensionRanges, span);
                 for (const item of brightness_ranges) {
                     const record = ext.records[item.record_index];

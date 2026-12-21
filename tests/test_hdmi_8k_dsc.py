@@ -1,4 +1,4 @@
-"""HDMI 2.1 §7.8.1 and §10.3.2 link uncompressed 8K formats to the DSC declaration."""
+"""Check the editor’s slice policy for uncompressed 8K formats advertised alongside DSC."""
 
 import pytest
 

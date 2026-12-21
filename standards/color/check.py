@@ -8,7 +8,7 @@ from decimal import Decimal as D
 from decimal import localcontext
 from fractions import Fraction
 from itertools import pairwise
-from math import isclose
+from math import exp, isclose, log, sqrt
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -113,6 +113,9 @@ def check_coordinates():
         lows = int("".join(f"{x % 4:02b}" for x in narrow), 2).to_bytes(2, "big")
         base = lows + bytes(n // 4 for n in narrow)
         wide = [round(x * 4096) for x in xy]
+        for scale, codes in ((1024, narrow), (4096, wide)):
+            assert all(abs(x - Fraction(n, scale)) <= Fraction(1, 2 * scale)
+                       for x, n in zip(xy, codes, strict=True))
         native = sum(n << (12 * i) for i, n in enumerate(wide)).to_bytes(12, "little")
         assert (base.hex(), native.hex()) == (entry["edid_hex"], entry["displayid_hex"]), entry
         colors[entry["name"]] = base, native
@@ -140,6 +143,13 @@ def check_coordinates():
     )
     # PNG gAMA represents the reciprocal approximation. EDID stores display gamma minus one.
     assert round(Fraction(100 * 100000, 45455)) == 100 + marked.base.raw[23]
+    for name, value in zip(XY, srgb, strict=True):
+        centre = round(1024 * value) / 1024
+        for step in (-1, 1):
+            assert edit.set_chromaticity(marked, **{name: centre + step / 4096}).raw == marked.raw
+            changed = edit.set_chromaticity(marked, **{name: centre + step / 1024})
+            assert not changed.base.features.srgb_default
+            reject(edit.set_base_features, changed, srgb_default=True)
     assert not edit.set_chromaticity(marked, white_y=0.351).base.raw[24] & 4
     assert not edit.set_base_features(marked, gamma=2.4).base.raw[24] & 4
     reject(edit.set_base_features, parse_edid(file(coords=colors["P3D65"][0])), srgb_default=True)
@@ -150,6 +160,101 @@ def check_coordinates():
         bad[i] = 0x10
         reject(validate_export, file(coords=mono, analog=True), file(coords=bad, analog=True), reason="monochrome")
         validate_export(file(coords=mono), file(coords=bad))
+
+
+def check_srgb_transfer():
+    # IEC 61966-2-1/A1 F.4-F.6 and F.9-F.11 include both central endpoints.
+    # These are reference calculations. The editor stores declarations.
+    def decode(value):
+        if abs(value) <= 0.04045:
+            return value / 12.92
+        magnitude = ((abs(value) + 0.055) / 1.055) ** 2.4
+        return -magnitude if value < 0 else magnitude
+
+    def encode(value):
+        if abs(value) <= 0.0031308:
+            return 12.92 * value
+        magnitude = 1.055 * abs(value) ** (1 / 2.4) - 0.055
+        return -magnitude if value < 0 else magnitude
+
+    for sign in (-1, 1):
+        for encoded, linear in ((0.04045, 0.003130804953560371), (0.0404501, 0.003130815155192346),
+                                (0.5, 0.21404114048223255)):
+            assert isclose(decode(sign * encoded), sign * linear, abs_tol=1e-15, rel_tol=0)
+        for linear, encoded in ((0.0031308, 0.040449936), (0.00313081, 0.040450034513346),
+                                (0.5, 0.7353569830524495)):
+            assert isclose(encode(sign * linear), sign * encoded, abs_tol=1e-15, rel_tol=0)
+    # ISO 12640-2 section 5.2.2 and ITU-R BT.2380-2 Table 2.3 put every octet on the same branch.
+    assert 10 / 255 < 0.040449936 < 0.04045 < 11 / 255
+    # The rounded breakpoints differ, even though all eight-bit codes return.
+    assert 0 < 0.04045 - encode(decode(0.04045)) < 3e-8
+    for code in range(256):
+        assert round(255 * encode(decode(code / 255))) == code
+    # H.273 §8.2 defines transfer 13 by continuity of value and slope.
+    alpha, beta = 1.055010718947587, 0.00304128256012752
+    assert isclose(alpha * beta ** (1 / 2.4) - (alpha - 1), 12.92 * beta, rel_tol=1e-13)
+    assert isclose(alpha / 2.4 * beta ** (1 / 2.4 - 1), 12.92, rel_tol=1e-13)
+    assert beta < 0.0031308 and 12.92 * beta < 0.04045
+    # CTA Table 83 has independent sRGB and sYCC601 bits. Neither edits
+    # base gamma. Linear sRGB leaves 0.5 unchanged, unlike either curve.
+    source = parse_edid(file(cta(), gamma=120))
+    both = edit.set_colorimetry(source, srgb=True, sycc601=True)
+    assert both.raw == file(cta(bytes.fromhex("e3050420")), gamma=120)
+    assert decode(0.5) < 0.5 ** both.base.features.gamma < 0.5
+    # E-EDID A1 §6.1 p.25 and A2 §6.3 pp.68-69. Use only bytes 17h-22h
+    # from the examples. The earlier declaration survives explicit re-save.
+    for revision, gamma, flags, value in ((3, 0x96, 0xEF, 2.5), (4, 0x78, 0x1E, 2.2)):
+        raw = file(revision=revision, gamma=gamma, features=flags)
+        parsed = parse_edid(raw)
+        assert raw[0x17:0x23] == bytes([gamma, flags]) + SRGB
+        assert parsed.base.features.srgb_default and parsed.base.features.gamma == value
+        assert edit.set_base_features(parsed, srgb_default=True, gamma=value).raw == raw
+
+
+def check_dtcdb():
+    from edid_wizard.parser._cta_vesa import parse_display_transfer
+
+    # VESA DTCDB 1.0 Table 1-1. The peak is implied, leaving 6, 14 or 30 stored increments.
+    blank = parse_edid(file(cta()))
+    for count, header, step in ((8, 0xA7, 146), (16, 0xAF, 68), (32, 0xBF, 33)):
+        points = [step * i for i in range(count - 1)] + [1023]
+        for channel, selector in enumerate((0, 0x40, 0x80, 0xC0)):
+            wire = bytes((header, selector)) + bytes([step]) * (count - 2)
+            doc = edit.set_display_transfer(blank, channel, points)
+            curve = doc.cta.records[0].decoded
+            assert doc.raw == file(cta(wire))
+            assert (curve.channel, curve.points) == (channel, points)
+    for length in range(32):
+        if length not in (7, 15, 31):
+            reject(parse_display_transfer, bytes(length), reason="7, 15 or 31")
+    reject(parse_display_transfer, bytes.fromhex("3f ff ff ff c4 00 00"), reason="10-bit endpoint")
+
+    # Tables 2-1 to 2-3. Normalize absolute measurements in hundredths of cd/m² before differencing.
+    samples = (56, 321, 745, 1262, 1879, 2463, 3398, 4055, 4792, 5841, 6510, 7784, 8533, 9106, 9751, 10000)
+    rounded = [(value * 1023 + 5000) // 10000 for value in samples]
+    assert rounded[2] == 0x4C  # Table 2-2 binary. Its hex column and the stored bytes give 4Dh.
+    published = bytes.fromhex("af 06 1b 2c 34 3f 3c 60 43 4b 6c 44 82 4d 3b 42")
+    # Table 2-2 prints 2Bh in binary at sample 13. The adjacent levels and Table 2-3 agree on 3Bh.
+    assert rounded[13] - rounded[12] == published[14] == 0x3B
+    # In a 16-point curve bytes 2..15 cover samples 1..14, including the first increment.
+    assert len(published[2:]) == len(rounded[1:-1]) == 14
+    assert published[2] == rounded[1] - rounded[0] == 0x1B
+    recalculated = published[:3] + bytes.fromhex("2b 35") + published[5:]
+    for wire, points in ((published, [*rounded[:2], 0x4D, *rounded[3:]]), (recalculated, rounded)):
+        raw = file(cta(wire))
+        curve = parse_edid(raw).cta.records[0].decoded
+        assert curve.channel == 0 and curve.points == points
+        assert edit.set_display_transfer(blank, 0, points).raw == raw
+        validate_export(raw, file(cta(wire), gamma=255))
+
+    # CTA primary tag 5 differs from extended tag 5 (colorimetry).
+    levels = [63, 318, 573, 828, 1022, 1022, 1022, 1023]
+    block = edit.set_display_transfer(blank, 0, levels)
+    assert block.raw == file(cta(bytes.fromhex("a7 3f ff ff ff c2 00 00")))
+    assert block.cta.records[0].decoded.points == levels
+    reject(edit.set_display_transfer, block, 1, levels, reason="only one transfer curve")
+    reject(edit.set_display_transfer, blank, 0, [64, *levels[1:]], reason="0–63")
+    reject(edit.set_display_transfer, blank, 0, [63, 319, *levels[2:]], reason="0–255")
 
 
 def check_gamma():
@@ -175,9 +280,26 @@ def check_gamma():
         validate_export(file(ext), file(ext, gamma=255))
         validate_export(file(ext, white=white), file(ext, white=white[:9] + b"\xff" + white[10:]))
     reject(validate_export, file(white=white), file(white=white[:10] + b"\x02" + white[11:]), reason="indices")
+    # Proposed E-EDID Verification Guide Tables 3-49 and 3-51, active and unused white points.
+    single = white[:10] + bytes(5) + white[15:]
+    validate_export(file(white=white), file(white=single))
+    stray = single[:14] + b"\xff" + single[15:]
+    reject(validate_export, file(white=single), file(white=stray), reason="indices")
     for i in (9, 14):
+        for code in (0, 254):
+            numeric = white[:i] + bytes([code]) + white[i + 1:]
+            validate_export(file(white=white), file(white=numeric))
         bad = white[:i] + b"\xff" + white[i + 1:]
         reject(validate_export, file(white=white), file(white=bad), reason="white point")
+        # DI-EXT 51h mode 00 supplies no curve. Mode 01 stores up to 45
+        # white samples with the final FFh endpoint implicit.
+        for control, points in ((0, bytes(45)), (0x6D, bytes(range(0, 225, 5)))):
+            info = checksum(b"\x40\x01" + bytes(79) + bytes([control]) + points)
+            plain, linked = file(info, white=white), file(info, white=bad)
+            if control:
+                validate_export(plain, linked)
+            else:
+                reject(validate_export, plain, linked, reason="white point")
     hdr = cta(bytes.fromhex("e3 06 0f 01"))
     reject(validate_export, file(hdr), file(hdr, gamma=255), reason="gamma 0xFF")
 
@@ -207,6 +329,15 @@ def check_signals():
             assert apply_modifications_from_args(blank, request).raw == source
     summary = format_colorimetry(parse_edid(file(cta(bytes.fromhex("e305e081")))))["Colorimetry"]
     assert all(k in summary for k in ("P3D65", "P3DCI", "BT.2020 RGB", "BT.2020 YCC", "BT.2020 cYCC", "MD0"))
+    # BT.2020 Table 4 and CTA-861-I Table 83. Preserve the adjacent sRGB
+    # declaration when setting or clearing any subset of byte 3 bits 5-7.
+    modes = ("bt2020_cycc", "bt2020_ycc", "bt2020_rgb")
+    for mask in range(8):
+        enabled = {key: bool(mask & (1 << bit)) for bit, key in enumerate(modes)}
+        original = parse_edid(file(cta(bytes([0xE3, 5, (mask ^ 7) << 5, 0x20]))))
+        edited = edit.set_colorimetry(original, **enabled)
+        assert edited.raw == file(cta(bytes([0xE3, 5, mask << 5, 0x20])))
+        assert {key: getattr(edited.cta.colorimetry, key) for key in modes} == enabled
     fields = ("eotf_sdr", "eotf_hdr", "eotf_pq", "eotf_hlg")
     for flags in range(16):
         for sm in (0, 1):
@@ -262,12 +393,41 @@ def check_h273_signals():
             assert not format_hdr(parsed), signal
         assert out.raw == encoded, signal
 
-    # PNG §11.3.2.6 examples 1–2 use full range. Only the first three cICP fields
-    # are shared with the narrow-range RGB entries in H Supplement 19 Table 7.
+    # H Supplement 19 Tables 6 and 7. Include the fourth field explicitly.
+    narrow = (
+        (9, 14, 9, 0), (9, 14, 0, 0),
+        (9, 16, 9, 0), (9, 18, 9, 0), (9, 16, 14, 0), (9, 16, 0, 0), (9, 18, 0, 0),
+    )
+    assert {s[:3] for s in narrow} == {s for s in examples if s[0] == 9} - {(9, 14, 10), (9, 18, 14)}
+    assert all(s[3] == 0 for s in narrow)
+    # H.273 §8.3 equations 27-35. PNG §11.3.2.6 uses identity matrix and
+    # full range in examples 1-2. The CTA flags do not encode these levels.
     for cicp, expected in (("09 10 00 01", "PQ"), ("09 12 00 01", "HLG")):
         primaries, transfer, matrix, full_range = bytes.fromhex(cicp)
         assert full_range == 1 and matrix == 0
         assert hdr_signals[primaries, transfer, matrix] == ("BT.2020 RGB", expected)
+        assert (primaries, transfer, matrix, 0) in narrow
+        for bits, limited, full in ((10, (64, 940), (0, 1023)), (12, (256, 3760), (0, 4095))):
+            assert tuple((219 * v + 16) << (bits - 8) for v in (0, 1)) == limited
+            assert tuple(((1 << bits) - 1) * v for v in (0, 1)) == full
+    # BT.2100-3 Tables 5 and 7 and H.273 Table 3, transfer 18. Use the
+    # published decimal constants, including their precision at scene white.
+    a, b, c = 0.17883277, 0.28466892, 0.55991073
+    for scene, reference in ((0, 0), (1 / 48, 0.25), (1 / 12, 0.5), (0.18, 0.6723581325980925),
+                             (0.5, 0.8716434713446153), (1, 0.9999999955365686)):
+        encoded_value = sqrt(3 * scene) if scene <= 1 / 12 else a * log(12 * scene - b) + c
+        assert isclose(encoded_value, reference, abs_tol=1e-14, rel_tol=0)
+        recovered = encoded_value ** 2 / 3 if encoded_value <= 0.5 else (exp((encoded_value - c) / a) + b) / 12
+        assert isclose(recovered, scene, abs_tol=1e-14, rel_tol=0)
+    # H.273 equations 79-84. Equal L'M'S' gives zero chroma for either
+    # ICtCp matrix. The response to (1/2, 1/4, 0) distinguishes them.
+    for transfer, ct, cp, chroma in (
+        (16, (6610, -13613, 7003), (17933, -17390, -543), (-393, 18476)),
+        (18, (3625, -7465, 3840), (9500, -9212, -288), (-215, 9788)),
+    ):
+        assert sum(ct) == sum(cp) == 0
+        assert tuple(2 * row[0] + row[1] for row in (ct, cp)) == chroma  # units of 1/16384
+        assert hdr_signals[9, transfer, 14] == ("ICtCp", "PQ" if transfer == 16 else "HLG")
 
 
 def check_dependencies():
@@ -306,6 +466,14 @@ def check_dependencies():
 
 def check_luminance():
     seed = parse_edid(file(cta(bytes.fromhex("e3060401"))))
+    # DisplayHDR CTS 1.2 Table 5-2 levels are numeric inputs only.
+    # A nearest-code edit can round below the physical test level.
+    for target, expected in ((400, 96), (500, 106), (600, 115), (1000, 138), (1400, 154)):
+        out = edit.set_hdr_static(seed, max_luminance_cd_m2=target)
+        assert out.raw == file(cta(bytes([0xE4, 6, 4, 1, expected])))
+        peak = out.cta.hdr_static.max_luminance_cd_m2
+        assert (peak < target) == (target in (500, 1000))
+        assert 2 ** (-1 / 64) <= peak / target <= 2 ** (1 / 64)
     fixtures = rows("luminance.csv")
     assert len(fixtures) == 15
     for row in fixtures:
@@ -441,6 +609,18 @@ def check_displayid():
             assert out.displayid.interface_features.color_combinations == (code,)
         else:
             reject(edit.set_displayid_interface, empty, create=True, color_combinations=[code])
+    # DisplayID 2.1a Table 4-30 requires another block to define each
+    # custom value. The following documents have only the interface block.
+    original = file(did(interface(extra=b"\x68")))
+    for code in (0x6A, 0x78, 0x7A):
+        custom_block = did(interface(extra=bytes([code])))
+        orphan = edit.set_displayid_interface(parse_edid(original), color_combinations=[code])
+        assert orphan.raw == file(custom_block)
+        validate_draft(orphan.raw)
+        reject(validate_export, original, orphan.raw, reason="custom DisplayID")
+        inherited = edit.set_base_features(orphan, gamma=2.21)
+        assert inherited.raw == file(custom_block, gamma=121)
+        validate_export(orphan.raw, inherited.raw)
     native = interface(extra=b"\x67")
 
     def split(gamma, params_first):
@@ -455,6 +635,8 @@ def check_displayid():
 
 if __name__ == "__main__":
     check_coordinates()
+    check_srgb_transfer()
+    check_dtcdb()
     check_gamma()
     check_signals()
     check_h273_signals()
@@ -463,5 +645,5 @@ if __name__ == "__main__":
     check_pq()
     check_displayid()
     print("color: 8 RGBW sets, EDID 1.3/1.4 and DisplayID 2.x gamma, CTA flags, 255 luminance codes, "
-          "4096 PQ levels, 11 H.273 signal examples, "
+          "12 DTCDB layouts and 2 sample variants, 4096 PQ levels, 11 H.273 signal examples, "
           "256 DisplayID combinations, native depth and cross-section dependencies passed")

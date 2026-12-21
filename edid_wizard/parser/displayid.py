@@ -41,6 +41,8 @@ _TIMING_TYPES = {
     0x07: "DMT bitmap", 0x08: "CTA bitmap", 0x11: "Type V", 0x13: "Type VI",
     0x22: "Type VII", 0x23: "Type VIII", 0x24: "Type IX", 0x2A: "Type X",
 }
+# DisplayID 1.3 Tables 4-30 and 4-31. Short inputs can be inspected and kept byte for byte.
+_BITMAP_BYTES = {7: 10, 8: 8}
 _FIXED_SIZES = {
     0x01: 12, 0x09: 15, 0x0C: 13, 0x0D: 6, 0x0F: 10, 0x12: 22,
     0x21: 29, 0x25: 9, 0x28: 22, 0x29: 16,
@@ -222,13 +224,14 @@ def _parameter_issues(params: DisplayIdDisplayParams, panel: int, flags: int) ->
 
 def displayid_color_issues(sections: Iterable[DisplayIdBlock]) -> Iterator[str]:
     """DisplayID 2.1a Tables 4-10, 4-13 to 4-15 and 4-27 to 4-30, across continuation sections."""
-    gamma = needs_gamma = False
+    has_gamma = False
+    native_gamma_codes: list[int] = []
     for section in sections:
         if section.version_major != 2:
             continue
         params = section.display_params
         if params and params.chromaticity:  # Only a 2.x parameters record has these fields.
-            gamma |= params.gamma is not None
+            has_gamma |= params.gamma is not None
             yield from params.issues
         for interface in section.interfaces:
             if interface.color_eotf_flags is None:
@@ -247,9 +250,22 @@ def displayid_color_issues(sections: Iterable[DisplayIdBlock]) -> Iterator[str]:
             for code in interface.color_combinations:
                 if code >> 4 > 7 or code & 15 > 10:
                     yield f"Reserved DisplayID color space or EOTF in combination 0x{code:02X}"
-                needs_gamma |= code & 15 == 7
-    if needs_gamma and not gamma:
-        yield "DisplayID EOTF 7 requires a native gamma in the DisplayID 2.x parameters"
+                elif code >> 4 == 7 or code & 15 == 10:
+                    # Table 4-30 assigns these codes but requires a separate definition.
+                    # An arbitrary vendor record cannot establish the association.
+                    yield (
+                        f"Cannot verify the separate definition for custom DisplayID combination 0x{code:02X}. "
+                        "Keep new custom combinations in an offline draft."
+                    )
+                if code & 15 == 7:
+                    native_gamma_codes.append(code)
+    # A continuation can supply gamma. Compare each unresolved occurrence by code, independent of section order.
+    if not has_gamma:
+        for code in native_gamma_codes:
+            yield (
+                "DisplayID EOTF 7 requires a native gamma in the DisplayID 2.x parameters "
+                f"for combination 0x{code:02X}"
+            )
 
 
 def tile_fields(data: bytes, v2: bool) -> DisplayIdTiledTopology:
@@ -278,6 +294,33 @@ def cru_tile_record(record: Record) -> bool:
             and not data[0] & 0x34 and bool(data[0] & 64) == bool(data[8]))
 
 
+def legacy_field_issues(version: int, tag: int, data: bytes) -> Iterator[tuple[str, bytes]]:
+    """DisplayID 1.3 §§4.1.6, 4.5, 4.14 and 4.15. Preserve inherited violations on unrelated edits."""
+    if tag == 0 and version == 0x12:
+        name = data[12:12 + data[11]]
+        if not name.isascii():
+            yield "product name must be ASCII in DisplayID 1.3", name
+    if version == 0x12 and tag in _BITMAP_BYTES and len(data) != _BITMAP_BYTES[tag]:
+        yield f"DisplayID 1.3 {_TIMING_TYPES[tag]} requires {_BITMAP_BYTES[tag]} bytes", data
+    if version == 0x12 and tag == 0x7F and not re.fullmatch(b"[A-Z]{3}", data[:3]):
+        yield "DisplayID 1.3 vendor block requires a three-letter vendor ID", data[:3]
+    if tag != 0x12:
+        return
+    caps, grid, _, high = data[:4]
+    two_tiles = grid in (0x01, 0x10) and not high & 0xF0
+    if caps & 32:
+        yield "reserved capability bit 5 set", b""
+    if caps & 4:
+        yield f"unsupported single-tile behavior {caps & 7}", b""
+    if caps & 16 and not two_tiles:
+        yield f"unsupported partial-tile behavior {(caps >> 3) & 3}", b""
+    if not data[8]:
+        if not caps & 128:
+            yield "multiple enclosures require a nonzero tile pixel multiplier", b""
+        if any(data[9:13]):
+            yield "bezel sizes set without a pixel multiplier", data[9:13]
+
+
 def _tile(data: bytes, v2: bool) -> DisplayIdTiledTopology:
     tile = tile_fields(data, v2)
     caps = data[0]
@@ -295,8 +338,9 @@ def _tile(data: bytes, v2: bool) -> DisplayIdTiledTopology:
             raise ValueError("A single enclosure requires a nonzero tile pixel multiplier")
         if not caps & 64 and any(data[9:13]):
             raise ValueError("Tile bezel sizes must be zero when the bezel descriptor is absent")
-    if not tile.serial_number:
-        raise ValueError("Tiled display serial number must be nonzero")
+        # DisplayID 1.3 §4.14.6.3 includes zero. DisplayID 2.0 §4.7.5.3 reserves it.
+        if not tile.serial_number:
+            raise ValueError("Tiled display serial number must be nonzero")
     if not v2 and len(tile.manufacturer) != 3:
         raise ValueError("Expected a three-letter DisplayID 1.x manufacturer")
     return tile
@@ -447,10 +491,10 @@ def _displayport(data: bytes) -> DisplayIdDisplayPort:
     target = None
     if len(data) == 7:
         integer, fraction = data[5:]
-        if fraction > 15 or not (8 <= integer <= 16 or integer == fraction == 0):
+        if fraction > 15 or not (integer == 0 or 8 <= integer <= 16):
             raise ValueError("Invalid VESA DisplayPort DSC target bits per pixel")
-        # Table B-1 prints a zero prefix before the 8–16 range. Preserve a
-        # zero pair but never treat it as a usable DSC target.
+        # DisplayID 2.0 E9 Table B-1 lists zero separately. Keep the raw
+        # fraction, but do not infer a usable target from a zero integer.
         if integer:
             target = integer + fraction / 16
     return DisplayIdDisplayPort(
@@ -508,8 +552,8 @@ def validate_displayid_record(r: Record, *, content: bool = False) -> None:
     if tag in (0, 0x20):
         if len(data) < 12 or 12 + data[11] > len(data):
             raise ValueError(f"{fmt} has a truncated product identity or model string")
-    elif tag in (7, 8):
-        if not 1 <= len(data) <= (10 if tag == 7 else 8):
+    elif tag in _BITMAP_BYTES:
+        if not 1 <= len(data) <= _BITMAP_BYTES[tag]:
             raise ValueError(f"{fmt} has an invalid supported mode bitmap size")
     elif tag in _TIMING_TYPES or tag == 0x2B:
         try:
@@ -717,17 +761,8 @@ def _decode_record(block: DisplayIdBlock, r: Record, row: int) -> None:
             raise ValueError("Duplicate tile topology")
         tile = _tile(data, tag == 0x28)
         block.tiled_topology = tile
-        where = f"DisplayID tile at offset {r.offset}"
-        if data[0] & 32:
-            block.parse_warnings.append(f"{where}: reserved capability bit 5 set")
-        if tag == 0x12:
-            # Legacy decoder diagnostics. Keep the reported codes and original bytes.
-            if tile.single_tile_behavior > 3:
-                block.parse_warnings.append(f"{where}: unsupported single-tile behavior {tile.single_tile_behavior}")
-            if tile.partial_tile_behavior > 1:
-                block.parse_warnings.append(f"{where}: unsupported partial-tile behavior {tile.partial_tile_behavior}")
-            if not tile.pixel_multiplier and any(data[9:13]):
-                block.parse_warnings.append(f"{where}: bezel sizes set without a pixel multiplier")
+        if tag == 0x28 and data[0] & 32:
+            block.parse_warnings.append(f"DisplayID tile at offset {r.offset}: reserved capability bit 5 set")
     elif tag == 0x27:
         _check_stereo_parameters(data)
     elif tag == 0x2E:
@@ -739,7 +774,10 @@ def _decode_record(block: DisplayIdBlock, r: Record, row: int) -> None:
         if block.interface_features is None:
             block.interface_features = interface
     elif tag == 0x0E:
-        block.eotf = _transfer(data, flags)
+        transfer = _transfer(data, flags)
+        transfer.record_index = row
+        block.eotfs.append(transfer)
+        block.eotf = transfer  # Preserve the last decoded record for callers of the singular field.
     elif tag in (9, 0x25):
         limits = _timing_range(data, tag == 0x25, flags)
         limits.record_index = row
@@ -775,6 +813,9 @@ def _decode_record(block: DisplayIdBlock, r: Record, row: int) -> None:
             block.nested_cta_records.append(DisplayIdCtaRecord(
                 row, child.offset, child.tag, child.payload, child.decoded, child.error,
             ))
+    if block.version_major == 1 and not flags:
+        for issue, _ in legacy_field_issues(block.raw[1], tag, data):
+            block.parse_warnings.append(f"DisplayID 0x{tag:02X} at offset {r.offset}: {issue}")
     _decode_modes(r, row, block.timings, block.enumerated_timings, block.parse_warnings)
 
 

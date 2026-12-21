@@ -42,6 +42,9 @@ white-unused,ED-033,4,fb,119,00,01
 white-second-index,ED-033,4,fb,118,00,01
 white-lf,ED-033,4,fb,123,0a,00
 white-space,ED-033,4,fb,125,20,00
+white-duplicate,ED-033,4,fb,113,0202505478030b50548c,0202505478020b50548c
+white-gamma,ED-033,4,fb,117,78,ff
+white-second-gamma,ED-033,4,fb,118,020b50548c,020b5054ff
 extra-standard,ED-034,4,fa,125,0a,01
 color-management,ED-035,4,f9,113,03,02
 cvt-version,ED-036,4,f8,113,01,02

@@ -10,6 +10,7 @@ from edid_wizard.editor import (
     editor_catalog,
     inspect_document,
     parse_operations,
+    preview_timing,
     review_document,
 )
 from edid_wizard.layout import checksum_block, encode_cta
@@ -93,6 +94,62 @@ def test_interlace_inventory_uses_field_rate(lg_g4_raw):
     assert t.frame_rate == pytest.approx(30)
     projected = inspect_document(d)["base"]["detailed_timings"][0]
     assert projected["refresh_rate"] == pytest.approx(60) and projected["frame_v_active"] == 1080
+
+
+@pytest.mark.parametrize("width,line_rate,reason", [
+    (3, 60, "below the character-cell width"),
+    (1920, 10, "non-positive horizontal blanking"),
+])
+def test_gtf_line_rate_errors_match_preview(width, line_rate, reason):
+    source = edid()
+    step = op("program_timing", method="gtf", width=width, height=1080, h_rate_khz=line_rate, replace_index=0)
+    with pytest.raises(ValueError, match=reason):
+        preview_timing(source, step)
+    with pytest.raises(ValueError, match=reason):
+        edit_document(source, [step])
+
+
+def test_hdr_average_cannot_replace_the_peak_for_a_minimum():
+    source = edid(cta("e3 06 04 01"))
+    average = op("set_hdr_static", max_frame_avg_luminance_cd_m2=400)
+    minimum = op("set_hdr_static", min_luminance_cd_m2=0.32)
+    with pytest.raises(ValueError, match="Operation 2: min_luminance_cd_m2 requires max_luminance_cd_m2"):
+        edit_document(source, [average, minimum])
+    peak = op("set_hdr_static", max_luminance_cd_m2=800)
+    result = edit_document(source, [average, peak, minimum])
+    assert result.cta.records[0].payload == bytes.fromhex("06 04 01 80 60 33")
+
+
+def test_cru_tile_behavior_and_bezel_flag():
+    source = edid(displayid("28 00 16 00 10 00 00 7f 07 37 04 00 00 00 00 00 01 23 45 34 12 01 00 00 00"))
+    name = "set_displayid_tiled_topology"
+    with pytest.raises(ValueError, match="partial_tile_behavior=2 out of range"):
+        edit_document(source, [op(name, cru_layout=True, partial_tile_behavior=2)])
+    result = edit_document(source, [op(name, cru_layout=True, partial_tile_behavior=1, pixel_multiplier=2)])
+    assert result.displayid.data_blocks[0].payload[0] == 0x48
+    assert result.displayid.tiled_topology.pixel_multiplier == 2
+
+
+def test_legacy_interface_cannot_take_displayid_2_color_flags():
+    legacy = "0f 00 0a a4 14 06 0a 03 00 00 00 00 00"
+    source = edid(displayid(legacy))
+    with pytest.raises(ValueError, match="record 0 is not tag 0x26"):
+        edit_document(source, [op("set_displayid_interface", record_index=0, color_eotf_flags=1)])
+    result = edit_document(source, [op("set_displayid_interface", create=True, color_eotf_flags=1)])
+    interface, = result.displayid.interfaces
+    assert (interface.record_index, interface.color_eotf_flags) == (1, 1)
+    assert result.displayid.raw[5:18] == bytes.fromhex(legacy)
+
+
+def test_reserved_type_viii_family_is_preserved_but_never_selected_as_cta():
+    source = edid(displayid("23 c0 01 10"))
+    with pytest.raises(ValueError, match="No such DisplayID code list"):
+        edit_document(source, [op("set_displayid_codes", family="cta", codes=[4])])
+    result = edit_document(source, [op("set_displayid_codes", family="cta", codes=[4], create=True)])
+    codes, = result.displayid.code_lists
+    assert (codes.record_index, codes.family, codes.codes) == (1, "cta", [4])
+    assert result.displayid.raw[5:9] == bytes.fromhex("23 c0 01 10")
+    assert any("Unsupported DisplayID Type VIII" in w for w in result.displayid.parse_warnings)
 
 
 def test_full_dtd_remove_then_add(lg_g4):

@@ -1,12 +1,16 @@
 """Tests for DisplayID extension block parsing."""
 
+import json
+
 import pytest
 
+from edid_wizard.format import format_displayid
 from edid_wizard.parser import (
     compute_checksum,
     parse_displayid_block,
     parse_edid,
 )
+from tests.test_displayid_records import _document
 
 # ---------------------------------------------------------------------------
 # Helpers for building synthetic DisplayID blocks
@@ -499,6 +503,49 @@ class TestDisplayIdInterface:
 
 
 class TestDisplayIdEotf:
+    def test_single_transfer_keeps_label_and_distinguishes_zero_from_implicit_white(self):
+        for payload, message in (("80 02 00", "Sampled · 1 curve"), ("80 01", "No supported transfer data")):
+            row = _build_displayid_data_block(0x0E, 0x11, bytes.fromhex(payload))
+            fields = format_displayid(_document(_build_displayid_block(data_blocks=[row])))
+            assert fields["DID Transfer Curves"] == f"Transfer ID 1 · {message} · Payload {payload}"
+
+    def test_transfer_inspection_preserves_physical_order_and_opaque_rows(self, tmp_path, capsys):
+        from edid_wizard import cli
+
+        rows = [
+            _build_displayid_data_block(0x0E, 0x11, bytes.fromhex("80 02 00")),
+            _build_displayid_data_block(0x0B, 0, b"Panel"),
+            _build_displayid_data_block(0x0E, 0x21, bytes.fromhex("80 01")),
+            _build_displayid_data_block(0x0E, 0x32, bytes.fromhex("80 02 11")),
+            _build_displayid_data_block(0x0E, 0x41, bytes.fromhex("a0 05 00 01 02 03 78")),
+        ]
+        source = _document(_build_displayid_block(data_blocks=rows))
+        path = tmp_path / "transfer.bin"
+        path.write_bytes(source.raw)
+        expected = {
+            0: "Transfer ID 1 · Sampled · 1 curve · Payload 80 02 00",
+            2: "Transfer ID 2 · No supported transfer data · Payload 80 01",
+            3: "Undecoded header 0x32 · No supported transfer data · Payload 80 02 11",
+            4: "Transfer ID 4 · Parametric · 1 curve · Payload A0 05 00 01 02 03 78",
+        }
+        assert cli.main(["inspect", str(path)]) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert [line.strip() for line in lines if line.strip().startswith("Transfer Curves")] == [
+            f"Transfer Curves · Record {i}: {summary}" for i, summary in expected.items()
+        ]
+        assert cli.main(["inspect", str(path), "--json"]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert [(key, value) for key, value in data["fields"].items() if key.startswith("DID Transfer Curves")] == [
+            (f"DID Transfer Curves · Record {i}", summary) for i, summary in expected.items()
+        ]
+        ext, = data["extensions"]
+        assert {r["index"]: r["summary"] for r in ext["records"] if r["tag"] == 0x0E} == expected
+        decoded = ext["decoded"]
+        assert [(item["record_index"], item["has_transfer_data"]) for item in decoded["eotfs"]] == [
+            (0, True), (2, False), (4, True),
+        ]
+        assert decoded["eotf"] == decoded["eotfs"][-1]
+
     @pytest.mark.parametrize("payload,curves", [
         (b"\x00", ()), (b"\x80\x03\x22\x33", (b"\x22\x33",)),
         (b"\x40\x02\x41\x02\x42", (b"A", b"B")),

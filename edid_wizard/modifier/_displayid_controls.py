@@ -223,8 +223,11 @@ def set_displayid_adaptive_sync(
     row, items = section.descriptors(0x2B, record_index, index, create)
     if create:
         _required(min_hz=min_hz, max_hz=max_hz)
-        extra = (section.records[row].revision or 0) >> 4
-        data = bytearray(6 + extra)
+        # DisplayID 2.1a Table 4-51 reserves every longer stride. We can
+        # retain an existing tail, but cannot invent the contents of a new one.
+        if section.records[row].revision:
+            raise ValueError("Cannot create an extended Adaptive-Sync descriptor with unknown trailing bytes")
+        data = bytearray(6)
         data[0] = 16  # Do not claim seamless transitions unless requested.
     else:
         data = bytearray(items[index])

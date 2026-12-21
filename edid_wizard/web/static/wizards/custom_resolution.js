@@ -107,6 +107,7 @@ window.registerWizard({
         const formula = group(root, "Timing method", "The review shows the actual encoded clock and refresh rate.");
         const method = select(formula, "method", "Calculation", Object.entries(catalog.timing_methods), {value: "cvt-rb2"});
         const optimized = check(formula, "video-optimized", "Scale the clock for fractional video rates (1000/1001)");
+        const margins = check(formula, "margins", "Calculate 1.8% borders on each side");
         const defaultPolarity = "Keep existing polarity or use + / −";
         const polarity = select(formula, "polarity", "Sync polarity (horizontal / vertical)", [
             ["", defaultPolarity], ["++", "+ / +"], ["+-", "+ / −"], ["-+", "− / +"], ["--", "− / −"],
@@ -151,7 +152,9 @@ window.registerWizard({
             const m = method.value;
             const solve = m === "manual-vtotal";
             const useManual = solve || m === "manual";
-            manual.hidden = !useManual;
+            manual.hidden = !useManual && m !== "gtf";
+            for (const axis of axes) axis.size.closest("fieldset").hidden = !useManual;
+            visible(linked, useManual);
             const destination = sections[section.value];
             const displayid = destination?.target === "displayid";
             const perField = destination && !displayid && interlaced.checked;
@@ -159,7 +162,7 @@ window.registerWizard({
             height.labels[0].textContent = fieldLines.checked ? "Field height (lines)" : "Height (lines)";
             axes[1].size.closest("fieldset").querySelector("legend").textContent =
                 fieldLines.checked ? "Vertical · lines per field" : "Vertical · lines";
-            wireHint.hidden = !perField;
+            wireHint.hidden = !perField || !useManual;
             wireHint.textContent = fieldLines.checked ?
                 "Enter lines per field. Review shows full frames including one extra blanking line." :
                 "Use even vertical front porch and sync counts, and an odd vertical total for interlaced EDID timings.";
@@ -173,7 +176,8 @@ window.registerWizard({
             visible(pixel, solve || driver.value === "pixel_clock_khz");
             visible(horizontal, !solve && driver.value === "h_rate_khz");
             visible(clockMode, solve);
-            visible(hz, m !== "manual" || driver.value === "refresh_hz");
+            visible(hz, (m !== "manual" && m !== "gtf") || driver.value === "refresh_hz");
+            visible(margins, window.EDIDWIZ.editorFields.supportsMargins(doc.base, destination?.target, m));
             presets.hidden = hz.disabled;
             visible(optimized, m === "cvt-rb2");
             visible(polarity, m === "exact" || m === "exact-reduced");
@@ -189,7 +193,7 @@ window.registerWizard({
             method, driver, clockMode, width, height, scan:interlaced, axes, update:showMethod,
             scanNotice, lineUnits, probe, target:() => sections[section.value]?.target,
             // A destination may change clock precision. Placement within it cannot.
-            dependencies:[section, optimized, polarity],
+            dependencies:[section, optimized, polarity, margins],
             rates:{refresh_hz:hz, h_rate_khz:horizontal, pixel_clock_khz:pixel},
         });
         let previousSection = section.value;
@@ -222,7 +226,7 @@ window.registerWizard({
                     const [kind, index] = action.value.split("-");
                     params[kind === "replace" ? "replace_index" : "position"] = Number(index);
                 }
-                const source = method.value === "manual" ? transition.manualSource() : "refresh_hz";
+                const source = transition.rateSource();
                 if (source === "refresh_hz") {
                     params.refresh_hz = read(hz);
                     if (!params.refresh_hz) invalid(hz, "Enter a positive refresh rate.");
@@ -237,7 +241,10 @@ window.registerWizard({
                     if (w !== undefined) params.h_image_size_mm = w;
                     if (h !== undefined) params.v_image_size_mm = h;
                 }
-                if (!manual.hidden) {
+                if (method.value === "gtf" && source !== "refresh_hz")
+                    params[source] = read(source === "h_rate_khz" ? horizontal : pixel);
+                transition.applyBorders(params, !margins.disabled && margins.checked);
+                if (method.value === "manual" || method.value === "manual-vtotal") {
                     const values = {};
                     if (source === "pixel_clock_khz" || method.value === "manual-vtotal") values.pixel_clock_khz = read(pixel);
                     if (!clockMode.disabled) values.adjust_pixel_clock = clockMode.value === "adjust";
@@ -261,8 +268,8 @@ window.registerWizard({
                 const index = p.replace_index ?? p.position ?? (location.timings.length - 1);
                 const t = location.timings[index];
                 if (!t) throw new Error("The timing could not be verified in the selected slot.");
-                add(parent, "strong", location.name + " · slot " + (index + 1) + " · " + catalog.timing_methods[p.method]);
-                parent.append(window.EDIDWIZ.editorFields.timingReadout(t));
+                add(parent, "strong", location.name + " · slot " + (index + 1) + " · " + method.selectedOptions[0].text);
+                parent.append(window.EDIDWIZ.editorFields.timingReadout(t, p.method));
                 if (p.cru_image_size) add(parent, "p",
                     "CRU converts composite sync to digital separate sync. Image size " +
                     t.h_image_size_mm + " × " + t.v_image_size_mm + " mm.", "wiz-warning");

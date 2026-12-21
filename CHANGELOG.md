@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.1
+
+### Standards and editing
+
+- Reviewed the 157 standards entries that lacked complete evidence in 0.3.0. The family registers link each conclusion to a publication or implementation and distinguish unresolved claims. Rechecked 35 other rules that depended on restricted copies and identified the editor’s HDMI profile in its guidance.
+- Preserve existing sRGB gamma values and custom DisplayID combinations. Keep newly introduced custom combinations in drafts when their required definitions cannot be verified. Track unresolved gamma references by white point and coordinates. Report every legacy DisplayID transfer record and distinguish a stored zero from missing samples.
+- Preserve unknown trailing bytes on Adaptive-Sync edits and prevent the editor from inventing bytes when adding a descriptor. Show calculated limits for matching reduced-blanking timings alongside the original DisplayID range.
+- Show alternate line counts and rates for the 240-line and 288-line CTA timings and list the applicable AVI pixel repetition codes without duplicating EDID entries. Distinguish a source’s choice from the variants a receiving display must accept.
+- Check all legacy HDMI 3D audio descriptors against their shared channel layout. Report missing HDMI and CTA video-code partners and overlapping DisplayID alternatives on physical HDMI profiles.
+- Check an entire DisplayID timing section before recommending 18-byte descriptors, including VESA bitmaps, clock precision and interlaced field limits. Avoid a 1,250 versus 1,251 line ambiguity for CTA VIC 39. Check Linux clock adjustments, minimum raster dimensions and stereo declarations in other sections. Account for the EPIE780 clock, SAM021D sync and VSC139C reduced-blanking overrides in Linux timing checks. Skip the recommendation when an override changes the signal.
+- Decode DPVL 1.0 packet capabilities separately from raster modes and show the delay values at their byte positions. Edit signed Display Color Management coefficients and preserve unsupported versions.
+- Calculate GTF from a field rate, line rate or pixel clock. Support borders on standard CVT, CVT-RB v1 and GTF base timings. Handle zero secondary GTF coefficients and the Linux breakpoint rules for EDID 1.3 and 1.4. Check both clocks when Linux’s 32-bit GTF calculation differs from the full calculation. Omit an inferred GTF mode if sync would start before the active picture ends, as Linux does. It no longer blocks a valid edit. Explicit timings still require usable blanking. Show the EDID 1.4 and Linux counts when borders change the effective rate. Require zero borders on direct CVT-RB2 and identify legacy interlace calculations.
+- Check fixed-rate HDMI timing, audio overhead, blanking and compression separately. Compare 44 DSC timing codes with AMD’s public driver tables. Enforce the native 4:2:0 preset when the sink requires a fixed rate, including the 7 KiB minimum buffer setting for 8K at 100 Hz. Preserve the receiving display’s VESA DisplayPort record when copying resolutions. Prevent a changed compression target from inheriting approval.
+- Apply the DisplayID tile rules by edition and prevent a hidden change to Linux’s single-monitor flag when removing an earlier tile. Retain unresolved compression codes without using them as evidence of support. Count a tile with an unknown revision in the section limit.
+- Keep an inherited zero crossover frequency in digital DI-EXT records and warn for each affected interface and format. Reject newly introduced zero values in checked output.
+
+### Copying and repair
+
+- Stop a timing move, copy or ordinary dialog paste that would change the refresh rate by counting borders differently. [Paste resolution set](tests/test_interchange.py#L421-L445) also stops when a bordered base timing crosses between EDID 1.3 and 1.4. **CRU clipboard file copy…** preserves those timing bytes in a separate offline draft. Check the resulting refresh rate before reuse.
+- [Copying a CTA extension or restoring a default](tests/test_interchange.py#L448-L477) checks that video preferences and native timing references still select the same signal. This also applies to **Copy to offline file…** for a single extension.
+- Preserve hidden bits in HDMI audio headers, descriptors and speaker layouts on unchanged records. Require an explicit raw repair before rewriting them.
+- Keep a working 4:2:0 fallback when reducing the advertised link rate. Protect a working full-rate option from being silently replaced with lower chroma resolution, even if the link limit stays the same.
+
 ## 0.3.0
 
 ### Choosing a display and reviewing changes

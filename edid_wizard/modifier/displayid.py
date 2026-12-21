@@ -14,6 +14,7 @@ from dataclasses import replace
 from ..layout import Record, checksum_block, displayid_records
 from ..modes import DMT_STANDARD_CODES
 from ..parser.displayid import (
+    _BITMAP_BYTES,
     _NATIVE_DEPTHS,
     _PRODUCT_TYPES,
     cru_tile_record,
@@ -21,6 +22,7 @@ from ..parser.displayid import (
     displayid_code,
     displayid_tag_issue,
     displayid_timing_issue,
+    legacy_field_issues,
 )
 from ..parser.models import EdidData
 from ..signals import displayid_signals, displayid_slots
@@ -356,6 +358,16 @@ def set_displayid_product_type(edid: EdidData, product_type: int) -> EdidData:
     return _rebuild_displayid_edid(edid, section.index, _recalculate_displayid_checksums(block))
 
 
+def _check_legacy_fields(section: _Section, row: int, data: bytearray, added: bool) -> None:
+    if section.v2:
+        return
+    version, record = section.raw[1], section.records[row]
+    inherited = set() if added else set(legacy_field_issues(version, record.tag, record.payload))
+    for issue in legacy_field_issues(version, record.tag, bytes(data)):
+        if issue not in inherited:
+            raise ValueError(f"DisplayID 1.x tag 0x{record.tag:02X}: {issue[0]}")
+
+
 def set_displayid_product_identity(
     edid: EdidData, *, manufacturer: str | None = None, product_code: int | None = None,
     serial_number: int | None = None, model_year: int | None = None, model_string: str | None = None,
@@ -391,6 +403,7 @@ def set_displayid_product_identity(
             raise ValueError("model_string too long for one DisplayID extension")
         data[12:12 + data[11]] = name
         data[11] = len(name)
+        _check_legacy_fields(section, row, data, added)
     return section.update(row, data)
 
 
@@ -535,7 +548,7 @@ def set_displayid_tiled_topology(
 ) -> EdidData:
     """Tile locations are zero-based. Bezel values are tenths of the pixel multiplier.
 
-    DisplayID 2.x needs a positive pixel multiplier for a single enclosure, even for zero-size bezels.
+    A positive multiplier is required for multiple enclosures in 1.x and a single enclosure in 2.x.
     With cru_layout, positions start at 1, a six-digit vendor is raw hex, and serial 0 is blank.
     Product code remains an integer. The resulting record may require offline draft export.
     For repeated or nonstandard tiles, specify the physical record_index and the entire reviewed_tile.
@@ -570,8 +583,8 @@ def set_displayid_tiled_topology(
     if single_tile_behavior is not None:
         data[0] = (data[0] & ~7) | _integer("single_tile_behavior", single_tile_behavior, 0, 3)
     if partial_tile_behavior is not None:
-        # The 2.x decoder validates these bits against the completed grid dimensions.
-        high = 3 if section.v2 and not cru_layout else 1
+        # In both generations only a two-tile grid ignores bits 4:3. CRU offers codes 0 and 1.
+        high = 1 if cru_layout else 3
         partial = _integer("partial_tile_behavior", partial_tile_behavior, 0, high)
         data[0] = (data[0] & ~24) | (partial << 3)
     for name, value, pos, lower, upper, bias in (
@@ -596,10 +609,6 @@ def set_displayid_tiled_topology(
     ):
         if size is not None:
             data[at] = _integer(name, size)
-    # An unrelated legacy tile edit must not erase or rewrite inherited bezel bytes.
-    if (not cru_layout and not section.v2 and not data[8] and any(data[9:13])
-            and data[8:13] != section.records[index].payload[8:13]):
-        raise ValueError("Nonzero bezel sizes require a pixel multiplier")
     if manufacturer is not None:
         if cru_layout and isinstance(manufacturer, str):
             manufacturer = manufacturer.strip().upper()
@@ -612,7 +621,7 @@ def set_displayid_tiled_topology(
     if product_code is not None:
         data[16:18] = _integer("product_code", product_code, 0, 65535).to_bytes(2, "little")
     if serial_number is not None:
-        serial = _integer("serial_number", serial_number, 0 if cru_layout else 1, 0xFFFFFFFF)
+        serial = _integer("serial_number", serial_number, 1 if section.v2 and not cru_layout else 0, 0xFFFFFFFF)
         data[18:22] = serial.to_bytes(4, "little")
     if cru_layout:
         record = replace(section.records[index], payload=bytes(data))
@@ -620,6 +629,7 @@ def set_displayid_tiled_topology(
             raise ValueError("Invalid CRU tiled display fields")
         section.records[index] = record
         return section.commit()
+    _check_legacy_fields(section, index, data, added)
     return section.update(index, data)
 
 
@@ -682,7 +692,7 @@ def set_displayid_codes(
         flags = (flags & ~8) | (8 if wide else 0)
         section.records[row] = replace(original, revision=flags)
     if bitmap:
-        size = 10 if family == "dmt" else 8
+        size = _BITMAP_BYTES[tag]
         existing = len(section.records[row].payload)
         for code in codes:
             _integer("code", code, 1, 8 * size)

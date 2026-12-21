@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import os
+import shlex
 import sys
 import tempfile
 from itertools import pairwise
@@ -60,11 +61,29 @@ def connectors():
             rejects(firmware.check_firmware_selector, short)
             firmware.check_firmware_selector(longer)
 
+        # Same connector suffix on another card. The property can change without any mode-list change.
+        peer = "card192-DP-1"
+        (Path(root) / peer).mkdir()
+        for name, data in ((short, b"a" * 128), (peer, b"b" * 128)):
+            port = Path(root) / name
+            (port / "status").write_bytes(b"connected\n")
+            (port / "edid").write_bytes(data)
+            (port / "modes").write_bytes(b"1024x768\n")
+        assert system.read_edid_from_drm(short, drm_base=root) == b"a" * 128
+        replacement = b"c" * 256
+        (Path(root) / short / "edid").write_bytes(replacement)
+        assert system.read_edid_from_drm(short, drm_base=root) == replacement
+        assert (Path(root) / short / "modes").read_bytes() == b"1024x768\n"
+        assert system.read_edid_from_drm(peer, drm_base=root) == b"b" * 128
+        (Path(root) / short / "status").write_bytes(b"disconnected\n")
+        rejects(system.read_edid_from_drm, short, drm_base=root)
+        assert system.read_edid_from_drm(short, drm_base=root, raw=True) == replacement
+
 
 def events():
     from edid_wizard.persist.udev import render_rule
 
-    for card, suffix in (("0", "HDMI-A-1"), ("192", "DP-10"), ("1048575", "Virtual-12")):
+    for card, suffix in (("0", "Virtual-1"), ("0", "HDMI-A-1"), ("192", "DP-10"), ("1048575", "Virtual-12")):
         port = f"card{card}-{suffix}"
         for service in (True, False):
             rule = render_rule(port, oneshot=not service, systemd=service)
@@ -75,8 +94,14 @@ def events():
             assert f'TEST=="/sys/class/drm/{port}/connector_id"' in current
             assert f'$env{{CONNECTOR}} = $attr{{{port}/connector_id}}' in current
             assert f'TEST!="/sys/class/drm/{port}/connector_id"' in fallback
-            assert f"grep -Fxq 'connector[$env{{CONNECTOR}}]: {suffix}' /sys/kernel/debug/dri/{card}/state" in fallback
-            assert all('ENV{CONNECTOR}!="*[!0-9]*"' in x for x in (current, fallback))
+            assert all('ENV{CONNECTOR}=="[1-9]*"' in x and 'ENV{CONNECTOR}!="*[!0-9]*"' in x
+                       for x in (current, fallback))
+            # Check the whole predicate, including the argument boundary around the connector header.
+            command = fallback.split('PROGRAM=="', 1)[1].split('"', 1)[0]
+            for number in ("31", "39", "310"):
+                assert shlex.split(command.replace("$env{CONNECTOR}", number)) == [
+                    "/bin/grep", "-Fxq", f"connector[{number}]: {suffix}", f"/sys/kernel/debug/dri/{card}/state",
+                ]
 
 
 def parameters():

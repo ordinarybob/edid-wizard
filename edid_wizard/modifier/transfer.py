@@ -27,7 +27,7 @@ from ..parser import EdidData, Extension, parse_edid
 from ..parser._common import OUI_HDMI
 from ..parser.base import _descriptor_issues, _parse_detailed_timing, parse_range_limits, parse_standard_timing
 from ..parser.cta import _is_microsoft_display_vsdb, _parse_3d_from_hdmi_vsdb
-from ..parser.displayid import displayid_version_issue
+from ..parser.displayid import _VESA_OUI, displayid_version_issue
 from ..signals import HDMI_VICS, hdmi_codes, video_code
 from ..video_formats import resolve_video_reference
 from ._common import rebind, rebind_replacement, replace_extension
@@ -146,6 +146,9 @@ def _copy_base(
     _standards(source[38:54], old, new)
     base[35:54] = source[35:54]
     rows = _cru_range_slots(source, new) if cru_properties else base_slots(source)
+    # Only base EDID 1.4 adds the two borders to each total. The raw CRU draft copies bytes intentionally.
+    if not file_layout and (old == 4) != (new == 4) and any(is_timing(row) and any(row[15:17]) for row in rows):
+        raise ValueError(f"Base timing borders change the totals between EDID 1.{old} and 1.{new}")
     base[54:126] = _copy_slots(
         rows, base_slots(target.base.raw), target, old, capacity=4, match_descriptors=match_descriptors,
         keep_source_size=file_layout,
@@ -191,8 +194,13 @@ def _copy_base(
     return checksum_block(base)
 
 
+def _local_display_record(record: Record) -> bool:
+    """Keep local product and interface records, including opaque revisions of the VESA block."""
+    return record.tag in _DISPLAY_RECORDS or (record.tag == 0x7E and record.payload.startswith(_VESA_OUI))
+
+
 def _display_identity(raw: bytes) -> list[bytes]:
-    return [r.wire for r in displayid_records(raw) if r.tag in _DISPLAY_RECORDS]
+    return [r.wire for r in displayid_records(raw) if _local_display_record(r)]
 
 
 def _display_use(raw: bytes, use: int) -> bytes:
@@ -213,7 +221,7 @@ def _copy_displayid(raw: bytes, local: bytes | None) -> bytes:
     if _display_identity(raw) == saved:
         return raw
     # Place product information before mode lists, keeping all other records in order.
-    rows = saved + [r.wire for r in displayid_records(raw) if r.tag not in _DISPLAY_RECORDS]
+    rows = saved + [r.wire for r in displayid_records(raw) if not _local_display_record(r)]
     if not rows:
         raise ValueError("No DisplayID records remain after removing the source display identity")
     return pack_displayid(raw, rows)
@@ -256,9 +264,9 @@ def _copy_extensions(target: EdidData, donor: EdidData, *, defaults: frozenset[i
     cta = [e.raw for e in available if e.tag == 2]
     vtb = (e.raw for e in available if e.tag == 0x10)
     did = displayid_chains(e.raw for e in available)
-    # DI-EXT and LS-EXT carry display properties and localized identity text.
-    # Their complete local blocks can be kept when both lists have matching slots.
-    local_info = {tag: [e.raw for e in available if e.tag == tag] for tag in (0x40, 0x50)}
+    # Keep display information, localized identity and DPVL packet capabilities with the recipient.
+    # Match whole blocks by tag, including any DPVL version we cannot decode.
+    local_info = {tag: [e.raw for e in available if e.tag == tag] for tag in (0x40, 0x50, 0x60)}
     result = []
     for ext in donor.extensions:
         if ext.index in defaults:
@@ -266,6 +274,8 @@ def _copy_extensions(target: EdidData, donor: EdidData, *, defaults: frozenset[i
             continue
         if ext.tag in local_info:
             if not local_info[ext.tag]:
+                if ext.tag == 0x60:
+                    raise ValueError("Cannot copy foreign DPVL-EXT packet capabilities")
                 raise ValueError("Cannot copy foreign display information or localized strings")
             result.append(local_info[ext.tag].pop(0))
             continue
@@ -277,6 +287,8 @@ def _copy_extensions(target: EdidData, donor: EdidData, *, defaults: frozenset[i
         elif ext.tag == 0x70 and did.get(ext.raw[1] >> 4):
             local = did[ext.raw[1] >> 4].pop(0)
         result.append(_local_section(target, donor, ext.raw, local))
+    if local_info[0x60]:
+        raise ValueError("Copy would remove DPVL-EXT packet capabilities")
     if any(local_info.values()):
         raise ValueError("Copy would remove display information or localized strings")
     if any(_display_identity(raw) for chain in did.values() for raw in chain):
@@ -379,10 +391,18 @@ def _local_cta_header(target: EdidData, block: bytes, local: bytes | None, index
 
 def _dtd_slots(doc: EdidData) -> list[tuple[int, int, bytes]]:
     """CTA numbers base and physical CTA DTDs. Image sizes belong to the recipient."""
+    def timing_key(owner: int, row: bytes) -> bytes:
+        # The same DTD bytes can select a different signal across base revisions.
+        # Include the revision only when EDID 1.4 counts the borders separately.
+        key = row[:12] + row[15:]
+        if owner == 0 and doc.base.edid_revision == 4 and any(row[15:17]):
+            key += doc.base.raw[18:20]
+        return key
+
     groups = [(0, base_slots(doc.base.raw))]
     groups.extend((e.index, list(cta_descriptors(e.raw))) for e in doc.extensions if e.tag == 2)
     return [
-        (owner, slot, row[:12] + row[15:])
+        (owner, slot, timing_key(owner, row))
         for owner, rows in groups
         for slot, row in enumerate(r for r in rows if is_timing(r))
     ]

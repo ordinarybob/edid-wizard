@@ -18,25 +18,30 @@ from ._capabilities import (
     drm_reads_vdb,
     hdmi_sink_profile,
     sdr_bound_issues,
+    stereo_interfaces,
 )
 from .layout import displayid_header_issue, displayid_order_issue
-from .modes import CTA_MODES, DMT_MODES, DMT_STANDARD_CODES, VideoMode
+from .modes import CTA_MODES, DMT_MODES, DMT_STANDARD_CODES, VideoMode, cta_timing_variants
 from .parser import CtaBlock, DisplayIdBlock, DisplayRangeLimits, EdidData, Y420CapabilityMap
 from .parser._common import SRGB_CHROMATICITY
 from .parser.displayid import _PRODUCT_TYPES, _TIMING_TYPES, displayid_version_issue
+from .parser.displayinfo import DIGITAL_ZERO_CROSSOVER, digital_zero_crossover
 from .parser.models import (
     DisplayIdDisplayParams,
     DisplayIdEnumeratedTiming,
     DisplayIdTiming,
     HdmiAudio,
+    HdmiVsdb,
     HfVsdb,
     NativeVideoResolution,
 )
 from .signals import (
+    _DISPLAYID_ASPECTS,
     HDMI_VICS,
     Inventory,
     Mode,
     Signal,
+    _formula_signal,
     _table_signal,
     _timing_descriptor,
     displayid_aspect_code,
@@ -44,7 +49,7 @@ from .signals import (
     standard_signal,
     video_code,
 )
-from .timing import TimingParams
+from .timing import TimingParams, _from_mode
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +70,11 @@ def _drm_standard(document: EdidData, signal: Signal) -> Signal | None:
     match = _implicit.standard(signal.width, signal.height, int(signal.rate), base.edid_revision,
                                base.display_range_limits, bool(base.raw[20] & 128), drm=True)
     return _table_signal(match) if match else None
+
+
+def _drm_dtd_size(width: int, height: int, interlaced: bool) -> bool:
+    """drm_mode_detailed checks the encoded field height before restoring a frame."""
+    return width >= 64 and height >= (128 if interlaced else 64)
 
 
 def drm_mode_omission(document: EdidData, mode: Mode) -> str:
@@ -100,7 +110,7 @@ def drm_mode_omission(document: EdidData, mode: Mode) -> str:
         if mode.slot % 8 == 0:
             return "the 60 Hz reduced-blanking bit in three-byte CVT descriptors"
     if name == "DTD":
-        if signal.sync[-1] & 32 or signal.width < 64 or signal.height < (128 if signal.interlaced else 64):
+        if signal.sync[-1] & 32 or not _drm_dtd_size(signal.width, signal.height, signal.interlaced):
             return "stereo or undersized detailed timings"
     elif name.startswith("DisplayID "):
         block = document.extension(mode.block).decoded
@@ -129,11 +139,57 @@ def _cvt_aspect_code(document: EdidData, mode: Mode) -> int:
     return (block[offset + 1] >> 2) & 3
 
 
+def _drm_dtd_signal(s: Signal) -> Signal:
+    """drm_mode_detailed adds just addressable and blanking counts, ignoring DTD borders."""
+    ht, vt = s.width + s.h_blanking, s.height + s.v_blanking
+    if (ht, vt) == (s.h_total, s.v_total):
+        return s
+    hz = s.whole_clock_khz * (2000 if s.interlaced else 1000) / (ht * vt)
+    return Signal(s.width, s.height, hz, s.interlaced, s.pixel_clock_khz, ht, vt, sync=s.sync)
+
+
+def _dtd_sync(s: Signal) -> tuple[int, ...]:
+    hfp, hsw, vfp, vsw, _, _, flags = s.sync
+    fields = 2 if s.interlaced else 1
+    return hfp, hsw, vfp * fields, vsw * fields, (flags >> 1) & 1, (flags >> 2) & 1
+
+
+# Linux v6.19 drm_edid.c:161,183,192 and drm_mode_detailed:3535-3585.
+# Match both manufacturer bytes and the little-endian product code.
+_DTD_FIXED_CLOCK = bytes.fromhex("16 09 80 e7")  # EPIE780, product 59264
+_DTD_POSITIVE_SYNC = bytes.fromhex("4c 2d 1d 02")  # SAM021D, product 541
+_DTD_FORCED_RB = bytes.fromhex("5a 63 9c 13")  # VSC139C, product 5020
+
+
+def _drm_panel_dtd(s: Signal, panel_id: bytes) -> Signal:
+    """Apply drm_mode_detailed's panel overrides to an encoded or proposed DTD."""
+    if panel_id not in (_DTD_FIXED_CLOCK, _DTD_POSITIVE_SYNC, _DTD_FORCED_RB):
+        return s
+    # Encoded DTDs use per-field pulses. Proposed DTDs already use frame sync.
+    sync = _dtd_sync(s) if len(s.sync) == 7 else s.sync
+    original = replace(s, sync=sync, nominal_hz=None)
+    if panel_id == _DTD_FIXED_CLOCK:
+        clock = 10_880
+        hz = clock * (2000 if s.interlaced else 1000) / (s.h_total * s.v_total)
+        projected = replace(original, pixel_clock_khz=clock, hz=hz)
+    elif panel_id == _DTD_POSITIVE_SYNC:
+        projected = replace(original, sync=(*sync[:4], 1, 1))
+    else:
+        # Linux returns CVT-RB before restoring the interlaced frame height.
+        height = s.height // 2 if s.interlaced else s.height
+        forced = _implicit._cvt(s.width, height, 60, reduced=True)
+        projected = replace(_table_signal(forced), nominal_hz=None)
+    # Preserve the raw representation when the override has no effect.
+    return s if projected == original else projected
+
+
 def drm_mode_signal(document: EdidData, mode: Mode) -> Signal | None:
     """Interpret one slot as generic DRM does, before deduplication and driver filters."""
     if drm_mode_omission(document, mode):
         return None
     signal = mode.signal
+    if mode.source == "DTD":
+        return _drm_panel_dtd(_drm_dtd_signal(signal), document.base.raw[8:12])
     if mode.source == "Established" and (signal.width, signal.height) == (1152, 870):
         # edid_est_modes substitutes DMT 15h only for EDID byte 37, bit 7.
         return _table_signal(DMT_MODES[0x15])
@@ -176,19 +232,14 @@ def _faster_vic_clock(mode: Mode) -> Signal | None:
     return replace(s, pixel_clock_khz=clock, hz=hz) if hz > s.ceiling_hz else None
 
 
-def _extra_porch_lines(vic: int | None) -> int:
-    """Maximum extra front-porch lines accepted by drm_edid.c for a CTA format."""
-    return 1 if vic in (8, 9, 12, 13) else 2 if vic in (23, 24, 27, 28) else 0
-
-
 def _vic_wire_signals(vic: int) -> Iterator[Signal]:
-    """Exact CTA clock and porch variants. A longer front porch also adds to the frame total."""
-    timing = CTA_MODES[vic]
+    """Apply both DRM clock choices to every permitted vertical timing."""
+    variants = cta_timing_variants(vic)
+    timing = variants[0]
     for clock in dict.fromkeys((timing.pixel_clock_khz, _alternate_clock(timing))):
-        for extra in range(_extra_porch_lines(vic) + 1):
-            variant = replace(timing, pixel_clock_khz=clock, v_total=timing.v_total + extra,
-                              v_front_porch=timing.v_front_porch + extra)
-            yield replace(_table_signal(variant), nominal_hz=None)
+        for variant in variants:
+            current = variant if clock == timing.pixel_clock_khz else replace(variant, pixel_clock_khz=clock)
+            yield replace(_table_signal(current), nominal_hz=None)
 
 
 def _cta_420_signals(document: EdidData) -> set[Signal]:
@@ -208,27 +259,19 @@ def _displayid_420_signals(document: EdidData, mode: Mode) -> Iterator[Signal]:
         yield replace(signal, nominal_hz=None)
 
 
-def _dtd_sync(s: Signal) -> tuple[int, ...]:
-    hfp, hsw, vfp, vsw, _, _, flags = s.sync
-    fields = 2 if s.interlaced else 1
-    return hfp, hsw, vfp * fields, vsw * fields, (flags >> 1) & 1, (flags >> 2) & 1
-
-
 def _matched_cea_clocks(
     s: Signal, has_cta: bool, *, detailed: bool, include_lower: bool,
 ) -> Iterator[Signal]:
     """DRM snaps DTD clocks, then pairs exact CEA modes before adding DisplayID or inferred modes."""
-    sync = _dtd_sync(s) if detailed else s.sync
+    # An unpacked DTD has per-field pulses and flags. A proposed DTD already has frame sync.
+    sync = _dtd_sync(s) if detailed and len(s.sync) == 7 else s.sync
     for timing in CTA_MODES.values():
         # An EDID DTD never carries DRM_MODE_FLAG_DBLCLK.
         if (timing.pixel_repetition != 1 or s.width != timing.width or s.height != timing.height
                 or s.h_total != timing.h_total or s.interlaced != timing.interlaced):
             continue
-        extra = s.v_total - timing.v_total
-        if not 0 <= extra <= _extra_porch_lines(timing.code):
-            continue
-        base = _table_signal(timing)
-        if sync != (*base.sync[:2], base.sync[2] + extra, *base.sync[3:]):
+        match = next((m for m in cta_timing_variants(timing.code) if m.v_total == s.v_total), None)
+        if match is None or sync != _table_signal(match).sync:
             continue
         first, other = timing.pixel_clock_khz, _alternate_clock(timing)
         clock = s.whole_clock_khz
@@ -241,6 +284,8 @@ def _matched_cea_clocks(
         if first > clock or (include_lower and first < clock):
             yield replace(s, pixel_clock_khz=first, hz=first * scale / (s.h_total * s.v_total), sync=sync)
         if has_cta and first != other:
+            # DRM builds the partner from the original VIC, even for a longer matched porch.
+            base = _table_signal(timing)
             hz = other * scale / (base.h_total * base.v_total)
             if (detailed and hz > s.ceiling_hz) or (include_lower and hz < s.hz):
                 yield replace(base, pixel_clock_khz=other, hz=hz, nominal_hz=None)
@@ -318,6 +363,11 @@ def _drm_differences(document: EdidData, modes: Inventory) -> Iterator[_Observat
         yield _Observation(f"Cannot predict a Linux standard timing. {error}", ("Linux timing formula", str(error)))
 
 
+def _drm_restores_dtd_height(width: int, height: int) -> bool:
+    """Frame dimensions recognized by Linux drm_mode_do_interlace_quirk."""
+    return (width, height) == (1920, 1080) or (width in (720, 1440, 2880) and height in (480, 576))
+
+
 def drm_mode_issues(document: EdidData, modes: Inventory) -> tuple[list[str], list[str]]:
     """Return activation errors and nonfatal omissions in the generic Linux DRM reader.
 
@@ -343,9 +393,8 @@ def drm_mode_issues(document: EdidData, modes: Inventory) -> tuple[list[str], li
         elif name.endswith("4:2:0 only") and not drm_reads_vdb(document):
             # add_cea_modes reads this list directly, independently of update_display_info.
             warnings.append(f"{location}: Linux DRM reads the timings without recording the 4:2:0-only restriction.")
-        elif name == "DTD":
-            w, h = signal.width, signal.height
-            if signal.interlaced and not ((w, h) == (1920, 1080) or (w in (720, 1440, 2880) and h in (480, 576))):
+        elif name == "DTD" and signal.interlaced:
+            if document.base.raw[8:12] == _DTD_FORCED_RB or not _drm_restores_dtd_height(signal.width, signal.height):
                 errors.append(f"{location}: Linux DRM reads the field height of {signal.label} as the frame height.")
         elif name.startswith("DisplayID "):
             block = document.extension(mode.block).decoded
@@ -487,8 +536,6 @@ def _displayid(document: EdidData, sections: list[DisplayIdBlock], modes: Invent
                 "The DisplayID dynamic range does not advertise seamless changes with a fixed horizontal rate. "
                 "Clearing this flag alone does not disable variable refresh."
             )
-    elif any(s.tiled_topology for s in sections) and not any(s.product_identity for s in sections):
-        yield "A tiled DisplayID layout requires a product identification record."
     native = {(p.h_pixel_count, p.v_pixel_count) for p in params}
     for section in sections:
         for record in section.data_blocks:
@@ -552,57 +599,141 @@ def _type_x_preference(document: EdidData, t: DisplayIdEnumeratedTiming) -> byte
     return pair
 
 
-def _type_i_fits_dtd(t: DisplayIdTiming) -> bool:
+def _fits_dtd(timing: TimingParams, panel_id: bytes) -> bool:
+    """Recommend a DTD only when Linux reads the intended signal."""
+    if not _drm_dtd_size(timing.h_active, timing.v_active, timing.interlaced):
+        return False
+    if timing.interlaced and not _drm_restores_dtd_height(timing.h_active, timing.v_active):
+        return False
+    try:
+        fields = timing.as_dtd()
+    except ValueError:
+        return False
+    if fields["pixel_clock_khz"] != timing.pixel_clock_khz:
+        return False
+    signal = _formula_signal(timing, timing.refresh_rate)
+    if _drm_panel_dtd(signal, panel_id) != signal:
+        return False
+    # Check fixup_detailed_cea_mode_clock in both directions. A separate CTA
+    # partner can add another mode without changing this descriptor's clock.
+    return not any(_matched_cea_clocks(signal, has_cta=False, detailed=True, include_lower=True))
+
+
+def _type_i_fits_dtd(t: DisplayIdTiming, panel_id: bytes, *, svd39: bool) -> bool:
     """Compare the signal only. DisplayID preference is a separate declaration."""
-    if t.interlaced or t.stereo or t.aspect_code not in (8, displayid_aspect_code(t.h_active, t.v_active)):
+    # DisplayID 1.3 §4.13 needs a separate stereo interface block to resolve the method.
+    if t.stereo:
         return False
     timing = TimingParams(
         t.pixel_clock_khz, t.h_active, t.h_blank, t.h_front_porch, t.h_sync_width,
         t.v_active, t.v_blank, t.v_front_porch, t.v_sync_width,
         t.h_sync_positive, t.v_sync_positive, t.interlaced,
     )
-    try:
-        return timing.as_dtd()["pixel_clock_khz"] == t.pixel_clock_khz
-    except ValueError:
+    if t.aspect_code not in (8, displayid_aspect_code(t.h_active, t.v_active)):
+        # E-EDID A2 Table 3.21 note 18 and CTA-861-I §§4.1, 7.2.1. A DTV
+        # descriptor can carry the picture ratio in its image size fields.
+        x, y = _DISPLAYID_ASPECTS[t.aspect_code]
+        if not any(
+            timing == _from_mode(variant)
+            for mode in CTA_MODES.values()
+            if mode.width == t.h_active and mode.height == t.v_active and mode.aspect == f"{x}:{y}"
+            for variant in cta_timing_variants(mode.code)
+        ):
+            return False
+    if svd39 and timing.interlaced:
+        # CTA-861-I Table 57 can give this DTD 1250 lines with SVD 39.
+        # Our DTD reader and Linux restore 1251. Do not recommend either
+        # interpretation as a lossless conversion in that context.
+        special = _from_mode(CTA_MODES[39])
+        if timing == replace(special, v_blanking=special.v_blanking + 1):
+            return False
+    return _fits_dtd(timing, panel_id)
+
+
+def _section_fits_dtd(block: DisplayIdBlock, panel_id: bytes, *, svd39: bool) -> bool:
+    """Every declared signal in a physical HDMI DisplayID section must be representable."""
+    if block.parse_warnings or not (block.timings or block.enumerated_timings):
         return False
+    if any(r.tag not in (3, 7) for r in block.data_blocks):
+        return False
+    if not all(_type_i_fits_dtd(t, panel_id, svd39=svd39) for t in block.timings):
+        return False
+    # Use the VESA bitmap's DMT identity, never just a width and nominal rate.
+    return all(
+        t.code is not None and t.code in DMT_MODES and _fits_dtd(_from_mode(DMT_MODES[t.code]), panel_id)
+        for t in block.enumerated_timings
+    )
+
+
+def _hdmi_cta_codes(document: EdidData) -> tuple[set[int], set[int], set[int]]:
+    """Collect regular VICs, legacy HDMI VICs and extended tags from physical CTA blocks."""
+    tags: set[int] = set()
+    video: set[int] = set()
+    legacy: set[int] = set()
+    for ext in document.extensions:
+        if not isinstance(ext.decoded, CtaBlock):
+            continue
+        for row in ext.decoded.records:
+            if row.tag == 2:
+                video.update(map(video_code, row.payload))
+            elif isinstance(row.decoded, HdmiVsdb):
+                legacy.update(row.decoded.hdmi_vics)
+            elif row.tag == 7 and row.payload:
+                tags.add(row.payload[0])
+    return video, legacy, tags
 
 
 def _hdmi_profile_notes(document: EdidData) -> Iterator[str | _Observation]:
-    """HDMI 2.1b Amendment A2 §10.3.11. Check physical extensions, not CTA timing records."""
+    """Check HDMI declarations in the physical extensions."""
     if not hdmi_sink_profile(document):
         return
+    video, legacy, cta_tags = _hdmi_cta_codes(document)
+    # Neither the base interface nor the VSDB establishes an HDMI edition.
+    for hdmi, vic in HDMI_VICS.items():
+        if (hdmi in legacy) != (vic in video):
+            missing = f"CTA VIC {vic}" if hdmi in legacy else f"HDMI VIC {hdmi}"
+            yield f"HDMI code pairing links CTA VIC {vic} with HDMI VIC {hdmi}. The physical CTA blocks lack {missing}."
+
+    # Keep profile advice distinct from byte-level DisplayID errors.
     other = {ext.tag for ext in document.extensions} - {2, 0x70, 0xF0}
     if other:
         labels = ", ".join(f"{tag:02X}h" for tag in sorted(other))
         yield (
-            "HDMI 2.1b A2 allows only CTA, block map and DisplayID extensions. "
+            "The HDMI compatibility profile covers only CTA, block map and DisplayID extensions. "
             f"HDMI sources may ignore other extension tags ({labels})."
         )
 
-    unsupported: set[int] = set()
+    tags: set[int] = set()
     simple: list[int] = []
-    for ext in document.extensions:
-        block = ext.decoded
-        if not isinstance(block, DisplayIdBlock):
-            continue
-        tags = {record.tag for record in block.data_blocks}
-        unsupported.update(tags - {3, 7})
-        if (tags == {3} and block.timings and not block.parse_warnings
-                and all(_type_i_fits_dtd(t) for t in block.timings)):
-            simple.append(ext.index)
-    if unsupported:
+    sections = [(e.index, e.decoded) for e in document.extensions if isinstance(e.decoded, DisplayIdBlock)]
+    # A stereo interface in a continuation can cover the whole DisplayID chain.
+    stereo = stereo_interfaces([block for _, block in sections]).all_timings
+    panel_id = document.base.raw[8:12]
+    for index, block in sections:
+        tags.update(record.tag for record in block.data_blocks)
+        if block.version_major not in stereo and _section_fits_dtd(block, panel_id, svd39=39 in video):
+            simple.append(index)
+    if 3 in tags and 0x22 in cta_tags:
+        yield "The HDMI compatibility profile prefers CTA Type VII in place of DisplayID Type I. Both are present."
+    if 7 in tags and 0x23 in cta_tags:
+        yield ("The HDMI compatibility profile prefers CTA Type VIII in place of a DisplayID VESA timing bitmap. "
+               "Both are present.")
+    if unsupported := tags - {3, 7}:
         labels = ", ".join(f"{tag:02X}h" for tag in sorted(unsupported))
         yield (
-            "HDMI 2.1b A2 limits DisplayID extensions to Type I timings (03h) and VESA timing bitmaps (07h). "
+            "The HDMI compatibility profile uses Type I timings (03h) and VESA timing bitmaps (07h). "
             f"HDMI sources may ignore other DisplayID tags ({labels})."
         )
     if simple:
         label = "extension" if len(simple) == 1 else "extensions"
         locations = ", ".join(map(str, simple))
         yield _Observation(
-            f"All Type I timings in DisplayID {label} {locations} fit 18-byte detailed timing descriptors. "
-            "HDMI 2.1b A2 calls for listing them in CTA. Review any timing preference separately.",
-            ("HDMI Type I timings fit CTA", 0), above=len(simple),
+            f"All timings in DisplayID {label} {locations} fit 18-byte detailed timing descriptors. "
+            "The HDMI compatibility profile favors CTA. Check space and preference. "
+            "For non-square pixels, set the DTD image dimensions to encode each picture aspect ratio. "
+            "Linux may merge identical timings despite different image dimensions. "
+            "Keep the matching CTA video codes if both ratios are required.",
+            ("HDMI timings fit CTA", 0), above=len(simple),
         )
 
 
@@ -617,6 +748,12 @@ def _extensions(document: EdidData, modes: Inventory) -> Iterator[str | _Observa
     total = len(document.base.detailed_timings)
     for section in document.extensions:
         block = section.decoded
+        if digital_zero_crossover(section.raw):
+            # Match the interface and mapping used by the export check, even after a move.
+            yield _Observation(
+                f"Extension {section.index}: {DIGITAL_ZERO_CROSSOVER}",
+                ("DI-EXT crossover", bytes((section.raw[2], section.raw[8]))),
+            )
         if isinstance(block, DisplayIdBlock):
             displayid[block.version_major].append(block)
         elif isinstance(block, CtaBlock):
@@ -655,14 +792,14 @@ def _extensions(document: EdidData, modes: Inventory) -> Iterator[str | _Observa
             if isinstance(r.decoded, HfVsdb) and r.decoded.dsc_1p2 and r.decoded.dsc_max_chunk_code == 0:
                 yield _Observation(
                     f"Extension {section.index}, byte {r.offset} uses HDMI DSC chunk code 0. "
-                    "HDMI 2.1 (2017) gives 1 KiB per line. NVIDIA 620.85.02 records zero. "
+                    "The editor and libdisplay-info use 1 KiB per line. NVIDIA 620.85.02 records zero. "
                     "Verify compressed modes with the target driver.",
                     ("HDMI DSC chunk code", 0),
                 )
             if isinstance(r.decoded, HfVsdb) and r.decoded.dsc_1p2 and r.decoded.dsc_max_slices_code == 7:
                 yield _Observation(
                     f"Extension {section.index}, byte {r.offset} uses HDMI DSC slice selector 7. "
-                    "HDMI 2.1 (2017) specifies 16 slices at 400 MHz. "
+                    "The editor and Linux DRM decode 16 slices at 400 MHz. "
                     "NVIDIA 615.71.09 and 620.85.02 read 12 at 600 MHz. Only the latter uses 600 for RGB. "
                     "The editor checks RGB and 4:4:4 at up to 12 slices of 340 Mpixel/s each. "
                     "Check the active refresh rate and color format before confirming a trial.",

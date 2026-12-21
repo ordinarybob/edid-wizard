@@ -2,7 +2,7 @@
 (() => {
     "use strict";
     const {workspace: ws, editorFields: fields, baseDescriptorConflict, isForumRecord, unsupportedVendor,
-        limitRestrictions, opaqueAudioLabel} = window.EDIDWIZ;
+        limitRestrictions, opaqueAudioLabel, dcmValues} = window.EDIDWIZ;
     const {node, button, choices, hint, title, labelOf, labelled} = fields;
     const root = document.getElementById("organizer");
     const center = document.getElementById("center-panel");
@@ -115,17 +115,29 @@
     function encodedTiming(ctx,params,candidate) {
         return fields.encodedTiming(candidate, ctx.ext?.index, params);
     }
+    function timingTotals(t) {
+        // EDID supplies full-frame totals with its border convention. DisplayID
+        // gives full-frame active and blank counts and has no border fields.
+        const horizontal = t.h_total ?? t.h_active + t.h_blank;
+        const vertical = t.frame_v_total ?? t.v_active + t.v_blank;
+        return horizontal+" × "+vertical+" at "+Number(t.refresh_rate.toFixed(5))+" Hz"+
+            (t.interlaced ? " field rate" : "");
+    }
     function timingReview(ctx,params,candidate) {
         if (!detailedTimings.includes(ctx.operation)) return null;
         const t = encodedTiming(ctx,params,candidate);
         if (!t) return null;
         const selected = ctx.ext?.tag===112 && (params.create || params.record_index!=null);
         const location = nameOf(ctx.ext)+(selected?" · Record "+(t.record_index+1):"");
-        const summary = section("Encoded resolution",badge(location),fields.timingReadout(t));
-        if (ctx.copiedTiming && ctx.copiedTiming.pixel_clock_khz!==t.pixel_clock_khz) {
-            summary.append(hint("Copied clock "+ctx.copiedTiming.pixel_clock_khz+" kHz · Encoded clock "+t.pixel_clock_khz+" kHz"));
-        }
+        const summary = section("Encoded resolution",badge(location),fields.timingReadout(t,params.method));
         const copied = ctx.copiedTiming;
+        if (copied && copied.pixel_clock_khz!==t.pixel_clock_khz) {
+            summary.append(hint("Copied clock "+copied.pixel_clock_khz+" kHz · Encoded clock "+t.pixel_clock_khz+" kHz"));
+        }
+        if (copied && !copied.cru_start) {
+            const before = timingTotals(copied), after = timingTotals(t);
+            if (before !== after) summary.append(hint("Copied totals "+before+" · Encoded totals "+after));
+        }
         if (copied?.interlaced && copied.timing_type != null && t.interlaced &&
                 t.frame_v_front_porch != null && copied.v_front_porch !== t.frame_v_front_porch)
             summary.append(hint("Vertical front porch · Copied "+copied.v_front_porch+
@@ -1083,15 +1095,21 @@
         const text=limits ? limits.min_v_rate_hz+"–"+limits.max_v_rate_hz+" Hz · "+limits.min_h_rate_khz+
             "–"+limits.max_h_rate_khz+" kHz · "+limits.max_pixel_clock_mhz+" MHz" : "No declared limits";
         panel.append(row("Frequency limits",text,propertyButton(limits?"Edit":"Create","set_display_range_limits")));
+        const empty=d=>/^000000(?:00|10)0{28}$/.test(d.raw);
         const table=node("div");
         for (let i=0;i<4;i++) {
             const d=b.descriptors[i];
             if (!d) continue;
             const name=Object.keys(propertyTags).find(key=>propertyTags[key]===d.tag);
-            const type=name ? title(name) : d.pixel_clock_khz ? labelOfTiming(d) :
+            const dcm=d.dcm_coefficients && dcmValues(d.dcm_coefficients);
+            const type=dcm ? "Display color management" : name ? title(name) : d.pixel_clock_khz ? labelOfTiming(d) :
                 d.tag===16 || /^0+$/.test(d.raw) ? "Unused" : "Descriptor 0x"+d.tag.toString(16).toUpperCase();
             const controls=inline();
             if (name) controls.append(propertyButton("Edit",name));
+            if (dcm || (b.edid_version===1 && [3,4].includes(b.edid_revision) && i && empty(d))) {
+                controls.append(actionButton(dcm?"Edit":"Add color management","set_display_color_management",{
+                    fixed:{slot:i},current:dcm || {},heading:"Display color management · Slot "+(i+1)}));
+            }
             const reason=repeated.has(name) ? null : required[name];
             if (!d.pixel_clock_khz && type!=="Unused") {
                 const remove=actionButton("Remove","remove_display_descriptor",
@@ -1100,14 +1118,15 @@
                 controls.append(remove);
             }
             const start=54+18*i;
-            const detail=repeated.has(name) || d.tag===0xf7
+            const detail=dcm ? Object.entries(dcm).map(([key,v])=>labelOf(key)+" "+v).join(" · ") :
+                repeated.has(name) || d.tag===0xf7
                 ? "Bytes "+start+"–"+(start+17)+" · "+(d.text || d.raw.match(/../g).join(" ")) : d.text || "";
             table.append(row("Slot "+(i+1)+" · "+type,[detail,reason].filter(Boolean).join(" · "),controls));
         }
         panel.append(summarize("Four descriptor slots",table));
         const original=ws.originalDocument()?.base;
         const preferred=needsBaseTiming();
-        const free=b.descriptors.some((d,i)=>(i || !preferred) && /^000000(?:00|10)0{28}$/.test(d.raw));
+        const free=b.descriptors.some((d,i)=>(i || !preferred) && empty(d));
         if (free && original?.edid_revision===b.edid_revision) {
             const names={252:"monitor name",255:"text serial",253:"frequency limits"};
             const restore=inline();
@@ -1395,7 +1414,7 @@
             if (video) {
                 label="VIC "+item.vic+(t?" · "+t.width+" × "+t.height+(t.interlaced?"i":"p")+" · "+t.refresh_hz+" Hz":"");
                 caption=[t?.aspect,item.native?"Native":null,restricted?"4:2:0 only":item.y420_capable?"4:2:0":null,
-                    restricted?null:"Position "+item.svd_index].filter(Boolean).join(" · ");
+                    restricted?null:"Position "+item.svd_index,t?.transmission].filter(Boolean).join(" · ");
             } else if (audio) {
                 const extension=item.format_code_extension;
                 label=fields.audioName(catalog,item.format_code,extension);
@@ -1694,11 +1713,24 @@
         const [label,op]=didItems[r.tag];
         const items=descriptorItems(ext,r.tag,r);
         const list=node("div",{class:"ew-sublist"});
-        list.append(actionButton("Add "+label,op,descriptorOptions(ext,r.tag,r)));
+        const add=actionButton("Add "+label,op,descriptorOptions(ext,r.tag,r));
+        list.append(add);
+        if (r.tag===43) {
+            // The writer validates every physical range before changing any of them.
+            const stride=6+((r.revision>>4)&7);
+            if (!items.length || items.length*stride!==r.size-3)
+                return hint("Unsupported or incomplete Adaptive-Sync ranges. Use Record… to inspect the raw bytes.");
+            if (r.revision) {
+                add.disabled=true;
+                list.append(hint("This record has unknown trailing bytes. You can edit existing ranges but cannot add one."));
+            }
+        }
         for (const item of items) {
             const fixed={record_index:r.index,index:item.slot};
             const name=r.tag===43 ? item.min_hz+"–"+item.max_hz+" Hz" : labelOfTiming(item);
-            const details=r.tag===43 ? (item.seamless?"Seamless":"With transition") :
+            const details=r.tag===43 ?
+                [item.seamless?"Seamless":"With transition",
+                 item.calculated_rates && "Calculated rates · "+item.calculated_rates].filter(Boolean).join(" · ") :
                 [mhz(item),item.method?.toUpperCase(),item.preferred?"Preferred":null,
                  item.alternate_rate ? "Also advertises 1000/1001" : null,
                  item.min_vblank_us != null ? item.min_vblank_us+" µs requested" : null].filter(Boolean).join(" · ");
@@ -1779,6 +1811,7 @@
         const layout=r.tile_fields ? tileSummary(r.tile_fields)+" · " : "";
         const frame=node("div",{class:"ew-record"},
             row((r.index+1)+" · "+r.name,layout+r.size+" bytes · Offset "+r.offset,controls));
+        if (r.summary) frame.append(information(r.summary));
         if (r.tag===129) {
             const label="CTA collection ("+r.children.length+")";
             if (r.revision || ext.version_issue) {
@@ -2071,6 +2104,14 @@
         else if (e.tag===240) records.append(hint("Map entries · "+e.map.map(x=>"0x"+x.toString(16).toUpperCase()).join(", ")));
         else if (e.tag===80 && e.decoded) localizedText(e,records,actions);
         else if (e.tag===64 && e.decoded) displayInformation(e,records);
+        else if (e.dpvl_fields) {
+            records.append(hint("DPVL carries packets. Native panel and buffer sizes do not add display modes."));
+            const delays=node("details",{});
+            delays.append(node("summary",{},"Packet delays"));
+            for (const [name,[value,start]] of Object.entries(e.dpvl_fields))
+                (start<38 ? records : delays).append(row(name,value));
+            records.append(delays);
+        }
         else if (e.tag===16) records.append(hint("Detailed, CVT and standard timing lists are in Resolutions."));
         else if (e.tag===112 || e.tag===2 && e.decoded?.revision===3) {
             actions.append(listMenu("records","Data blocks",e));

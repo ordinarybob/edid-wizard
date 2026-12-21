@@ -13,6 +13,7 @@ from edid_wizard.modifier import (
     move_extension,
     move_video_mode,
     remove_video_mode,
+    set_displayid_adaptive_sync,
     set_displayid_codes,
     set_displayid_compact_timing,
     set_displayid_interface,
@@ -91,8 +92,12 @@ def test_legacy_preference_is_checked_across_sections(tag, option, hex_data):
 def test_legacy_preference_requires_complete_decoding_and_a_preference_bit():
     unmarked = _record(3, bytes.fromhex("013a00 04") + _TIMING[4:])
     # A nested CTA VIC, a 1.x code and bitmaps do not carry a legacy preference bit.
-    for record in (_record(0x81, b"\x41\x10"), _record(6, b"\x52", 1), _record(7, b"\x08"), _record(8, b"\x00\x80")):
+    for record in (
+        _record(0x81, b"\x41\x10"), _record(6, b"\x52", 1),
+        _record(7, b"\x08" + bytes(9)), _record(8, b"\x00\x80" + bytes(6)),
+    ):
         doc = _did(record, version=0x12)
+        assert not doc.displayid.parse_warnings
         assert doc.displayid.enumerated_timings
         assert "preferred timing" not in _issues(doc)
     unsupported = _record(3, _TIMING, 2)
@@ -528,6 +533,95 @@ _LEGACY = (_record(0, b"ABC" + _ID), _record(1, bytes.fromhex("0000 0000 8007 38
 _MODERN = (_record(0x20, _OUI + _ID), _PARAMS, _record(0x28, _TILE + _OUI + _ID[:6]))
 
 
+@pytest.mark.parametrize("version,records", [(0x12, _LEGACY), (0x20, _MODERN)])
+@pytest.mark.parametrize("future_first", [False, True])
+def test_future_tile_revision_still_occupies_the_section_slot(version, records, future_first):
+    identity, params, tile = records
+    future = _record(tile[0], tile[3:], 1)
+    rows = (future, tile) if future_first else (tile, future)
+    original = _panel(_fixed(identity, params, tile, version=version)).raw
+    duplicate = _panel(_fixed(identity, params, *rows, version=version)).raw
+    validate_draft(duplicate, edited_from=original)
+    for check in (validate_export, validate_candidate):
+        with pytest.raises(ValueError, match="Duplicate DisplayID tile topology"):
+            check(original, duplicate)
+    for origin in (None, duplicate):
+        with pytest.raises(ValueError, match="Duplicate DisplayID tile topology"):
+            validate_draft(duplicate, edited_from=origin)
+
+
+_RB3_120 = _record(0x2A, bytes.fromhex("03 7f07 3704 77"))
+_BAND = bytes.fromhex("10 00 30 77 00 00")
+
+
+@pytest.mark.parametrize("extra", range(1, 8))
+def test_adaptive_sync_rejects_stripping_suffix_from_retained_band(extra):
+    extended = _record(0x2B, _BAND + b"\xa5" * extra, extra << 4)
+    source = _panel(_fixed(extended, _RB3_120))
+    stripped = _panel(_fixed(_record(0x2B, _BAND), _RB3_120))
+    validate_draft(stripped.raw)
+    narrowed = set_displayid_adaptive_sync(source, 0, min_hz=49)
+    assert narrowed.displayid.adaptive_sync[0].extra == b"\xa5" * extra
+    for check in (validate_export, validate_candidate):
+        check(source.raw, narrowed.raw)
+        check(source.raw, _panel(_fixed(_RB3_120)).raw)
+        with pytest.raises(ValueError, match="Adaptive-Sync trailing bytes"):
+            check(source.raw, stripped.raw)
+    # A different six-byte range can still be authored after removing the old one.
+    other = _record(0x2B, bytes.fromhex("10 00 31 77 00 00"))
+    validate_export(source.raw, _panel(_fixed(other, _RB3_120)).raw)
+
+
+@pytest.mark.parametrize("byte,mask", [(0, 0x40), (0, 0x80), (4, 0x04), (4, 0x80)])
+def test_adaptive_sync_reserved_bit_repair_cannot_discard_suffix(byte, mask):
+    dirty = bytearray(_BAND)
+    dirty[byte] |= mask
+    extended = _record(0x2B, bytes(dirty) + b"\xa5", 0x10)
+    repaired = _record(0x2B, _BAND + b"\xa5", 0x10)
+    plain = _record(0x2B, _BAND)
+    original = _panel(_fixed(extended, _RB3_120)).raw
+    clean = _panel(_fixed(repaired, _RB3_120)).raw
+    bare = _panel(_fixed(plain, _RB3_120)).raw
+    # An inherited bare copy can remain, but cannot stand in for the extended copy.
+    mixed = _panel(_fixed(extended, plain, _RB3_120)).raw
+    repeated = _panel(_fixed(_record(0x2B, _BAND * 2), _RB3_120)).raw
+    for check in (validate_export, validate_candidate):
+        check(original, clean)
+        check(mixed, bare)
+        with pytest.raises(ValueError, match="Reserved DisplayID adaptive sync"):
+            check(clean, original)
+        with pytest.raises(ValueError, match="Adaptive-Sync trailing bytes"):
+            check(original, bare)
+        with pytest.raises(ValueError, match="Adaptive-Sync trailing bytes"):
+            check(mixed, repeated)
+
+
+def test_adaptive_sync_mixed_strides_match_by_content_and_count():
+    # Inherited blocks can already have the same base descriptor at both strides.
+    plain = _record(0x2B, _BAND)
+    extended = _record(0x2B, _BAND + b"\xa5", 0x10)
+    source = _panel(_fixed(extended, plain, _RB3_120)).raw
+    for check in (validate_export, validate_candidate):
+        check(source, _panel(_fixed(plain, extended, _RB3_120)).raw)
+        check(source, _panel(_fixed(plain, _RB3_120)).raw)
+        repeated = _panel(_fixed(_record(0x2B, _BAND * 2), _RB3_120)).raw
+        with pytest.raises(ValueError, match="Adaptive-Sync trailing bytes"):
+            check(source, repeated)
+
+
+def test_adaptive_sync_edits_cannot_reuse_one_tail_to_cover_two_stripped_bands():
+    other = bytes.fromhex("10 00 31 77 00 00")
+    narrowed = bytes.fromhex("10 00 32 77 00 00")
+    separate = bytes.fromhex("10 00 33 77 00 00")
+    extended = _record(0x2B, _BAND + b"\xa5" + other + b"\xa5", 0x10)
+    source = _panel(_fixed(extended, _record(0x2B, separate), _RB3_120)).raw
+    revised = _record(0x2B, narrowed + b"\xa5", 0x10)
+    # One retained suffix can account for one edited band plus an independent addition.
+    validate_export(source, _panel(_fixed(revised, _record(0x2B, _BAND + separate), _RB3_120)).raw)
+    with pytest.raises(ValueError, match="Adaptive-Sync trailing bytes"):
+        validate_export(source, _panel(_fixed(revised, _record(0x2B, _BAND + other), _RB3_120)).raw)
+
+
 @pytest.mark.parametrize("check", [validate_export, validate_candidate])
 @pytest.mark.parametrize("operation", ["move-section", "move-row", "copy", "copy-again"])
 def test_product_identification_must_lead_the_2x_chain(check, operation):
@@ -552,7 +646,8 @@ def test_product_identification_must_lead_the_2x_chain(check, operation):
 @pytest.mark.parametrize("check", [validate_export, validate_candidate])
 @pytest.mark.parametrize("dependent,reason", [
     (_record(0x7E, _OUI), "non-VESA vendor"), (_MODERN[2], "tiled DisplayID"),
-], ids=["vendor", "tile"])
+    (_record(0x28, _MODERN[2][3:], 1), "tiled DisplayID"),
+], ids=["vendor", "tile", "future-tile"])
 def test_continuation_requires_a_local_2x_product_identification(check, dependent, reason):
     legacy = _fixed(_LEGACY[0], version=0x12)
     source = _panel(legacy, _fixed(_MODERN[0], _PARAMS, _TYPE_VII), _fixed(dependent, product=0))

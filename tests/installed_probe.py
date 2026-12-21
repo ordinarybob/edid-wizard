@@ -82,6 +82,7 @@ def test_example_plans_and_conversions(capsys):
         "set_cta_type10",
         "move_cta_timing",
         "remove_cta_timing",
+        "set_display_color_management",
         "set_displayid_adaptive_sync",
         "set_displayid_interface",
         "set_displayid_range",

@@ -140,7 +140,7 @@ def speaker_location_issues(
 
 
 def parse_hdmi_audio(payload: bytes) -> HdmiAudio:
-    """HDMI 2.1b A2 §10.3.3 stream flags or the older 3D descriptor layout."""
+    """HDMI stream flags or the older 3D descriptor layout."""
     if not payload:
         raise ValueError("HDMI Audio header too short")
     streams = (payload[0] & 3) + 1
@@ -166,7 +166,7 @@ def parse_hdmi_audio(payload: bytes) -> HdmiAudio:
 
 
 def hdmi_audio_issue(payload: bytes, audio: HdmiAudio) -> str | None:
-    """HDMI 2.1 §§8.1–8.2 and 10.3.3, including bits masked during inspection."""
+    """Check HDMI audio, including bits masked during inspection."""
     if payload[0] & 0xF8 or len(payload) > 1 and payload[1] & 0xF8:
         return "Reserved HDMI audio header bits must be zero"
     for index, stream in enumerate(audio.descriptors):
@@ -181,6 +181,16 @@ def hdmi_audio_issue(payload: bytes, audio: HdmiAudio) -> str | None:
     if audio.speaker_mask is not None:
         if audio.layout not in (1, 2, 3) or payload[-1] & 0x0F:
             return "Invalid HDMI 3D speaker layout"
+        # The legacy HDMI block has one ACAT for all descriptors. Use the
+        # channel count of each recognized speaker layout as an editor
+        # consistency check, independent of CTA LPCM 3D and room layout.
+        limit = {1: 12, 2: 24, 3: 32}[audio.layout]
+        for descriptor in audio.descriptors:
+            if descriptor.max_channels > limit:
+                return (
+                    f"HDMI 3D speaker layout {audio.layout} supports up to {limit} channels, "
+                    f"but a descriptor requests {descriptor.max_channels}"
+                )
         if audio.speaker_mask & 0xE00040 or not audio.speaker_mask & 1:
             return "HDMI 3D speaker mask requires front left/right and no reserved bits"
     return None

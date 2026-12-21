@@ -12,7 +12,8 @@ from edid_wizard.validation import drm_inferred_modes, validate_candidate, valid
 from tests.test_displayid_records import _section
 from tests.test_displayinfo import _PROJECTOR
 from tests.test_displayinfo import _change as _edit_di
-from tests.test_range_limits import _DUMMY, _change, _document
+from tests.test_range_limits import _DUMMY, _INTERLACED, _change, _document
+from tests.test_signal_limits_checks import VGA, clock, cta, reject_both
 
 _P720 = bytes.fromhex("01 1d 00 72 51 d0 1e 20 6e 28 55 00 80 68 21 00 00 1e")
 _MAC_DTD = bytes.fromhex("10 27 80 30 41 66 2d 30 30 80 33 00 80 68 21 00 00 1e")
@@ -220,9 +221,139 @@ def test_early_revision_dmt_selection_distinguishes_an_omission_from_aliases():
     assert not errors and len(warnings) == 1 and "without a DMT match" in warnings[0]
 
 
+def test_large_secondary_gtf_factor_checks_the_linux_clock_before_export_and_activation():
+    # A2 Table 3.27. The secondary curve starts at 126 kHz. M' = 4500, so its
+    # million-fold product differs when calculated in the driver's 32-bit field.
+    wide = _change(_document(descriptor=_P720, support=2), 81, bytes.fromhex("28 02 00 3f 63 28 23 80 78"))
+    # Expanding the raster also makes 1024×768i at 35.5 kHz eligible for
+    # inference. Keep that separate refusal and isolate the clock limit below.
+    added = _change(wide, 38, bytes.fromhex("d1 28"))
+    inferred = drm_inferred_modes(added, inventory(added)) - drm_inferred_modes(wide, inventory(wide))
+    assert {(s.width, s.height) for s in inferred if s.interlaced} == {(1024, 768)}
+    # Export checks the declared pair and its Linux projection. Live activation
+    # also checks any extra modes that the driver can infer from the new raster.
+    with pytest.raises(ValueError, match="400 MHz pixel clock limit"):
+        validate_export(wide.raw, added.raw)
+    with pytest.raises(ValueError, match="does not advertise interlaced operation"):
+        validate_candidate(wide.raw, added.raw)
+    source = set_display_range_limits(wide, min_h_rate_khz=40)
+    candidate = _change(source, 38, bytes.fromhex("d1 28"))  # 1920×1200 @ 100 Hz
+    (mode, projected), = drm_mode_aliases(candidate, inventory(candidate))
+    assert mode.source == "Standard" and mode.signal.pixel_clock_khz == 302980
+    assert projected.pixel_clock_khz == 522589
+    assert any("302.98 MHz" in text and "522.589 MHz" in text for text in observations(candidate))
+    validate_draft(candidate.raw)
+    enough = _change(source, 81, bytes([53]))  # 530 MHz
+    for check in (validate_export, validate_candidate):
+        with pytest.raises(ValueError, match="400 MHz pixel clock limit"):
+            check(source.raw, candidate.raw)
+        check(enough.raw, _change(enough, 38, bytes.fromhex("d1 28")).raw)
+
+
 def test_unusable_fallback_formula_remains_inspectable_but_cannot_activate():
     doc = _change(_document(descriptor=_P720, support=2), 83, bytes(7))
     candidate = _change(doc, 38, bytes.fromhex("31 4c"))
     assert any("secondary GTF breakpoint" in text for text in observations(candidate))
     with pytest.raises(ValueError, match="secondary GTF breakpoint"):
         validate_candidate(doc.raw, candidate.raw)
+
+
+@pytest.mark.parametrize("panel,khz,ht,vt,sync,reason", [
+    # EPIE780 replaces the clock with 1088 ticks. VSC139C substitutes 60 Hz
+    # reduced CVT with a 22509 ns line estimate, regardless of the input rate.
+    ("16 09 80 e7", 10880, 1650, 750, (110, 40, 5, 5, 1, 1), "outside vertical range"),
+    ("5a 63 9c 13", 63974, 1440, 741, (48, 32, 3, 5, 1, 0), "60 MHz pixel clock limit"),
+], ids=["EPIE780", "VSC139C"])
+def test_panel_dtd_clock_substitution_checks_export_and_activation(panel, khz, ht, vt, sync, reason):
+    # Both the VGA source and the declared 37.12 MHz 720p timing fit. The low
+    # horizontal floor isolates the EPI vertical violation at 8.792 Hz.
+    ordinary = set_display_range_limits(_display(clock=60, descriptor=VGA), min_h_rate_khz=6)
+    proposal = _change(ordinary, 54, clock(37120, _P720))
+    for check in (validate_export, validate_candidate):
+        check(ordinary.raw, proposal.raw)
+    source, candidate = (_change(doc, 8, bytes.fromhex(panel)) for doc in (ordinary, proposal))
+    mode, = inventory(candidate).modes
+    assert mode.signal.pixel_clock_khz == 37120
+    projected = drm_mode_signal(candidate, mode)
+    assert (projected.pixel_clock_khz, projected.h_total, projected.v_total, projected.sync) == (khz, ht, vt, sync)
+    assert projected.hz == pytest.approx(khz * 1000 / (ht * vt))
+    validate_draft(candidate.raw)
+    reject_both(source.raw, candidate.raw, f"1280×720p.*{reason}")
+
+
+@pytest.mark.parametrize("flags", [0x18, 0x1A, 0x1C])
+def test_sam021d_retains_positive_dtd_sync_after_polarity_edits(flags):
+    source = _change(_display(), 8, bytes.fromhex("4c 2d 1d 02"))
+    original, = inventory(source).modes
+    assert drm_mode_signal(source, original) == original.signal
+    candidate = _change(source, 71, bytes([flags]))
+    edited, = inventory(candidate).modes
+    assert edited.signal.sync[-1] == flags
+    projected = drm_mode_signal(candidate, edited)
+    assert projected.sync == (110, 40, 5, 5, 1, 1)
+    assert projected.pixel_clock_khz == 74250 and projected.hz == 60
+    validate_candidate(source.raw, candidate.raw)
+
+
+def test_sam021d_forced_sync_enables_a_cta_partner_below_the_scan_floor():
+    # VIC 4 requires +H/+V. Only the SAM override turns this -H/-V DTD
+    # into a match when the first CTA extension enables alternate clocks.
+    def document(*extensions):
+        return set_display_range_limits(_display(*extensions, descriptor=_P720[:-1] + b"\x18"), min_v_rate_hz=60)
+
+    original, added = document(), document(cta())
+    for check in (validate_export, validate_candidate):
+        check(original.raw, added.raw)
+    source, candidate = (_change(doc, 8, bytes.fromhex("4c 2d 1d 02")) for doc in (original, added))
+    aliases = drm_mode_aliases(candidate, inventory(candidate), scan_limits=candidate.base.display_range_limits)
+    assert [s.pixel_clock_khz for _, s in aliases] == [74250, 74176]
+    reject_both(source.raw, candidate.raw, r"1280×720p 59\.940 Hz outside vertical range")
+
+
+def test_vsc139c_forced_cvt_uses_raw_field_height_and_progressive_sync():
+    ordinary = _document(descriptor=_INTERLACED)
+    source = _change(ordinary, 8, bytes.fromhex("5a 63 9c 13"))
+    mode, = inventory(source).modes
+    assert mode.signal.height == 1080 and mode.signal.interlaced
+    # A 540-line field gives a 30012 ns line estimate and an unlisted aspect
+    # ratio, hence 10 V-sync lines and a minimum 19 lines of vertical blanking.
+    projected = drm_mode_signal(source, mode)
+    assert (projected.width, projected.height, projected.interlaced) == (1920, 540, False)
+    assert (projected.pixel_clock_khz, projected.h_total, projected.v_total) == (69305, 2080, 559)
+    assert projected.sync == (48, 32, 3, 10, 1, 0)
+    assert projected.hz == pytest.approx(69_305_000 / (2080 * 559))
+    assert not drm_mode_issues(ordinary, inventory(ordinary))[0]
+    errors, _ = drm_mode_issues(source, inventory(source))
+    assert any("field height" in message for message in errors)
+    validate_export(source.raw, source.raw)
+    with pytest.raises(ValueError, match="field height"):
+        validate_candidate(source.raw, source.raw)
+
+
+def _secondary_gtf_floor(minimum, slope):
+    source = _document(descriptor=_P720, support=2)
+    curve = bytes.fromhex("00 11 50") + slope.to_bytes(2, "little") + bytes.fromhex("80 28")
+    return _change(source, 79, bytes([minimum, 46, 30, 2]) + curve)
+
+
+@pytest.mark.parametrize("minimum", [36, 37, 42])
+@pytest.mark.parametrize("slope", [600, 1200])
+def test_linux_gtf_inference_matches_the_horizontal_floor_and_porch_controls(minimum, slope):
+    # Both 1024×576 candidates round to 36 kHz. DRM prunes the M=1200 mode
+    # even at that floor because its horizontal sync starts 16 pixels early.
+    source = _secondary_gtf_floor(minimum, slope)
+    candidate = _change(source, 71, b"\x18")  # Polarity only. Both DTDs scan at 45 kHz.
+    extra = drm_inferred_modes(candidate, inventory(candidate))
+    modes = {(s.pixel_clock_khz, s.h_total, s.v_total, s.sync) for s in extra if (s.width, s.height) == (1024, 576)}
+    ordinary = (46970, 1312, 597, (40, 104, 1, 3, 0, 1))
+    assert modes == ({ordinary} if slope == 600 and minimum == 36 else set())
+    assert any((s.width, s.height, s.pixel_clock_khz) == (640, 480, 36000) for s in extra)
+    validate_export(source.raw, candidate.raw)
+    validate_candidate(source.raw, candidate.raw)
+
+
+@pytest.mark.parametrize("minimum", [36, 42])
+def test_explicit_gtf_pair_still_requires_usable_blanking(minimum):
+    source = _secondary_gtf_floor(minimum, 1200)
+    candidate = _change(source, 38, bytes.fromhex("61 c0"))  # Explicit 1024×576p60.
+    reject_both(source.raw, candidate.raw, "Standard timing at byte 38 .*GTF does not produce usable blanking")

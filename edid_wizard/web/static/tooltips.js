@@ -99,11 +99,11 @@ window.TOOLTIPS = {
     },
     "min_hz": {
         label: "DisplayID minimum refresh rate",
-        description: "The lower rate in Hz. DisplayID 2.x dynamic video and Adaptive-Sync can encode a minimum of zero. Use a positive minimum to narrow a range.",
+        description: "The encoded minimum in Hz. DisplayID 2.x dynamic video and Adaptive-Sync can encode zero. A positive Adaptive-Sync minimum lets the editor calculate the lower limit for each matching RB3 timing.",
     },
     "max_hz": {
         label: "DisplayID maximum refresh rate",
-        description: "The upper rate in Hz. DisplayID dynamic video uses the absolute value, including zero. A new Adaptive-Sync maximum must match the nominal rate of a listed CVT-RB3 timing.",
+        description: "The upper rate in Hz. DisplayID dynamic video uses the absolute value, including zero. For a new or changed Adaptive-Sync range, the maximum must match the nominal rate of a listed CVT-RB3 timing. A lower base timing limits operation to its own nominal rate.",
     },
     "vrr_goal_min": {
         label: "Minimum variable refresh rate",
@@ -469,7 +469,7 @@ window.TOOLTIPS = {
     },
     "model_string": {
         label: "DisplayID product name",
-        description: "Use printable ASCII for DisplayID 2.x. The 1.x editor also accepts UTF-8. The encoded name must fit in this section.",
+        description: "Use printable ASCII for DisplayID 2.x and structure 1.2 (DisplayID 1.3 standard). An existing UTF-8 name in structure 1.2 can stay unchanged.",
     },
     "h_blank": {
         label: "Horizontal blanking",

@@ -5,6 +5,7 @@ import pytest
 from edid_wizard._capabilities import declaration_issues
 from edid_wizard.format import format_base_features, format_colorimetry, format_displayid, format_hdr
 from edid_wizard.modifier import set_displayid_interface, set_displayid_parameters, set_hdr_static
+from edid_wizard.modifier.base import set_base_features
 from edid_wizard.modifier.goals import limit_color_depth
 from edid_wizard.parser import parse_edid
 from edid_wizard.validation import validate_candidate, validate_draft, validate_export
@@ -46,14 +47,140 @@ def test_gamma_reference_depends_on_revision_and_actual_transfer_data():
         validate_export(source, _mutate(source, 23, b"\xff"))
 
 
+def test_legacy_srgb_flag_survives_unchanged_gamma_without_making_it_a_new_default():
+    # E-EDID A1 §6.1 offsets 17h–22h. Its example uses gamma 2.50.
+    source = _declaration_source(revision=3)
+    raw = _mutate(source, 23, bytes.fromhex("96 ef ee 91 a3 54 4c 99 26 0f 50 54"))
+    doc = parse_edid(raw)
+    assert set_base_features(doc, srgb_default=True, gamma=2.5).raw == raw
+    assert any("editor uses gamma 2.2" in issue for issue in declaration_issues(doc))
+    _reject_new(raw, _mutate(raw, 23, b"\x8c"), "editor uses gamma 2.2.*0x8C")
+    _reject_new(_mutate(raw, 27, b"\xa2"), _mutate(raw, 27, b"\xa1"), "coordinates differ from sRGB")
+    validate_export(raw, _mutate(raw, 23, b"\x78"))
+    cleared = set_base_features(doc, srgb_default=False)
+    assert cleared.raw == _mutate(raw, 24, b"\xeb")
+    with pytest.raises(ValueError, match="editor uses gamma 2.2"):
+        set_base_features(cleared, srgb_default=True)
+    with pytest.raises(ValueError, match="editor uses gamma 2.2"):
+        set_base_features(doc, srgb_default=True, gamma=2.4)
+
+
+# LinuxHW, January 2019. Only bytes 17h–22h come from each EDID 1.3 record.
+@pytest.mark.parametrize(("fields", "standard_xy"), [
+    pytest.param("96 ef 9c 68 a0 57 4a 9b 26 12 48 4c", False, id="752876283BF2"),
+    pytest.param("96 0e ee 91 a3 54 4c 99 26 0f 50 54", True, id="5BBFEE6BCD67"),
+])
+def test_legacy_srgb_preserves_reported_coordinates_during_unrelated_edit(fields, standard_xy):
+    raw = _mutate(_declaration_source(revision=3), 0x17, bytes.fromhex(fields))
+    doc = parse_edid(raw)
+    assert doc.base.features.srgb_default and doc.base.features.gamma == 2.5
+    issues = declaration_issues(doc)
+    assert any("editor uses gamma 2.2" in issue and "0x96" in issue for issue in issues)
+    assert any("coordinates differ from sRGB" in issue for issue in issues) == (not standard_xy)
+
+    edited = set_base_features(doc, manufacture_week=11)
+    assert edited.raw == _mutate(raw, 16, b"\x0b")
+    validate_export(raw, edited.raw)
+    validate_candidate(raw, edited.raw)
+
+    # Once cleared, a new flag at 2.20 still needs matching chromaticities.
+    cleared = set_base_features(edited, srgb_default=False, gamma=2.2)
+    if standard_xy:
+        restored = set_base_features(cleared, srgb_default=True)
+        assert restored.raw == _mutate(edited.raw, 0x17, b"\x78")
+        validate_export(cleared.raw, restored.raw)
+    else:
+        with pytest.raises(ValueError, match="standard sRGB primaries"):
+            set_base_features(cleared, srgb_default=True)
+        _reject_new(cleared.raw, _mutate(edited.raw, 0x17, b"\x78"), "coordinates differ from sRGB")
+
+
+_WHITE_POINTS = bytes.fromhex("00 00 00 fb 00 02 01 50 54 78 03 0b 50 54 8c 0a 20 20")
+
+
+@pytest.mark.parametrize("revision", [0, 1])
+def test_displayid_gamma_references_require_declared_transfer_data(revision):
+    # DisplayID 1.3 Table 4-46 and examples 4-49/50. The final white sample is implicit.
+    # A stored black value of zero is still data. A count of one stores no sample.
+    for wire, present in (
+        ("80", False), ("80 01", False), ("40 01", False), ("00 02 00", False),
+        ("80 01 02 11", False),  # The second curve is not declared by the white-only selector.
+        ("80 02 00", True), ("40 02 01 02 02 02 03", True), ("c0 02 00 02 01 02 02 02 03", True),
+        ("20 05 00 01 02 03 78", False), ("a0 05 00 01 02 03 78", True),
+    ):
+        payload = bytes.fromhex(wire)
+        section = _section(_record(0x0E, payload, revision), version=0x12)
+        raw = _declaration_source(section, slot=_WHITE_POINTS)
+        transfer, = parse_edid(raw).displayid.eotfs
+        assert transfer.raw_payload == payload and transfer.has_transfer_data is present
+        for pos in (23, 117, 122):
+            edited = _mutate(raw, pos, b"\xff")
+            if present:
+                validate_export(raw, edited)
+                validate_candidate(raw, edited)
+            else:
+                _reject_new(raw, edited, "gamma 0xFF")
+                validate_export(edited, _mutate(edited, 16, b"\x0c"))
+
+
+@pytest.mark.parametrize("white_first", [False, True])
+def test_displayid_gamma_uses_all_decoded_transfer_records(white_first):
+    white = _record(0x0E, b"\x80\x02\x00")
+    empty = _record(0x0E, b"\x40\x01", 1)
+    first, last = (white, empty) if white_first else (empty, white)
+    name = _record(0x0B, b"Panel")
+    raw = _declaration_source(_section(first, name, last, version=0x12), slot=_WHITE_POINTS)
+    block = parse_edid(raw).displayid
+    assert block.eotf is block.eotfs[-1]
+    assert [(r.record_index, r.raw_payload) for r in block.eotfs] == [(0, first[3:]), (2, last[3:])]
+    referenced = _mutate(_mutate(raw, 23, b"\xff"), 117, b"\xff")
+    for validate in (validate_export, validate_candidate):
+        validate(raw, referenced)
+    remaining = _declaration_source(_section(name, empty, version=0x12), slot=_WHITE_POINTS)
+    _reject_new(referenced, _mutate(_mutate(remaining, 23, b"\xff"), 117, b"\xff"), "gamma 0xFF")
+
+
 def test_white_point_indices_and_extension_references():
-    descriptor = bytes.fromhex("00 00 00 fb 00 02 01 50 54 78 03 0b 50 54 8c 0a 20 20")
-    source = _declaration_source(_cta(), slot=descriptor)
+    source = _declaration_source(_cta(), slot=_WHITE_POINTS)
     _reject_new(source, _mutate(source, 118, b"\x02"), "white point indices")
-    with_curve = _declaration_source(_cta(_CURVE), slot=descriptor)
+    with_curve = _declaration_source(_cta(_CURVE), slot=_WHITE_POINTS)
     for offset in (117, 122):
         _reject_new(source, _mutate(source, offset, b"\xff"), "white point .* gamma")
         validate_export(with_curve, _mutate(with_curve, offset, b"\xff"))
+
+
+@pytest.mark.parametrize(("pos", "other", "x", "y"), [(113, 118, 320, 337), (118, 113, 322, 339)])
+def test_missing_gamma_reference_belongs_to_one_indexed_white_point(pos, other, x, y):
+    raw = _mutate(_declaration_source(_cta(), slot=_WHITE_POINTS), pos + 4, b"\xff")
+    linked = _mutate(_declaration_source(_cta(_CURVE), slot=_WHITE_POINTS), pos + 4, b"\xff")
+    prefix = f"white point {raw[pos]} gamma 0xFF"
+    issues = declaration_issues(parse_edid(raw))
+    assert any(prefix in issue and f"x={x}/1024 and y={y}/1024" in issue for issue in issues)
+
+    # The other point, the date and the reserved nibble do not identify this gamma reference.
+    reserved = _mutate(raw, pos + 1, bytes([raw[pos + 1] | 0x80]))
+    for validate in (validate_export, validate_candidate):
+        validate(raw, _mutate(raw, other + 2, b"\x51"))
+        validate(raw, _mutate(raw, 16, b"\x0c"))
+        validate(reserved, raw)
+    _reject_new(raw, _mutate(raw, pos, b"\x04"), "white point 4 gamma 0xFF")
+
+    # Exercise the four packed low bits and both high bytes independently.
+    for offset, mask in ((1, 1), (1, 2), (1, 4), (1, 8), (2, 1), (3, 1)):
+        changed = bytes([raw[pos + offset] ^ mask])
+        _reject_new(raw, _mutate(raw, pos + offset, changed), prefix)
+        for validate in (validate_export, validate_candidate):
+            validate(linked, _mutate(linked, pos + offset, changed))
+
+
+def test_zero_white_point_index_does_not_hide_a_later_gamma_reference():
+    descriptor = bytes.fromhex("00 00 00 fb 00 00 01 50 54 ff 03 0b 50 54 ff 0a 20 20")
+    raw = _declaration_source(_cta(), slot=descriptor)
+    issues = declaration_issues(parse_edid(raw))
+    assert any("Invalid white point indices" in issue for issue in issues)
+    assert not any("white point 0 gamma" in issue for issue in issues)
+    assert any("white point 3 gamma 0xFF" in issue for issue in issues)
+    _reject_new(raw, _mutate(raw, 120, b"\x51"), "white point 3 gamma 0xFF")
 
 
 def test_analog_monochrome_keeps_white_but_has_no_rgb_primaries():
@@ -217,6 +344,40 @@ def test_displayid_native_gamma_can_be_in_another_section(params_first):
     validate_export(source, document(120, 0x67))
     for bad in (0x80, 0x6B):
         _reject_new(source, document(255, bad), "Reserved DisplayID color space")
+
+
+def test_displayid_native_gamma_tracks_each_unresolved_combination():
+    params = _parameters(gamma=255)
+    interface = _interface(0x67)
+    source = _declaration_source(_section(interface, following=1), _section(params, product=0))
+    moved = _declaration_source(_section(params, following=1), _section(interface, product=0))
+    validate_candidate(source, moved)
+
+    prefix = "DisplayID EOTF 7 requires a native gamma in the DisplayID 2.x parameters"
+    for codes in ([0x57], [0x67, 0x57]):
+        edited = set_displayid_interface(parse_edid(source), color_combinations=codes)
+        _reject_new(source, edited.raw, prefix + " for combination 0x57")
+
+    # Raw imports can repeat a code even though the typed editor requires distinct entries.
+    repeated = _record(0x26, bytes(8) + b"\x02\x67\x67")
+    duplicate = _declaration_source(_section(repeated, following=1), _section(params, product=0))
+    issue = prefix + " for combination 0x67"
+    assert declaration_issues(parse_edid(duplicate)).count(issue) == 2
+    _reject_new(source, duplicate, issue)
+    validate_candidate(duplicate, source)
+
+
+@pytest.mark.parametrize("code", [0x6A, 0x78, 0x7A])
+def test_custom_displayid_combination_needs_a_separate_identifiable_definition(code):
+    vendor = _record(0x7E, bytes.fromhex("00 11 22 33"))
+    source = _declaration_source(_section(_interface(0x68), vendor))
+    edited = set_displayid_interface(parse_edid(source), color_combinations=[code])
+    assert edited.raw == _declaration_source(_section(_interface(code), vendor))
+    _reject_new(source, edited.raw, f"custom DisplayID combination 0x{code:02X}")
+    # A different custom code cannot inherit the original exception.
+    replacement = 0x78 if code == 0x6A else 0x6A
+    _reject_new(edited.raw, _declaration_source(_section(_interface(replacement), vendor)), "custom DisplayID")
+    validate_export(edited.raw, source)
 
 
 def test_displayid_native_luminance_must_be_complete_and_can_be_cleared():

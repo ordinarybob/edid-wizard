@@ -9,6 +9,7 @@ from edid_wizard.diagnostics import observations
 from edid_wizard.editor import review_document
 from edid_wizard.layout import checksum_block
 from edid_wizard.modifier.base import set_base_features
+from edid_wizard.modifier.blocks import edit_record
 from edid_wizard.modifier.cta import (
     set_audio_format,
     set_display_device,
@@ -112,17 +113,46 @@ def test_enhanced_ac3_rate_subsets_keep_the_codec_flags(lg_g4, old, new):
 
 
 @pytest.mark.parametrize("change", [
-    {"speaker_mask": 31}, {"layout": 2}, {"descriptors": [(1, 14, [48, 96], 5)]},
+    {"speaker_mask": 31}, {"layout": 1}, {"descriptors": [(1, 14, [48, 96], 5)]},
     {"descriptors": [(1, 12, [48, 192], 5)]}, {"descriptors": [(1, 10, [48], 7)]},
 ])
 def test_hdmi_3d_audio_cannot_promote_streams_or_speakers(lg_g4, change):
-    original = _edid(lg_g4, "eb 12 07 01 01 0b 14 05 0f 00 00 10")
-    params = dict(descriptors=[(1, 10, [48], 1)], speaker_mask=15, layout=1)
+    # A 14-channel stream can fit the layout and still exceed a sink limited to 12.
+    original = _edid(lg_g4, "eb 12 07 01 01 0b 14 05 0f 00 00 20")
+    params = dict(descriptors=[(1, 10, [48], 1)], speaker_mask=15, layout=2)
     smaller = set_hdmi_audio(original, 3, **params)
     validate_candidate(original.raw, smaller.raw)
     _refused(smaller, original, "HDMI audio streams")
     candidate = set_hdmi_audio(original, 3, **(params | change))
     _refused(original, candidate, "HDMI audio streams")
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("layout,limit", [(1, 12), (2, 24), (3, 32)])
+@pytest.mark.parametrize("encoding,flags", [(1, 1), (9, 0)])
+def test_one_legacy_hdmi_audio_layout_bounds_every_descriptor(lg_g4, nested, layout, limit, encoding, flags):
+    def document(channels):
+        rows = f"02 01 08 04 01 {encoding:02x} {channels - 1:02x} 04 {flags:02x} 01 00 00 {layout}0"
+        return _edid(lg_g4, "ef 12 01 " + rows, nested=nested)
+
+    def write(source, channels):
+        return set_hdmi_audio(
+            source, 2, descriptors=[(1, 9, [48], 1), (encoding, channels, [48], flags)],
+            speaker_mask=1, layout=layout,
+        )
+
+    valid = document(limit)
+    assert write(valid, limit).raw == valid.raw
+    validate_candidate(valid.raw, valid.raw)
+    with pytest.raises(ValueError, match="channels"):
+        write(valid, limit + 1)
+    if limit < 32:
+        bad = document(limit + 1)
+        validated_document(bad.raw, draft=True)
+        for validate in (validate_export, validate_candidate):
+            validate(bad.raw, bad.raw)
+            with pytest.raises(ValueError, match=f"HDMI 3D speaker layout {layout} supports up to {limit}"):
+                validate(valid.raw, bad.raw)
 
 
 def test_room_configuration_cannot_add_or_reassign_active_speakers(lg_g4):
@@ -171,6 +201,37 @@ def test_hdmi_lpcm_stream_requires_playable_audio(lg_g4, flags, rates, reason):
         validate_candidate(source.raw, invalid.raw)
     with pytest.raises(ValueError):
         set_hdmi_audio(source, 3, descriptors=[(1, 10, [48] if rates else [], flags)], speaker_mask=15, layout=1)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_hdmi_lpcm_raw_repair_clears_reserved_bits_without_expanding_support(lg_g4, nested):
+    def audio(flags, *, code=1, rates=0x14):
+        wire = f"eb 12 07 01 {code:02x} 0b {rates:02x} {flags:02x} 0f 00 00 10"
+        return _edid(lg_g4, wire, nested=nested)
+
+    source = audio(0x85)  # 16 and 24 bits at 48 and 96 kHz, plus a reserved bit.
+    fixed = edit_record(
+        source, 1, "replace", position=0, collection_index=0 if nested else None,
+        wire=bytes.fromhex("eb 12 07 01 01 0b 14 05 0f 00 00 10"),
+    )
+    assert fixed.raw == audio(0x05).raw
+    for validate in (validate_export, validate_candidate):
+        validate(source.raw, fixed.raw)
+        validate(audio(0xFD).raw, audio(0x01, rates=0x04).raw)
+
+    for expanded in (audio(0x07), audio(0x05, rates=0x16)):  # Added 20 bits or 44.1 kHz.
+        validate_export(source.raw, expanded.raw)
+        _refused(source, expanded, "HDMI audio streams")
+    _refused(audio(0x85, code=9), audio(0x05, code=9), "HDMI audio streams")
+
+    # Adding, replacing or only partially clearing the reserved bits is not a repair.
+    for old, new in ((0x05, 0x85), (0x85, 0x45), (0xC5, 0x85)):
+        before, after = audio(old), audio(new)
+        with pytest.raises(ValueError, match="HDMI audio streams"):
+            check_hardware_claims(before, after)
+        for validate in (validate_export, validate_candidate):
+            with pytest.raises(ValueError, match="Reserved HDMI 3D audio descriptor"):
+                validate(before.raw, after.raw)
 
 
 def test_hdmi_non_pcm_codec_flags_cannot_be_compared_as_lpcm_bit_depths(lg_g4):

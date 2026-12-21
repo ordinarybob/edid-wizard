@@ -69,6 +69,42 @@ def test_display_information_distinguishes_link_clocks_from_modes(display_page):
     assert current(page) == source
 
 
+def test_transfer_fields_match_physical_records_without_showing_the_last_twice(display_page):
+    first = _record(0x0E, bytes.fromhex("80 02 00"), 0x11)
+    text = _record(0x0B, b"Panel")
+    last = _record(0x0E, bytes.fromhex("80 01"), 0x21)
+    opaque = _record(0x0E, bytes.fromhex("80 02 11"), 0x32)
+    source = _did(first, text, last, opaque, version=0x12).raw
+    expected = [
+        "Transfer ID 1 · Sampled · 1 curve · Payload 80 02 00",
+        "Transfer ID 2 · No supported transfer data · Payload 80 01",
+        "Undecoded header 0x32 · No supported transfer data · Payload 80 02 11",
+    ]
+    page = start(display_page, source)
+    view(page, "extensions")
+    page.locator(".ew-block-link", has_text="DisplayID 1.2").click()
+    records = page.locator("#organizer .ew-record").filter(has_text="Transfer characteristics")
+    assert records.locator(".ew-description strong").all_text_contents() == [
+        f"{i} · Transfer characteristics" for i in (1, 3, 4)
+    ]
+    assert records.locator(".ew-note").all_inner_texts() == expected
+    view(page, "fields")
+    fields = page.locator("#document-fields")
+    fields.get_by_text("Extension 1 · DisplayID 1.2", exact=True).click()
+    rows = fields.locator("tr", has_text="Transfer curves · Record")
+    assert rows.locator("th").all_text_contents() == [f"Transfer curves · Record {i}" for i in (0, 2, 3)]
+    assert rows.locator("td").all_text_contents() == expected
+    assert not fields.get_by_text("Eotf", exact=True).count()
+    last_offset = 133 + len(first) + len(text)
+    for i, (start_at, record) in enumerate([(133, first), (last_offset, last), (last_offset + len(last), opaque)]):
+        rows.nth(i).focus()
+        highlighted = page.locator("#hex-viewer .byte-focus").evaluate_all(
+            "nodes => nodes.map(n => Number(n.dataset.offset))"
+        )
+        assert highlighted == list(range(start_at, start_at + len(record)))
+    assert current(page) == source and not display_page.errors
+
+
 def test_sdr_brightness_fields_keep_unspecified_values_and_highlight_each_pair(display_page):
     record = _record(0x2E, bytes.fromhex("01 00 00 80 00 60"))
     source = _did(_UNRELATED, record).raw

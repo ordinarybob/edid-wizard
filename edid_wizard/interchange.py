@@ -755,7 +755,9 @@ def review_indexed_extensions(
 
 def _default_link_context(original: bytes, candidate: bytes) -> tuple[EdidData, EdidData] | None:
     """A retained block can follow a different ordinal after a timing or list edit."""
-    same_lists = original[54:126] == candidate[54:126] and original[128:] == candidate[128:]
+    # A base revision change can alter the timing of a byte-identical bordered DTD.
+    same_lists = (original[18:20] == candidate[18:20] and original[54:126] == candidate[54:126]
+                  and original[128:] == candidate[128:])
     if same_lists and decode_pnp_id(original[8:10]) != "CID":
         return None
     before = parse_edid(original)

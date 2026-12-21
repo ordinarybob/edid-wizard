@@ -15,8 +15,11 @@ from edid_wizard.modifier import (
 from edid_wizard.parser import parse_edid
 from edid_wizard.signals import inventory
 from edid_wizard.validation import (
+    _fits_link,
+    displayid_adaptive_ranges,
     displayid_rb3_rates,
     drm_inferred_modes,
+    hdmi_vrr_signals,
     link_limits,
     validate_candidate,
     validate_draft,
@@ -177,6 +180,32 @@ def test_hdmi_vrr_uses_both_clocks_of_a_listed_cta_vic(vic, target, nested):
     validate_candidate(source.raw, result.raw)
 
 
+def test_hdmi_vrr_uses_only_the_original_custom_frl_timing():
+    # Type VII 4K120 at 1188 MHz just exceeds the nominal FRL4 estimate.
+    # A nonstandard horizontal front porch requires the actual line check.
+    def profile(front, frl=4):
+        link = cta(f"67 03 0c 00 10 00 00 44 6a d8 5d c4 01 78 80 {frl}0 00 28 90")
+        timing = displayid(f"22 02 14 9f2012 04 ff0e 2f02 {front - 1:02x}80 5700 6f08 5900 0780 0900")
+        return parse_edid(edid(link, timing))
+
+    source = profile(174)
+    custom, = (m.signal for m in inventory(source).supported() if m.block)
+    # Without the original's format list this custom timing cannot claim line savings.
+    assert not _fits_link(custom, link_limits(source))
+    for minimum, result in ((48, set_vrr_goal(source, 48, 120)), (40, cap_refresh(source, 120))):
+        link = link_limits(result)
+        assert (link.vrr_min, link.vrr_max) == (minimum, 120)
+        validate_export(source.raw, result.raw)
+        validate_candidate(source.raw, result.raw)
+
+    with pytest.raises(ValueError, match="120 Hz exceeds the achievable 60 Hz"):
+        set_vrr_goal(profile(174, frl=3), 48, 120)
+    # The other timing fits on its own, but cannot borrow the original's support.
+    shifted = set_vrr_goal(profile(175), 48, 120)
+    with pytest.raises(ValueError, match="HDMI VRR maximum of 120 Hz.*60 Hz"):
+        validate_export(source.raw, shifted.raw)
+
+
 def test_linux_clock_snap_is_not_an_explicit_hdmi_vrr_timing():
     # A DTD 3 kHz from the 296,703 kHz VIC 63 clock can give DRM an
     # additional 297 MHz mode. The EDID itself does not list that VIC.
@@ -191,7 +220,7 @@ def test_linux_clock_snap_is_not_an_explicit_hdmi_vrr_timing():
 @pytest.mark.parametrize("video", ["41 3f e1 0f", "41 3f e2 0f 01", "e2 0e 3f"])
 def test_hdmi_vrr_cannot_rely_on_low_clock_420(video):
     # VIC 63 at 297 MHz exceeds 165 MHz. Neither a blanket map nor an
-    # explicit 4:2:0 entry can waive HDMI's 590 MHz minimum base clock.
+    # explicit 4:2:0 entry can waive the editor's 590 MHz minimum base clock.
     source = parse_edid(edid(cta(video + " " + HDMI + " 6a d8 5d c4 01 00 00 00 00 28 90")))
     validate_candidate(source.raw, source.raw)
     with pytest.raises(ValueError, match="120 Hz exceeds the achievable 60 Hz"):
@@ -202,7 +231,7 @@ def test_hdmi_vrr_cannot_rely_on_low_clock_420(video):
 
 
 def test_hdmi_only_rejects_a_new_unusable_420_only_restriction():
-    # Generic CTA data can express this restriction. HDMI cannot carry it.
+    # This editor only applies the 590 MHz floor to new HDMI restrictions.
     full, half = "41 3f e1 0f", "e2 0e 3f"
     validate_candidate(edid(cta(full)), edid(cta(half)))
     legacy = "67 03 0c 00 10 00 00 44 "
@@ -210,6 +239,24 @@ def test_hdmi_only_rejects_a_new_unusable_420_only_restriction():
     validate_draft(proposed)
     validate_candidate(proposed, proposed)
     reject_both(edid(cta(legacy + full)), proposed, "HDMI 4:2:0-only.*590 MHz")
+
+
+def test_inherited_420_only_vic95_survives_unrelated_edit():
+    # DRM HDMI test update v4 12/24. Preserve the 297 MHz VIC in the
+    # published CTA block while removing an unrelated deep color flag.
+    prefix = ("41 10 6c 03 0c 00 10 00 78 28 20 00 00 01 03 "
+              "6d d8 5d c4 01 00 80 07 00 00 00 00 00 00 e2 00 ca")
+    plain = edid(cta(prefix, 0xb1))
+    raw = edid(cta(prefix + " e2 0e 5f", 0xb1))
+    assert add_video_mode(parse_edid(plain), 95, y420_only=True).raw == raw
+    validate_draft(raw)
+    reject_both(plain, raw, "HDMI 4:2:0-only VIC 95.*590 MHz")
+
+    edited = set_hdmi_deep_color(parse_edid(raw), dc_48bit=False)
+    assert edited.raw == edid(cta(prefix.replace("78 28", "38 28") + " e2 0e 5f", 0xb1))
+    for check in (validate_export, validate_candidate):
+        check(raw, raw)
+        check(raw, edited.raw)
 
 
 def test_inherited_link_excess_cannot_back_a_new_hdmi_vrr_limit():
@@ -353,6 +400,23 @@ def test_ycbcr_loss_cannot_leave_a_timing_relying_on_the_422_primary():
     reject_both(edid(cta(wire, 0x30)), edid(cta(wire)), "loses its last usable HDMI transport")
 
 
+def test_hdmi_vrr_checks_dsc_line_capacity_even_when_the_chunk_fits():
+    # A custom front porch keeps 4K120 outside the preset table. At 8 bpp,
+    # four slices need 3840 bytes. FRL1 has only 3702 even before overhead.
+    timing = displayid("22 02 14 9f2012 04 ff0e 2f02 ad80 5700 6f08 5900 0780 0900")
+
+    def profile(dsc):
+        link = cta(f"67 03 0c 00 10 00 00 44 6d d8 5d c4 01 78 80 20 00 28 90 88 {dsc}3 03")
+        return parse_edid(edid(link, timing))
+
+    with pytest.raises(ValueError, match="120 Hz exceeds the achievable 60 Hz"):
+        set_vrr_goal(profile(1), 48, 120)
+    source = profile(2)
+    result = set_vrr_goal(source, 48, 120)
+    assert link_limits(result).vrr_max == 120
+    validate_candidate(source.raw, result.raw)
+
+
 def test_hdmi_vrr_cannot_count_an_undersized_dsc_path():
     # Two 340 MHz slices cannot carry 4K120. FRL 2 alone cannot carry it either.
     info = cta("41 76 67 03 0c 00 10 00 00 44 6d d8 5d c4 01 78 80 20 00 28 90 88 22 05")
@@ -362,6 +426,14 @@ def test_hdmi_vrr_cannot_count_an_undersized_dsc_path():
 
 
 _HDMI_600 = "67 03 0c 00 10 00 00 44 67 d8 5d c4 01 78 80 00"
+
+
+def test_a_fast_rb3_timing_alone_does_not_advertise_adaptive_refresh():
+    doc = parse_edid(edid(cta(_HDMI_600), displayid("2a 00 06 03 ff09 9f05 77")))
+    modes = inventory(doc)
+    assert displayid_rb3_rates(modes) == {120}
+    assert displayid_adaptive_ranges(modes, ()) == {}
+    assert hdmi_vrr_signals(doc, modes, link_limits(doc)) == ()
 
 
 def test_retained_vic_cannot_lose_its_only_hdmi_path_with_vrr_disabled():
@@ -375,6 +447,42 @@ def test_retained_vic_cannot_lose_its_only_hdmi_path_with_vrr_disabled():
         check(source, edid(cta("42 61 76 e2 0f 02 " + _HDMI_600)))  # Map follows the move.
         check(source, edid(cta("41 61 " + _HDMI_600)))  # Remove the dependent timing.
         check(lost, edid(cta("42 76 61 " + _HDMI_600)))  # Only an inherited excess remains.
+
+
+def test_reduced_frl_keeps_an_existing_optional_420_route_only():
+    def profile(frl, video="41 76 e2 0f 01"):
+        return edid(cta(f"{video} 67 03 0c 00 10 00 00 44 67 d8 5d c4 01 78 80 {frl}0"))
+
+    # Neither FRL3 nor FRL2 carries VIC 118 at full rate. Both retain 594 MHz TMDS at 4:2:0.
+    original, reduced = profile(3), profile(2)
+    for check in (validate_export, validate_candidate):
+        check(original, reduced)
+    reject_both(original, profile(2, "41 76"), "edited HDMI link budget")
+    reject_both(profile(3, "41 76"), reduced, "edited HDMI link budget")
+    reject_both(profile(4), reduced, "edited HDMI link budget")  # FRL4 carried full rate.
+
+    # The same geometry cannot give a newly added picture aspect a Linux map entry.
+    added = profile(2, "42 76 78 e2 0f 01")
+    validate_export(original, added)
+    with pytest.raises(ValueError, match="Linux has no usable HDMI transport for CTA VIC 120"):
+        validate_candidate(original, added)
+
+
+def test_hdmi_cannot_trade_a_working_422_primary_for_optional_420():
+    # VIC 118 needs 3390 bytes for 4:2:2 or 5760 for RGB. Its 4:2:0 map allows TMDS.
+    def profile(frl, colors, *, kib=4, video="41 76 e2 0f 01"):
+        wire = f"{video} 67 03 0c 00 10 00 00 44 6d d8 5d c4 01 78 80 {frl}0 00 00 00 80 23 {kib - 1:02x}"
+        return edid(cta(wire, colors))
+
+    original = profile(3, 0x30)
+    reject_both(original, profile(2, 0), "edited HDMI link budget")
+    reject_both(original, profile(3, 0), "edited HDMI link budget")
+    for check in (validate_export, validate_candidate):
+        check(original, profile(2, 0x30))  # Retain the 4:2:2 primary.
+        check(original, profile(3, 0, video=""))  # Remove the dependent VIC.
+        check(profile(3, 0x30, kib=3), profile(3, 0, kib=3))  # Only 4:2:0 worked before.
+        check(profile(3, 0x30, kib=6), profile(3, 0, kib=6))  # RGB still fits.
+        check(profile(4, 0x30), profile(4, 0))  # Uncompressed FRL4 still works.
 
 
 def test_removing_optional_420_can_leave_an_existing_full_color_dsc_path():

@@ -25,6 +25,7 @@ from ._common import replace_extension
 from ._cta_records import rewrite_collections
 from ._cta_timings import _type8_first
 from ._cta_video import check_video_links, remap_vfd_references, remap_video_references, remap_vtdb_references
+from ._displayid_section import pad_changed_bitmap
 from .base import (
     _cvt_code,
     set_cvt_timings,
@@ -42,7 +43,7 @@ def rewrite_displayid(edid: EdidData, transform: Callable[[Record], bytes | None
             continue
         records = displayid_records(ext.raw)
         wires = [
-            encode_displayid(row.tag, row.revision or 0, payload)
+            encode_displayid(row.tag, row.revision or 0, pad_changed_bitmap(ext.raw[1], row, payload))
             for row in records
             if (payload := transform(row)) is not None
         ]
@@ -61,7 +62,8 @@ def _detailed(edid: EdidData, removed: set[Mode]) -> EdidData:
     filtered: dict[int, list[bytes]] = {}
     for block in [*order, *(e.index for e in edid.extensions if e.tag == 0x10)]:
         old = _timings(edid, block)
-        keep = [i for i, row in enumerate(old) if detailed_signal(row) not in drop]
+        base = edid.base.raw if block == 0 else b""
+        keep = [i for i, row in enumerate(old) if detailed_signal(row, base=base) not in drop]
         filtered[block] = [old[i] for i in keep]
         if block in order:
             order[block] = [order[block][i] for i in keep]

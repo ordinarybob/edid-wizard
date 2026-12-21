@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import html
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass, replace
 
 from .diagnostics import observations
 from .layout import EXTENSIONS
+from .modes import cta_avi_pr_codes, cta_timing_variants
 from .parser import EdidData
 from .parser._common import AUDIO_EXTENSION_NAMES, AUDIO_FORMAT_NAMES, SPEAKERS
 from .parser.cta import (
@@ -31,6 +32,7 @@ from .parser.models import (
     DisplayIdTiming,
     DisplayInfoBlock,
     DolbyAudio,
+    DpvlBlock,
     Hdr10Plus,
     HdrStaticMetadata,
     LocalizedBlock,
@@ -38,9 +40,13 @@ from .parser.models import (
     ShortVideoDescriptor,
     VtbBlock,
 )
+from .signals import Inventory, inventory
 
 __all__ = [
     "cta_record_summary",
+    "cta_transmission_note",
+    "displayid_adaptive_rates",
+    "displayid_transfer_summaries",
     "format_all_fields",
     "format_audio_block",
     "format_base_block",
@@ -184,6 +190,11 @@ def format_base_block(edid: EdidData) -> dict[str, str]:
                 result[f"Descriptor {index} Text (0x{descriptor.tag:02X})"] = descriptor.text
             elif descriptor.tag not in (0x10, 0xFA, 0xFC, 0xFD, 0xFE, 0xFF, 0xF7, 0xF8):
                 result[f"Descriptor {index} (0x{descriptor.tag:02X})"] = _detail(descriptor.raw[5:])
+            if descriptor.dcm_coefficients is not None:
+                result[f"Display Color Management (slot {index})"] = " · ".join(
+                    f"{color} a3 {a3 / 100:.2f}, a2 {a2 / 100:.2f}"
+                    for color, (a3, a2) in zip(("Red", "Green", "Blue"), descriptor.dcm_coefficients, strict=True)
+                )
     if b.chromaticity is not None:
         for component in fields(b.chromaticity):
             name = component.name.replace("_", " ").title()
@@ -377,6 +388,26 @@ def format_base_dtds(edid: EdidData) -> dict[str, str]:
     return _timings(edid.base.detailed_timings, "DTD")
 
 
+def cta_transmission_note(vic: int) -> str:
+    """Describe the permitted variants at the table clock without selecting an AVI setting."""
+    variants = cta_timing_variants(vic)
+    notes = []
+    if len(variants) > 1:
+        rates = ", ".join(f"{v.v_total} lines at {v.actual_refresh_hz:.3f} Hz" for v in variants)
+        notes.append(f"{variants[0].pixel_clock_khz / 1000:g} MHz gives {rates}")
+        notes.append(f"The display must accept all listed line counts at {variants[0].aspect}")
+    codes = cta_avi_pr_codes(vic)
+    if len(codes) > 1:
+        values = f"{codes[0]}–{codes[-1]}" if len(codes) > 3 else ", ".join(map(str, codes))
+        notes.append(f"AVI must specify a pixel repetition code ({values})")
+        # CTA-861-I Table 1 note q covers only a subset of Table 16's variable-repeat formats.
+        if 10 <= vic <= 15 or 25 <= vic <= 28:
+            notes.append("The display must support AVI InfoFrames and every listed repetition code")
+    elif codes == (1,):
+        notes.append("Each pixel sent twice")
+    return " · ".join(notes)
+
+
 def _video_modes(modes: Sequence[ShortVideoDescriptor], prefix: str = "") -> dict[str, str]:
     result: dict[str, str] = {}
     repeated = Counter(svd.vic for svd in modes)
@@ -385,6 +416,8 @@ def _video_modes(modes: Sequence[ShortVideoDescriptor], prefix: str = "") -> dic
         desc = "unknown"
         if resolution:
             desc = _mode(resolution.width, resolution.height, resolution.interlaced, resolution.refresh_hz)
+            if note := cta_transmission_note(svd.vic):
+                desc += f" · {note}"
         if svd.native:
             desc += " (native)"
         if svd.y420_capable:
@@ -624,7 +657,64 @@ def _displayid_number(value: float) -> str:
     return repr(value).removesuffix(".0")
 
 
-def format_displayid(edid: EdidData) -> dict[str, str]:
+def displayid_adaptive_rates(edid: EdidData, modes: Inventory | None = None) -> dict[tuple[int, int], str]:
+    """Describe the timing-dependent DisplayID limits without changing the encoded range."""
+    from .validation import displayid_adaptive_ranges
+
+    # DisplayID 2.1a §4.9 allows one 2Bh block, at most 19 six-byte descriptors.
+    # Keep repeated blocks inspectable without pairing every range with every timing.
+    sections = [ext.decoded for ext in edid.extensions if isinstance(ext.decoded, DisplayIdBlock)]
+    if not edid.extensions and edid.displayid is not None:
+        sections.append(edid.displayid)
+    if sum(record.tag == 0x2B for section in sections for record in section.data_blocks) != 1:
+        return {}
+    bounds = [(band.min_hz, band.max_hz) for section in sections for band in section.adaptive_sync]
+    if not bounds:
+        return {}
+    limits = displayid_adaptive_ranges(inventory(edid) if modes is None else modes, bounds)
+    result = {}
+    for key, matches in limits.items():
+        if not matches:
+            continue
+        maximum = key[1]
+        # Put the preferred base rate first, retaining deterministic order within each group.
+        matches.sort(key=lambda row: row[2] != maximum)
+        parts = [f"descriptor upper {matches[0][6]:.3f} Hz"]
+        shown = matches[:6]
+        for width, height, nominal, clock, total, lower, _ in shown:
+            minimum = "min not calculated" if lower is None else f"min {lower:.3f} Hz"
+            cap = f", base cap {nominal} Hz" if nominal < maximum else ""
+            parts.append(f"RB3 {width}×{height} @ {nominal} Hz ({clock} kHz, {total} px/line), {minimum}{cap}")
+        if omitted := len(matches) - len(shown):
+            parts.append(f"{omitted} more RB3 timing{'s' if omitted != 1 else ''}")
+        result[key] = " · ".join(parts)
+    return result
+
+
+def displayid_transfer_summaries(block: DisplayIdBlock) -> dict[int, str]:
+    """Include undecoded transfer records in physical order, keeping their original bytes visible."""
+    decoded = {item.record_index: item for item in block.eotfs}
+    summaries = {}
+    for index, row in enumerate(block.data_blocks):
+        if row.tag != 0x0E:
+            continue
+        transfer = decoded.get(index)
+        if transfer is None:
+            description = f"Undecoded header 0x{row.revision:02X} · No supported transfer data"
+        elif not transfer.has_transfer_data:
+            description = f"Transfer ID {transfer.transfer_id} · No supported transfer data"
+        else:
+            kind = "Parametric" if row.payload[0] & 0x20 else "Sampled"
+            count = transfer.eotf_count
+            description = f"Transfer ID {transfer.transfer_id} · {kind} · {count} curve{'s' if count != 1 else ''}"
+        summaries[index] = f"{description} · Payload {_detail(row.payload) or 'empty'}"
+    return summaries
+
+
+def format_displayid(
+    edid: EdidData, *, calculated_rates: Mapping[tuple[int, int], str] | None = None,
+    index_eotfs: bool = False,
+) -> dict[str, str]:
     did = edid.displayid
     if did is None:
         return {}
@@ -697,11 +787,16 @@ def format_displayid(edid: EdidData) -> dict[str, str]:
             result[key] = _displayid_number(luminance) if luminance is not None else "unspecified"
     for label, record in (
         ("Interface", did.interface_features),
-        ("Transfer Curves", did.eotf),
         ("Tile Topology", did.tiled_topology),
     ):
         if record:
             result[f"DID {label}"] = _detail(record)
+    transfers = displayid_transfer_summaries(did)
+    for index, summary in transfers.items():
+        label = "DID Transfer Curves"
+        if index_eotfs or len(transfers) > 1:
+            label += f" · Record {index}"
+        result[label] = summary
     for number, interface in enumerate(did.interfaces[1:], 2):
         result[f"DID Interface {number}"] = _detail(interface)
     for number, interface in enumerate(did.interfaces, 1):
@@ -711,12 +806,19 @@ def format_displayid(edid: EdidData) -> dict[str, str]:
     _additional(result, "DID Enumerated Timing", did.enumerated_timings)
     _additional(result, "DID Timing Range", did.timing_ranges)
     _additional(result, "DID DisplayPort", did.displayport)
-    _additional(result, "DID Adaptive Sync", did.adaptive_sync)
+    if did.adaptive_sync:
+        if calculated_rates is None:
+            calculated_rates = displayid_adaptive_rates(edid)
+        for number, band in enumerate(did.adaptive_sync, 1):
+            label = f"DID Adaptive Sync {number}"
+            result[label] = _detail(band)
+            if rates := calculated_rates.get((band.min_hz, band.max_hz)):
+                result[f"{label} calculated rates"] = rates
     _additional(result, "DID Timing Code List", did.code_lists)
     _additional(result, "DID Nested CTA Record", did.nested_cta_records)
     for number, child in enumerate(did.nested_cta_records, 1):
-        if summary := cta_record_summary(child.tag, child.payload):
-            result[f"DID CTA Record {number} Summary"] = summary
+        if cta_summary := cta_record_summary(child.tag, child.payload):
+            result[f"DID CTA Record {number} Summary"] = cta_summary
         if isinstance(child.decoded, HdrStaticMetadata):
             fields = _static_hdr(child.decoded)
         elif isinstance(child.decoded, ColorimetryData):
@@ -725,7 +827,10 @@ def format_displayid(edid: EdidData) -> dict[str, str]:
             continue
         result.update({f"DID CTA Record {number} {key}": value for key, value in fields.items()})
     for index, row in enumerate(did.data_blocks):
-        result[f"DID Record {index}"] = f"tag 0x{row.tag:02X}, revision 0x{row.revision:02X}, {len(row.payload)} bytes"
+        size = len(row.payload)
+        result[f"DID Record {index}"] = (
+            f"tag 0x{row.tag:02X}, revision 0x{row.revision:02X}, {size} byte{'s' if size != 1 else ''}"
+        )
     return result
 
 
@@ -871,6 +976,66 @@ def _displayinfo_fields(info: DisplayInfoBlock) -> dict[str, str]:
     return result
 
 
+def dpvl_fields(d: DpvlBlock) -> dict[str, tuple[str, int, int]]:
+    """Readable DPVL values and their inclusive byte spans for reports and inspection."""
+    def flags(bits: int, names: tuple[str, ...]) -> str:
+        return ", ".join(name for bit, name in enumerate(names) if bits & 1 << bit) or "None"
+
+    vf, vs, vb, hf, hs, hb = d.porches
+    # Table 5-10. A clear mode bit means integer-only. Zero width disables scaling.
+    if d.max_input_width is None or d.max_output_width is None:
+        scaling = "Scaling unavailable"
+    else:
+        shrink = "Variable" if d.scaling_flags & 1 else "Integer-only"
+        expand = "variable" if d.scaling_flags & 2 else "integer-only"
+        scaling = f"{shrink} shrinkage, {expand} expansion"
+    if d.scaling_flags & 0x10:
+        scaling += ", alpha blending"
+    if d.packet_mask is None:
+        packets = f"Unresolved byte order · {d.raw[23:27].hex(' ').upper()}"
+    else:
+        packets = flags(d.packet_mask, ("Genlock", "Scaled video", "Gamma table", "Buffer control",
+                                        "Bit BLT", "Area fill", "Pattern fill", "Transparency map"))
+        if d.packet_mask:
+            packets += " · byte 1Ah as in Appendix F"
+    fields = {
+        "DPVL extension and protocol": ("1.0", 0, 2),
+        "Conformance level": (("0 · Basic", "1 · Multiple-basic", "2 · Extended")[d.level], 3, 3),
+        "Native panel": (f"{d.native_width} × {d.native_height}", 4, 7),
+        "Native minimum": (f"{d.min_refresh_hz} Hz" if d.min_refresh_hz else "Unspecified", 9, 9),
+        "Native maximum": (f"{d.max_refresh_hz} Hz" if d.max_refresh_hz else "Unspecified", 8, 8),
+        "Packet rate limit": (f"{d.transmission_rate} million 24-bit words/s", 10, 11),
+        "Minimum vertical front, sync, back": (f"{vf}, {vs}, {vb} lines", 12, 13),
+        "Minimum horizontal front, sync, back": (f"{hf}, {hs}, {hb} pixels", 13, 14),
+        "Frame buffer controls": (flags(d.control_mask, ("Offline", "All buffers", "Mono to both eyes",
+                                                        "Sequential stereo", "Simultaneous stereo")), 15, 15),
+        "Frame buffer slice": (f"{d.buffer_width} × {d.buffer_height}", 16, 19),
+        "Transport formats": (flags(d.color_formats, ("RGB 5/4", "RGB sequential", "RGB single/dual link")), 21, 21),
+        "Frame buffer RGB bits": (" / ".join(map(str, d.rgb_bits)), 20, 21),
+        "Monochrome bits": (str(d.mono_bits), 22, 22),
+        "Optional extended packets": (packets, 23, 26),
+        "Scaling options": (scaling, 27, 27),
+        "Maximum expansion": (f"{d.max_expansion}×", 28, 28),
+        "Maximum shrinkage": (f"{d.max_shrinkage}×", 29, 29),
+        "Maximum scaling input width": (str(d.max_input_width or "Unavailable"), 30, 31),
+        "Maximum scaling output width": (str(d.max_output_width or "Unavailable"), 32, 33),
+        "Transparency map bits": (str(d.transparency_bits), 34, 34),
+        "Gamma table RGB bits": (" / ".join(map(str, d.gamma_bits)), 35, 36),
+        "Power options": (flags(d.misc_flags, ("Active-off image storage", "Link shutdown")), 37, 37),
+    }
+    groups = (
+        ("Basic and video", ("pixel", "line")), ("Basic", ("packet",)), ("Video", ("packet",)),
+        ("Scaled video setup", ("packet",)),
+        *((name, ("pixel", "line", "packet"))
+          for name in ("Scaled video", "Transparency map", "Area fill", "Pattern fill", "Bit BLT")),
+        ("Gamma table", ("pixel", "packet")),
+    )
+    labels = (f"{group} {kind} delay" for group, kinds in groups for kind in kinds)
+    for i, (label, ps) in enumerate(zip(labels, d.delays_ps, strict=True), 0x26):
+        fields[label] = (f"{ps} ps" if ps is not None else "Over 1.6 s · USB polling recommended", i, i)
+    return fields
+
+
 def _localized_fields(block: LocalizedBlock) -> dict[str, str]:
     fields = {"LS-EXT Version": f"{block.version}.{block.revision}", "Unicode Version": block.unicode_version}
     for index, table in enumerate(block.tables):
@@ -884,7 +1049,10 @@ def _localized_fields(block: LocalizedBlock) -> dict[str, str]:
     return fields
 
 
-def format_all_fields(edid: EdidData) -> list[tuple[str, str]]:
+def format_all_fields(
+    edid: EdidData, *, calculated_rates: Mapping[tuple[int, int], str] | None = None,
+    indexed_eotfs: set[int] | None = None,
+) -> list[tuple[str, str]]:
     """Summarize every physical extension, including rejected and unknown sections."""
     rows: list[tuple[str, str]] = []
 
@@ -921,6 +1089,8 @@ def format_all_fields(edid: EdidData) -> list[tuple[str, str]]:
         )
         section(f"{title} · CTA Timings", format_cta_dtds(selected), prefix)
 
+    if calculated_rates is None:
+        calculated_rates = displayid_adaptive_rates(edid)
     counts = Counter(ext.tag for ext in edid.extensions)
     for ext in edid.extensions:
         family = EXTENSIONS.get(ext.tag, f"Unknown tag 0x{ext.tag:02X}")
@@ -934,9 +1104,15 @@ def format_all_fields(edid: EdidData) -> list[tuple[str, str]]:
         elif isinstance(ext.decoded, CtaBlock):
             cta_sections(replace(edid, cta=ext.decoded, cta_index=ext.index), title, prefix)
         elif isinstance(ext.decoded, DisplayIdBlock):
-            section(title, format_displayid(replace(edid, displayid=ext.decoded, displayid_index=ext.index)), prefix)
+            selected = replace(edid, displayid=ext.decoded, displayid_index=ext.index)
+            section(title, format_displayid(
+                selected, calculated_rates=calculated_rates,
+                index_eotfs=indexed_eotfs is not None and ext.index in indexed_eotfs,
+            ), prefix)
         elif isinstance(ext.decoded, DisplayInfoBlock):
             section(title, _displayinfo_fields(ext.decoded), prefix)
+        elif isinstance(ext.decoded, DpvlBlock):
+            section(title, {k: value for k, (value, _, _) in dpvl_fields(ext.decoded).items()}, prefix)
         elif isinstance(ext.decoded, VtbBlock):
             vtb = ext.decoded
             result = _timings(vtb.detailed_timings, "VTB DTD")
@@ -954,7 +1130,7 @@ def format_all_fields(edid: EdidData) -> list[tuple[str, str]]:
     if not edid.extensions:
         if edid.cta is not None:
             cta_sections(edid, "CTA-861", "")
-        section("DisplayID", format_displayid(edid))
+        section("DisplayID", format_displayid(edid, calculated_rates=calculated_rates))
     return rows
 
 

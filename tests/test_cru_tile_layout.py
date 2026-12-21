@@ -85,18 +85,26 @@ def test_cru_tile_draft_opens_for_repair_only(version, change, issue):
     validate_export(raw, repaired)
 
 
-def test_cru_new_tile_without_a_serial_stays_a_draft_until_repaired():
-    raw = _declaration_source(_section(_LEGACY[0], version=0x13))
+@pytest.mark.parametrize("version", [0x12, 0x13])
+def test_cru_legacy_zero_serial_exports_but_multiple_enclosures_need_a_multiplier(version):
+    raw = _declaration_source(_section(_LEGACY[0], version=version))
     draft = _changed(
         raw, create=True, columns=2, rows=1, column=1, row=1, tile_width=1920, tile_height=1080,
         manufacturer="ABC", product_code=0x1234,
     )
     assert _payload(draft) == b"\x89" + _LEGACY[2][4:-4] + bytes(4)
     validate_draft(draft)
-    with pytest.raises(ValueError, match="serial number"):
-        validate_export(raw, draft)
-    repaired = _changed(draft, single_enclosure=False, single_tile_behavior=0, partial_tile_behavior=0, serial_number=1)
-    assert repaired == _original(0x13)
+    validate_export(raw, draft)
+    with pytest.raises(ValueError, match="changed DisplayID record"):
+        validate_candidate(raw, draft)
+    multiple = _changed(draft, single_enclosure=False, single_tile_behavior=0, partial_tile_behavior=0, serial_number=1)
+    assert multiple == _original(version)
+    validate_draft(multiple)
+    with pytest.raises(ValueError, match="multiple enclosures"):
+        validate_export(draft, multiple)
+    repaired = _changed(multiple, pixel_multiplier=1)
+    validate_export(draft, repaired)
+    assert _payload(repaired)[:9] == bytes.fromhex("40 10 00 00 7f07 3704 01")
 
 
 def test_cru_tile_behavior_normalization_is_explicit():
@@ -415,7 +423,7 @@ def test_cru_tile_duplicate_and_edit_one_row_by_position(display_page):
 
 @pytest.mark.e2e
 def test_legacy_tile_keeps_capability_bits_until_cru_layout_is_selected(display_page):
-    # Keep the single-tile code 3, an unknown partial code and legacy bit 5.
+    # Keep single-tile code 3, the ignored two-tile behavior bits and legacy bit 5.
     payload = bytes([0xBB]) + _LEGACY[2][4:]
     raw = _declaration_source(_section(_LEGACY[0], _record(0x12, payload), version=0x12))
     page = start(display_page, raw)
@@ -423,6 +431,7 @@ def test_legacy_tile_keeps_capability_bits_until_cru_layout_is_selected(display_
     menu = page.get_by_label("DisplayID controls…", exact=True)
     menu.select_option(label="Tiled display layout")
     assert dialog(page).locator("[data-field=tile_layout]").input_value() == "native"
+    assert "DisplayID 1.x allows a serial number of zero" in dialog(page).inner_text()
     set_field(page, "product_code", "0x3445")
     review(page)
     assert current(page) == raw
@@ -433,6 +442,7 @@ def test_legacy_tile_keeps_capability_bits_until_cru_layout_is_selected(display_
     menu.select_option(label="Tiled display layout")
     set_field(page, "tile_layout", "cru")
     assert "Saving clears reserved tile capability bit 5" in dialog(page).inner_text()
+    assert "Multiple enclosures require a pixel multiplier" in dialog(page).inner_text()
     review(page)
     accept(page)
     assert _payload(current(page)) == bytes([0x83]) + edited[1:]

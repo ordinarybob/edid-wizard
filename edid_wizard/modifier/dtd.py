@@ -445,7 +445,16 @@ def move_detailed_timing(
     row = rows[_position(index, len(rows))]
     if source == dest and not copy and type(destination) is int and index == destination:
         return edid
-    _validated(_parse_detailed_timing(row))
+    timing = _parse_detailed_timing(row)
+    _validated(timing)
+    if (source == 0) != (dest == 0):
+        # Compare the same wire bytes under both conventions before changing either list.
+        base_timing = _parse_detailed_timing(row, base=edid.base.raw)
+        if (base_timing.h_total, base_timing.frame_v_total) != (timing.h_total, timing.frame_v_total):
+            raise ValueError(
+                "Cannot move or copy this bordered timing between the EDID 1.4 base and an extension. "
+                "The totals and refresh rate would change."
+            )
     positions = _order(edid)
     previous = None
     if not copy:

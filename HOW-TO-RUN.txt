@@ -1,4 +1,4 @@
-EDID Wizard 0.3.0 on Linux
+EDID Wizard 0.3.1 on Linux
 ==========================
 
 From this source directory, use Python 3.10 or newer.

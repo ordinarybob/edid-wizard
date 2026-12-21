@@ -17,6 +17,8 @@ from ..parser._common import ESTABLISHED_TIMINGS, SRGB_CHROMATICITY
 from ..parser.base import (
     CVT_ASPECTS,
     CVT_RATES,
+    DCM_BASE_VERSIONS,
+    DCM_HEADER,
     _descriptor_issues,
     parse_cvt_timing,
     parse_range_limits,
@@ -151,6 +153,30 @@ def set_monitor_serial(edid: EdidData, serial: str, *, create: bool = False) -> 
 
 def set_display_text(edid: EdidData, text: str, *, create: bool = False) -> EdidData:
     return _set_text(edid, 0xFE, "Display text", text, create)
+
+
+def set_display_color_management(
+    edid: EdidData, slot: int, *,
+    red_a3: float, red_a2: float, green_a3: float, green_a2: float, blue_a3: float, blue_a2: float,
+) -> EdidData:
+    """Set DCM coefficients in decimal units in one zero-based EDID descriptor slot."""
+    if edid.base.raw[18:20] not in DCM_BASE_VERSIONS:
+        raise ValueError("Display color management requires EDID 1.3 or 1.4")
+    slots = base_slots(edid.base.raw)
+    row = slots[integer("slot", slot, 0, 3)]
+    if not row.startswith(DCM_HEADER) and not (slot and is_padding(row)):
+        raise ValueError("Choose a version 03 color management descriptor or an unused slot after slot 0")
+    data = bytearray(DCM_HEADER)
+    for name, value in (
+        ("red_a3", red_a3), ("red_a2", red_a2), ("green_a3", green_a3),
+        ("green_a2", green_a2), ("blue_a3", blue_a3), ("blue_a2", blue_a2),
+    ):
+        scaled = Decimal(str(_number(name, value, -327.68, 327.67))) * 100
+        if scaled != int(scaled):
+            raise ValueError(f"{name} must be in steps of 0.01")
+        data.extend(int(scaled).to_bytes(2, "little", signed=True))
+    slots[slot] = bytes(data)
+    return write_slots(edid, slots)
 
 
 def remove_display_descriptor(edid: EdidData, slot: int) -> EdidData:
@@ -671,8 +697,11 @@ def set_base_features(
         base[24] = (base[24] & ~24) | integer("color_type", color_type, 0, 3) << 3
     if srgb_default is True and base[25:35] != SRGB_CHROMATICITY:
         raise ValueError("sRGB requires the standard sRGB primaries and white point")
-    if srgb_default is True and base[23] != 120:
-        raise ValueError("sRGB requires gamma 2.2")
+    # A2 Table 3.14 note 3 specifies the coordinates. Gamma 2.2 is an
+    # editor convention. A1 §6.1 even illustrates an sRGB display at 2.50.
+    inherited_srgb = bool(base[24] & 4) and base[23] == edid.base.raw[23]
+    if srgb_default is True and base[23] != 120 and not inherited_srgb:
+        raise ValueError("The editor uses gamma 2.2 for new EDID sRGB declarations.")
     if base[23] != edid.base.raw[23] and base[23] != 120:
         base[24] &= ~4
     base[24] = _apply_bit(base[24], 4, srgb_default)

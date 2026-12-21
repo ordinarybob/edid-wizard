@@ -1093,6 +1093,10 @@ class TestSetDisplayIDProductIdentityByteLevel:
     @pytest.mark.parametrize("name", ["", "A", "TV", "Multiple words", "Panel  ", "Écran", "A" * 106])
     def test_model_string_writes_counted_bytes(self, name):
         edid = _make_edid_with_product_identity(total_len=19)
+        if not name.isascii():
+            with pytest.raises(ValueError, match="ASCII"):
+                set_displayid_product_identity(edid, model_string=name)
+            edid = _make_edid_with_product_identity(total_len=0, model_string=name)
         result = set_displayid_product_identity(edid, model_string=name)
         original = edid.displayid.data_blocks[0].payload
         data = name.encode("utf-8")

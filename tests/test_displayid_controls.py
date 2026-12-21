@@ -1,7 +1,11 @@
 """Independent DisplayID interface, range and Adaptive-Sync wire vectors."""
 
+import json
+
 import pytest
 
+from edid_wizard import cli
+from edid_wizard.format import displayid_adaptive_rates, format_displayid
 from edid_wizard.modifier.displayid import (
     move_displayid_descriptor,
     remove_displayid_descriptor,
@@ -9,6 +13,9 @@ from edid_wizard.modifier.displayid import (
     set_displayid_interface,
     set_displayid_range,
 )
+from edid_wizard.signals import inventory
+from edid_wizard.validation import displayid_adaptive_ranges, validate_candidate, validate_draft, validate_export
+from tests.test_base_extensions import _declaration_source
 from tests.test_displayid_records import _UNRELATED, _did, _document, _record, _section
 
 _IF1 = bytes.fromhex("14 14 07 0a 03 01 22 87 13 05")
@@ -250,6 +257,107 @@ def test_dynamic_range_zero_codes_are_absolute_in_both_revisions():
                 set_displayid_range(result, **invalid)
 
 
+def _uhd_adaptive(minimum, maximum):
+    # Two 3840 × 2160 Type X timings, deliberately in descending nominal rate order.
+    timings = _record(0x2A, bytes.fromhex("03 ff0e 6f08 77 03 ff0e 6f08 3b"))
+    band = _record(0x2B, bytes([1, 0, minimum, maximum - 1, 0, 0]))
+    return _did(timings, band, version=0x21)
+
+
+def test_adaptive_sync_table_4_52_uses_each_line_time_and_the_descriptor_maximum():
+    # DisplayID 2.1a pp. 113–114. The examples require 2782 and 5726 whole lines respectively.
+    doc = _uhd_adaptive(48, 120)
+    modes = inventory(doc)
+    limits = displayid_adaptive_ranges(modes, [(48, 120), (48, 60), (0, 120)])
+    upper = pytest.approx(120.0780126, abs=1e-10)
+    minimum_60 = pytest.approx(47.924816205280, abs=1e-12)
+    minimum_120 = pytest.approx(47.931171554890, abs=1e-12)
+    assert limits[48, 120] == [
+        (3840, 2160, 60, 522798, 3920, minimum_60, upper),
+        (3840, 2160, 120, 1076182, 3920, minimum_120, upper),
+    ]
+    assert limits[48, 60] == [(3840, 2160, 60, 522798, 3920, minimum_60, pytest.approx(60.0390063, abs=1e-10))]
+    assert limits[0, 120] == [
+        (3840, 2160, 60, 522798, 3920, None, upper),
+        (3840, 2160, 120, 1076182, 3920, None, upper),
+    ]
+
+
+def test_adaptive_sync_limits_keep_distinct_rb3_timings_and_require_a_matching_maximum():
+    # Both 120 Hz blanking variants count. The repeated timing and RB2-only 100 Hz do not.
+    timings = bytes.fromhex(
+        "13 7f07 3704 77 03 7f07 3704 77 13 7f07 3704 77 "
+        "02 7f07 3704 63 03 ff0e 6f08 77 03 ff0e 6f08 3b 03 7f07 3704 8f"
+    )
+    modes = inventory(_did(_record(0x2A, timings), version=0x21))
+    limits = displayid_adaptive_ranges(modes, [(61, 120), (48, 100)])
+    assert [row[:5] for row in limits[61, 120]] == [
+        (1920, 1080, 120, 274657, 2000),
+        (1920, 1080, 120, 285643, 2080),
+        (3840, 2160, 120, 1076182, 3920),
+    ]
+    assert limits[48, 100] == []
+
+
+@pytest.mark.parametrize(("minimum", "maximum"), [(48, 120), (0, 120), (48, 100)])
+def test_adaptive_sync_calculated_readout_keeps_encoded_limits(tmp_path, capsys, minimum, maximum):
+    raw = _uhd_adaptive(minimum, maximum).raw
+    path = tmp_path / "adaptive.bin"
+    path.write_bytes(raw)
+    assert cli.main(["inspect", str(path)]) == 0
+    plain = capsys.readouterr().out
+    assert cli.main(["inspect", str(path), "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    report = output["fields"]
+    item, = output["extensions"][0]["decoded"]["adaptive_sync"]
+    assert (item["min_hz"], item["max_hz"]) == (minimum, maximum)
+    assert "DID Adaptive Sync 1" in report and "Adaptive Sync 1:" in plain
+    label = "DID Adaptive Sync 1 calculated rates"
+    if maximum == 100:
+        assert label not in report and "calculated_rates" not in item
+        assert "Adaptive Sync 1 calculated rates:" not in plain
+    else:
+        text = report[label]
+        assert text == item["calculated_rates"]
+        assert f"Adaptive Sync 1 calculated rates: {text}" in plain
+        assert "RB3 3840×2160 @ 120 Hz" in text and "1076182 kHz" in text
+        assert "RB3 3840×2160 @ 60 Hz" in text and "522798 kHz" in text
+        assert "3920 px/line" in text and "base cap 60 Hz" in text
+        assert "descriptor upper 120.078 Hz" in text
+        if minimum:
+            assert "min 47.925 Hz" in text and "min 47.931 Hz" in text
+        else:
+            assert "min not calculated" in text
+    assert path.read_bytes() == raw
+
+
+def test_adaptive_sync_readout_prioritizes_the_maximum_and_counts_only_distinct_timings():
+    band = _record(0x2B, bytes.fromhex("01 00 30 77 00 00"))
+    rates = (110, 60, 100, 90, 85, 120, 72, 75, 60)
+    label = "DID Adaptive Sync 1 calculated rates"
+    summaries = []
+    for order in (rates, reversed(rates)):
+        payload = b"".join(bytes.fromhex("03 7f07 3704") + bytes([hz - 1]) for hz in order)
+        doc = _did(_record(0x2A, payload), band, version=0x21)
+        summaries.append(format_displayid(doc)[label])
+    assert summaries[0] == summaries[1]
+    upper, *shown, omitted = summaries[0].split(" · ")
+    assert upper == "descriptor upper 120.078 Hz"
+    assert [int(item.split(" @ ")[1].split(" Hz")[0]) for item in shown] == [120, 60, 72, 75, 85, 90]
+    assert omitted == "2 more RB3 timings"
+
+
+def test_unknown_adaptive_sync_revision_cannot_supply_a_calculated_range():
+    timing = _record(0x2A, bytes.fromhex("03 7f07 3704 77"))
+    band = _record(0x2B, bytes.fromhex("01 00 30 77 00 00"), 1)
+    doc = _did(timing, band, version=0x21)
+    assert not doc.displayid.adaptive_sync
+    assert displayid_adaptive_rates(doc) == {}
+    fields = format_displayid(doc)
+    assert "DID Record 1" in fields
+    assert not any("Adaptive Sync" in name for name in fields)
+
+
 def test_adaptive_sync_rates_are_offset_by_one_with_quarter_millisecond_durations():
     params = dict(min_hz=48, max_hz=322, native=True, seamless=True, adaptive_vtotal=True, increase_ms=10.0,
                   decrease_ms=1.25, increase_no_jitter=True, decrease_no_jitter=True)
@@ -265,6 +373,40 @@ def test_adaptive_sync_rates_are_offset_by_one_with_quarter_millisecond_duration
     assert moved.displayid.data_blocks[0].payload == _AS + bytes.fromhex("10 00 28 ff 03 ff")
     assert remove_displayid_descriptor(moved, 0, 1).raw == result.raw
     assert remove_displayid_descriptor(result, 0, 0).displayid.raw == _section(version=0x21)
+
+
+def test_future_adaptive_sync_stride_preserves_suffixes_without_fabricating_new_ones():
+    def document(tails):
+        payload = b"".join(bytes.fromhex("10 00 30 77 00 00") + bytes([tail]) for tail in tails)
+        return _declaration_source(_section(_record(0x2B, payload, 0x10), version=0x21))
+
+    source = document([0xAA, 0xBB])
+    doc = _document(source[128:])
+    for index in (0, 1, 2):
+        with pytest.raises(ValueError, match="Cannot create an extended Adaptive-Sync descriptor"):
+            set_displayid_adaptive_sync(doc, index, create=True, min_hz=48, max_hz=120)
+    for validate in (validate_export, validate_candidate):
+        validate(source, document([0xBB, 0xAA]))
+        validate(source, document([0xBB]))
+        for tails in ([0xAA, 0xBB, 0], [0xAA, 0xAA], [0xAA, 0xCC]):
+            changed = document(tails)
+            validate_draft(changed)
+            with pytest.raises(ValueError, match="Adaptive-Sync trailing bytes"):
+                validate(source, changed)
+
+
+@pytest.mark.parametrize("validate", [validate_export, validate_candidate])
+def test_future_adaptive_sync_revision_can_only_be_preserved_or_removed(validate):
+    def document(tail, flags=0x11):
+        record = _record(0x2B, _AS + bytes([tail]), flags)
+        return _declaration_source(_section(record, version=0x21))
+
+    source = document(0xAA)
+    validate(source, source)
+    for edited in (document(0xCC), document(0xAA, 0x12)):
+        validate_draft(edited)
+        with pytest.raises(ValueError, match="Adaptive-Sync"):
+            validate(source, edited)
 
 
 def test_extended_adaptive_sync_clears_only_edited_reserved_bits_and_preserves_suffixes():

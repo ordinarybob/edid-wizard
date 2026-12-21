@@ -310,7 +310,7 @@ def _hdmi_audio(document: EdidData, original: EdidData | None = None) -> bool:
 
 
 def _hdmi_displayid_issues(document: EdidData) -> Iterator[str]:
-    """HDMI 2.1b Amendment A2 §10.3.11 applies to each physical DisplayID extension."""
+    """Apply the editor’s HDMI layout profile to physical DisplayID extensions."""
     from .layout import extension_override
 
     count = extension_override(document.raw) or 0
@@ -416,7 +416,8 @@ def _displayid_identity_issues(sections: list[DisplayIdBlock]) -> Iterator[str]:
             row.tag == 0x7E and not row.payload.startswith(_VESA_OUI) for s in chain for row in s.data_blocks
         ):
             yield "A non-VESA vendor block requires a DisplayID product identification record."
-        if any(s.tiled_topology for s in chain):
+        # An unknown revision can hide tile details, not the presence of the tile tag.
+        if any(row.tag == 0x28 for s in chain for row in s.data_blocks):
             yield "A tiled DisplayID layout requires a product identification record."
 
 
@@ -429,9 +430,18 @@ def _has_displayport(document: EdidData) -> bool:
     )
 
 
-def _displayport_issues(document: EdidData, original: EdidData | None) -> Iterator[str]:
+def _displayport_issues(document: EdidData, original: EdidData | None, *, activation: bool) -> Iterator[str]:
     """DisplayID 2.1a Table 4-17. A DP receiver needs a usable DSC target."""
     blocks = [e.decoded for e in document.extensions if isinstance(e.decoded, DisplayIdBlock)]
+    # DisplayID 2.0 E9 lists integer zero but gives no meaning to a nonzero
+    # fraction in that case. Compare the whole record, even without a Type VII timing.
+    for block in blocks:
+        for row in block.data_blocks:
+            data = row.payload
+            if (row.tag == 0x7E and not row.revision and len(data) == 7 and data.startswith(_VESA_OUI)
+                    and data[5] == 0 and 0 < data[6] <= 15):
+                yield (f"Unresolved DisplayPort DSC target in VESA record {data.hex(' ')}. "
+                       "Keep the original bytes or repair the target before export or activation.")
     if not any(t.dsc_passthrough for block in blocks for t in block.timings):
         return
     if not (_has_displayport(document) or original is not None and _has_displayport(original)):
@@ -441,6 +451,14 @@ def _displayport_issues(document: EdidData, original: EdidData | None) -> Iterat
         yield "DisplayPort Type VII DSC pass-through needs a VESA organization block with a DSC target"
     elif len(targets) > 1:
         yield "Conflicting DisplayPort Type VII DSC pass-through targets"
+    elif activation and original is not None:
+        target, = targets
+        if not any(
+            port.dsc_target_bpp == target
+            for ext in original.extensions if isinstance(ext.decoded, DisplayIdBlock)
+            for port in ext.decoded.displayport
+        ):
+            yield f"Original display does not advertise the DisplayPort DSC target of {target:g} bits per pixel"
 
 
 @dataclass
@@ -562,7 +580,7 @@ def declaration_issues(
 ) -> list[str]:
     """Check cross-record relationships, including embedded CTA collections."""
     errors = list(_base_descriptor_issues(document))
-    errors.extend(_displayport_issues(document, original))
+    errors.extend(_displayport_issues(document, original, activation=activation))
     sections = [e.decoded for e in document.extensions if isinstance(e.decoded, DisplayIdBlock)]
     errors.extend(_displayid_identity_issues(sections))
     errors.extend(displayid_color_issues(sections))
@@ -685,14 +703,14 @@ def declaration_issues(
                 errors.append("HDMI Forum capabilities must immediately follow HDMI support")
             if isinstance(value, (HfVsdb, HdmiVsdb, AmdVsdb, DolbyVisionVsdb)):
                 errors.extend(value.issues)
-            # HDMI 2.1 §7.8.1, Table 7-33 and §10.3.2 p. 350. The A formats
-            # use uncompressed 10-bit 4:2:0 at 40 Gbit/s, independent of DSC FRL.
+            # Compatibility policy for uncompressed A formats advertised with DSC.
+            # The 40 Gbit/s main link is separate from the compressed link ceiling.
             if (isinstance(value, HfVsdb) and value.dsc_1p2 and value.dc_420_30bit
                     and 5 <= value.max_frl_rate < len(FRL_GBPS) and (value.dsc_max_slices_code or 0) < 3):
                 for vic, name in ((198, "8K50A"), (199, "8K60A")):
                     if vic in y420_vics:
                         errors.append(
-                            f"HDMI DSC with {name} (VIC {vic}) requires at least four slices "
+                            f"Editor policy for HDMI DSC with {name} (VIC {vic}) requires at least four slices "
                             f"(selector 3 or higher), got {value.dsc_max_slices}"
                         )
             previous = row
@@ -709,11 +727,11 @@ def declaration_issues(
     target = original if activation else None
     if sections and (hdmi_sink_profile(document) or (target is not None and hdmi_sink_profile(target))):
         errors.extend(_hdmi_displayid_issues(document))
-    # HDMI 1.4b §7.4 and HDMI 2.1b A2 §10.3.10.
+    # HDMI 1.3a speaker rules and our compatibility check for 3D LPCM.
     hdmi = _hdmi_audio(document, target)
     errors.extend(_speaker_issues(audio, first_mask or 0, hdmi=hdmi))
     if hdmi and "room configuration" not in seen and any(sad.format_code_extension == 13 for sad in audio):
-        errors.append("HDMI CTA LPCM 3D audio requires a Room Configuration Data Block")
+        errors.append("The editor’s HDMI profile for CTA LPCM 3D audio requires a Room Configuration Data Block")
     errors.extend(_room_audio_issues(document, original))
     return errors
 
@@ -742,6 +760,44 @@ def _repeated_video_entries(document: EdidData) -> Counter[tuple[int, int]]:
     return repeats
 
 
+def _adaptive_data(document: EdidData) -> tuple[Counter[tuple[int, bytes]], Counter[tuple[bytes, bytes]]]:
+    """Keep unknown revisions whole and pair each decoded prefix with its opaque suffix."""
+    opaque: Counter[tuple[int, bytes]] = Counter()
+    bands: Counter[tuple[bytes, bytes]] = Counter()
+    for ext in document.extensions:
+        section = ext.decoded
+        if not isinstance(section, DisplayIdBlock):
+            continue
+        for band in section.adaptive_sync:
+            # Clearing Table 4-52 reserved bits does not make a new band.
+            # declaration_issues still checks the original wire bits independently.
+            prefix = bytearray(section.raw[band.offset:band.offset + 6])
+            prefix[0] &= 0x3F
+            prefix[4] &= 0x03
+            bands[bytes(prefix), band.extra] += 1
+        opaque.update(
+            (row.revision, row.payload) for row in section.data_blocks
+            if row.tag == 0x2B and _opaque_metadata(row.tag, row.revision)
+        )
+    return opaque, bands
+
+
+def _check_adaptive_data(original: EdidData, final: EdidData) -> None:
+    old_opaque, old = _adaptive_data(original)
+    new_opaque, new = _adaptive_data(final)
+    # Cancel retained descriptors first, including moved and repeated bands.
+    removed, added = old - new, new - old
+    available = Counter(tail for _, tail in removed.elements() if tail)
+    carried = Counter(tail for _, tail in added.elements() if tail)
+    if new_opaque - old_opaque or carried - available:
+        raise ValueError("New or changed Adaptive-Sync trailing bytes or unknown revisions require an offline draft")
+    # A known-field edit can carry the suffix to a different prefix. Only flag
+    # a new bare copy when the matching extended descriptor lost its suffix.
+    needed = Counter(tail for prefix, tail in removed.elements() if tail and (prefix, b"") in added)
+    if needed - carried:
+        raise ValueError("Removing Adaptive-Sync trailing bytes from a retained descriptor requires an offline draft")
+
+
 def _unsupported_cta_collections(document: EdidData) -> Counter[tuple[int, int, bytes]]:
     """Keep Linux-visible CTA data, but do not author a new unsupported 81h wrapper."""
     return Counter(
@@ -761,6 +817,7 @@ def check_declarations(original: EdidData, final: EdidData, *, activation: bool 
         tag, vic = min(repeats)
         kind = "regular" if tag == 2 else "4:2:0-only"
         raise ValueError(f"Repeated CTA VIC {vic} in one {kind} TV resolution list requires an offline draft")
+    _check_adaptive_data(original, final)
     if _unsupported_cta_collections(final) - _unsupported_cta_collections(original):
         raise ValueError("Unsupported DisplayID CTA collection header. Keep the original record or repair it.")
     # An inherited invalid PNP field is no longer the same device ID after a product edit.
@@ -884,10 +941,10 @@ def _multistream_subset(new: HdmiAudio, old: HdmiAudio) -> bool:
             any(
                 item.format_code == source.format_code
                 and item.max_channels <= source.max_channels
-                # LPCM bits 0..2 select individual sample sizes. Other codec
-                # flags need the same interpretation as the source stream.
+                # LPCM depths are checked below. A raw repair may clear all
+                # reserved bits. Other codecs require the exact original byte.
                 and (item.format_flags == source.format_flags
-                     or item.format_code == 1 and item.format_flags >> 3 == source.format_flags >> 3)
+                     or item.format_code == 1 and item.format_flags >> 3 in (0, source.format_flags >> 3))
                 and set(item.sample_rates_khz).issubset(source.sample_rates_khz)
                 and set(item.bit_depths).issubset(source.bit_depths)
                 for source in old.descriptors
@@ -1049,6 +1106,7 @@ class _Claims:
     stereo: Counter[tuple[int, int, int]] = field(default_factory=Counter)
     drm_stereo: set[tuple[int, int, int]] = field(default_factory=set)
     drm_tile: bytes | None = None
+    drm_tile_single_monitor: bool = False
     audio: list[ShortAudioDescriptor] = field(default_factory=list)
     dynamic_hdr: set[tuple[int, bytes]] = field(default_factory=set)
     addresses: set[str] = field(default_factory=set)
@@ -1224,13 +1282,14 @@ class _Claims:
                 # without accepting a new capability that we cannot compare.
                 brightness = {value.record_index: value for value in block.brightness_ranges}
                 for index, record in enumerate(block.data_blocks):
-                    # Each matching tile replaces the last in _drm_update_tile_info.
-                    # Compare the fixed layout including all nine bytes of the topology ID.
+                    # On a fresh connector drm_parse_tiled_block sets the single-monitor bit
+                    # for any matching tile. Only the last supplies the geometry and nine-byte ID.
                     if len(record.payload) >= 22 and (
                         (record.tag == 0x12 and displayid_version < 0x20)
                         or (record.tag == 0x28 and displayid_version == 0x20)
                     ):
                         claims.drm_tile = record.payload[:22]
+                        claims.drm_tile_single_monitor |= bool(record.payload[0] & 0x80)
                     if record.tag == 0x2E and not record.revision and index in brightness:
                         levels = brightness[index]
                         claims.luminance.append(_Luminance(
@@ -1322,7 +1381,9 @@ def check_hardware_claims(original: EdidData, final: EdidData) -> None:
         raise ValueError("Cannot verify the changed vendor-specific data or device record against the original display")
     if new.opaque_displayid - old.opaque_displayid:
         raise ValueError("Cannot verify a changed DisplayID record against the original display")
-    if new.drm_tile is not None and new.drm_tile != old.drm_tile:
+    if new.drm_tile is not None and (
+        new.drm_tile != old.drm_tile or new.drm_tile_single_monitor != old.drm_tile_single_monitor
+    ):
         raise ValueError("Changing the tile topology selected by Linux DRM requires offline editing")
     if new.room_count > old.room_count or new.speakers - old.speakers:
         raise ValueError("Speaker configuration exceeds the original display profile")
@@ -1384,7 +1445,7 @@ def check_hardware_claims(original: EdidData, final: EdidData) -> None:
 
 
 def _in_range(s: Signal, span: DisplayIdRange, previous: DisplayIdRange | None = None) -> bool:
-    vblank = (s.v_total - s.height) // (2 if s.interlaced else 1)
+    vblank = s.v_blanking // (2 if s.interlaced else 1)
     checks = (
         ("min_clock_khz", s.pixel_clock_khz >= span.min_clock_khz),
         ("max_clock_khz", s.pixel_clock_khz <= span.max_clock_khz),
@@ -1394,7 +1455,7 @@ def _in_range(s: Signal, span: DisplayIdRange, previous: DisplayIdRange | None =
         ("interlaced", not s.interlaced or span.interlaced is True),
         ("min_h_khz", not span.min_h_khz or s.h_rate_khz >= span.min_h_khz),
         ("max_h_khz", not span.max_h_khz or s.h_rate_khz <= span.max_h_khz),
-        ("min_h_blank", s.h_total - s.width >= (span.min_h_blank or 0)),
+        ("min_h_blank", s.h_blanking >= (span.min_h_blank or 0)),
         ("min_v_blank", vblank >= (span.min_v_blank or 0)),
     )
     return all(ok or (previous is not None and getattr(span, key) == getattr(previous, key)) for key, ok in checks)

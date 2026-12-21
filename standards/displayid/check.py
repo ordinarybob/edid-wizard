@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import re
 import sys
 from pathlib import Path
 
@@ -70,11 +71,25 @@ def headers():
     reject(validated_document, edid(second, first))
     reject(validated_document, edid(second, did(use=3)))
     reject(validated_document, edid(did(count=2), more))
+    # Original 2.0 §2 permits a compact section and a first-section count in standalone data.
+    # Import the same shape for compatibility. E9 pp.23–24 and 2.1 §2.1 fix both fields for EDID.
     legacy = edid(did(count=1, area=0), did(use=0, area=0))
-    assert validated_document(legacy).raw == legacy
+    imported = validated_document(legacy)
+    assert imported.raw == legacy
+    notes = observations(imported)
+    assert any("Compact DisplayID" in note for note in notes)
+    assert any("Legacy DisplayID count" in note for note in notes)
+    assert second[:5] == bytes.fromhex("70 20 79 02 00") and more[:5] == bytes.fromhex("70 20 79 00 00")
+    assert second[-2:] == bytes.fromhex("65 90") and more[-2:] == bytes.fromhex("67 90")
     for version in (0x10, 0x11, 0x12, 0x13, 0x20, 0x21):
         raw = did(version=version, use=0, area=0)
         assert parse_displayid_block(raw).raw == raw
+    for version in (0x12, 0x13, 0x20, 0x21):
+        raw = edid(did(version=version, use=3))
+        doc = parse_edid(raw)
+        assert doc.raw == raw and doc.displayid.raw[1] == version
+        warned = any("Nonstandard DisplayID header" in text for text in observations(doc))
+        assert warned == (version in (0x13, 0x21))
     unknown = parse_displayid_block(did(version=0x22))
     assert unknown.parse_warnings
     assert second[-1] == 0x90
@@ -91,12 +106,66 @@ def headers():
 
 
 def legacy_compatibility():
-    from edid_wizard.signals import inventory
+    from edid_wizard.signals import displayid_slots, inventory
+
+    # 1.3 Appendix B examples 3 and 4 retain a 10h structure and identical power sequencing data.
+    power = bytes.fromhex("88 20 20 40 20 20")
+    for area, inner in ((9, 0x86), (121, 0x16)):
+        wire = did(record(0x0D, power), version=0x10, area=area, use=6)
+        assert wire[5 + area] == inner and wire[-1] == 0x90
+        assert wire[14:5 + area] == bytes(area - 9) and wire[6 + area:127] == bytes(121 - area)
+        item, = parse_displayid_block(wire).data_blocks
+        assert (item.offset, item.tag, item.payload) == (5, 0x0D, power)
 
     # A preferred base DTD and an independent, unmarked 1.x Type I descriptor.
     timing = bytes.fromhex("013a00 04 7f07 1701 5780 2b00 3704 2c00 0380 0400")
+    preferred_timing = timing[:3] + b"\x84" + timing[4:]
     unmarked = record(3, timing)
-    marked = record(3, timing[:3] + b"\x84" + timing[4:])
+    marked = record(3, preferred_timing)
+    # 1.3 E1 pp.3–4 corrects Type I and II lengths/counts. Only the descriptor splitter sees
+    # standalone-sized payloads. A 121-byte EDID data area includes the three-byte record header.
+    compact = bytes.fromhex("013a00 8c ef 44 a4 3704 2c 34")
+    for tag, slot, maximum, embedded in ((3, timing, 12, 5), (4, compact, 22, 10)):
+        assert tuple(displayid_slots(tag, 0, slot * maximum)) == (slot,) * maximum
+        assert len(slot) * maximum <= 248 < len(slot) * (maximum + 1)
+        assert len(slot) * embedded <= 118 < len(slot) * (embedded + 1)
+        block = parse_displayid_block(did(record(tag, slot * embedded), version=0x12, use=3))
+        assert block.data_blocks[0].payload == slot * embedded
+        if tag == 4:
+            # Table 4-19 prints 0Ch for descriptor two, overlapping the first.
+            # The 11-byte layout in Table 4-20 implies 0Eh relative to the record.
+            assert [t.offset for t in block.enumerated_timings] == [8 + 11 * n for n in range(embedded)]
+        reject(validate_displayid_record, Record(5, tag, slot[:18 if tag == 3 else 10], 0), content=True)
+    # Synthetic 1.3 framing controls using GRL Figs. 5, 10 and 12–14.
+    # Vary the preference independently of the compact and padded section sizes.
+    identity = bytes.fromhex("00 00 0c 414243 3412 01000000 12 19 00")
+    for area in (0x26, 0x79):
+        for preferred, descriptor in ((False, timing), (True, preferred_timing)):
+            records = identity + bytes.fromhex("03 00 14") + descriptor
+            section = bytes((0x12, area, 3, 0)) + records.ljust(area, b"\0")
+            body = (b"\x70" + section + checksum(section)).ljust(127, b"\0")
+            legacy = parse_displayid_block(body + checksum(body))
+            assert [(r.tag, r.offset) for r in legacy.data_blocks] == [(0, 5), (3, 20)]
+            assert legacy.product_identity.manufacturer == "ABC"
+            detail, = legacy.timings
+            assert detail.offset == 23 and detail.pixel_clock_khz == 148500
+            assert detail.preferred is preferred
+            damaged = bytearray(body)
+            damaged[5 + area] ^= 1
+            reject(parse_displayid_block, bytes(damaged) + checksum(damaged))
+    # Tables 4-30 and 4-31 fix each width. A compatibility read retains the original bit positions.
+    for tag, family, width in ((7, "dmt", 10), (8, "cta", 8)):
+        supplier = parse_edid(edid(did(record(tag, b"\x09"), version=0x12)))
+        assert supplier.displayid.code_lists[0].codes == [1, 4]
+        assert any(f"bitmap requires {width} bytes" in m for m in supplier.displayid.parse_warnings)
+        assert edit.set_displayid_codes(supplier, [1, 4], family=family, bitmap=True).raw == supplier.raw
+        repaired = edit.set_displayid_codes(supplier, [4], family=family, bitmap=True)
+        assert repaired.raw == edid(did(record(tag, b"\x08" + bytes(width - 1)), version=0x12))
+    # Table 4-83 points to the three ASCII characters in §4.1.1.
+    for vendor in (b"", b"A", b"AB", b"\xffBC", b"ABC", b"ABC\x00"):
+        parsed = parse_displayid_block(did(record(0x7F, vendor), version=0x12))
+        assert parsed.data_blocks[0].payload == vendor
+        assert any("three-letter vendor ID" in m for m in parsed.parse_warnings) == (not vendor.startswith(b"ABC"))
     for use in range(7):
         first = did(unmarked, version=0x12, use=use)
         for last in (unmarked, marked):
@@ -113,14 +182,15 @@ def legacy_compatibility():
     codes = parse_edid(edid(did(record(6, b"\x52", 1), version=0x12, use=3)))
     assert not any("preferred timing" in w for w in observations(codes))
 
-    # DisplayPort 1.2 Table 13-4, pp. 501–502. DisplayID 1.1 descriptor byte 3.
-    for tag, template in ((3, timing), (4, bytes.fromhex("013a00 0c ef44a4 3704 2c34"))):
+    # Compare a 1.1 header with the later 1.3 Tables 4-18 and 4-20 and edid-decode 1.32.0.
+    for tag, template in ((3, timing), (4, bytes.fromhex("013a00 00 ef44a4 3704 2c34"))):
         for stereo in range(4):
             for preferred in (False, True):
                 data = bytearray(template)
                 data[3] |= (preferred << 7) | (stereo << 5)
                 doc = parse_edid(edid(did(record(tag, bytes(data)), version=0x11, use=3)))
                 detail, = [*doc.displayid.timings, *doc.displayid.enumerated_timings]
+                assert doc.displayid.data_blocks[0].payload == bytes(data)
                 assert detail.preferred is preferred and detail.stereo == stereo
                 modes = inventory(doc)
                 mode, = [m for m in modes.modes if m.block == 1]
@@ -135,6 +205,12 @@ def order():
     d = edit.add_extension(d, "cta")
     assert [e.tag for e in d.extensions] == [2, 0x70, 0x70]
     assert [e.raw[1] for e in d.extensions] == [3, 0x12, 0x20] and d.cta_index == 1
+    # E9 p.85 and 2.1 §2.1. The fourth extension continues only the 2.0 chain.
+    continued = edit.add_extension(d, "displayid-2")
+    assert [e.raw[:5] for e in continued.extensions[1:]] == [
+        bytes.fromhex("70 12 79 00 00"), bytes.fromhex("70 20 79 02 00"), bytes.fromhex("70 20 79 00 00"),
+    ]
+    assert all(e.raw[-1] == 0x90 for e in continued.extensions[1:])
     reject(edit.move_extension, d, 1, 3)
     reject(edit.move_extension, d, 2, 3)
     with_map = edit.set_block_map(d, True)
@@ -283,6 +359,8 @@ def nesting():
 
 def revisions():
     from edid_wizard.parser.displayid import displayid_timing_issue
+    from edid_wizard.signals import inventory
+
     descriptor = bytes.fromhex("134402847f07170157802b0037042c0003800400")
     for tag, flags in ((0x22, 3), (0x22, 8), (0x22, 0x80), (0x23, 2), (0x23, 0x20),
                        (0x23, 0xC1), (0x24, 1), (0x2A, 1), (0x2A, 0x80)):
@@ -293,6 +371,18 @@ def revisions():
     assert displayid_timing_issue(0x22, 10, cta=True)
     for flags in range(256):
         assert (displayid_timing_issue(0x2A, flags, cta=True) is None) == (flags in (0, 0x10))
+    # CTA-861.7 §7.5.17.3 keeps only M=0 and M=1. DisplayID 2.1a also carries M=2.
+    for extra in range(3):
+        timing = bytes.fromhex("02 7f07 3704 3b 00 01")[:6 + extra]
+        flags = extra << 4
+        native = did(record(0x2A, timing, flags))
+        row = bytes((0xE2 + len(timing), 0x2A, flags)) + timing
+        body = (bytes((2, 3, 4 + len(row), 0)) + row).ljust(127, b"\0")
+        cta, nested = body + checksum(body), did(record(0x81, row))
+        for carrier, usable in ((native, True), (cta, extra < 2), (nested, extra < 2)):
+            modes = inventory(parse_edid(edid(carrier)))
+            item, = [m for m in modes.modes if m.block == 1]
+            assert (item in modes.supported()) == usable
     # The reader must step past unknown bytes without changing adjacent slots.
     future = record(0x22, descriptor + b"\x35", 0x12)
     info = parse_displayid_block(did(future, record(0x22, descriptor)))
@@ -324,6 +414,38 @@ def adaptive():
     assert [(r.min_hz, r.max_hz) for r in ranges] == [(0, 1), (255, 1024)]
     data = bytes.fromhex("10 00 30 77 00 00")
     single = record(0x2B, data)
+    created = edit.set_displayid_adaptive_sync(parse_edid(edid(did(formula))), 0, create=True, min_hz=48, max_hz=120)
+    assert created.raw == edid(did(formula, single))
+    # Table 4-51, note b. Preserve both unknown tails and the next record while editing a known field.
+    for extra in range(1, 8):
+        flags = extra << 4
+        first = data + b"\xa5" * extra
+        last = bytes.fromhex("11 00 32 77 00 00") + b"\x5a" * extra
+        raw = edid(did(record(0x2B, first + last, flags), formula))
+        doc = parse_edid(raw)
+        a, b = doc.displayid.adaptive_sync
+        assert (a.offset, b.offset) == (8, 14 + extra)
+        assert (a.extra, b.extra) == (first[6:], last[6:])
+        assert any("descriptor extension reserved" in note for note in doc.displayid.parse_warnings)
+        changed = edit.set_displayid_adaptive_sync(doc, 1, min_hz=49)
+        revised = first + last[:2] + b"\x31" + last[3:]
+        assert changed.raw == edid(did(record(0x2B, revised, flags), formula))
+        reject(validated_document, edid(did(record(0x2B, first + last[:-1], flags), formula)))
+        altered = edid(did(record(0x2B, first + last[:-1] + b"\x33", flags), formula))
+        for verify in (validate_export, validate_candidate):
+            verify(raw, raw)
+            try:
+                verify(raw, altered)
+            except ValueError as exc:
+                assert "Adaptive-Sync trailing bytes" in str(exc), exc
+            else:
+                raise AssertionError(f"Accepted altered Adaptive-Sync tail of {extra} bytes")
+        try:
+            edit.set_displayid_adaptive_sync(doc, 1, create=True, min_hz=45, max_hz=120)
+        except ValueError as exc:
+            assert "Cannot create an extended Adaptive-Sync descriptor" in str(exc), exc
+        else:
+            raise AssertionError(f"Created a reserved {6 + extra}-byte Adaptive-Sync descriptor")
     for invalid in (
         record(0x22, bytes.fromhex("e03004 64 7f07 4f00 0780 1f00 3704 3f00 3100 0700"), 2),
         record(0x24, bytes.fromhex("62 7f07 3704 77")),
@@ -427,6 +549,20 @@ def stereo_delivery():
 
 
 def tile_caps():
+    # Dell UP3218K, did-dell-xrandr. Only the two 12h payloads are captured.
+    # Synthetic 1.2 sections isolate the shared topology ID and the two TILE positions.
+    for column, wire in (
+        (0, "82 10 00 00 ff0e df10 00 00000000 44454c 4741 4c333030"),  # DP-4
+        (1, "82 10 10 00 ff0e df10 00 00000000 44454c 4741 4c333030"),  # DP-2
+    ):
+        data = bytes.fromhex(wire)
+        section = parse_displayid_block(did(record(0x12, data), version=0x12, use=0))
+        assert section.data_blocks[0].payload == data
+        tile = section.tiled_topology
+        assert (tile.manufacturer, tile.product_code, tile.serial_number) == ("DEL", 0x4147, 0x3030334C)
+        assert tile.single_enclosure and (tile.columns, tile.rows, tile.column, tile.row) == (2, 1, column, 0)
+        assert (tile.tile_width, tile.tile_height) == (3840, 4320)
+
     # A 1920 × 1080 tile at (0, 0). Grid 10h is two columns and one row.
     def payload(caps, grid=0x10, bezel=bytes(5)):
         return (bytes((caps, grid)) + bytes.fromhex("00 00 7f07 3704") + bezel
@@ -449,6 +585,16 @@ def tile_caps():
     assert any("bezel sizes set without" in w for w in doc.displayid.parse_warnings)
 
 
+    # 1.3 Tables 4-74/78 and §4.14.6.3 differ from 2.0 Table 4-38 and §4.7.5.3.
+    zero = bytes.fromhex("98 10 00 00 7f07 3704 00 00000000 414243 3412 00000000")
+    single = validated_document(edid(did(record(0x12, zero), version=0x12)))
+    assert single.displayid.tiled_topology.serial_number == 0 and not single.displayid.parse_warnings
+    assert not any("tiled DisplayID layout requires" in note for note in observations(single))
+    reject(edit.set_displayid_tiled_topology, single, columns=18)
+    reject(edit.set_displayid_tiled_topology, single, single_enclosure=False)
+    separate = edit.set_displayid_tiled_topology(single, single_enclosure=False, pixel_multiplier=1)
+    assert separate.displayid.data_blocks[0].payload == bytes.fromhex("58 10 00 00 7f07 3704 01") + zero[9:]
+    reject(validate_displayid_record, Record(5, 0x28, payload(0)[:-4] + bytes(4), 0), content=True)
     shared = payload(0xC0, bezel=bytes.fromhex("01 00 00 00 00"))
     original = parse_edid(edid(did(record(0x28, payload(0)))))
     reject(edit.set_displayid_tiled_topology, original, single_enclosure=True)
@@ -490,7 +636,7 @@ def generation_tags():
         0x0E: record(14, bytes.fromhex("80 03 22 33"), 1),
         0x0F: record(15, bytes.fromhex("a1 12 02 00 00 00 00 00 00 00")),
         0x10: record(16, bytes.fromhex("02 00 00"), 1),
-        0x12: record(18, bytes.fromhex("00100000 7f07 3704 0000000000 414243 3412 01000000")),
+        0x12: record(18, bytes.fromhex("80100000 7f07 3704 0000000000 414243 3412 01000000")),
     }
     for case in rows("timings.csv"):
         if case["structure_hex"] == "12":
@@ -500,12 +646,20 @@ def generation_tags():
     for tag, item in legacy.items():
         assert not parse_displayid_block(did(item, version=0x12, use=0)).parse_warnings, tag
 
-    first = did(legacy[3], version=0x12, use=0)
+    first = did(legacy[3], version=0x12, use=3)
     params = record(0x21, bytes.fromhex(
-        "0000 0000 8007 3804 00 000a50 0004a0 000210 000554 b05c 0080 0030 a3 8c"
+        "0000 0000 8007 3804 00 000a50 0004a0 000210 000554 0080 0080 0080 a3 8c"
     ), 1)
     second = did(params, record(0x22, bytes.fromhex("13440284 7f07170157802b00 37042c0003800400")))
     following = record(0x22, bytes.fromhex("65e30104 7f07170157802b00 37042c0003800400"))
+    # A 2.x source must resolve conflicts. An editor has to expose both declarations.
+    smaller = record(1, bytes.fromhex("0000 0000 0005 d002 00 78 4e 77"))
+    conflict = edid(did(smaller, version=0x12, use=3), second)
+    parsed = parse_edid(conflict)
+    panels = [parsed.with_extension(i).displayid.display_params for i in (1, 2)]
+    assert [(p.h_pixel_count, p.v_pixel_count) for p in panels] == [(1280, 720), (1920, 1080)]
+    assert parsed.raw == conflict
+    assert not panels[1].issues
     good = edid(first, second, did(following, use=0))
     for verify in (validate_export, validate_candidate):
         verify(good, good)
@@ -713,6 +867,11 @@ def luminance():
 
 def metadata():
     generation_tags()
+    for version, use in [(0x12, 3), *((0x20, n) for n in range(1, 9))]:
+        notes = list(observations(parse_edid(edid(did(version=version, use=use)))))
+        required = version == 0x20 and use >= 2
+        assert any("omits its display parameters" in w for w in notes) == required
+        assert any("omits a Type" in w for w in notes) == required
     for revision, maximum, suffix in ((0, 255, "00 ff 80"), (1, 1023, "00 ff 83")):
         payload = bytes.fromhex("ff0000 ffff0f 00 00 80")
         zero = edid(did(record(0x25, payload, revision)))
@@ -726,7 +885,13 @@ def metadata():
     active = parse_edid(edid(did(record(0x20, bytes.fromhex("123456341200000000000000")))))
     assert active.displayid.product_identity.model_year is None
     old = record(0, b"ABC" + bytes.fromhex("341278563412361902c3a9"))
-    identity = parse_displayid_block(did(old, version=0x12, use=0)).product_identity
+    inherited = parse_edid(edid(did(old, version=0x12, use=0)))
+    identity = inherited.displayid.product_identity
+    assert any("ASCII" in warning for warning in inherited.displayid.parse_warnings)
+    assert edit.set_displayid_product_identity(inherited, model_string=identity.model_string).raw == inherited.raw
+    reject(edit.set_displayid_product_identity, inherited, model_string="\u00c9")
+    fixed = edit.set_displayid_product_identity(inherited, model_string="A")
+    assert fixed.displayid.data_blocks[0].payload == old[3:14] + b"\x01A"
     assert (identity.manufacturer, identity.week, identity.model_string) == ("ABC", 54, "\u00e9")
     assert edit.set_displayid_product_identity(active, model_string="A" * 106).displayid.raw[2] == 121
     reject(edit.set_displayid_product_identity, active, model_string="A" * 107)
@@ -736,10 +901,36 @@ def metadata():
             wrong = did(record(tag, bytes(short)), version=0x12 if tag < 32 else 0x20)
             assert parse_displayid_block(wrong).parse_warnings
             reject(validated_document, edid(wrong))
+    # Tables 4-49 and 4-50. Keep the UUID in display order across an unrelated header edit.
+    uuid = bytes.fromhex("01234567 89ab 4def 8234 56789abcdef0")
+    container = record(0x29, uuid)
+    doc = validated_document(edid(did(container)))
+    assert doc.displayid.data_blocks[0].payload == uuid
+    assert edit.set_displayid_product_type(doc, 5).raw == edid(did(container, use=5))
     for tag, rev, size in ((0x2C, 1, 79), (0x2D, 1, 20), (0x2E, 0, 6)):
         parsed = parse_displayid_block(did(record(tag, bytes(size - 1), rev)))
         assert parsed.data_blocks[0].payload == bytes(size - 1)
         assert any(f"expected {size} bytes" in text for text in parsed.parse_warnings)
+    # AR/VR payloads are opaque here. Check revision, length and the EDID transport warning separately.
+    for tag, size in ((0x2C, 79), (0x2D, 20)):
+        old = parse_displayid_block(did(record(tag, bytes(size), 0), use=7))
+        assert any("deprecated AR/VR revision 0" in w for w in old.parse_warnings)
+        for use in (7, 8):
+            for count in (size - 1, size, size + 1):
+                payload = bytes(range(count))
+                doc = parse_edid(edid(did(record(tag, payload, 1), use=use)))
+                assert doc.displayid.data_blocks[0].payload == payload
+                warnings = doc.displayid.parse_warnings
+                assert any(f"expected {size} bytes" in w for w in warnings) == (count != size)
+                assert any("belong in standalone" in w for w in observations(doc))
+    # 2.1a E1 pp.4–5, 8–11. Keep each first-line location and the layer-metadata bits opaque.
+    for location in (0x04, 0x08, 0x0C):
+        payload = bytes((location, 0, 0x11)) + bytes(76)
+        raw = edid(did(record(0x2C, payload, 1), use=7))
+        doc = parse_edid(raw)
+        assert doc.displayid.data_blocks[0].payload == payload
+        assert any("belong in standalone" in note for note in observations(doc))
+        assert edit.set_displayid_product_type(doc, 8).raw == edid(did(record(0x2C, payload, 1), use=8))
     # Each proprietary tag needs a three-octet prefix. A VESA organization
     # payload in particular has one of two widths, depending on DSC support.
     for size in (5, 7):
@@ -763,12 +954,20 @@ def catalogue():
     allowed = {"normative", "implementation", "partial", "unavailable"}
     references = {entry["id"] for entry in sources}
     assert all(entry["url"].startswith("https://") for entry in sources)
-    assert references == {entry["source"] for entry in rules}
+    # Every ID named in a locator must be cited on that same rule.
+    all_cited = set()
     for entry in rules:
+        cited = {entry["source"]}
+        if entry["supporting_sources"] != "none":
+            cited.update(entry["supporting_sources"].split(";"))
+        all_cited.update(cited)
+        named = set(re.findall(r"\bdid-[a-z0-9-]+\b", entry["locator"]))
+        assert named <= cited <= references, (entry["id"], named - cited, cited - references)
         assert entry["status"] in allowed
         assert entry["code"] == "none" or (ROOT / entry["code"]).is_file()
         if entry["check"].startswith("check.py#"):
             assert callable(globals().get(entry["check"].split("#")[1]))
+    assert all_cited == references, references - all_cited
     assert len(tags) == 39
     assert {t["tag_hex"] for t in tags if t["structure"] == "1.x" and t["revision"] == "1 expected (0 warns)"} == {
         "02", "06", "0e", "10"

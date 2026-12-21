@@ -132,7 +132,7 @@ def test_new_signal_needs_the_same_support_in_cta_and_displayid(continuous, supp
 
     # VIC 4 is 720p60, VIC 5 is 1080i60. All three encodings describe the same wire timing.
     cta = pack_cta(checksum_block(b"\x02\x03\x04".ljust(128, b"\0")), [encode_cta(2, bytes([vic]))], [])
-    bitmap = _section(encode_displayid(8, 0, bytes([1 << (vic - 1)])), version=0x12)
+    bitmap = _section(encode_displayid(8, 0, (1 << (vic - 1)).to_bytes(8, "little")), version=0x12)
     type_viii = _section(encode_displayid(0x23, 0x41, bytes([vic])))
     source = profile()
     visible = profile(cta)

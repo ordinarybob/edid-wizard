@@ -2,6 +2,7 @@
 
 import pytest
 
+from edid_wizard import _frl
 from edid_wizard import modifier as mod
 from edid_wizard.editor import review_document
 from edid_wizard.format import format_hf_vsdb
@@ -20,6 +21,7 @@ from edid_wizard.validation import (
 from tests.test_cru_interchange_parity import _reg
 from tests.test_delivery import _display
 from tests.test_hdmi_records import cta
+from tests.test_signal_limits_checks import displayid, edid, limits
 
 
 def _sink(
@@ -372,6 +374,228 @@ def test_hdmi22_uncompressed_ceiling_in_whole_khz(code, full, half):
         for rate, scdc in ((595, True), (600, False)):
             invalid = LinkLimits(hdmi=True, forum_mhz=rate, scdc=scdc, frl=code)
             assert not _fits_link(mode, invalid, only_420=subsampled)
+
+
+def _frl_profile(vic, *extensions, frl=4):
+    # EDID 1.4 upper horizontal offset. Both 4K120 timings fit the 300 kHz, 1200 MHz range.
+    span = bytearray(limits(h_high=45, mhz=1200))
+    span[4] = 8
+    return edid(_sink(frl=frl, vic=vic).cta.raw, *extensions, span=bytes(span), continuous=True)
+
+
+def test_unlisted_frl_timing_needs_line_capacity_and_the_original_sampling():
+    link = LinkLimits(hdmi=True, tmds_mhz=340, forum_mhz=600, frl=4, scdc=True)
+    # This exact custom porch is outside the CTA table. Its transport is
+    # possible with blanking compression only if this format already exists.
+    custom = Signal(3840, 2160, 120, pixel_clock_khz=1_188_000, h_total=4400, v_total=2250,
+                    sync=(175, 88, 8, 10, 1, 1))
+    assert _fits_link(custom, link, frozenset({(custom, False)}))
+    assert not _fits_link(custom, link, frozenset({(custom, True)}))
+    assert not _fits_link(custom, link, frozenset())
+    # A clock below the simple 16/18 capacity bound still needs room for
+    # the reference audio load. At this rate a single line needs 96 tri-bytes.
+    for blanking in (95, 96):
+        mode = Signal(3840, 2160, 120, pixel_clock_khz=1_000_000, h_total=3840 + blanking, v_total=2200)
+        assert _fits_link(mode, link) is (blanking == 96)
+
+
+def test_frl_reference_audio_can_need_another_packet_one_khz_below_the_boundary():
+    # 3840 x 2160 with 96 blanking characters can carry exactly one packet.
+    # At 48 kHz and four packets per sample the one-packet threshold is
+    # 3936 * 48000 * 4 * 1001 / 1005000 = 752704.191... kHz.
+    def timing(clock):
+        encoded = (clock - 1).to_bytes(3, "little").hex()
+        record = f"22 02 14 {encoded} 04 ff0e 5f00 1f80 1f00 6f08 5900 0780 0900"
+        proposed = parse_edid(_frl_profile(16, displayid(record), frl=3))
+        return mod.set_block_map(proposed, True).raw
+
+    source = _frl_profile(16, frl=3)
+    one, two = timing(752_705), timing(752_704)
+    validate_draft(two, edited_from=source)
+    for validate in (validate_export, validate_candidate):
+        validate(source, one)
+        with pytest.raises(ValueError, match="uncompressed HDMI link budget"):
+            validate(source, two)
+
+
+def test_frl_blanking_must_fit_its_own_period_after_the_line_fits():
+    # Lowering the TMDS ceiling exposes a retained 768 x 1024 timing to FRL1.
+    # Both lines use 1315 of 1535 available characters and borrow at most 385.
+    # The blanking half gets 768.00128 and 767.99971 continuous characters.
+    def profile(clock, tmds):
+        encoded = (clock - 1).to_bytes(3, "little").hex()
+        record = f"22 02 14 {encoded} 08 ff02 ff02 7f80 5f00 ff03 2900 0280 0500"
+        doc = parse_edid(edid(_sink(frl=1, rate=tmds).cta.raw, displayid(record)))
+        return mod.set_block_map(doc, True).raw
+
+    for validate in (validate_export, validate_candidate):
+        validate(profile(486_741, 600), profile(486_741, 400))
+        with pytest.raises(ValueError, match="edited HDMI link budget"):
+            validate(profile(486_742, 600), profile(486_742, 400))
+
+
+def test_frl_model_rejects_inconsistent_audio_before_choosing_a_transport():
+    mode = Signal(3840, 2160, 120, pixel_clock_khz=1_188_000, h_total=4400, v_total=2250)
+    assert _frl.uncompressed_fits(mode, 4)
+    assert _frl.dsc_fits(mode, 2, 4, 960, 192)
+    assert _frl.primary(mode, 4, 4, 960, 128) == (2, 192)
+    for hz, packets in ((0, 1), (-1, 1), (48_000, -1)):
+        audio = dict(audio_hz=hz, packets_per_sample=packets)
+        assert not _frl.uncompressed_fits(mode, 4, **audio)
+        assert not _frl.dsc_fits(mode, 2, 4, 960, 192, **audio)
+        assert _frl.primary(mode, 4, 4, 960, 128, **audio) is None
+
+
+def test_frl_model_requires_a_complete_line_and_known_rate_and_depth():
+    # Selectors above six have a separate nominal bound, not a metered result.
+    mode = Signal(3840, 2160, 120, pixel_clock_khz=1_188_000, h_total=4400, v_total=2250)
+    partial = Signal(3840, 2160, 120, pixel_clock_khz=1_188_000)
+    assert not _frl.uncompressed_fits(partial, 4)
+    assert not _frl.uncompressed_fits(mode, 4, bpc=6)
+    assert not _frl.dsc_fits(mode, 2, 4, 960, 0)
+    assert _frl.primary(mode, 4, 4, 960, 120) is None
+    for selector in (0, 7):
+        assert not _frl.uncompressed_fits(mode, selector)
+        assert not _frl.dsc_fits(mode, selector, 4, 960, 192)
+        assert _frl.primary(mode, selector, 4, 960, 128) is None
+
+
+def test_alignment_cost_is_reserved_after_repeat_compression():
+    link = LinkLimits(hdmi=True, tmds_mhz=340, forum_mhz=600, frl=4, scdc=True)
+    for clock, fits in ((1_165_000, True), (1_166_000, False)):
+        mode = Signal(3840, 2160, clock * 1000 / (3936 * 2250),
+                      pixel_clock_khz=clock, h_total=3936, v_total=2250)
+        assert _fits_link(mode, link, frozenset({(mode, False)})) is fits
+
+
+@pytest.mark.parametrize("dsc", [6, 7])
+@pytest.mark.parametrize("porch", ["1d81", "1f81"])
+def test_higher_dsc_ceiling_keeps_a_supported_lower_rate(dsc, porch):
+    # 10240×4320 at 60 Hz. The first porch is custom, the second matches VIC 215.
+    record = f"22 02 14 8f512d 06 ff27 f702 {porch} af00 df10 b300 0f80 1300"
+    doc = parse_edid(edid(_sink(frl=8, dsc=dsc).cta.raw, displayid(record)))
+    source = mod.set_block_map(doc, True)
+    smaller = mod.set_max_frl_rate(source, 7)
+    for validate in (validate_export, validate_candidate):
+        validate(source.raw, smaller.raw)
+
+
+def test_table_frl_rate_requires_original_support_for_this_timing():
+    # VICs 219 and 118 share a clock, refresh rate and total counts. Their active widths and porches differ.
+    source, proposed = _frl_profile(219), _frl_profile(118)
+    validate_draft(proposed)
+    for validate in (validate_export, validate_candidate):
+        with pytest.raises(ValueError, match="uncompressed HDMI link budget"):
+            validate(source, proposed)
+        validate(_frl_profile(219, frl=5), _frl_profile(118, frl=5))
+
+
+def test_table_frl_rate_keeps_the_fractional_partner_but_not_a_custom_porch():
+    # Type VII at 1,186,813 kHz. Only the listed VIC 118 partner uses the 176-pixel front porch.
+    def with_porch(porch):
+        record = "22 02 14 fc1b12 04 ff0e 2f02 " + porch + " 5700 6f08 5900 0780 0900"
+        proposed = parse_edid(_frl_profile(118, displayid(record)))
+        return mod.set_block_map(proposed, True).raw
+
+    source = _frl_profile(118)
+    for validate in (validate_export, validate_candidate):
+        validate(source, with_porch("af80"))
+        with pytest.raises(ValueError, match="uncompressed HDMI link budget"):
+            validate(source, with_porch("ae80"))
+
+
+def test_table_frl_rate_requires_the_original_sampling_for_a_retained_timing():
+    full = _sink(vic=199, frl=6)
+    video, hdmi, forum = cta_records(full.cta.raw)
+    optional = full.raw[:128] + cta(video.wire, encode_cta(7, b"\x0f"), hdmi.wire, forum.wire)
+    half = _sink(vic=199, frl=4, half=True)
+    for validate in (validate_export, validate_candidate):
+        with pytest.raises(ValueError, match="HDMI link budget"):
+            validate(full.raw, half.raw)
+        validate(optional, half.raw)
+
+
+def test_frame_packing_does_not_borrow_the_2d_frl_rate():
+    # VIC 97 with frame packing doubles the 594 MHz clock. VIC 118 at 1188 MHz is a separate 2D format.
+    def packed(frl):
+        video = encode_cta(2, bytes([97, 118]))
+        hdmi = encode_cta(3, bytes.fromhex("03 0c 00 10 00 00 44 20 80 01 00"))
+        _, _, forum = cta_records(_sink(frl=frl).cta.raw)
+        return edid(cta(video, hdmi, forum.wire))
+
+    for validate in (validate_export, validate_candidate):
+        validate(packed(6), packed(5))
+        with pytest.raises(ValueError, match="frame packing"):
+            validate(packed(5), packed(4))
+
+
+@pytest.mark.parametrize(("vic", "half", "minimum"), [
+    (118, False, 4), (219, False, 4), (199, True, 4), (212, False, 5), (215, True, 5),
+])
+def test_retained_8bpc_cta_timing_fits_its_minimum_frl_selector(vic, half, minimum):
+    # Table 7-32 already accounts for blanking. Charging every pixel at
+    # the active rate would reject these 1188 or 1485 MHz transport rates.
+    source = _sink(frl=6, vic=vic, half=half)
+    supported = mod.set_max_frl_rate(source, minimum)
+    short = mod.set_max_frl_rate(source, minimum - 1)
+    for validate in (validate_export, validate_candidate):
+        validate(source.raw, supported.raw)
+        with pytest.raises(ValueError, match="HDMI link budget"):
+            validate(supported.raw, short.raw)
+
+
+@pytest.mark.parametrize(("vic", "scdb"), [(200, False), (208, True)])
+@pytest.mark.parametrize(("all_bpp", "kib", "fits"), [(False, 6, False), (False, 7, True), (True, 6, True)])
+def test_8k100_native_420_requires_frl4_even_when_the_chunks_fit(vic, scdb, all_bpp, kib, fits):
+    # The native 4:2:0 primary at FRL4 needs 8 × 840 = 6720 bytes at 7 bpp.
+    # With All_bpp, 8 × 720 = 5760 bytes at 6 bpp suffice. FRL3 cannot carry either.
+    for dsc in (3, 4):
+        sink = _sink(scdb=scdb, frl=6, vic=vic, half=True, dsc=dsc)
+        if all_bpp:
+            sink = mod.set_hdmi_forum_features(sink, dsc_all_bpp=True)
+        source = mod.set_dsc_max_chunk_bytes(mod.set_dsc_max_slices(sink, 4), kib)
+        assert source.cta.hf_vsdb.raw_payload[-3:] == bytes([0xC8 if all_bpp else 0xC0, dsc << 4 | 4, kib - 1])
+        reduced = mod.set_max_frl_rate(source, 4)
+        validate_draft(reduced.raw, edited_from=source.raw)
+        for validate in (validate_export, validate_candidate):
+            validate(source.raw, mod.set_base_features(source, gamma=2.3).raw)
+            if dsc == 4 and fits:
+                validate(source.raw, reduced.raw)
+            else:
+                with pytest.raises(ValueError, match="HDMI link budget"):
+                    validate(source.raw, reduced.raw)
+
+
+@pytest.mark.parametrize(("all_bpp", "dsc", "kib", "fits"), [
+    (False, 2, 10, False), (False, 3, 9, False), (False, 3, 10, True),
+    (True, 2, 7, False), (True, 2, 8, True),
+])
+def test_native_420_vic_214_distinguishes_primary_and_flexible_limits(all_bpp, dsc, kib, fits):
+    # The FRL3 primary at 125/16 bpp needs 8 × 1250 = 10000 bytes.
+    # The FRL2 floor at 6 bpp needs 8 × 960 = 7680 bytes.
+    source = _sink(frl=4, vic=214, half=True, dsc=dsc)
+    if all_bpp:
+        source = mod.set_hdmi_forum_features(source, dsc_all_bpp=True)
+    source = mod.set_dsc_max_chunk_bytes(source, kib)
+    assert source.cta.hf_vsdb.raw_payload[-3:] == bytes([0xC8 if all_bpp else 0xC0, dsc << 4 | 5, kib - 1])
+    reduced = mod.set_max_frl_rate(source, 3)
+    for validate in (validate_export, validate_candidate):
+        if fits:
+            validate(source.raw, reduced.raw)
+        else:
+            with pytest.raises(ValueError, match="HDMI link budget"):
+                validate(source.raw, reduced.raw)
+
+
+def test_native_420_primary_shortfall_cannot_support_a_revised_vrr_maximum():
+    sink = _sink(frl=4, vic=200, half=True, dsc=4)
+    source = mod.set_vrr_range(mod.set_dsc_max_chunk_bytes(sink, 6), 40, 120)
+    revised = mod.set_vrr_range(source, 48, 100)
+    validate_draft(revised.raw, edited_from=source.raw)
+    for validate in (validate_export, validate_candidate):
+        validate(source.raw, mod.set_base_features(source, gamma=2.3).raw)
+        with pytest.raises(ValueError, match="100 Hz.*60 Hz"):
+            validate(source.raw, revised.raw)
 
 
 @pytest.mark.parametrize(("frl", "vic", "half"), [(7, 199, False), (8, 199, False), (9, 215, False), (8, 216, True)])

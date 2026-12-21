@@ -49,6 +49,22 @@ The default preserves required properties and the range formula. **Use CRU 1.5.3
 
 In a plan, use `set_property_inclusion`. List the requested keys in `include`. Supply `name`, `text_serial` and `limits` for new values. The five limits are minimum and maximum vertical Hz, minimum and maximum horizontal kHz and the maximum pixel clock in MHz. List any overflow keys in `omit` in priority order. The operation refuses a mismatch. Set `cru_inclusion` to `true` for CRU’s range encoding and frequency flag behavior. A plan contains no browser history.
 
+### Inspect and edit display color management
+
+In **Expert → Resolutions → Base EDID → Display properties → Four descriptor slots**, choose **Edit** on a
+display color management descriptor or **Add color management** in an unused slot. EDID 1.3 still needs
+its monitor name and range. Keep the first slot for the preferred timing.
+
+The [VESA DCM standard][dcm] applies to EDID 1.3 and 1.4. Only tag `F9h` with version `03h` and the defined
+header is decoded. Other versions stay as raw bytes. Enter the display’s measured a3 and a2 values for
+red, green and blue in steps of 0.01 from −327.68 to 327.67. **Fields** and `inspect` show decimal values.
+The JSON `dcm_coefficients` pairs use signed hundredths in RGB order, so −0.21 appears as −21.
+
+For a plan, use `set_display_color_management` with `slot` (browser slot number minus one), `red_a3`, `red_a2`,
+`green_a3`, `green_a2`, `blue_a3` and `blue_a2`. Supply all six as decimal values. Review before applying.
+
+[dcm]: https://vesa.app.box.com/s/vcocw3z73ta09txiskj7cnk6289j356b/file/93518923918
+
 ### Choose a destination for a new entry
 
 Under **Extensions**, select the CTA section or expand a CTA collection inside DisplayID. To change an existing record, use its own **Edit** control. When room or speaker-location data appears more than once, select the individual record. A single decoded record also opens with its current values from **CTA controls…**. Use **CTA controls…** to add a video mode or audio format. In **Destination list**, choose **Automatic**, **New list**, or a record with space. Opening the list first pins the new entry to that record. In **Fields**, the same chooser targets the first physical CTA extension.
@@ -67,7 +83,7 @@ For [HDMI](standards/hdmi/README.md), place all DisplayID extensions after the l
 
 Checked export and activation reject new violations of these rules. The editor identifies HDMI from the base EDID, a DisplayID 1.x HDMI-A or HDMI-B interface, or a legacy HDMI vendor record in a physical CTA extension. An embedded vendor record alone is insufficient. These layout checks exclude displays identified as DisplayPort in the base EDID or DisplayID. Activation retains the original display’s requirements even if an edit removes its HDMI identification.
 
-HDMI 2.1b Amendment A2 §10.3.11 lists CTA, block map and DisplayID extensions. Within DisplayID it allows Type I timings (`0x03`) and VESA DMT bitmaps (`0x07`). You can preserve other records with a warning that HDMI sources may ignore them. If every timing in a Type I-only section fits an 18-byte CTA descriptor, the editor recommends listing them in CTA. Check the preferred timing separately.
+The editor’s HDMI compatibility profile covers CTA, block map and DisplayID extensions. Within DisplayID it recognizes Type I timings (`0x03`) and VESA DMT bitmaps (`0x07`). You can preserve other records with a warning that HDMI sources may ignore them. For sections containing only Type I timings, VESA DMT bitmaps or both, the editor recommends CTA when every signal fits an 18-byte descriptor and the section has no parsing warnings. Check the preferred timing separately. The editor avoids suggesting a conversion for the 1,250-line interlaced VIC 39 because a Linux detailed timing can read back as 1,251 lines.
 
 A [DisplayID 2.1a](standards/displayid/README.md) extension uses the structure byte `0x20`. The 1.3 generation uses `0x12`. New sections use a 121-byte payload including fill. In a mixed document the 1.x sections precede the 2.x sections. Check both sets of timings if you need an older host to find a mode.
 
@@ -118,6 +134,8 @@ Check the exact CTA video identification code (VIC) when a mode needs 4:2:0 over
 In an edit plan, use `add_video_mode`, `set_video_mode`, `move_video_mode` or `remove_video_mode` with `y420_only` set to `true` for a 4:2:0-only list. Set `record_index` to the data block's zero-based position and `index` to its local row where applicable. A removal also checks `vic` against the selected row. Set `position` to insert or `new_index` to move. To edit the complete list in one operation, use `set_y420_video_modes`. To start another list, use **CTA controls… → 4:2:0-only TV resolutions** or set `create` to `true` with at least one VIC and no `record_index`. Use **Edit** on the record header to replace the whole list. Inside **Show N resolutions**, each **Edit** changes one entry.
 
 A 4:2:0-only list holds 1–30 entries. For an offline draft, confirm **Allow repeated codes (CRU)** for repeats within this list and **Allow unassigned codes in offline draft** for reserved bytes. Plans use `allow_repeats` and `allow_unassigned` independently. Both directions preserve each byte, including different native flags on repeated codes. A code shared with another list still prevents conversion. The editor checks the 4:2:0 map and HDMI links and verifies that a reverse conversion would recover the starting bytes. In a plan, use `edit_list` with `group` set to `video`, `action` set to `to-y420` or `to-video`, the physical `block` and zero-based record `index`. For a collection inside DisplayID, include its `collection_index`.
+
+The video list shows the allowed line counts and calculated rates for CTA video codes with more than one vertical total. The rates use the displayed clock. A single code still occupies one entry. When the source can choose a pixel repetition code in the AVI InfoFrame, the list shows the permitted codes. Add one to the code for the number of transmissions per pixel. An EDID does not record the transmitter's selection.
 
 ### Choose established modes
 
@@ -171,13 +189,31 @@ Before adding a CTA Type VIII code, use the base Established Timing bit or CTA V
 
 A [CTA Type VIII record](https://studylib.net/doc/28165048/cta-861.7-final) can hold 29 one-byte codes or 14 two-byte codes. Preference code 254 selects only the first DMT in the first CTA Type VIII record, counting physical and embedded CTA collections in document order. The code list records what the display advertises. Check the modes offered by the Linux driver after a trial.
 
+### Digital Packet Video Link
+
+For a DPVL 1.0 display, **Fields** and the extension list show the native panel, packet transport and frame buffer separately. The panel can have different dimensions from the buffer. Neither supplies a selectable raster timing. A delay of 00h means zero, while FFh means that completion takes longer than 1.6 seconds and VESA recommends polling the monitor over USB. See [VESA DPVL 1.0, Tables 3-2 and 5-1 through 5-14](https://archive.org/download/VESAPublicStandards/VESA%20Public%20Standards.zip/VESA%20Public%20Standards/DPVL/DPVLv1.pdf#page=55).
+
+With both scaling widths present, the inspector distinguishes integer-only and variable shrinkage and expansion. The editor preserves the original packet capabilities during unrelated edits. Checked files cannot add or replace these capabilities. Activation requires the original DPVL blocks. An unknown layout remains available for raw inspection and offline drafts.
+
 ### DisplayPort compression and color
 
-Look for **DID DisplayPort** in the field list. An external DisplayPort receiver and an embedded panel have different stream and overlap rules. A Type VII timing that needs compression pass-through requires a usable target in a VESA organization block. Leave that block in place when copying, removing or reordering timings. The [DisplayPort checks](standards/displayport/README.md) show how the flags and fractions are stored. An EDID file cannot establish the current physical link rate.
+Look for **DID DisplayPort** in the field list. An external DisplayPort receiver and an embedded panel have different stream and overlap rules. For Type VII Display Stream Compression (DSC) pass-through, keep the VESA organization block that supplies the target rate. A zero integer part leaves the rate unresolved. The [DisplayPort checks](standards/displayport/README.md) show how the flags and fractions are stored. An EDID file cannot establish the current physical link rate.
+
+Checked export and activation can retain an existing DSC warning when you make an unrelated edit. Keep the affected record unchanged. Both checks reject edits that introduce missing or conflicting pass-through targets. If the integer is zero and the fraction is nonzero, adding, changing or duplicating that record requires an offline draft. You can export a file with a repaired target. To activate that repair, the original display data must already advertise the target rate and pass-through for that timing.
+
+The EDID sRGB flag requires the [standard primaries and white point](standards/color/README.md). EDID Wizard uses 2.20 as an approximation for the gamma field of a new sRGB declaration. The full transfer curve is piecewise. A file can retain a different original value, including the 2.50 example in [E-EDID A1 §6.1](https://glenwing.github.io/docs/VESA-EEDID-A1.pdf#page=25). A new EDID 1.4 gamma reference (FFh) needs transfer data. Changing the index or coordinates of an additional white point creates a new reference when its gamma is FFh. For DisplayID 0Eh, inspect each listed transfer record. A declared response needs at least one stored value. A single implicit endpoint cannot supply the curve.
+
+A DisplayID interface combination can name a custom color space (upper digit 7) or custom transfer function (lower digit A). [DisplayID 2.1a Table 4-30](standards/color/README.md) requires a separate definition. The editor can preserve these codes. It cannot verify a newly selected definition, so choose **Save an offline draft** for new custom combinations.
 
 ### HDMI Forum versions
 
 EDID Wizard uses only version 1 of the HDMI Forum vendor-specific data block (HF-VSDB) or sink capability data block (HF-SCDB) to determine link limits or edit individual fields. You can inspect other versions and preserve their bytes. If either the original or the candidate contains an unsupported version, checked export and activation are blocked, even for an unrelated change. Choose **Save an offline draft** or use `--draft` to keep the edit.
+
+The [HDMI checks](standards/hdmi/README.md) cover the six original fixed link rates, blanking, audio and compressed line size. A timing above the simple clock estimate needs an exact match to the original timing and sampling format. The calculation uses 32-channel PCM at 48 kHz as a reference. The display file cannot reveal the actual audio load or negotiated rate.
+
+The HDMI compatibility profile pairs codes for four UHD modes. HDMI VICs 1, 2, 3 and 4 correspond to CTA VICs 95, 94, 93 and 98 in that order. The editor reports missing partners in physical HDMI declarations. The EDID alone cannot establish the HDMI edition. Adding a legacy HDMI code still requires a matching regular CTA video entry.
+
+The [editor’s HDMI profile](standards/hdmi/README.md) favors CTA Type VII over DisplayID Type I and CTA Type VIII over the DisplayID VESA timing bitmap. The review flags coexisting alternatives and identifies whole sections whose signals fit 18-byte descriptors. Check the available slots and timing preferences before moving any entry.
 
 ### CTA records and display limits
 
@@ -195,9 +231,9 @@ In a `set_hdmi_latency` plan step, use `"unknown": ["video", "interlaced_audio"]
 
 ### HDMI audio
 
-In **Expert → Extensions → CTA controls → HDMI audio**, set the stream count and leave the descriptor list empty for multistream audio. New blocks use the short form from HDMI 2.1b Amendment A2 §10.3.3, Table 10-10. Edits retain the count byte in older blocks. In a plan, omit `descriptors` from `set_hdmi_audio` to preserve existing rows or send `[]` to remove them.
+In **Expert → Extensions → CTA controls → HDMI audio**, set the stream count and leave the descriptor list empty for multistream audio. New blocks use the [short form with a stream-control byte](standards/audio/README.md). Edits retain the count byte in older blocks. In a plan, omit `descriptors` from `set_hdmi_audio` to preserve existing rows or send `[]` to remove them.
 
-For [legacy HDMI 3D audio](https://www.astrodesign.co.jp/english/astro/Update/model/VA-1845/Manual_Ver1_00_UtilitySoft.pdf#page=152), select LPCM or One Bit Audio, 9–32 channels, sample rates and a shared speaker layout. LPCM uses sample sizes. One Bit Audio uses a format-specific byte.
+For [legacy HDMI 3D audio](https://www.astrodesign.co.jp/english/astro/Update/model/VA-1845/Manual_Ver1_00_UtilitySoft.pdf#page=152), select LPCM or One Bit Audio, 9–32 channels, sample rates and a shared speaker layout. LPCM uses sample sizes. One Bit Audio uses a format-specific byte. The editor checks every row against the common layout. An unchanged record retains any hidden bits in the header, descriptors and layout. To edit a record with such bits, first review and repair the complete record in **Record… → Edit raw bytes**. It uses the transmission limits of 12, 24 or 32 channels for layout 1, 2 or 3 respectively. The check applies only to the [legacy HDMI 3D descriptor form](standards/audio/README.md). It cannot establish which speakers are connected.
 
 In **CTA controls… → Add audio format**, choose the format and any extension first. **Use CRU defaults** fills the visible fields for that codec. Review channels, rates and profiles against your receiver before applying. The button is unavailable for DRA, which has no named preset in CRU 1.5.3. Existing descriptors and saved plans keep their values.
 
@@ -295,9 +331,15 @@ A refresh cap also filters [18-byte descriptors in CTA extensions](https://www.s
 
 On DisplayPort and eDP, Linux may derive its variable refresh interval from an EDID 1.4 continuous frequency flag and a range-only descriptor. The same descriptor also limits fixed rates. When narrowing the interval would exclude a retained fixed mode, apply the refresh cap first and then set the narrower interval. Turning variable refresh off clears the flag for that descriptor. This can stop Linux from inferring additional modes. Inspect the resulting mode list before keeping a trial.
 
+New Adaptive-Sync descriptors use the six-byte layout from [DisplayID 2.1a Table 4-51](standards/displayid/README.md). You can edit known fields in a longer descriptor, reorder entries and remove them. The editor preserves the unknown bytes. It cannot add a new entry to a longer layout. Adding or changing unknown bytes in imported data requires an offline draft. Removing them from a retained six-byte range also requires a draft.
+
 A DisplayID Adaptive-Sync descriptor can use zero as its encoded minimum. To turn VRR off in a plan, set both bounds of the VRR goal to zero. A new or changed Adaptive-Sync maximum needs an advertised CVT reduced blanking v3 timing at that nominal rate. An exact refresh cap can remove the matching timing if its actual clock puts it above the ceiling. The editor then checks for a lower matching maximum and removes a descriptor that no longer has one. Check the remaining ranges in the preview.
 
-With HDMI Forum VRR enabled, a zero maximum follows the active progressive timing at 50 Hz or above. A new fixed maximum must be achievable with the advertised timings and link. Fast Vactive can extend that fixed limit when the display also declares negative MVRR support. Linux activation also checks the rates DRM derives from the listed timings and the modes it infers from frequency ranges. Switching to zero fails activation if either set of rates would widen the original range. Neither supplies evidence for a higher fixed maximum.
+**Calculated rates** in the inspector use [DisplayID 2.1a Table 4-52](standards/displayid/README.md#adaptive-sync). For example, an encoded 48–120 Hz range at 3840 × 2160 can give a 47.925 Hz minimum on a 60 Hz RB3 base and 47.931 Hz on a 120 Hz base. The 60 Hz base still caps operation at 60 Hz. The descriptor’s 120.078 Hz upper tolerance applies to the 120 Hz base. A zero minimum leaves the lower limit undefined.
+
+The readout shows up to six matching RB3 timings, with the maximum rate first. It keeps the encoded values visible and skips the calculation if there are multiple Adaptive-Sync blocks or no RB3 match at the maximum. Actual playback depends on the source, link and display.
+
+With HDMI Forum VRR enabled, the editor interprets a zero maximum relative to the active timing. Its compatibility checks use progressive timings at 50 Hz or above. A new fixed maximum must be achievable with the advertised timings and link. Fast Vactive can extend that fixed limit when the display also declares negative MVRR support. Linux activation also checks the rates DRM derives from the listed timings and the modes it infers from frequency ranges. Switching to zero fails activation if either set of rates would widen the original range. Neither supplies evidence for a higher fixed maximum.
 
 For example, a 2560 × 1440 DisplayID Type X standard CVT timing at nominal 100 Hz can yield 99.974 Hz in the file and 100.012 Hz in Linux. If a 110 Hz cap removes the only timing supporting a fixed 100 Hz VRR maximum, switching to zero would let Linux exceed the old maximum. The cap disables HDMI VRR in that case. It can retain a mode-dependent range when both the listed and Linux rates fit.
 
@@ -317,14 +359,16 @@ A refresh cap can lower the HDMI VRR maximum further than the requested ceiling.
 
 - **Automatic PC**, **Automatic HDTV** and **Automatic CRT** choose a matching reference mode at the requested rate. When no reference fits, PC and HDTV use CVT-RB and CRT uses CVT. **Native PC** and **Native HDTV** keep the normal-rate geometry while changing the clock.
 - **Exact** and **Exact reduced** keep the original sync polarities when replacing a timing with separate sync. Override them with `"polarity": [true, false]` for positive horizontal and negative vertical sync. **Exact CRT** derives its pulse widths and polarities from CVT.
-- The four methods ending in `-standard` preserve the entered width and target the requested refresh, following [CRU’s timing options](https://www.monitortests.com/forum/Thread-Custom-Resolution-Utility-CRU). For the rounding rules in [VESA CVT 1.2](https://glenwing.github.io/docs/VESA-CVT-1.2.pdf) and [GTF 1.1](https://glenwing.github.io/docs/VESA-GTF-1.1.pdf), choose `cvt`, `cvt-rb`, `cvt-rb2` or `gtf`. Check the resulting width as well as the rate.
+- The four methods ending in `-standard` preserve the entered width and target the requested refresh, following [CRU’s timing options](https://www.monitortests.com/forum/Thread-Custom-Resolution-Utility-CRU). For the rounding rules in [VESA CVT 1.2](https://glenwing.github.io/docs/VESA-CVT-1.2.pdf) and [GTF 1.1](https://glenwing.github.io/docs/VESA-GTF-1.1.pdf), choose `cvt`, `cvt-rb`, `cvt-rb2` or `gtf`. Check the resulting width as well as the rate. Direct interlaced `cvt-rb2` is a [legacy compatibility calculation](standards/timing/README.md). A request for 60 fields per second produces 30 frames per second. CVT 2.0 and 2.1 specify progressive scan for RB2 and RB3.
+- With **VESA GTF**, choose one input under **Calculate from**. In a plan, supply one of `refresh_hz` (field rate), `h_rate_khz` (line rate) or `pixel_clock_khz`. An explicit clock must fit the destination clock step. If the hardware cannot generate the ideal clock, [VESA’s GTF Appendix A, p.30](https://vesa.app.box.com/s/vcocw3z73ta09txiskj7cnk6289j356b/file/769079003152) recommends running the calculator again with the nearest achievable pixel clock as the sole input. Check the resulting rate. GTF rounds a calculated clock once, directly to 10 kHz for a detailed descriptor or DisplayID Type I and to 1 kHz for Type VII.
+- In a base EDID 1.4 descriptor, `"margins": true` calculates 1.8% borders with `gtf`, `cvt` or `cvt-rb`. Do not combine calculated margins with explicit borders. Direct GTF, CVT and CVT-RB v1 clear inherited borders on base 1.4 replacements unless you supply them explicitly. Direct CVT-RB2 clears both borders and requires zero if you specify them. Manual edits can keep them. Neither RB2 nor RB3 has a margins option. [E-EDID A2 §3.12](https://glenwing.github.io/docs/VESA-EEDID-A2.pdf#page=51) puts the borders outside both the addressable image and blanking. [EDID 1.3](https://glenwing.github.io/docs/VESA-EEDID-A1.pdf#page=23) uses the earlier counting rule. The editor shows the EDID 1.4 totals alongside the CRU and Linux counts when they differ.
 - Native DisplayID Type X with `cvt-rb2` accepts `min_vblank_us` of 460 or 300. The shorter interval requires interface support. CTA Type X RB2 uses 460 µs. For either RB2 or RB3 with an alternate minimum, activation requires a matching signal in the original display data. The editor reports when calculated blanking falls short of the request.
 - DisplayID Type X can specify CVT reduced blanking version 3. With standard blanking intervals, 1920 × 1080 at 60 Hz requires 133.367 MHz. The extra 350 parts per million and rounding up to the next kHz put the delivered rate slightly above 60 Hz. An exact 60 Hz limit excludes this timing. See the [timing examples](standards/timing/README.md).
 - Pixel clocks are in kHz in plans and **Fields**. Base, CTA and VTB detailed descriptors use 10 kHz increments up to 655,350 kHz. DisplayID Type I also uses 10 kHz increments, up to 167,772,160 kHz. Type VII uses 1 kHz increments up to 16,777,216 kHz. These are encoding limits. Check the display’s actual limits and the resulting rate after the timing generator rounds a request.
 - In **Expert → Fields**, DisplayID SDR brightness is separate from the panel’s native luminance and CTA HDR values. A field marked **unspecified** supplies no evidence for a new claim. Check the [SDR brightness example](standards/displayid/README.md#native-luminance-and-sdr-brightness) before changing a range.
 - Stereo declarations are specific to a signal. Native DisplayID stereo timings need a matching generation of the stereo interface record. A display range alone cannot authorize a new stereo format for activation. See [stereo and tiled displays](standards/displayid/README.md#stereo-and-tiled-displays).
 - **DisplayID product** and the standard **DisplayID fields** in **Tiled display layout** accept decimal product codes or `0x` followed by one to four hexadecimal digits. For CRU’s hexadecimal `1234`, enter `0x1234` or `4660`. See [CRU tile entry](#cru-tile-entry) for the four-digit format and one-based locations.
-- Removing a tile record or reordering DisplayID sections can change [which tile Linux sees](standards/linux/README.md#which-tile-linux-sees). If the newly selected tile has a different layout or identifier, the editor blocks activation. You can still export a valid file. An identical fallback or removal with no tile left does not trigger this check.
+- Removing a tile record or reordering DisplayID sections can change [which tile Linux sees](standards/linux/README.md#which-tile-linux-sees). While any tile remains, activation requires the same selected layout and identifier and the same combined single-monitor flag. Removing an earlier tile can change that flag even when the final record is unchanged. You can still export a valid file. Removing every tile does not trigger this check.
 - For an interlaced preset, specify full-frame dimensions and the field rate. Review both field and frame information. A strict refresh limit uses actual signal rates and their applicable alternates. For example, 60.32 Hz exceeds a 60 Hz cap even if a menu rounds it to 60. Linux can also generate a slightly faster alternate. The alternate for VICs 6 and 7 is about 60.002 Hz, so an exact 60 Hz limit removes those entries.
 - The legacy HDMI TMDS clock uses 5 MHz steps through 340 MHz. Zero leaves the clock unspecified. Deep Color and dual-link DVI require an explicit legacy clock. The Forum maximum character rate covers rates above 340 MHz, in 5 MHz steps through 600 MHz. Zero leaves the legacy limit in effect. A Forum limit of 600 MHz cannot by itself authorize 297 MHz if the legacy limit is 225 MHz. Higher TMDS rates require SCDC.
 - When adding an HDMI or HDMI Forum record, **Use CRU defaults → Yes** sets 340 MHz for HDMI or 600 MHz with SCDC for HDMI Forum. In `add_hdmi_support` and `add_hdmi_forum` plans, use `cru_defaults` set to `true`. Both clocks are unspecified by default. For an existing record, **CRU default** fills only the clock or rate. **Clear maximum** enters zero. Review the SCDC setting separately.
@@ -338,6 +382,20 @@ A refresh cap can lower the HDMI VRR maximum further than the requested ceiling.
 - To clear just the two limits, open **Edit… → VRR range**, enter `0` in both fields and select **Keep VRR feature flags when clearing the range (CRU) → Yes**. In a `set_vrr_range` plan, use `range_only` set to `true`. Check **HDMI Forum features** before export. Retained features may still allow variable refresh or require an offline draft.
 - In **Quick fix → Adjust HDR** and **Expert → Fields**, a minimum luminance in cd/m² must be positive and at most 1% of the encoded peak. Entering 50 cd/m² for the peak stores code 1, about 51.095 cd/m². A minimum of 0.51 fits. A minimum of 0.511 exceeds the limit. This applies whether you edit the two values together or separately.
 
+For example, this plan replaces the first base timing in an EDID 1.4 file. GTF at a 60 kHz horizontal rate produces a 158.4 MHz pixel clock with 32 pixels on each side and 19 lines on each edge. The EDID 1.4 totals are 2640 × 1152 at 52.0833 Hz. Linux and CRU use 2576 × 1114 at 55.1981 Hz for the same bytes. Check both against the original panel limits before accepting the edit.
+
+```json
+[
+  {
+    "type": "program_timing",
+    "params": {
+      "target": "base", "replace_index": 0, "method": "gtf",
+      "width": 1920, "height": 1080, "h_rate_khz": 60, "margins": true
+    }
+  }
+]
+```
+
 ### CRU tile entry
 
 In **Expert → Extensions**, open the DisplayID section and choose **DisplayID controls… → Tiled display layout**. The **Tile editor** menu switches between two ways to enter a revision 0 record. Review the selected form before saving.
@@ -348,13 +406,15 @@ In **Expert → Extensions**, open the DisplayID section and choose **DisplayID 
 | Vendor ID in DisplayID 1.x | Three uppercase letters such as `ABC` | Three letters or six hexadecimal digits such as `414243` |
 | Vendor ID in DisplayID 2.x | `AA-BB-CC` | `AABBCC` |
 | Product ID for decimal 4660 | `4660` or `0x1234` | `1234` |
-| Serial number | 1–4294967295 | Same range or blank to encode zero |
+| Serial number | 0–4294967295 in 1.x, 1–4294967295 in 2.x | 1–4294967295 or blank to encode zero |
 
 In CRU mode a new record defaults to **Single** under **Physical enclosures** and **Display at tile location** for both behaviors. Single-tile behavior also offers scaling and cloning. CRU mode converts unknown behavior codes to **Other** on save. For a plan, set `cru_layout` to `true` in `set_displayid_tiled_topology`. Use one-based locations, integer `product_code` values such as `4660` and `serial_number` set to `0` for blank.
 
 Each grid dimension is 1–64 tiles. Enter the size of one tile, 1–65536 pixels per axis. Each bezel value and the pixel multiplier range from 0 to 255. Multiply the value by the multiplier and divide by ten for pixels. For example, a value of 4 and a multiplier of 5 mean 2 pixels.
 
-Keep a blank serial, a legacy vendor ID that does not decode to three uppercase letters or a position outside the grid as an offline draft. For checked export, supply a positive multiplier for nonzero bezels and for every DisplayID 2.x single enclosure, even with zero bezels. A valid file can still fail activation if the tile Linux sees has changed.
+For checked export, use a positive multiplier for nonzero bezels. Even with zero bezels, DisplayID 1.3 requires it for **multiple enclosures** and DisplayID 2.x requires it for **a single enclosure**. In a two-tile grid the partial-tile behavior bits are ignored. Check them again if you resize the grid.
+
+A blank CRU serial is valid in 1.x. Keep it as a draft in 2.x. Use a draft for a legacy vendor ID that does not decode to three uppercase letters or a position outside the grid. Linux groups tiles by the vendor, product and serial bytes. Changing that identifier can join unrelated displays, so activation blocks a changed tile even when it passes checked export.
 
 For a repeated tile, choose **Edit** on its own row. Other records keep their bytes. CRU reads the first 22 payload bytes of a tile from the matching DisplayID generation. If the header changes or extra bytes would be lost, compare the displayed header and trailing bytes, then select **Replace the tile header and discard any trailing bytes**. Choose **Review changes** and **Keep as offline draft**. Repeated tiles and conversions from unsupported headers or oversized records stay offline. A shorter payload cannot supply all fields. For a repair plan, include the zero-based `record_index` and the full original record as hexadecimal `reviewed_tile`, including its three-byte header and any trailing bytes.
 
@@ -389,12 +449,12 @@ Select the receiving **Resolution block** and, if applicable, the **DisplayID ti
 
 | Action | What to check |
 | --- | --- |
-| **Paste** beside the list | Appends a copy. A saved row with a matching layout in the current document can transfer byte for byte. Other transfers open a manual calculation. A list with extra descriptor bytes requires a matching layout. |
+| **Paste** beside the list | Appends a copy. A saved row with a matching layout in the current document can transfer byte for byte. Other transfers open a manual calculation. A list with extra descriptor bytes requires a matching layout. A bordered timing cannot move or copy directly between the EDID 1.4 base and CTA or VTB when the same bytes would change the totals. |
 | **More… → Paste here** | Replaces a separate-sync or DisplayID timing, even in a full list. The receiver keeps its stereo and display settings. A changed DisplayID pixel grid gets a new inferred picture aspect. For a composite-sync destination use **Edit → Paste as CRU 1.5.3** and review the conversion to digital separate sync. |
-| **Edit** or **+ Add** → **Paste timing** | Transfers the signal and compatible metadata. Type I and VII can share stereo and, at unchanged dimensions, the copied picture aspect. Check the receiver’s image size and color flags. |
+| **Edit** or **+ Add** → **Paste timing** | Transfers the signal and compatible metadata. It stops if the destination would count the copied borders differently. Type I and VII can share stereo and, at unchanged dimensions, the copied picture aspect. Check the receiver’s image size and color flags. |
 | **Edit** or **+ Add** → **Paste as CRU 1.5.3** | Uses CRU’s metadata rules below. Inspect the size, aspect and sync polarities under **Review changes** before accepting. |
 
-For **Paste as CRU 1.5.3**, a nonzero stereo mode transfers only within the same timing type. Across EDID, Type I and Type VII, a nonzero source leaves the receiving stereo mode in place. Mono clears it. EDID takes the source borders, or zero from DisplayID. CRU derives the image size in millimetres by dividing the active width and the lines per field by four and rounding down. A 1920 × 1080 interlaced timing gives 480 × 135 mm. These values can differ from the physical screen size. In a `program_timing` plan, set `"cru_image_size": true` for the same calculation on the encoded EDID timing. Omit both explicit image dimensions.
+For **Paste as CRU 1.5.3**, a nonzero stereo mode transfers only within the same timing type. Across EDID, Type I and Type VII, a nonzero source leaves the receiving stereo mode in place. Mono clears it. EDID takes the source borders, or zero from DisplayID. Selecting a direct VESA formula after pasting recalculates the timing without reusing the pasted borders. CRU derives the image size in millimetres by dividing the active width and the lines per field by four and rounding down. A 1920 × 1080 interlaced timing gives 480 × 135 mm. These values can differ from the physical screen size. In a `program_timing` plan, set `"cru_image_size": true` for the same calculation on the encoded EDID timing. Omit both explicit image dimensions.
 
 CRU writes a DisplayID picture aspect of 1:1. In records with a preference flag, EDID clears the preference and a compatible DisplayID timing supplies its own. Type VII revision 2 uses that bit for 4:2:0. The editor keeps the receiver’s setting when the bit has a different meaning.
 
@@ -653,6 +713,8 @@ Use `edid-wizard validate candidate.bin --original original.bin --json` to compa
 For a readable DisplayID 1.x section, the editor can report two compatibility warnings based on `edid-decode` 1.32.0. One flags product type 0 in the first section. The other flags a missing preferred DisplayID timing, even if the base EDID has one. The preference check requires a fully decoded 1.x-only chain with a timing that can carry the preference bit. A list of timing codes alone cannot set it. These warnings do not by themselves prevent export or activation.
 
 For a new signal, the editor checks the original scan and clock limits. A static DisplayID range can constrain blanking and interlace. An adaptive refresh range alone cannot establish support for a fixed timing. On an [EDID 1.4 discrete display](https://glenwing.github.io/docs/VESA-EEDID-A2.pdf#page=28), you can rearrange the listed signals. During activation, each additional timing and each explicit fractional companion must have support in the original display data. This also applies to declarations that generic Linux DRM skips. Widening a descriptor or changing the continuous frequency flag in the candidate cannot supply new evidence of support.
+
+A standard resolution stores a size and refresh rate. Linux may calculate the blanking and pixel clock from the display’s range descriptor. If the review shows two clocks, check the larger one before using the mode. In a [secondary GTF example](standards/timing/README.md#secondary-gtf), the same 1920 × 1200 entry at 100 Hz gives 302.980 MHz with full arithmetic and 522.589 MHz in the Linux calculation. A 400 MHz limit rules out that edit. The original bytes can still be inspected in a draft.
 
 For the established 1152 × 870 timing at 75 Hz, [Linux DRM](https://codebrowser.dev/linux/linux/drivers/gpu/drm/drm_edid.c.html#628) can use 1152 × 864 instead. The inventory retains the declared Macintosh mode. Validation also accounts for the Linux mode’s 108 MHz clock. An interlaced timing can be present in the EDID and absent from the driver’s mode list.
 

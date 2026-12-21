@@ -132,6 +132,38 @@ def test_final_display_read_cannot_commit_a_competing_writer(lab, monkeypatch, o
     assert lab.writes == [(PORT, EDIT)] and len(lab.restores) == (1 if operation == "one-shot" else 0)
 
 
+def test_grace_confirmation_preserves_a_writer_edited_during_recovery_reload(lab):
+    roots = lab.roots
+    previous = install(lab)
+    trial = install(lab, data=NEXT, grace=True)
+    assert lab.reboot(trial) == "record-test-boot"
+    assert apply.apply_installed(PORT, trial.installation_id, state_dir=roots.state)
+    writer = roots.primary(PORT, "systemd")[1]
+    recovery = roots.grace_files(PORT)
+    changed = writer.read_bytes() + b"# local change\n"
+    saved = {p: p.read_bytes() for p in [*recovery, roots.record(PORT), previous.backup_path, trial.backup_path]}
+
+    def change_writer(args, **kwargs):
+        result = lab.services.dispatch(args, **kwargs)
+        if args == ["systemctl", "daemon-reload"] and not recovery[-1].exists():
+            writer.write_bytes(changed)
+        return result
+
+    lab.services.run.side_effect = change_writer
+    with pytest.raises(PersistenceRollbackError, match="Installed file changed during confirmation") as failure:
+        persist.confirm_grace(
+            PORT, confirm=True, state_dir=roots.state, expected_installation_id=trial.installation_id,
+        )
+    assert isinstance(failure.value.__cause__, ConfirmGateError)
+    journal = json.loads(roots.journal(PORT).read_bytes())
+    assert str(writer) in journal["failure"] and writer.read_bytes() == changed
+    assert all(p.read_bytes() == content for p, content in saved.items())
+    assert all(str(p) not in journal["files"] for p in (trial.backup_path, previous.backup_path))
+    # Recovery files are restored, but the changed writer prevents automatic re-enablement.
+    assert lab.services.enabled == {writer.name}
+    assert lab.writes == [(PORT, NEXT)] and not lab.restores
+
+
 @pytest.mark.parametrize("reenable", [False, True], ids=["disable-writer", "reenable-recovery"])
 def test_grace_confirmation_rechecks_services_after_the_final_display_read(lab, monkeypatch, reenable):
     roots = lab.roots
@@ -474,6 +506,58 @@ def test_backup_permission_loss_is_not_reported_as_corruption(lab, monkeypatch):
 @pytest.fixture
 def pair(lab):
     return [(port, install(lab, port).installation_id) for port in (PORT, OTHER)]
+
+
+def test_group_removal_cannot_refresh_a_retained_backup_after_replacement(lab, pair):
+    tx, records, _ = _manage._prepare_removal(pair, lab.roots)
+    first = records[0]
+    for owner in records:
+        _manage._retain_removal(tx, owner)
+    # Keep the old inode alive. A restored copy can have identical contents and permissions.
+    original = first.backup.rename(first.backup.with_suffix(".saved"))
+    first.backup.write_bytes(original.read_bytes())
+    first.backup.chmod(original.stat().st_mode & 0o777)
+    before = state(lab)
+    with pytest.raises(RuntimeError, match="Invalid retained backup"):
+        tx.retain_backup(first.connector, first.installation_id)
+    with pytest.raises(PersistError, match="Reviewed installation changed") as failure:
+        tx.check_owner()
+    assert str(first.backup) in str(failure.value)
+    journal_files = tx.serialize()["files"]
+    assert all(str(r.backup) not in journal_files for r in records)
+    assert state(lab) == before and not tx.journal.exists() and not lab.writes
+
+
+def test_inventory_distinguishes_a_saved_grace_marker_from_an_orphan(lab):
+    roots = lab.roots
+    trial = install(lab, grace=True)
+    marker = roots.grace_files(PORT)[0]
+    saved = marker.with_name(f"pending-backup-{PORT}")
+    saved.write_bytes(marker.read_bytes())
+    assert _manage.remove(PORT, "systemd", roots, confirm=True, expected_installation_id=trial.installation_id)
+    assert persist.list_installations(state_dir=roots.state) == []
+    saved.rename(marker)
+    assert persist.list_installations(state_dir=roots.state) == [PORT]
+    assert trial.backup_path.is_file() and not lab.writes
+
+
+def test_missing_trial_markers_cannot_hide_a_prior_owner_after_service_directory_change(lab, tmp_path):
+    roots = lab.roots
+    trial = install(lab, grace=True)
+    pending, installed, _, recovery = roots.grace_files(PORT)
+    pending.unlink()
+    installed.unlink()
+    # The old service is still installed even when the caller selects a new unit directory.
+    elsewhere = replace(roots, services=str(tmp_path / "new-services"))
+    before = state(lab)
+    lab.services.run.reset_mock()
+    with pytest.raises(ValueError, match="Prior recovery state is incomplete"):
+        _manage.install(
+            PORT, NEXT, "systemd", elsewhere, confirm=True, grace=False, expected_original=lab.active,
+            expected_previous_installation_id=trial.installation_id,
+        )
+    assert recovery.is_file() and recovery.name in lab.services.enabled
+    assert state(lab) == before and not lab.services.run.called and not lab.writes
 
 
 def test_removal_with_different_directories_cannot_retire_owners(lab, pair, tmp_path):

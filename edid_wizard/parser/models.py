@@ -87,6 +87,8 @@ class DisplayDescriptor:
     """Generic EDID Display Descriptor."""
     tag: int
     raw: bytes
+    # DCM 1.0 §3. Red, green and blue (a3, a2) pairs, in signed hundredths.
+    dcm_coefficients: tuple[tuple[int, int], ...] | None = None
 
     @property
     def text(self) -> str | None:
@@ -188,6 +190,45 @@ class CvtTiming:
     def h_active(self) -> int:
         a, b = map(int, self.aspect_ratio.split(":"))
         return self.v_active * a // (8 * b) * 8
+
+
+@dataclass(frozen=True, slots=True)
+class DpvlBlock:
+    """DPVL-EXT 1.0. Native panel size, packet transport and frame buffer are independent.
+
+    The maximum transmission rate is in millions of 24-bit words per second.
+    Porches are vertical front, sync, back (lines), then horizontal front, sync,
+    back (pixels). A delay of None exceeds 1.6 seconds. VESA recommends USB polling.
+    A packet_mask of None preserves an unresolved low-byte placement at 17h.
+    """
+
+    raw: bytes
+    version: int
+    protocol_version: int
+    level: int
+    native_width: int
+    native_height: int
+    min_refresh_hz: int | None
+    max_refresh_hz: int | None
+    transmission_rate: int
+    porches: tuple[int, int, int, int, int, int]
+    control_mask: int
+    buffer_width: int
+    buffer_height: int
+    color_formats: int
+    rgb_bits: tuple[int, int, int]
+    mono_bits: int
+    packet_mask: int | None
+    scaling_flags: int
+    max_expansion: int
+    max_shrinkage: int
+    max_input_width: int | None
+    max_output_width: int | None
+    transparency_bits: int
+    gamma_bits: tuple[int, int, int]
+    misc_flags: int
+    delay_indices: tuple[int, ...]
+    delays_ps: tuple[int | None, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -924,6 +965,19 @@ class DisplayIdEotf:
     raw_payload: bytes
     curves: tuple[bytes, ...] = ()
     transfer_id: int = 0
+    record_index: int = 0
+
+    @property
+    def has_transfer_data(self) -> bool:
+        """Does a declared curve carry data beyond the implicit white endpoint?"""
+        if not self.raw_payload or not self.curves:
+            return False
+        # DisplayID 1.3 §4.11, Table 4-46. Bit 7 identifies a white curve first.
+        # Bit 6 identifies individual responses, following white if present.
+        control = self.raw_payload[0]
+        if control & 0x40:
+            return any(self.curves)
+        return bool(control & 0x80 and self.curves[0])
 
 
 @dataclass
@@ -1062,6 +1116,7 @@ class DisplayIdBlock:
     interfaces: list[DisplayIdInterfaceFeatures] = field(default_factory=list)
     displayport: list[DisplayIdDisplayPort] = field(default_factory=list)
     brightness_ranges: list[DisplayIdBrightnessRange] = field(default_factory=list)
+    eotfs: list[DisplayIdEotf] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -1074,7 +1129,7 @@ class Extension:
 
     index: int
     raw: bytes
-    decoded: CtaBlock | DisplayIdBlock | DisplayInfoBlock | VtbBlock | LocalizedBlock | None = None
+    decoded: CtaBlock | DisplayIdBlock | DisplayInfoBlock | VtbBlock | LocalizedBlock | DpvlBlock | None = None
     error: str | None = None
 
     @property

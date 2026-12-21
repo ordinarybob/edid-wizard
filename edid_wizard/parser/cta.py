@@ -134,7 +134,7 @@ def dynamic_hdr_issues(metadata: HdrDynamicMetadata) -> Iterator[str]:
 # lanes at 16, 20 and 24 Gbit/s respectively. Zero means no FRL.
 FRL_GBPS = (0, 9, 18, 24, 32, 40, 48, 64, 80, 96)
 
-# HDMI 2.1 §10.3.2 and Linux DRM. The clock numerator is divided by
+# Linux DRM and libdisplay-info. The clock numerator is divided by
 # KSliceAdjust for the actual pixel encoding. Keep the selector separately.
 DSC_SLICES = ((0, 0), (1, 340), (2, 340), (4, 340), (8, 340), (8, 400), (12, 400), (16, 400))
 
@@ -176,7 +176,7 @@ def _hdmi_video(payload: bytes) -> tuple[int, int, int] | None:
 def _parse_3d_from_hdmi_vsdb(
     payload: bytes, warnings: list[str], *, individual: list[tuple[int, int, int]] | None = None,
 ) -> list[Cta3dStructure]:
-    """HDMI 1.4b section 8.3.2. Masks refer to the first 16 SVD positions."""
+    """HDMI 3D masks refer to the first 16 SVD positions."""
     try:
         video = _hdmi_video(payload)
     except ValueError as error:
@@ -299,7 +299,7 @@ def _parse_hf_vsdb(payload: bytes, *, require_v1: bool = False) -> HfVsdb:
         result.issues.append(f"FRL selector {frl} requires at least {minimum} MHz TMDS, got {rate} MHz")
     if result.dsc_frl_rate > frl:
         result.issues.append("DSC FRL rate exceeds the HDMI Forum FRL rate")
-    # HDMI 2.1 §10.3.2, pp. 348–350. The two QMS flags in byte 11 are independent.
+    # In the Forum record, the two QMS flags in byte 11 are independent.
     # Keep these as declaration issues so an inherited defect can be inspected or repaired.
     if result.dsc_1p2:
         if not frl:
@@ -325,7 +325,7 @@ def _parse_hf_vsdb(payload: bytes, *, require_v1: bool = False) -> HfVsdb:
 
 
 def _parse_hdmi_vsdb(payload: bytes) -> HdmiVsdb:
-    """Decode HDMI 1.4b Table 8-16, indexing from the first OUI byte."""
+    """Decode the HDMI VSDB, indexing from the first OUI byte."""
     if len(payload) < 3:
         raise ValueError("HDMI VSDB payload too short for OUI")
     if payload[:3] != OUI_HDMI:

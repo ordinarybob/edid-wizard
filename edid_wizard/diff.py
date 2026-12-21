@@ -17,6 +17,7 @@ from .parser.models import (
     DisplayDescriptor,
     DisplayIdBlock,
     DisplayIdEnumeratedTiming,
+    DisplayIdEotf,
     DisplayIdTiming,
     EdidData,
     HdrStaticMetadata,
@@ -90,19 +91,18 @@ def _displayid_payload_indices(value: DisplayIdBlock) -> set[int]:
     represented.update(t.record_index for t in value.enumerated_timings)
     represented.update(t.record_index for t in value.code_lists)
     represented.update(t.record_index for t in value.nested_cta_records)
+    represented.update(t.record_index for t in value.eotfs)
+    represented.update(t.record_index for t in value.interfaces)
+    represented.update(t.record_index for t in value.timing_ranges)
+    represented.update(t.record_index for t in value.adaptive_sync)
+    # Only the singleton metadata below lacks a physical record index.
     metadata = {
         0: value.product_identity,
         0x20: value.product_identity,
         1: value.display_params,
         0x21: value.display_params,
-        0x09: value.timing_ranges,
-        0x25: value.timing_ranges,
-        0x0E: value.eotf,
-        0x0F: value.interface_features,
-        0x26: value.interface_features,
         0x12: value.tiled_topology,
         0x28: value.tiled_topology,
-        0x2B: value.adaptive_sync,
     }
     return {
         i for i, record in enumerate(value.data_blocks)
@@ -110,7 +110,7 @@ def _displayid_payload_indices(value: DisplayIdBlock) -> set[int]:
     }
 
 
-def _leaves(path: str, value: Any) -> Iterator[tuple[str, Any]]:
+def _leaves(path: str, value: Any, *, index_eotfs: bool = False) -> Iterator[tuple[str, Any]]:
     """Emit native, JSON-safe scalar values even when adding or removing a whole section."""
     if value is None:
         return
@@ -139,6 +139,10 @@ def _leaves(path: str, value: Any) -> Iterator[tuple[str, Any]]:
         if value.text is not None:
             field_name = {0xFC: "monitor_name", 0xFF: "monitor_serial"}.get(value.tag, "text")
             yield f"{path}.{field_name}", value.text
+        elif value.dcm_coefficients is not None:
+            for color, (a3, a2) in zip(("red", "green", "blue"), value.dcm_coefficients, strict=True):
+                yield f"{path}.dcm.{color}_a3", a3 / 100
+                yield f"{path}.dcm.{color}_a2", a2 / 100
         elif value.tag not in (0xFD, 0xFA, 0xF7, 0xF8, 0x10):
             yield f"{path}.payload", value.raw[5:].hex()
     elif not isinstance(value, type) and is_dataclass(value):
@@ -160,10 +164,21 @@ def _leaves(path: str, value: Any) -> Iterator[tuple[str, Any]]:
                 }
             ):
                 continue
-            if isinstance(value, DisplayIdBlock) and name in {"data_blocks", "timings", "enumerated_timings"}:
-                continue
+            if isinstance(value, DisplayIdBlock):
+                if name in {"data_blocks", "timings", "enumerated_timings", "eotfs"}:
+                    continue
+                if name == "eotf" and value.eotfs:
+                    # The singular attribute aliases the last decoded curve.
+                    physical = index_eotfs or len(value.eotfs) > 1
+                    for curve in value.eotfs:
+                        prefix = f"{path}.records[{curve.record_index}]" if physical else path
+                        yield from _leaves(f"{prefix}.eotf", curve)
+                    continue
             key = name + "_code" if isinstance(value, HdrStaticMetadata) and name.endswith("luminance") else name
             yield from _leaves(f"{path}.{key}", getattr(value, name))
+        if isinstance(value, DisplayIdEotf) and value.raw_payload:
+            # White, individual and parametric selectors can change with identical samples.
+            yield f"{path}.control", value.raw_payload[0]
         if isinstance(value, DetailedTiming) and value.interlaced:
             yield f"{path}.frame_v_active", value.frame_v_active
             yield f"{path}.frame_v_total", value.frame_v_total
@@ -189,7 +204,7 @@ def _leaves(path: str, value: Any) -> Iterator[tuple[str, Any]]:
         yield path, value
 
 
-def _document_fields(edid: EdidData) -> Iterator[tuple[str, Any]]:
+def _document_fields(edid: EdidData, indexed_eotfs: set[int]) -> Iterator[tuple[str, Any]]:
     yield from _leaves("base", edid.base)
     if not edid.extensions:
         # Also support callers constructing EdidData directly.
@@ -203,18 +218,27 @@ def _document_fields(edid: EdidData) -> Iterator[tuple[str, Any]]:
             yield f"{prefix}.error", ext.error
         if ext.decoded is not None:
             name = {
-                0x02: "cta", 0x10: "vtb", 0x40: "display_info", 0x50: "localized", 0x70: "displayid",
+                0x02: "cta", 0x10: "vtb", 0x40: "display_info", 0x50: "localized", 0x60: "dpvl", 0x70: "displayid",
             }.get(ext.tag, "data")
-            yield from _leaves(f"{prefix}.{name}", ext.decoded)
+            yield from _leaves(f"{prefix}.{name}", ext.decoded, index_eotfs=ext.index in indexed_eotfs)
         elif ext.tag == 0xF0 and not ext.error:
             for offset, tag in enumerate(ext.raw[1:127], 1):
                 if tag:
                     yield f"{prefix}.block_map[{offset}]", tag
 
 
+def _indexed_eotfs(original: EdidData, modified: EdidData) -> set[int]:
+    """Use physical record labels on both sides if either has repeated transfer records."""
+    return {
+        ext.index for doc in (original, modified) for ext in doc.extensions
+        if isinstance(ext.decoded, DisplayIdBlock) and sum(r.tag == 0x0E for r in ext.decoded.data_blocks) > 1
+    }
+
+
 def _field_changes(original: EdidData, modified: EdidData) -> list[dict[str, Any]]:
-    before = dict(_document_fields(original))
-    after = dict(_document_fields(modified))
+    indexed_eotfs = _indexed_eotfs(original, modified)
+    before = dict(_document_fields(original, indexed_eotfs))
+    after = dict(_document_fields(modified, indexed_eotfs))
     changes = []
     covered = set()
     for key in dict.fromkeys((*before, *after)):
@@ -282,6 +306,8 @@ def _opaque_displayid_changes(original: EdidData, modified: EdidData) -> Iterato
             x, y = old.payload, new.payload
             if old.tag != new.tag or old.revision != new.revision or len(x) != len(y) or x == y:
                 continue
+            if old.tag == 0x0E:
+                continue  # The transfer summary includes opaque records with their payloads.
             if old.tag == 0x7E and not old.revision and (
                 (a.displayport and x.startswith(_VESA_OUI)) or (b.displayport and y.startswith(_VESA_OUI))
             ):
@@ -295,8 +321,9 @@ def _opaque_displayid_changes(original: EdidData, modified: EdidData) -> Iterato
 
 def diff_edid_fields_text(edid1: EdidData, edid2: EdidData) -> list[str]:
     """Report human-readable field changes. Never parse these lines to reconstruct JSON."""
-    before = _fields_to_ordered_dict(format_all_fields(edid1))
-    after = _fields_to_ordered_dict(format_all_fields(edid2))
+    indexed_eotfs = _indexed_eotfs(edid1, edid2)
+    before = _fields_to_ordered_dict(format_all_fields(edid1, indexed_eotfs=indexed_eotfs))
+    after = _fields_to_ordered_dict(format_all_fields(edid2, indexed_eotfs=indexed_eotfs))
     result = []
     for key in dict.fromkeys((*before, *after)):
         if key != "Checksum" and before.get(key) != after.get(key):

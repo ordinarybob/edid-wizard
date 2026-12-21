@@ -60,6 +60,7 @@ from ._logging import apply_log_format
 from ._naming import validate_connector
 from .format import (
     cta_record_summary,
+    displayid_adaptive_rates,
     format_all_fields,
     format_audio_block,
     format_colorimetry,
@@ -75,6 +76,7 @@ from .modifier.dispatch import _kv_to_kwargs as _kv_to_kwargs
 from .modifier.hdmi import _is_forum
 from .parser import DisplayIdBlock, EdidData, HfVsdb, parse_edid
 from .parser.cta import HF_FLAGS, _parse_hf_vsdb, resolve_vic
+from .signals import inventory
 from .system import list_drm_connectors, read_all_edids
 
 _format_dtd_line = format_dtd_line
@@ -89,8 +91,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         return inspect_recovery(args)
     profiles: dict[str, Any] = {}
     edid = load_document(args.file, getattr(args, "input_format", "auto"), profiles)
-    fields = format_all_fields(edid)
-    document = editor.inspect_document(edid)
+    modes = inventory(edid)
+    calculated_rates = displayid_adaptive_rates(edid, modes)
+    fields = format_all_fields(edid, calculated_rates=calculated_rates)
+    document = editor.inspect_document(edid, modes=modes, calculated_rates=calculated_rates)
     warnings = list(dict.fromkeys([*document["warnings"], *format_warnings(edid)]))
     if json_requested(args):
         data = {
@@ -136,6 +140,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             print(f"Model year:      {feat.model_year}")
         elif feat.manufacture_year is not None:
             print(f"Manufacture date: {labels['Manufacture Date']}")
+
+    for label, value in fields:
+        if label.startswith("Display Color Management "):
+            print(f"{label}: {value}")
 
     # Base block detailed timings
     if b.detailed_timings:
@@ -224,7 +232,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     # DisplayID extension
     if edid.displayid is not None:
         did = edid.displayid
-        did_fields = format_displayid(edid)
+        did_fields = format_displayid(edid, calculated_rates=calculated_rates)
         print(f"\nDisplayID v{did.version_major}.{did.version_minor}")
 
         if did.product_identity is not None:
@@ -244,9 +252,12 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             if dp.color_depth is not None:
                 print(f"  Color depth:   {dp.color_depth}-bit")
 
+        prefixes = (
+            "DID Native Color Depth", "DID Color Coordinates", "DID Chromaticity",
+            "DID Color and EOTF", "DID CTA Record", "DID Adaptive Sync", "DID Transfer Curves",
+        )
         for label, value in did_fields.items():
-            if label.startswith(("DID Native Color Depth", "DID Color Coordinates", "DID Chromaticity",
-                                 "DID Color and EOTF", "DID CTA Record")) or label.endswith("Luminance (cd/m²)"):
+            if label.startswith(prefixes) or label.endswith("Luminance (cd/m²)"):
                 print(f"  {label.removeprefix('DID ')}: {value}")
 
         if did.timings:

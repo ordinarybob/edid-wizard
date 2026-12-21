@@ -89,8 +89,18 @@ def _curves(data: bytes, warnings: list[str]) -> tuple[DisplayInfoCurve, ...]:
     return tuple(curves)
 
 
+DIGITAL_ZERO_CROSSOVER = (
+    "DI-EXT crossover 0000h denotes analog input. Use FFFFh for a single link or specify the crossover in MHz."
+)
+
+
+def digital_zero_crossover(raw: bytes) -> bool:
+    """Recognize the illustrative digital exception without treating it as a timing constraint."""
+    return raw[:2] == b"\x40\x01" and raw[2] != 0 and raw[12:14] == b"\0\0"
+
+
 def _clock_limits(block: bytes, warnings: list[str]) -> tuple[int | None, int | None, int | None]:
-    """Table 3-9 uses little endian words. Examples 2 and 4 also use zero for no crossover."""
+    """Table 3-9 uses little endian words. Read the zero in examples 2 and 4 with separate advice."""
     interface, mapping = block[2], block[8]
     if not interface:
         if any(block[3:14]):
@@ -108,7 +118,7 @@ def _clock_limits(block: bytes, warnings: list[str]) -> tuple[int | None, int | 
     if crossover in (0, 65535):
         if mapping == 0x48:
             warnings.append("Dual-link high-resolution data requires a crossover frequency")
-    elif interface in (2, 8):
+    elif interface in (2, 8) or mapping == 0x24:
         warnings.append("Single-link interface declares a crossover frequency")
     if interface in (2, 8) and mapping in (0x48, 0x49):
         warnings.append("Single-link interface declares a dual-link data format")

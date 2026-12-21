@@ -91,6 +91,20 @@ def check_basic():
     validate_candidate(basic.raw, basic.raw)
     pcm = edit.add_audio_format(empty, 1, 2, [32, 44.1, 48], bit_depths=[16])
     assert pcm.raw == document(cta(hx("23 09 07 01")))
+    # HDMI 1.3a §7.3 names all three rates. CTA-I Table 68 encodes depth
+    # independently. Linux HDA's 16-bit baseline is an implementation choice.
+    for rate, mask in ((32, 1), (44.1, 2), (48, 4)):
+        one = edit.add_audio_format(basic, 1, 2, [rate], bit_depths=[16])
+        assert one.raw == document(cta(bytes([35, 9, mask, 1])))
+        validate_candidate(basic.raw, one.raw)
+    validate_candidate(basic.raw, pcm.raw)
+    for depth, mask in ((20, 2), (24, 4)):
+        extra = edit.add_audio_format(basic, 1, 2, [32, 44.1, 48], bit_depths=[depth])
+        assert extra.raw == document(cta(bytes([35, 9, 7, mask])))
+        validate_export(basic.raw, extra.raw)
+        rejected("Audio format 1", validate_candidate, basic.raw, extra.raw)
+    faster = edit.add_audio_format(basic, 1, 2, [96], bit_depths=[16])
+    rejected("Audio format 1", validate_candidate, basic.raw, faster.raw)
     assert edit.remove_audio_format(pcm, 0).raw == basic.raw
     rejected("remove audio", set_cta_header, pcm, basic_audio=False)
     for block in (hx("23 09 07 01"), STEREO, hx("e4 11 12 34 56"), hx("e2 12 01"), ROOM, hx("e3 14 20 00")):
@@ -153,6 +167,38 @@ def check_sads():
                     rejected("reserved flag", edit.set_audio_format, edited, 0, format_flags=1 << bit)
                     invalid = document(cta(STEREO, b"\x23" + wire[:2] + bytes([ext << 3 | 1 << bit])))
                     rejected("reserved flag", validate_export, source.raw, invalid)
+    # Philips PHL01EA, audio-phl01ea offsets 164–175 in a synthetic four-descriptor block.
+    philips = sink(hx("2c 57 07 01 78 06 60 5d 07 00 67 04 03"))
+    ac4 = philips.cta.audio_data_block[1]
+    assert (ac4.format_code, ac4.format_code_extension, ac4.max_channels) == (15, 12, None)
+    assert ac4.sample_rates_khz == [44.1, 48] and ac4.format_flags == 0
+    assert edit.set_audio_format(philips, 1).raw == philips.raw
+    narrowed = edit.set_audio_format(philips, 1, sample_rates_khz=[48])
+    assert narrowed.raw == document(cta(hx("2c 57 07 01 78 04 60 5d 07 00 67 04 03")))
+    assert edit.set_audio_format(narrowed, 1, sample_rates_khz=[44.1, 48]).raw == philips.raw
+    # Width and retention only. The byte is not a decoder feature list.
+    from edid_wizard.parser._cta_audio import parse_audio_data_block
+
+    for code in range(9, 14):
+        for flags in range(256):
+            wire = bytes([8 * code + 1, 4, flags])
+            item, = parse_audio_data_block(wire)
+            assert (item.format_code, item.format_flags, item.max_bitrate_kbps) == (code, flags, None)
+            old = sink(STEREO, bytes([35]) + wire)
+            changed = edit.set_audio_format(old, 0, sample_rates_khz=[44.1])
+            assert changed.raw == document(cta(STEREO, bytes([35, 8 * code + 1, 2, flags])))
+    assert AUDIO_EXTENSION_NAMES[7] == "DRA"
+    for extension in (7, 12, 14):
+        for flags in range(8):
+            channels = 8 if extension == 7 else None
+            first = 0x7F if channels else 0x78
+            data = bytes([35, first, 4, 8 * extension + flags])
+            doc = sink(STEREO, data)
+            item, = doc.cta.audio_data_block
+            assert (item.format_code_extension, item.max_channels, item.format_flags) == (extension, channels, flags)
+            assert edit.set_audio_format(doc, 0).raw == doc.raw
+            changed = edit.set_audio_format(doc, 0, sample_rates_khz=[44.1])
+            assert changed.raw == document(cta(STEREO, data[:2] + bytes([2, data[3]])))
     for n in range(1, 33):
         for bit, depth in enumerate(DEPTHS):
             encoded = edit.add_audio_format(source, 15, n, [48], format_code_extension=13, bit_depths=[depth])
@@ -211,6 +257,19 @@ def check_speakers():
     assert [r["decoder_field"] for r in positions if r["sadb_decoder_j"] == "1"] == [
         "fl_fr", "lfe", "fc", "ls_rs", "bc", "flc_frc", "bl_br",
     ]
+    # CTA-861.7 Table 80 has its own field order. Do not substitute the
+    # decoder's newer names or apply the SADB deprecations to room speakers.
+    assert [r["field"] for r in positions if r["sadb_7"] == "1"] == [
+        "fl_fr", "lfe", "fc", "bl_br", "bc", "flc_frc", "flw_frw", "tpfl_tpfr", "tpc", "tpfc", "ls_rs",
+    ]
+    assert [int(r["bit"]) for r in positions if r["sadb_i"] != r["sadb_7"]] == list(range(12, 19))
+    for bit in range(12, 19):
+        mask = 1 << bit
+        assert positions[bit]["spm"] == "1"
+        old = sink(b"\x83" + mask.to_bytes(3, "little"))
+        retained = edit.set_speaker_allocation(old, fl_fr=True)
+        assert retained.raw == document(cta(b"\x83" + (mask | 1).to_bytes(3, "little")))
+        assert any("deprecated speaker" in s for s in observations(retained))
     ids = sorted(int(i) for r in positions for i in r["ids"].split())
     assert ids == list(range(28))
     assert set(SPEAKER_IDS) == {*ids, 31}
@@ -276,6 +335,24 @@ def check_multiplicity():
 
 def check_room():
     src = sink(SOUND)
+    # Omitted triples must stay absent even when their initial values are known.
+    short = edit.set_room_configuration(src, 1)
+    assert short.raw == document(cta(SOUND, ROOM))
+    room = short.cta.room_configuration
+    assert room.maximum_dm is None and room.display_position is None
+    # Editor behavior for an explicit scale triple. When spatial coordinates are unsupported,
+    # CTA-I §7.5.15 requires the five-byte payload above.
+    scales = edit.set_room_configuration(short, 1, maximum_dm=(16, 16, 8))
+    assert scales.raw == document(cta(SOUND, hx("e8 13 00 01 00 00 10 10 08")))
+    assert scales.cta.room_configuration.maximum_dm == (16, 16, 8)
+    assert scales.cta.room_configuration.display_position is None
+    validate_export(short.raw, scales.raw)
+    rejected("coordinate maxima", edit.set_room_configuration, src, 1, speaker_count=2,
+             has_locations=True, display_position=(0, 1, 0))
+    for size in (4, 7, 9):
+        payload = hx("80 01 00 00 10 10 08 00 40 00")[:size]
+        truncated = bytes([0xE1 + size, 19]) + payload
+        rejected("Room Configuration", validate_draft, document(cta(SOUND, truncated)))
     # The default XYZ scalars are 16/16/8 dm and initial display position 0/1/0.
     full = edit.set_room_configuration(src, 1, speaker_count=2, has_locations=True,
                                        maximum_dm=(16, 16, 8), display_position=(0, 1, 0))
@@ -361,8 +438,79 @@ def check_locations():
     assert parse_edid(large).cta.room_configuration.speaker_count == 32
 
 
+def _check_hdmi_fields(source):
+    # edid-decode 910ce5d9 cta_hdmi_speaker_map, PB1 bit 0 first. The editor rejects bit 6 on export.
+    fields = (
+        "FL FR", "LFE1", "FC", "BL BR", "BC", "FLC FRC", "", "FLW FRW",
+        "TpFL TpFR", "TpC", "TpFC", "LS RS", "LFE2", "TpBC", "SiL SiR", "TpSiL TpSiR",
+        "TpBL TpBR", "BtFC", "BtFL BtFR", "TpLS TpRS", "LSd RSd", "", "", "",
+    )
+    # EP 2629540 B1 Tables 50, 76 and 52. Table 76 gives explicit bits for 22.2.
+    # Match identities from ITU-R BS.2159-4 Type B, SMPTE 2036-2 and IEC 62574 ed. 1.
+    type_b = {"FL", "FR", "FC", "LFE1", "LS", "RS", "BL", "BR", "TpFL", "TpFR", "LFE2", "TpBC"}
+    uhd = {
+        "FL", "FR", "FC", "LFE1", "BL", "BR", "FLC", "FRC", "BC", "LFE2", "SiL", "SiR",
+        "TpFL", "TpFR", "TpFC", "TpC", "TpBL", "TpBR", "TpSiL", "TpSiR", "TpBC", "BtFC", "BtFL", "BtFR",
+    }
+    full = uhd | {"FLW", "FRW", "LS", "RS", "LSd", "RSd", "TpLS", "TpRS"}
+    for speakers, count, expected in ((type_b, 12, 0x00390F), (uhd, 24, 0x07F73F), (full, 32, 0x1FFFBF)):
+        mask = sum(1 << bit for bit, group in enumerate(fields) if group and set(group.split()) <= speakers)
+        assert mask == expected and len(speakers) == count
+        assert {name for bit, group in enumerate(fields) if mask & (1 << bit) for name in group.split()} == speakers
+
+    vector = hx("eb 12 00 01 01 0b 04 05 0f 39 00 10")
+
+    def refuse(index, value, reason):
+        raw = vector[:index] + bytes([value]) + vector[index + 1:]
+        rejected(reason, validate_export, source.raw, document(cta(raw)))
+
+    # A one-bit mask checks byte order during inspection only. For rejection, alter a full valid allocation.
+    assert len(fields) == 24 and {i for i, group in enumerate(fields) if not group} == {6, 21, 22, 23}
+    for bit, group in enumerate(fields):
+        isolated = vector[:8] + (1 << bit).to_bytes(3, "little") + vector[11:]
+        assert sink(isolated).cta.hdmi_audio.speaker_mask == 1 << bit
+        if not group:
+            index = 8 + bit // 8
+            refuse(index, vector[index] | (1 << (bit % 8)), "speaker mask")
+    refuse(8, 14, "speaker mask")  # The editor requires the front pair.
+    for value in range(16):
+        if value not in (1, 9):
+            refuse(4, value, "format_code")
+        if value not in (1, 2, 3):
+            refuse(11, value << 4, "layout")
+    for index, reserved, reason in ((2, 0xF8, "reserved"), (3, 0xF8, "reserved"), (4, 0xF0, "format_code"),
+                                    (5, 0xE0, "reserved"), (6, 0x80, "reserved"), (7, 0xF8, "reserved"),
+                                    (11, 0x0F, "layout")):
+        for bit in range(8):
+            if reserved & (1 << bit):
+                refuse(index, vector[index] | (1 << bit), reason)
+
+    # The editor encodes each maximum as channels minus one. Use the largest full allocation.
+    for code, flags, rate, rate_mask in ((1, 1, 48, 4), (9, 0, 44.1, 2)):
+        for bit, frequency in enumerate(RATES):
+            wire = vector[:4] + bytes([code, 11, 1 << bit, flags]) + vector[8:]
+            assert sink(wire).cta.hdmi_audio.descriptors[0].sample_rates_khz == [frequency]
+        # One Bit Audio has an opaque format byte instead of the three LPCM depth bits.
+        for bit in range(3 if code == 1 else 8):
+            wire = vector[:4] + bytes([code, 11, rate_mask, 1 << bit]) + vector[8:]
+            item = sink(wire).cta.hdmi_audio.descriptors[0]
+            assert item.format_flags == 1 << bit
+            assert item.bit_depths == ([DEPTHS[bit]] if code == 1 else [])
+        for channels in range(1, 33):
+            wire = vector[:4] + bytes([code, channels - 1, rate_mask, flags]) + hx("bf ff 1f 30")
+            if channels < 9:
+                rejected("channels", validate_export, source.raw, document(cta(wire)))
+                continue
+            entry = (code, channels, [rate], flags)
+            edited = edit.set_hdmi_audio(source, 1, descriptors=[entry], speaker_mask=0x1FFFBF, layout=3)
+            assert edited.raw == document(cta(wire))
+            assert edited.cta.hdmi_audio.descriptors[0].max_channels == channels
+            validate_export(source.raw, edited.raw)
+
+
 def check_hdmi():
     source = sink()
+    _check_hdmi_fields(source)
     table = rows("hdmi")
     assert len(table) == 10
     for r in table:
@@ -385,6 +533,36 @@ def check_hdmi():
             assert audio.descriptors == [] and audio.speaker_mask is None and audio.layout is None
         validate_export(source.raw, written.raw)
         validate_candidate(written.raw, written.raw)
+    # The editor limits each legacy descriptor to the selected layout's channel count.
+    # It permits smaller counts and does not require all speakers to be present.
+    reason = "HDMI 3D speaker layout"
+    for layout, limit, mask in ((1, 12, 0x390F), (2, 24, 0x07F73F), (3, 32, 0x1FFFBF)):
+        allocation = mask.to_bytes(3, "little") + bytes([layout << 4])
+        for code, flags, rate, rate_mask in ((1, 1, 48, 4), (9, 0, 44.1, 2)):
+            exact = edit.set_hdmi_audio(source, 1, descriptors=[(code, limit, [rate], flags)],
+                                        speaker_mask=mask, layout=layout)
+            wire = hx("eb 12 00 01") + bytes([code, limit - 1, rate_mask, flags]) + allocation
+            assert exact.raw == document(cta(wire))
+            validate_export(source.raw, exact.raw)
+            smaller = edit.set_hdmi_audio(source, 1, descriptors=[(code, 12, [rate], flags)],
+                                          speaker_mask=mask, layout=layout)
+            validate_candidate(exact.raw, smaller.raw)
+            if limit == 32:
+                continue
+            # A valid first entry cannot hide the impossible second one.
+            entries = [(code, limit, [rate], flags), (code, limit + 1, [rate], flags)]
+            rejected(reason, edit.set_hdmi_audio, source, 1, descriptors=entries, speaker_mask=mask, layout=layout)
+            over = hx("ef 12 00 02") + wire[4:8] + bytes([code, limit, rate_mask, flags]) + allocation
+            inherited = sink(over)
+            assert inherited.cta.hdmi_audio.descriptors[1].max_channels == limit + 1
+            validate_draft(inherited.raw)
+            for check in (validate_export, validate_candidate):
+                rejected(reason, check, exact.raw, inherited.raw)
+            unrelated = set_cta_header(inherited, underscan=True)
+            assert unrelated.raw == document(cta(over, flags=0xC0))
+            validate_export(inherited.raw, unrelated.raw)
+            validate_candidate(inherited.raw, unrelated.raw)
+            validate_export(inherited.raw, exact.raw)
     older = sink(hx("e3 12 01 00"))
     assert not any("deprecated HDMI 3D audio" in w for w in observations(older))
     assert edit.set_hdmi_audio(older, 4).raw == document(cta(hx("e3 12 03 00")))
@@ -398,13 +576,6 @@ def check_hdmi():
     for wire, reason in (("e2 12 04", "non-mixed"), ("e3 12 01 01", "count"),
                          ("e3 12 01 07", "count"), ("e1 12", "header")):
         rejected(reason, validate_draft, document(cta(hx(wire))))
-    vector = hx("eb 12 00 01 01 0b 04 05 0f 39 00 10")
-    for index, value, reason in ((2, 8, "reserved"), (3, 9, "reserved"), (4, 2, "format_code"),
-                                 (5, 7, "channels"), (5, 32, "reserved"), (6, 132, "reserved"),
-                                 (7, 13, "reserved"), (8, 14, "speaker mask"), (8, 65, "speaker mask"),
-                                 (10, 32, "speaker mask"), (11, 0, "layout"), (11, 17, "layout"), (11, 64, "layout")):
-        raw = vector[:index] + bytes([value]) + vector[index + 1:]
-        rejected(reason, validate_export, source.raw, document(cta(raw)))
     for audio, required, reason in ((hx("23 4d 02 00"), STEREO, "One Bit Audio requires"),
                                     (SOUND, ROOM, "LPCM 3D audio requires")):
         validate_export(source.raw, document(cta(audio)))

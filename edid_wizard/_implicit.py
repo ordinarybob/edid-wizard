@@ -55,33 +55,54 @@ def established(width: int, height: int, rate: int, interlaced: bool) -> VideoMo
     return mode
 
 
-def _gtf(width: int, height: int, rate: int, curve: bytes | None) -> VideoMode:
+def _gtf(
+    width: int, height: int, rate: int, curve: bytes | None, *, drm: bool, legacy_pair: bool = False,
+) -> VideoMode:
+    """Compute GTF geometry. Explicit and inferred entries handle invalid blanking differently."""
     # The kernel uses the estimated line frequency for the clock, quantizing
     # the available active interval in half-millisecond steps per second.
     line_hz = (height + 1) * rate * 2_000 // ((1_000_000 - 550 * rate) // 500)
     lines = height + 1 + (550 * line_hz + 500_000) // 1_000_000
     c, m, secondary = 30, 300, False
     if curve is not None:
-        if len(curve) != 7 or not curve[1]:
+        if len(curve) != 7 or not any(curve[1:]):
             raise ValueError("Invalid secondary GTF breakpoint")
-        if (line_hz + 500) // 1000 > 2 * curve[1]:
+        # Linux standard_timing_level needs a nonzero breakpoint for a 1.3
+        # standard pair. The 1.4 and range-inference paths use the range flag.
+        if (not legacy_pair or curve[1] != 0) and (line_hz + 500) // 1000 > 2 * curve[1]:
             c2, k, j2 = curve[2], curve[5], curve[6]
             slope = int.from_bytes(curve[3:5], "little")
-            if c2 < j2 or not k or not slope:
+            if not (c2 or j2):
                 raise ValueError("Invalid secondary GTF coefficients")
             secondary = (c2, slope, k, j2) != (80, 600, 128, 40)
-            c = (j2 + (c2 - j2) * k // 256) // 2
+            # GTF 1.1 p.11 permits K=0, giving C'=J and M'=0. For C<J
+            # drm_gtf_mode_complex truncates the signed quotient toward zero.
+            delta = (c2 - j2) * k
+            adjustment = abs(delta) // 256
+            c = (j2 + (adjustment if delta >= 0 else -adjustment)) // 2
             m = slope * k // 256
-    duty = c * 1000 - m * 1_000_000 // line_hz
+    numerator = m * 1_000_000
+    if drm:
+        # Linux v6.16 drm_modes.c:865–866,967–968 and Makefile:1061.
+        # The int product wraps before division by unsigned hfreq_est.
+        numerator &= 0xFFFFFFFF
+    duty = c * 1000 - numerator // line_hz
     if not 0 < duty < 100_000:
         raise ValueError("GTF does not produce a usable duty cycle")
     blank = (width * duty // (100_000 - duty) + 8) // 16 * 16
     total = width + blank
     sync = (total + 50) // 100 * 8
-    if not sync or blank // 2 < sync or lines < height + 4:
-        raise ValueError("GTF does not produce usable blanking")
-    return VideoMode(0, width, height, rate, "", total * line_hz // 1000,
+    clock_hz = total * line_hz
+    if drm and total > 0xFFFF:
+        raise ValueError("GTF horizontal total exceeds the 16-bit Linux DRM field")
+    if drm and clock_hz > 0xFFFFFFFF:
+        raise ValueError("GTF pixel clock product exceeds 32-bit Linux DRM arithmetic")
+    return VideoMode(0, width, height, rate, "", clock_hz // 1000,
                      total, blank // 2 - sync, sync, lines, 1, 3, secondary, not secondary)
+
+
+def _usable_gtf_blanking(mode: VideoMode) -> bool:
+    return mode.h_sync_width > 0 and mode.h_front_porch >= 0 and mode.v_blanking >= 4
 
 
 def _cvt(width: int, height: int, rate: int, *, reduced: bool = False) -> VideoMode:
@@ -130,7 +151,11 @@ def standard(
         return match
     if revision >= 4 and formula not in (0, 2):
         return _cvt(width, height, rate)
-    return _gtf(width, height, rate, data if revision >= 3 and formula == 2 else None)
+    curve = data if revision >= 3 and formula == 2 else None
+    mode = _gtf(width, height, rate, curve, drm=drm, legacy_pair=revision == 3)
+    if not _usable_gtf_blanking(mode):
+        raise ValueError("GTF does not produce usable blanking")
+    return mode
 
 
 def cvt_width(limits: DisplayRangeLimits) -> int:
@@ -152,9 +177,15 @@ def _range_candidates(limits: DisplayRangeLimits, revision: int, reduced: bool) 
             yield _cvt(w, h, 60, reduced=reduced)
         else:
             curve = limits.formula_data if limits.timing_support == 2 else None
-            mode = _gtf((w + 4) // 8 * 8, h, 60, curve)
+            mode = _gtf((w + 4) // 8 * 8, h, 60, curve, drm=True)
             # drm_mode_fixup_1366x768 adjusts the active size and sync position.
-            yield replace(mode, width=w, h_front_porch=mode.h_front_porch + 1) if w == 1366 else mode
+            if w == 1366:
+                mode = replace(mode, width=w, h_front_porch=mode.h_front_porch + 1)
+            # drm_mode_validate_basic rejects sync before the active width.
+            # Prune that optional proposal, without relaxing explicit pairs or
+            # the arithmetic limits in _gtf (drm_modes.c, drm_probe_helper.c).
+            if _usable_gtf_blanking(mode):
+                yield mode
 
 
 def inferred(

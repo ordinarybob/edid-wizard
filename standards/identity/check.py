@@ -140,6 +140,24 @@ def transports():
     validate_export(base(cid), b + section)
     validate_export(old, cta)
     validate_candidate(old, cta)
+    # UEFI ADV and the IEEE MA-L example 00-00-1A. Use actual assignments
+    # to test preservation, without deriving a general rule from the names.
+    adv = bytes.fromhex("04 96")
+    assert decode_pnp_id(adv) == "ADV"
+    fixed = base(adv, 1)
+    amd = fixed + checksum(bytes.fromhex("02 03 0b 00 41 01 e4 21 1a 00 00"))
+    named = fixed + checksum(bytes.fromhex("02 03 0f 00 41 01 e8 21 1a 00 00 00 41 42 43"))
+    replaced = fixed + checksum(bytes.fromhex("02 03 0b 00 41 01 e4 21 03 0c 00"))
+    assert parse_edid(amd).product_information.identifier == "00-00-1A"
+    assert parse_edid(replaced).product_information.identifier == "00-0C-03"
+    validate_candidate(amd, named)
+    try:
+        validate_candidate(amd, replaced)
+    except ValueError as error:
+        assert "CTA product identifier differs" in str(error)
+    else:
+        raise AssertionError("A replacement OUI was accepted under the unchanged PNP ID")
+
     missing = b + checksum(bytes.fromhex("02 03 06 00 41 01"))
     for fn in (validate_candidate, validate_export):
         try:

@@ -123,10 +123,54 @@ def identity():
         rejects(read.parse_base_block, replace(blob, pos, bytes([255 ^ blob[pos]])))
     for truncated in (blob[:-1], blob + b"\0", blob[:127] + bytes([blob[127] ^ 1])):
         rejects(read.parse_base_block, truncated)
+    # Match the published Appendix A example 1 payload sum using our own serial number.
+    sample = replace(blob, 12, b"\xf1")
+    assert sum(sample[:127]) % 256 == 0x66 and sample[127] == 0x9A
+    assert read.parse_base_block(sample).serial_number == 0xABCDEFF1
+    try:
+        read.parse_base_block(sample[:127] + b"\x0b")
+    except ValueError as exc:
+        assert "stored=0x0B" in str(exc) and "computed=0x9A" in str(exc), exc
+    else:
+        raise AssertionError("Accepted the sample checksum with a nonzero block sum")
     for revision in range(5):
         parsed = read.parse_base_block(base(revision))
         assert (parsed.edid_version, parsed.edid_revision) == (1, revision)
     rejects(validated_document, replace(blob, 18, b"\x02\0"))
+    # Public X.Org EDID records from Debian #589373, #503447 and #630728, in revision order.
+    captures = (
+        ("SEC", 0x4845, 0xF9, bytes.fromhex(
+            "00ffffffffffff004ca345480000000000120100802115780a0ae59757548b27"
+            "225054000000010101010101010101010101010101018f1b0082502022301030"
+            "13004bcf100000190000000f0000000000000000002387026401000000fe0053"
+            "414d53554e470a2020202020000000fe004c544e3135344154313046303100f9"
+        )),
+        ("SAM", 0x1C73, 0x2B, bytes.fromhex(
+            "00ffffffffffff004c2d731c00000000180701012d1c1552e80d99a057479826"
+            "10484cfffe0045596159818001010101010101010101f91520f830581f202040"
+            "13000bc81000001eea24006041002830306013000bc81000001e302a00985100"
+            "2a40307013000bc81000001e000000fd0032a01e450b000a202020202020002b"
+        )),
+        ("LPL", 0xA105, 0x1D, bytes.fromhex(
+            "00ffffffffffff00320c05a10000000000110102802517780a1c859a59528d28"
+            "245054000000010101010101010101010101010101019525a04051840c304020"
+            "13006fe610000019000000000000000000000000000000000000000000fe004c"
+            "475068696c6970734c43440a000000fe004c503137315750342d544c5032001d"
+        )),
+    )
+    for rev, (manufacturer, model, checksum, raw) in enumerate(captures):
+        assert len(raw) == 128 and not sum(raw) % 256 and raw[126:] == bytes((0, checksum))
+        doc = parse_edid(raw)
+        assert (doc.base.edid_version, doc.base.edid_revision) == (1, rev)
+        assert (doc.base.manufacturer_id, doc.base.model_code) == (manufacturer, model)
+        assert serialize(doc) == raw
+    # A synthetic v2 header in the historical SiS layout. A valid 256-byte sum does not make it a 1.x pair.
+    v2 = bytearray(256)
+    v2[:8] = bytes.fromhex("20 6b5a 1b49 02 cf07")
+    v2[0x41] = 3
+    v2[0x76:0x7A] = bytes.fromhex("0004 0003")
+    v2[-1] = -sum(v2) % 256
+    rejects(validated_document, bytes(v2))
     rejects(validated_document, replace(blob, 18, b"\1\5"))
     for rev, limit in ((3, 53), (4, 54)):
         doc = parse_edid(base(rev))
@@ -160,6 +204,14 @@ def features():
     for n in range(256):
         f = read.parse_base_block(replace(sink.raw, 23, bytes([n]))).features
         assert f.gamma == (None if n == 255 else (100 + n) / 100)
+        if n != 255:
+            assert edit.set_base_features(sink, gamma=f.gamma).raw == replace(sink.raw, 23, bytes([n]))
+    # A2 §3.6.3 and Verification Guide Tables 3-13 and 3-14 include 00h although A2 Table 3.13 starts at 01h.
+    assert edit.set_base_features(sink, gamma=1.0).raw == replace(sink.raw, 23, b"\0")
+    empty = base(count=1) + CTA
+    rejects(validate_export, empty, replace(empty, 23, b"\xff"))
+    curve = set_display_transfer(parse_edid(empty), 0, [3, 13, 23, 33, 43, 53, 63, 1023]).raw
+    validate_export(curve, replace(curve, 23, b"\xff"))
     c = read.parse_base_block(replace(sink.raw, 25, bytes.fromhex("1be4 00112233445566ff"))).chromaticity
     values = (c.red_x, c.red_y, c.green_x, c.green_y, c.blue_x, c.blue_y, c.white_x, c.white_y)
     assert tuple(x * 1024 for x in values) == (0, 69, 138, 207, 275, 342, 409, 1020)
@@ -208,6 +260,19 @@ def timings():
 
 
 def descriptors():
+    # Release A1 §3.10 and A2 Table 3.20. Inspect all four physical slots.
+    for rev in (3, 4):
+        original = base(rev)
+        assert original[54:90] == DTD + NAME and original[90:95] == b"\0\0\0\xfd\0"
+        assert original[108:126] == DUMMY
+        first, *rest = parse_edid(original).base.descriptors
+        assert first == read._parse_detailed_timing(DTD)
+        assert [item.raw for item in rest] == [original[pos : pos + 18] for pos in (72, 90, 108)]
+        for test in (validate_export, validate_candidate):
+            test(original, original)
+            rejects(test, original, replace(original, 54, NAME + DTD))
+            rejects(test, original, replace(original, 54, DUMMY))
+            rejects(test, original, replace(original, 108, DTD))
     doc = parse_edid(base())
     for tag, write in ((0xFC, edit.set_monitor_name), (0xFE, edit.set_display_text), (0xFF, edit.set_monitor_serial)):
         for value in (b"Ab9", b"ABCDEFGHIJKLM"):
@@ -286,12 +351,23 @@ def maps():
     assert serialize(parse_edid(bad)) == bad
     full = base(4, 255) + b"".join(block(bytes([255, 1, n])) for n in range(1, 256))
     blocks = physical_blocks(full)
-    # DisplayPort 2.0 §2.12.5.1 and E-DDC 1.2 §§2.2.5–6. Check the assembled bytes only.
+    # E-DDC 1.3 Table 2-4 uses these segment/offset pairs for a base and four extensions.
+    # Check assembly independently of how a driver performs the I²C or AUX transactions.
+    addresses = ((0, 0), (0, 128), (1, 0), (1, 128), (2, 0))
+    first_five = base(4, 4) + full[128:640]
+    chunks = physical_blocks(first_five)
+    for i, (segment, offset) in enumerate(addresses):
+        start = 256 * segment + offset
+        assert chunks[i] == first_five[start : start + 128]
+    # E-DDC 1.3 §2.2.5 and Figure 2-1. Check through the second half of segment 7Fh.
     assert len(full) == 32 * 1024 and len(blocks) == 256
     for segment in range(128):
         page = full[256 * segment : 256 * (segment + 1)]
         assert blocks[2 * segment] == page[:128], segment
         assert blocks[2 * segment + 1] == page[128:], segment
+        if segment:
+            assert page[2] == 2 * segment
+        assert page[130] == 2 * segment + 1
     rejects(validate_complete_edid, full + CTA)
     # Linux DRM 06bb2e5c. Segment zero repeated in slot 2. The count and all
     # three checksums remain valid, but an extension cannot be a base EDID.
@@ -304,11 +380,102 @@ def maps():
     rejects(validate_complete_edid, repeated)
     rejects(validate_export, base(), repeated)
     rejects(validate_candidate, base(), repeated)
-    for entry in rows("tags"):
+    tags = {int(row["tag_hex"], 16): row for row in rows("tags")}
+    assert len(tags) == len(rows("tags"))
+    historical = {tag: r["a1_historical"] for tag, r in tags.items() if r["a1_historical"] != "unlisted"}
+    assert historical == {
+        0x01: "LCD timing", 0x02: "Additional timing type 2", 0x20: "EDID 2.0 extension",
+        0x30: "Color information type 0", 0x40: "DVI features", 0x50: "Touch screen",
+        0xF0: "Block map", 0xFF: "Manufacturer",
+    }
+    assigned = {tag: (r["a2_partial"], EXTENSIONS.get(tag)) for tag, r in tags.items() if r["a2_partial"] != "unlisted"}
+    assert assigned == {
+        0x02: ("CEA-861", "CTA-861"), 0x10: ("Video timing block", "VTB-EXT"),
+        0x40: ("Display information", "DI-EXT"), 0x50: ("Localized strings", "LS-EXT"),
+        0x60: ("Digital packet video link", "DPVL-EXT"), 0xF0: ("Block map", "Block map"),
+        0xFF: ("Manufacturer", "Manufacturer extension"),
+    }
+    for entry in tags.values():
         if entry["handling"] == "preserve":
             extension = block(bytes([int(entry["tag_hex"], 16), 1, 7]))
             doc = parse_edid(base(count=1) + extension)
             assert doc.extension(1).raw == extension and serialize(doc) == base(count=1) + extension
+    # A future or unknown DPVL format remains opaque. Distinct bytes expose shifts or truncation.
+    opaque = block(b"\x60\1" + bytes(range(1, 126)))
+    doc = parse_edid(base(count=1) + opaque)
+    assert doc.extension(1).decoded is None and serialize(edit.set_monitor_name(doc, "Panel B"))[128:] == opaque
+    rejects(validate_export, base(), doc.raw)
+    rejects(validate_candidate, base(), doc.raw)
+
+
+def dpvl():
+    # DPVL v1 Tables 5-1 to 5-14. Panel and buffer dimensions use different axis orders.
+    data = bytes.fromhex(
+        "60 10 10 02  9f05 ff09 4b32  2c01 32456a  03 ff0f ff07 7549 0c "
+        "000000bf  13 02 03 ff04 ff09 08  0629 03"
+    )
+    assert len(data) == 0x26
+    # Table 3-2 spans picoseconds through seconds. FFh indicates an open interval with polling recommended.
+    delays = bytes([1, 33, 105, 178, 254]) + bytes(16) + b"\xff"
+    extension = block(data + delays)
+    original = base(count=1) + extension
+    doc = parse_edid(original)
+    entry = doc.extension(1)
+    assert entry.error is None, entry.error
+    info = entry.decoded
+    assert info is not None and info.level == 2
+    assert (info.version, info.protocol_version) == (0x10, 0x10)
+    assert (info.native_width, info.native_height) == (2560, 1440)
+    assert (info.min_refresh_hz, info.max_refresh_hz) == (50, 75)
+    assert info.transmission_rate == 300 and info.porches == (3, 2, 4, 40, 48, 80)
+    assert (info.buffer_width, info.buffer_height, info.control_mask) == (4096, 2048, 3)
+    assert (info.color_formats, info.rgb_bits, info.mono_bits) == (4, (10, 8, 6), 12)
+    assert info.packet_mask == 0xBF and info.scaling_flags == 0x13
+    assert (info.max_expansion, info.max_shrinkage) == (3, 4)
+    assert (info.max_input_width, info.max_output_width) == (1280, 2560)
+    assert (info.transparency_bits, info.gamma_bits, info.misc_flags) == (8, (10, 8, 6), 3)
+    assert bytes(info.delay_indices) == delays
+    assert info.delays_ps == (46, 1000, 1_000_000, 1_100_000_000, 1_600_000_000_000) + (0,) * 16 + (None,)
+    rejects(parse_dpvl_block, extension[:-1] + bytes([extension[-1] ^ 1]))
+    renamed = edit.set_monitor_name(doc, "Panel B")
+    assert serialize(renamed)[128:] == extension
+    validate_export(original, renamed.raw)
+    validate_candidate(original, renamed.raw)
+    # Native and transmission information never adds an ordinary raster mode.
+    claimed = inventory(doc)
+    claimed.require_complete()
+    assert claimed.modes == inventory(parse_edid(base())).modes
+    # An otherwise valid change to the panel capability still lacks hardware evidence.
+    changed = replace(original, 128 + 8, b"\x50")
+    assert parse_edid(changed).extension(1).decoded.max_refresh_hz == 80
+    rejects(validate_export, original, changed)
+    rejects(validate_candidate, original, changed)
+
+    # Level 0 and Level 1. Frequency zero means unavailable, including on a 1.3 base.
+    for level in (0, 1):
+        basic = bytearray(data[:0x17])
+        basic[3] = level
+        basic[8:10] = b"\0\0"
+        row = parse_edid(base(3, count=1) + block(basic)).extension(1)
+        assert row.error is None and row.decoded.level == level
+        assert row.decoded.min_refresh_hz is None and row.decoded.max_refresh_hz is None
+        assert row.decoded.packet_mask == 0
+        rejects(parse_dpvl_block, replace(extension, 3, bytes([level])))
+
+    for pos, invalid in (
+        (1, "00"), (2, "00"), (3, "03"), (4, "0000"), (6, "0000"), (8, "ff"), (9, "ff"), (9, "4c"),
+        (0x0C, "33"), (0x0D, "65"), (0x0E, "0a"), (0x0F, "20"),
+        (0x10, "0000"), (0x12, "0000"), (0x15, "c9"), (0x16, "11"),
+        (0x17, "01"), (0x18, "01"), (0x19, "01"), (0x1B, "04"), (0x22, "20"), (0x24, "80"),
+        (0x23, "11"), (0x25, "04"), (0x3C, "01"), (0x7E, "01"),
+    ):
+        broken = replace(original, 128 + pos, bytes.fromhex(invalid))
+        inspected = parse_edid(broken)
+        row = inspected.extension(1)
+        assert row.decoded is None and row.error, (pos, invalid)
+        assert serialize(inspected) == broken
+        rejects(validate_export, original, broken)
+        rejects(validate_candidate, original, broken)
 
 
 def vtb():
@@ -347,6 +514,18 @@ def vtb():
 def localized():
     header = b"\x50\1\0\x41\2"
     neutral = bytes.fromhex("0b0000000000 02c3a9 00 00")
+    # Table 3.7. Country 203 puts a one at bit 15 in the same octet as the language.
+    for wire, country, language in (
+        ("00000000", 0, ""), ("00658000", 203, ""), ("000015c7", 0, "ENG"), ("006595c7", 203, "ENG"),
+    ):
+        table = b"\x0b\0" + bytes.fromhex(wire) + b"\0\0\x02S1"
+        row = parse_localized_block(block(header + table)).tables[0]
+        assert (row.country, row.language) == (country, language)
+        assert (row.manufacturer, row.model, row.serial) == ("", "", "S1")
+    for wire in ("40000000", "80000000", "000015c0", "000015db"):
+        rejects(parse_localized_block, block(header + neutral[:2] + bytes.fromhex(wire) + neutral[6:]))
+    for counts in ("00 04 02 53 31", "00 00 03 53 31", "00 00 01 53 31"):
+        rejects(parse_localized_block, block(header + neutral[:6] + bytes.fromhex(counts)))
     # CAN 124 in the upper 15 bits, ENG in the lower 15 bits.
     code = ((124 << 15) | (5 << 10) | (14 << 5) | 7).to_bytes(4, "big")
     utf16 = b"\x0f\1" + code + bytes.fromhex("04fffe4100 020042 00")
@@ -378,6 +557,28 @@ def localized():
 
 
 def displayinfo():
+    analog = block(b"\x40\1")
+    info = parse_displayinfo_block(analog)
+    assert not info.parse_warnings and (info.min_clock_mhz, info.max_clock_mhz, info.crossover_mhz) == (None,) * 3
+    assert parse_displayinfo_block(replace(analog, 9, b"\1")).parse_warnings
+    single = block(bytes.fromhex("400102 00000000 00 24 fe feff ffff"))
+    for rev in (3, 4):
+        info = parse_displayinfo_block(single, base=read.parse_base_block(base(rev)))
+        assert not info.parse_warnings
+        assert (info.min_clock_mhz, info.max_clock_mhz, info.crossover_mhz) == (254, 65534, None)
+    for field, legacy in (("01 0100 ffff", False), ("19 7000 0000", True), ("01 a500 ffff", False)):
+        info = parse_displayinfo_block(replace(single, 9, bytes.fromhex(field)))
+        assert not info.parse_warnings and info.crossover_mhz is None
+        assert digital_zero_crossover(info.raw) == legacy
+    assert not digital_zero_crossover(analog)
+    assert parse_displayinfo_block(replace(single, 2, bytes.fromhex("05 00000000 00 24 01 a500 a500"))).parse_warnings
+    source = base(count=1) + replace(single, 9, b"\1")
+    zero = source[:128] + replace(single, 12, bytes(2))
+    validate_export(zero, zero)
+    validate_export(zero, source)
+    rejects(validate_export, source, zero)
+    for offset, field in ((9, b"\0"), (10, b"\xff\xff"), (12, b"\1\0"), (8, b"\x48")):
+        assert parse_displayinfo_block(replace(single, offset, field)).parse_warnings
     payload = bytearray(127)
     payload[:14] = bytes.fromhex("400103 41000000 d048 19 2c01 a500")
     payload[21:26] = bytes.fromhex("60 7017 5e1a")
@@ -424,6 +625,8 @@ def cta_vesa():
     # DDDB offsets begin at the CTA tag, but parse_display_device starts at 02h.
     data = DDDB
     device = parse_display_device(data)
+    assert (device.interface_type, device.interface_value) == (9, 4)
+    assert (device.interface_version, device.interface_release, device.content_protection) == (1, 2, 1)
     assert (device.min_clock_mhz, device.max_clock_mhz, device.audio_delay_ms) == (25, 600, 6)
     assert (device.native_width_code + 1, device.native_height_code + 1) == (1920, 1080)
     assert (device.interface_bit_depth, device.display_bit_depth, device.aspect_ratio) == (10, 8, 1.78)
@@ -432,6 +635,31 @@ def cta_vesa():
     rejects(parse_display_device, data[:-1])
     rejects(parse_display_device, data + b"\0")
     doc = parse_edid(base(count=1) + block(b"\2\3\x24\0\xff\2" + data))
+    for low, high, width, height, wire in (
+        (0, 0, 0, 0, "0000 0000 0000"), (0, 0, 2560, 1600, "0000 000a 4006"),
+        (63, 63, 1, 256, "fc3f 0100 0001"), (63, 1023, 0x1234, 0x4567, "ffff 3412 6745"),
+    ):
+        new = set_display_device(
+            doc, min_clock_mhz=low, max_clock_mhz=high, native_width_code=width, native_height_code=height,
+        )
+        assert new.raw == replace(doc.raw, 137, bytes.fromhex(wire))
+        parsed = parse_display_device(new.raw[134:164])
+        assert (parsed.min_clock_mhz, parsed.max_clock_mhz) == (low, high)
+        assert (parsed.native_width_code, parsed.native_height_code) == (width, height)
+    for code in range(256):
+        body = bytearray(data)
+        body[16] = body[19] = body[28] = body[29] = code
+        parsed = parse_display_device(bytes(body))
+        expected = None if code == 0 else 2 * (code - 128 if code >= 128 else -code)
+        assert parsed.audio_delay_ms == expected
+        assert (parsed.interface_bit_depth, parsed.display_bit_depth) == (code // 16 + 1, code % 16 + 1)
+        assert (parsed.white_to_black, parsed.response_time_ms) == (code >= 128, code % 128)
+        assert (parsed.overscan_horizontal_percent, parsed.overscan_vertical_percent) == divmod(code, 16)
+    new = set_display_device(
+        doc, interface_bit_depth=1, display_bit_depth=16, white_to_black=False, response_time_ms=127,
+        overscan_horizontal_percent=15, overscan_vertical_percent=0,
+    )
+    assert new.raw == replace(replace(doc.raw, 153, b"\x0f"), 162, b"\x7f\xf0")
     for delay, wire in ((-254, 127), (-2, 1), (0, 128), (254, 255)):
         new = set_display_device(doc, audio_delay_ms=delay)
         assert new.raw == replace(doc.raw, 128 + 4 + 18, bytes([wire]))
@@ -442,10 +670,16 @@ def cta_vesa():
     new = set_display_device(doc, additional_primaries=pairs)
     assert new.raw[154:162].hex() == "6cb3000000000101"
     assert parse_display_device(new.raw[134:164]).additional_primaries == pairs
+    # Appendix B places count 2 in 17h. The next byte belongs to primary 4.
+    for n in (1, 2):
+        new = set_display_device(doc, additional_primaries=pairs[:n])
+        assert new.raw[155] == n and new.raw[156] == 0
+        assert parse_display_device(new.raw[134:164]).additional_primaries == pairs[:n]
+    # DTCDB 1.0 Table 1-1. The first level uses six bits. Subsequent steps may be zero or as large as 255.
     for channel in range(4):
         for n in (7, 15, 31):
-            wire = bytes([channel * 64 + 3]) + b"\x0a" * (n - 1)
-            points = [3 + i * 10 for i in range(n)] + [1023]
+            wire = bytes([channel * 64 + 63]) + bytes(n - 5) + bytes([255, 255, 255, 65])
+            points = [63] * (n - 4) + [318, 573, 828, 893, 1023]
             obj = parse_display_transfer(wire)
             assert (obj.channel, obj.points) == (channel, points)
             updated = set_display_transfer(parse_edid(base(count=1) + CTA), channel, points)
@@ -478,6 +712,48 @@ def compare(probe, doc, start=0):
 
 
 def delivery():
+    # A2 errata §1.1 distinguishes an explicit timing from a new timing inferred from the range.
+    # Preserve an existing 60 Hz preferred DTD above the listed 55 Hz ceiling on a name edit.
+    restricted = replace(base(support=0), 96, b"\x37")
+    named = edit.set_monitor_name(parse_edid(restricted), "Panel B")
+    assert named.raw[54:72] == DTD and named.raw[96] == 55
+    validate_candidate(restricted, named.raw)
+    # The editor separately guards against creating a new conflict by lowering a range limit.
+    rejects(validate_candidate, base(support=0), restricted)
+    # Table 3.27. At about 48 kHz, the 40 kHz breakpoint selects M (bytes 14–15).
+    # With the default M=600 the signal is unchanged. M=300 changes the blanking.
+    doc = parse_edid(base())
+    default = _gtf(1024, 768, 60, None, drm=False)
+    for wire, differs in (
+        ("00 14 50 5802 80 28", False), ("00 14 50 2c01 80 28", True), ("00 28 50 2c01 80 28", False),
+    ):
+        data = bytes.fromhex(wire)
+        new = edit.set_display_range_limits(doc, timing_support=2, formula_data=data)
+        assert new.raw[100:108] == b"\2" + data and new.base.features.continuous_frequency
+        curve = new.base.display_range_limits.formula_data
+        assert curve == data
+        for drm in (False, True):
+            assert (_gtf(1024, 768, 60, curve, drm=drm).h_total != default.h_total) == differs
+    # Preserve all six little-endian F9 coefficients across a separate descriptor edit.
+    words = bytes.fromhex("3412 ab89 01ff ef02 0000 efcd")
+    doc = parse_edid(base(last=descriptor(0xF9, b"\3" + words)))
+    edited = edit.set_monitor_name(doc, "Panel B")
+    codes = tuple(int.from_bytes(edited.raw[i : i + 2], "little") for i in range(114, 126, 2))
+    assert codes == (0x1234, 0x89AB, 0xFF01, 0x02EF, 0, 0xCDEF)
+    assert edited.base.descriptors[3].dcm_coefficients == ((4660, -30293), (-255, 751), (0, -12817))
+    # DCM v1 pp.11–12. Round the example first. The editor accepts coefficients in hundredth steps.
+    coefficients = (5.359428, 11.41368, 18.5743, 33.4178, -0.2095, 10.2213)
+    names = ("red_a3", "red_a2", "green_a3", "green_a2", "blue_a3", "blue_a2")
+    values = {k: round(v * 100) / 100 for k, v in zip(names, coefficients, strict=True)}
+    wire = bytes.fromhex("00 00 00 f9 00 03 18 02 75 04 41 07 0e 0d eb ff fe 03")
+    # DCM §1 targets E-EDID A1. A2 later includes the same v3 assignment in Table 3.34.
+    for revision in (3, 4):
+        sample = edit.set_display_color_management(parse_edid(base(revision)), 3, **values)
+        assert sample.raw == base(revision, last=wire)
+        assert sample.base.descriptors[3].dcm_coefficients == ((536, 1141), (1857, 3342), (-21, 1022))
+        limits = edit.set_display_color_management(sample, 3, **dict(values, red_a3=-327.68, red_a2=327.67))
+        assert limits.raw[114:118] == bytes.fromhex("00 80 ff 7f")
+        assert limits.base.descriptors[3].dcm_coefficients[0] == (-32768, 32767)
     for probe in rows("delivery"):
         yield from compare(probe, case(probe["fixture"], int(probe["revision"])))
 
@@ -493,7 +769,8 @@ def main():
         assert len(ids) == len(set(ids)) and ids
         assert all(r["rule"] in rules for r in rows(table))
     failures = []
-    for run in (identity, features, timings, descriptors, vtb, localized, displayinfo, cta_vesa, dddb, maps, delivery):
+    for run in (identity, features, timings, descriptors, vtb, localized, displayinfo, cta_vesa, dddb, maps, dpvl,
+                delivery):
         try:
             failures.extend(run() or ())
         except (AssertionError, ValueError) as exc:
@@ -519,17 +796,18 @@ if __name__ == "__main__":
         raise SystemExit(f"Missing edid_wizard/parser/base.py under {root}")
     sys.path.insert(0, str(root))
 
+    from edid_wizard._implicit import _gtf
     from edid_wizard._invariants import validate_complete_edid
-    from edid_wizard.layout import physical_blocks, vtb_sections
+    from edid_wizard.layout import EXTENSIONS, physical_blocks, vtb_sections
     from edid_wizard.modifier import base as edit
     from edid_wizard.modifier import serialize
     from edid_wizard.modifier._cta_vesa import set_display_device, set_display_transfer
     from edid_wizard.modifier.blocks import set_block_map
     from edid_wizard.modifier.localized import set_localized_strings
     from edid_wizard.parser import base as read
-    from edid_wizard.parser import parse_edid
+    from edid_wizard.parser import parse_dpvl_block, parse_edid
     from edid_wizard.parser._cta_vesa import parse_display_device, parse_display_transfer
-    from edid_wizard.parser.displayinfo import parse_displayinfo_block
+    from edid_wizard.parser.displayinfo import digital_zero_crossover, parse_displayinfo_block
     from edid_wizard.parser.localized import parse_localized_block, validate_localized
     from edid_wizard.signals import inventory
     from edid_wizard.validation import validate_candidate, validate_export, validated_document

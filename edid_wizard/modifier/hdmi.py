@@ -222,7 +222,7 @@ def _vrr_payload(payload: bytes, min_hz: int, max_hz: int, *, range_only: bool =
     data = bytearray(payload)
     if not min_hz and not range_only:
         # An explicit off request includes media switching. CinemaVRR permits
-        # M_CONST operation even with no VRRmin (§10.3.2). FVA works alone,
+        # M_CONST operation even with no VRRmin. FVA works alone,
         # and the MDelta preference is not itself a refresh capability.
         for flag in ("negative_mvrr", "cinema_vrr", "qms", "qms_tfr_min", "qms_tfr_max"):
             _bit(data, *HF_FLAGS[flag], False)

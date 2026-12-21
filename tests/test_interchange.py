@@ -12,6 +12,7 @@ from edid_wizard.interchange import (
     IMPORT_FORMATS,
     MAX_INPUT_BYTES,
     copy_resolutions,
+    default_extension_indices,
     encode_default_export,
     export_edid,
     import_edid,
@@ -19,6 +20,7 @@ from edid_wizard.interchange import (
     resolve_defaults,
 )
 from edid_wizard.layout import cta_records, displayid_records, encode_displayid, pack_displayid
+from edid_wizard.modifier.transfer import copy_extension, copy_model_resolutions, cru_extension_copy, cru_file_copy
 from edid_wizard.parser import parse_edid
 
 _DTD = bytes.fromhex("02 3A 80 18 71 38 2D 40 58 2C 45 00 80 68 21 00 00 1E")
@@ -414,6 +416,65 @@ def test_no_silent_standard_aspect_reinterpretation(location, old, new):
             reason = "VTB-EXT requires EDID 1.3"
     with pytest.raises(ValueError, match=reason):
         copy_resolutions(parse_edid(_doc(rev=new)), src)
+
+
+@pytest.mark.parametrize("old,new", [(3, 4), (4, 3)])
+@pytest.mark.parametrize("borders", [b"\x04\0", b"\0\x02"])
+def test_resolution_copy_refuses_to_reinterpret_base_borders(old, new, borders):
+    # The second DTD changes its totals if the same bytes cross the 1.4 boundary.
+    row = _DTD[:15] + borders + _DTD[17:]
+    source = _doc(_cta(), rev=old, slots=[_SMALL, row, _NAME, _SERIAL])
+    target = parse_edid(_doc(_cta(), rev=new))
+    for options in ({}, {"cru_mask": True}, {"restored_blocks": [1]}):
+        with pytest.raises(ValueError, match="Base timing borders"):
+            copy_resolutions(target, source, **options)
+    with pytest.raises(ValueError, match="Base timing borders"):
+        copy_model_resolutions(target, source, (1,))
+
+    assert copy_resolutions(parse_edid(_doc(rev=old)), source).raw[72:90] == row
+    assert cru_file_copy(target.raw, source)[72:90] == row
+
+
+@pytest.mark.parametrize("old,new", [(3, 4), (4, 3)])
+def test_resolution_copy_keeps_extension_borders_across_base_revisions(old, new):
+    row = _DTD[:15] + b"\x04\x02" + _DTD[17:]
+    target = parse_edid(_doc(rev=new))
+    for block in (_cta(desc=row), _checked(b"\x10\x01\x01\0\0" + row)):
+        result = copy_resolutions(target, _doc(block, rev=old))
+        assert result.raw[54:72] == _DTD
+        assert result.raw[128:] == block
+
+
+@pytest.mark.parametrize("old,new", [(3, 4), (4, 3)])
+@pytest.mark.parametrize("linked", [_cta("e2 0d 81"), _cta("e2 08 81"), _checked(b"\x02\x03\x04\x01")],
+                         ids=["preference", "native-reference", "native-count"])
+def test_cta_links_cannot_change_the_totals_of_an_identical_base_dtd(old, new, linked):
+    slots = [_DTD[:15] + b"\x04\x02" + _DTD[17:], _NAME, _SERIAL, _DUMMY]
+    source = _doc(linked, rev=old, slots=slots)
+    target = _doc(_cta(), rev=new, slots=slots)
+    changed = target[:128] + linked
+    with pytest.raises(ValueError, match="redirect a video preference or native timing"):
+        copy_extension(parse_edid(target), source, 1, index=1)
+    with pytest.raises(ValueError, match="redirect a video preference or native timing"):
+        cru_extension_copy(target, source, 1, index=1)
+    assert default_extension_indices(source, changed) == []
+    with pytest.raises(ValueError, match="redirect a timing"):
+        resolve_defaults(source, changed[:128], "bin")
+
+
+@pytest.mark.parametrize("old,new", [(3, 4), (4, 3), (2, 3), (4, 4)])
+def test_cta_links_keep_compatible_base_and_extension_targets(old, new):
+    bordered = _DTD[:15] + b"\x04\x02" + _DTD[17:]
+    # An unreferenced bordered base DTD cannot invalidate the next two references.
+    slots = [bordered, _SMALL, _NAME, _SERIAL]
+    links = "e3 0d 82 83" if (old == 4) != (new == 4) else "e4 0d 81 82 83"
+    linked = _cta(links, desc=bordered)
+    source = _doc(linked, rev=old, slots=slots)
+    target = _doc(_cta(), rev=new, slots=slots)
+    expected = target[:128] + linked
+    assert copy_extension(parse_edid(target), source, 1, index=1).raw == expected
+    assert default_extension_indices(source, expected) == [1]
+    assert resolve_defaults(source, expected[:128], "bin") == (expected, (1,))
 
 
 def test_incompatible_descriptors_and_capacity_refused():

@@ -275,7 +275,11 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
         help="Target block for --add-resolution / --remove-dtd (default: base)",
     )
 
-    dtd_g.add_argument("--interlaced", action="store_true", help="Use a field rate and full-frame dimensions")
+    dtd_g.add_argument(
+        "--interlaced", action="store_true",
+        help="Use a field rate and full-frame dimensions. Interlaced cvt-rb2 is for compatibility only. "
+             "CVT 2.0 and 2.1 require progressive scan for RB2.",
+    )
     dtd_g.add_argument("--video-optimized", action="store_true", help="Use the supported 1000/1001 variant")
     modify_p.add_argument("--extension", action=_SharedLocation, type=int,
                           help="Physical extension index, starting at 1")

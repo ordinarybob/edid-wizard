@@ -6,7 +6,7 @@ rate at the listed clock. A pixel-repeated signal uses transmitted sample counts
 and their corresponding clock. Border intervals are included in porch lengths.
 
 Numeric references
-* CTA-861-I Table 2, checked against Linux DRM and edid-decode's VIC records.
+* CTA-861-I Tables 1–3 and 15–16. Timing profiles checked against Linux DRM and edid-decode.
   https://codebrowser.dev/linux/linux/drivers/gpu/drm/drm_edid.c.html
   https://android.googlesource.com/platform/external/edid-decode/+/2bdd37f940d987e84b8091101e20f0218db21bdd/parse-cta-block.cpp
 * VESA DMT 1.0 Rev. 13, https://glenwing.github.io/docs/VESA-DMT-1.13.pdf
@@ -16,12 +16,12 @@ Numeric references
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 __all__ = [
     "CTA_MODES", "DMT_MODES", "DMT_STANDARD_CODES", "ESTABLISHED_III", "VIC_TABLE", "VideoMode",
-    "dmt_id_from_standard",
+    "cta_avi_pr_codes", "cta_timing_variants", "dmt_id_from_standard",
 ]
 
 
@@ -269,6 +269,42 @@ CTA_MODES = _index(
     VideoMode(218, 4096, 2160, 100, "256:135", 1188000, 5280, 800, 88, 2250, 8, 10, True, True),
     VideoMode(219, 4096, 2160, 120, "256:135", 1188000, 4400, 88, 88, 2250, 8, 10, True, True),
 )
+
+
+def cta_timing_variants(vic: int) -> tuple[VideoMode, ...]:
+    """Return all vertical timings for one VIC at its listed clock, shortest porch first.
+
+    CTA-861-I Table 1 notes k and w. A short video descriptor does not select
+    a porch. Each alternative keeps the same nominal rate and sync widths.
+    """
+    base = CTA_MODES[vic]
+    offsets: tuple[int, ...]
+    if vic in (8, 9, 12, 13):
+        offsets = (1,)
+    elif vic in (23, 24, 27, 28):
+        offsets = (1, 2)
+    else:
+        return (base,)
+    return (base,) + tuple(
+        replace(base, v_total=base.v_total + extra, v_front_porch=base.v_front_porch + extra)
+        for extra in offsets
+    )
+
+
+def cta_avi_pr_codes(vic: int) -> tuple[int, ...]:
+    """Return permitted AVI InfoFrame byte 5 PR codes under CTA-861-I Tables 15–16.
+
+    Send each pixel PR + 1 times at the same wire width and clock. Multiple
+    choices require AVI signalling, even for PR zero. EDID names the VIC only.
+    """
+    mode = CTA_MODES[vic]
+    if 10 <= vic <= 13 or 25 <= vic <= 28:
+        return tuple(range(10))
+    if vic in (14, 15, 29, 30):
+        return (0, 1)
+    if 35 <= vic <= 38:
+        return (0, 1, 3)
+    return (mode.pixel_repetition - 1,)
 
 
 DMT_MODES = _index(

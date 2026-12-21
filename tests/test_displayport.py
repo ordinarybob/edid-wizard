@@ -4,10 +4,13 @@ import pytest
 
 from edid_wizard.diagnostics import observations
 from edid_wizard.format import format_displayid
-from edid_wizard.layout import checksum_block
+from edid_wizard.layout import checksum_block, displayid_records
+from edid_wizard.modifier import set_base_features
+from edid_wizard.modifier.transfer import copy_resolutions, cru_file_copy
 from edid_wizard.parser import parse_edid
 from edid_wizard.validation import validate_candidate, validate_draft, validate_export
 from tests.test_displayid_records import _TIMING, _document, _record, _section
+from tests.test_signal_limits_checks import edid
 
 
 def _port(*values, interface=0x85, flags=9, split=False):
@@ -20,6 +23,48 @@ def _port(*values, interface=0x85, flags=9, split=False):
     base = bytearray(raw[:128])
     base[20] = interface
     return checksum_block(base) + raw[128:]
+
+
+def _copy_source(*values, flags):
+    # A resolution copy must have a base preferred DTD as well as the DisplayID timing.
+    return edid(_port(*values, flags=flags)[128:], interface=0x85)
+
+
+@pytest.mark.parametrize("incoming", [(), ("3a0292 81 00 08 00",)])
+@pytest.mark.parametrize("flags", [1, 9])
+def test_resolution_copy_preserves_local_displayport(incoming, flags):
+    source = _copy_source("3a0292 81 00 0a 0f", flags=flags)
+    donor = _copy_source(*incoming, flags=flags)
+    out = copy_resolutions(parse_edid(source), donor)
+    assert [p.dsc_target_bpp for p in out.extension(1).decoded.displayport] == [10.9375]
+    validate_candidate(source, out.raw)
+    assert cru_file_copy(source, donor)[128:] == donor[128:]
+
+
+@pytest.mark.parametrize("local", [(), ("3a0292 00 24", "3a0292 00 28", "3a0292 00 28", "3a0292 81 00 00 0f")])
+def test_resolution_copy_distinguishes_vesa_and_other_organizations(local):
+    donor = _copy_source("3a0292 81 00 0a 00", "123456 03 4a", flags=1)
+    out = copy_resolutions(parse_edid(_copy_source(*local, flags=1)), donor)
+    records = [r.payload for r in out.extension(1).decoded.data_blocks if r.tag == 0x7E]
+    assert records == [bytes.fromhex(v) for v in (*local, "123456 03 4a")]
+
+
+@pytest.mark.parametrize("local,incoming", [(8, None), (None, 4), (8, 4)])
+def test_resolution_copy_keeps_only_local_unknown_vesa_revision(local, incoming):
+    # DRM consumes five-byte VESA MSO records even when our parser preserves the revision as opaque.
+    def profile(overlap):
+        rows = [] if overlap is None else [_record(0x7E, bytes.fromhex("3a0292 00") + bytes([0x20 | overlap]), 1)]
+        return edid(_section(_record(0x22, _TIMING, 1), *rows), interface=0x85)
+
+    original, donor = profile(local), profile(incoming)
+    with pytest.raises(ValueError, match="eDP multi-SST pixel overlap"):
+        validate_candidate(original, donor)
+    copied = copy_resolutions(parse_edid(original), donor)
+    assert not copied.extension(1).decoded.displayport
+    assert [r.wire for r in displayid_records(copied.extension(1).raw) if r.tag == 0x7E] == [
+        r.wire for r in displayid_records(original[128:]) if r.tag == 0x7E
+    ]
+    validate_candidate(original, copied.raw)
 
 
 @pytest.mark.parametrize("flags", [9, 10])
@@ -89,9 +134,60 @@ def test_inspect_both_displayport_structures_and_preserve_unrecognized_vendor():
     validate_candidate(raw, raw)
 
 
+@pytest.mark.parametrize("control, name", [("00 28", "eDP"), ("81 00", "DisplayPort")])
+@pytest.mark.parametrize("fraction", ["01", "0f"])
+def test_zero_integer_dsc_fraction_is_retained_without_granting_support(control, name, fraction):
+    payload = f"3a0292 {control} 00 {fraction}"
+    raw = _port(payload, flags=1)
+    doc = parse_edid(raw)
+    port, = doc.displayid.displayport
+    assert port.interface == name and port.dsc_target_bpp is None
+    assert doc.displayid.data_blocks[1].payload == bytes.fromhex(payload)
+    issue = "Unresolved DisplayPort DSC target"
+    assert any(issue in text and bytes.fromhex(payload).hex(" ") in text for text in observations(doc))
+    validate_draft(raw)
+    edited = set_base_features(doc, gamma=2.2).raw
+    assert edited != raw and edited[128:] == raw[128:]
+
+    changed = _port(f"3a0292 {control} 00 02", flags=1)
+    duplicate = _port(payload, payload, flags=1)
+    empty = _port(flags=1)
+    for verify in (validate_export, validate_candidate):
+        verify(raw, edited)
+        verify(raw, empty)
+        for before, after in ((empty, raw), (raw, changed), (raw, duplicate)):
+            with pytest.raises(ValueError, match=issue):
+                verify(before, after)
+        with pytest.raises(ValueError, match="Type VII DSC pass-through"):
+            verify(raw, _port(payload, flags=9))
+
+
+@pytest.mark.parametrize("revision", [1, 2])
+@pytest.mark.parametrize("control", ["00 00", "81 00"])
+def test_dsc_activation_requires_the_original_compression_target(revision, control):
+    def profile(pair, *, passthrough=True):
+        return _port(f"3a0292 {control} {pair}", flags=revision | (8 if passthrough else 0), split=True)
+
+    target = profile("0a 0f")
+    validate_candidate(target, set_base_features(parse_edid(target), gamma=2.2).raw)
+    for prior in ("", "00 00", "00 01", "0a 0e"):
+        original = profile(prior)
+        validate_export(original, target)
+        with pytest.raises(ValueError, match="Original display does not advertise the DisplayPort DSC target"):
+            validate_candidate(original, target)
+        # Clearing pass-through leaves the original VESA record intact. Replacing that
+        # record still requires offline editing even when no timing uses compression.
+        inactive = profile(prior, passthrough=False)
+        validate_candidate(original, inactive)
+        replacement = profile("0a 0f", passthrough=False)
+        validate_export(inactive, replacement)
+        with pytest.raises(ValueError, match="changed DisplayID record"):
+            validate_candidate(inactive, replacement)
+
+
 @pytest.mark.parametrize("bits", [
     "02 00", "09 00", "00 09", "00 60", "00 80", "01 01", "01 20", "00 10", "01 00 08",
-    "00 00 07 00", "00 00 11 00", "00 00 88 00", "00 00 08 10", "00 00 00 01",
+    "00 00 07 00", "00 00 11 00", "00 00 88 00", "00 00 08 10", "00 00 00 10",
 ])
 def test_malformed_port_fields_preserve_raw_for_review(bits):
     raw = _port("3a0292 " + bits)

@@ -398,6 +398,22 @@ def set_speaker_locations(
     return write_record(edid, match[0] if match else None, 7, b"\x14" + payload if rows else None)
 
 
+def _hdmi_audio_fields(payload: bytes) -> bytearray:
+    """Return the bits the HDMI form can round-trip, excluding the extended tag."""
+    visible = bytearray(payload)
+    visible[:2] = bytes(byte & 7 for byte in payload[:2])
+    if len(visible) <= 2 or len(visible) != 6 + 4 * visible[1]:
+        return visible
+    for start in range(2, len(visible) - 4, 4):
+        visible[start] &= 0x0F
+        visible[start + 1] &= 0x1F
+        visible[start + 2] &= 0x7F
+        if visible[start] == 1:
+            visible[start + 3] &= 7  # The One Bit Audio field keeps all eight bits.
+    visible[-1] &= 0xF0
+    return visible
+
+
 def set_hdmi_audio(
     edid: EdidData, max_streams: int, *, non_mixed: bool = False,
     descriptors: list[tuple[Hdmi3dFormat, int, list[float], int]] | None = None,
@@ -412,7 +428,7 @@ def set_hdmi_audio(
         flags |= 4
     if descriptors is not None and not isinstance(descriptors, (list, tuple)):
         raise ValueError("Expected HDMI audio descriptors")
-    # HDMI 2.1b Amendment A2 §10.3.3 removed the count byte. Retain it on
+    # New stream-only blocks omit the count byte. Retain it on
     # older records, including those with a zero count, for lossless edits.
     previous = match[1].payload[2:] if match else b""
     entries = descriptors or []
@@ -435,6 +451,17 @@ def set_hdmi_audio(
     elif previous:
         data.extend(previous if descriptors is None else b"\x00")
     payload = bytes(data[1:])
+    if match:
+        original = match[1].payload[1:]
+        visible = _hdmi_audio_fields(original)
+        # The browser resubmits every visible row, even for a stream-only edit.
+        if payload == visible or (descriptors is None and payload[:1] == visible[:1]):
+            return edid
+        if original != visible:
+            field = "header" if original[:2] != visible[:2] else "descriptor or layout"
+            raise ValueError(
+                f"Reserved HDMI audio {field} bits. Use Record… → Edit raw bytes to repair the entire record."
+            )
     if issue := hdmi_audio_issue(payload, parse_hdmi_audio(payload)):
         raise ValueError(issue)
     return write_record(edid, match[0] if match else None, 7, bytes(data))

@@ -42,9 +42,25 @@ from .models import (
     VtbBlock,
 )
 
+# DCM 1.0 §§1 and 3 assigned F9h version 03h to the Release A1 base block before A2 Table 3.34.
+DCM_HEADER = b"\0\0\0\xf9\0\x03"
+DCM_BASE_VERSIONS = (b"\x01\x03", b"\x01\x04")
 
-def _parse_detailed_timing(desc: bytes) -> DetailedTiming:
-    """Parse an 18-byte Detailed Timing Descriptor."""
+
+class _BorderedBaseTiming(DetailedTiming):
+    """E-EDID A2 Table 3.21 and §3.12 place both borders outside addressable video and blanking."""
+
+    @property
+    def h_total(self) -> int:
+        return super().h_total + 2 * self.h_border
+
+    @property
+    def frame_v_total(self) -> int:
+        return super().frame_v_total + (4 if self.interlaced else 2) * self.v_border
+
+
+def _parse_detailed_timing(desc: bytes, *, base: bytes = b"") -> DetailedTiming:
+    """Supply the base block only for one of its own four descriptor slots."""
     if len(desc) != 18:
         raise ValueError("Expected an 18-byte detailed timing descriptor")
     pixel_clock_khz = ((desc[1] << 8) | desc[0]) * 10
@@ -63,7 +79,11 @@ def _parse_detailed_timing(desc: bytes) -> DetailedTiming:
     sync_type = (flags >> 3) & 3
     stereo = ((flags >> 4) & 6) | (flags & 1)
 
-    return DetailedTiming(
+    # EDID 1.3 §3.12 counts the borders within the old totals. Preserve that
+    # interpretation for extension descriptors and standalone CRU editing.
+    separate = base[18:20] == b"\x01\x04" and (desc[15] or desc[16])
+    timing = _BorderedBaseTiming if separate else DetailedTiming
+    return timing(
         pixel_clock_khz=pixel_clock_khz,
         h_active=h_active,
         h_blanking=h_blanking,
@@ -353,10 +373,11 @@ def _descriptor_issues(row: bytes, revision: int, flags: int) -> Iterator[str]:
         yield from _standard_issues(row[5:17], "additional")
         if row[17] != 10:
             yield f"Additional standard timing descriptor 0xFA must end in LF, found 0x{row[17]:02X}."
+    elif tag == 0xF9 and revision in (3, 4):
+        if row[5] != 3:
+            yield f"Reserved color management descriptor 0xF9 version 0x{row[5]:02X}."
     elif 0x11 <= tag <= (0xF6 if revision == 4 else 0xF9):
         yield f"Reserved descriptor 0x{tag:02X} in EDID 1.{revision} ({row[5:].hex(' ')})."
-    elif tag == 0xF9 and row[5] != 3:
-        yield f"Reserved color management descriptor 0xF9 version 0x{row[5]:02X}."
     elif tag == 0xF8:
         if row[5] != 1:
             yield f"Reserved CVT descriptor 0xF8 version 0x{row[5]:02X}."
@@ -390,7 +411,7 @@ def _has_extension_transfer(document: EdidData) -> bool:
         if isinstance(block, DisplayIdBlock):
             if block.display_params and block.display_params.gamma is not None:
                 return True
-            if block.eotf and block.eotf.curves:
+            if any(record.has_transfer_data for record in block.eotfs):
                 return True
             if any(isinstance(r.decoded, DisplayTransfer) for r in block.nested_cta_records):
                 return True
@@ -407,7 +428,7 @@ def base_declaration_issues(document: EdidData) -> Iterator[str]:
     yield from descriptor_order_issues(base)
     if b[8] & 128 or any(not "A" <= c <= "Z" for c in base.manufacturer_id):
         yield f"Invalid manufacturer ID 0x{b[8:10].hex()}. Use three letters A–Z and clear the reserved bit."
-    # IBM/EIZO RC23759 §2. Count each DPVL extension so a new copy cannot inherit an old exception.
+    # DPVL 1.0 §5.2.1.1. Count each extension so a new copy cannot inherit an old exception.
     if base.edid_version == 1 and revision < 3:
         for ext in document.extensions:
             if ext.tag == 0x60:
@@ -452,12 +473,21 @@ def base_declaration_issues(document: EdidData) -> Iterator[str]:
                     row = descriptor.raw
                     for pos in (5, 10):
                         if row[pos] and row[pos + 4] == 255:
-                            yield f"EDID 1.4 white point {row[pos]} gamma 0xFF requires transfer data in an extension."
+                            # A2 Table 3.30 ties each gamma to its indexed 10-bit xy pair.
+                            # Repairing the reserved high nibble does not change that pair.
+                            low, high_x, high_y = row[pos + 1:pos + 4]
+                            x = (high_x << 2) | ((low >> 2) & 3)
+                            y = (high_y << 2) | (low & 3)
+                            yield (
+                                f"EDID 1.4 white point {row[pos]} gamma 0xFF requires transfer data in an extension. "
+                                f"The coordinates are x={x}/1024 and y={y}/1024."
+                            )
     if b[24] & 4:
         if b[25:35] != SRGB_CHROMATICITY:
-            yield "The sRGB flag is set, but the chromaticity coordinates differ from sRGB."
+            yield f"The sRGB flag is set, but the chromaticity coordinates differ from sRGB ({b[25:35].hex(' ')})."
         if b[23] != 120:
-            yield "The sRGB color space specifies a gamma of 2.2."
+            # Keep a different raw byte from inheriting an existing exception.
+            yield f"The editor uses gamma 2.2 for new EDID sRGB declarations. The file uses code 0x{b[23]:02X}."
     yield from _standard_issues(b[38:54], "base")
     for descriptor in base.descriptors:
         if isinstance(descriptor, DisplayDescriptor):
@@ -477,13 +507,15 @@ def _parse_descriptors(block: bytes, *, parsed: BaseBlock | None = None) -> tupl
     for offset in range(54, 126, 18):
         desc = bytes(block[offset:offset + 18])
         if desc[:2] != b"\0\0":
-            timing = _parse_detailed_timing(desc)
+            timing = _parse_detailed_timing(desc, base=block)
             detailed.append(timing)
             if parsed is not None:
                 parsed.descriptors.append(timing)
             continue
         tag = desc[3]
         info = DisplayDescriptor(tag, desc)
+        if block[18:20] in DCM_BASE_VERSIONS and desc.startswith(DCM_HEADER):
+            info.dcm_coefficients = tuple((a3, a2) for a3, a2 in struct.iter_unpack("<hh", desc[6:]))
         if parsed is not None:
             parsed.descriptors.append(info)
         duplicate = tag in seen and tag in (0xFC, 0xFD, 0xFF, 0xF7)

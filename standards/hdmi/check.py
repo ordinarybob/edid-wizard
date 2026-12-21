@@ -1,7 +1,10 @@
 """Offline HDMI field probes. Run python3 -I -B check.py SOURCE_DIR."""
 import csv
+import hashlib
 import sys
 from dataclasses import replace
+from fractions import Fraction
+from math import ceil, floor
 from pathlib import Path
 
 if len(sys.argv) != 2 or not __debug__:
@@ -12,17 +15,25 @@ if not (ROOT / "edid_wizard" / "modifier" / "hdmi.py").is_file():
     raise SystemExit("SOURCE_DIR must contain edid_wizard/modifier/hdmi.py")
 sys.path.insert(0, str(ROOT))
 from edid_wizard import layout
+from edid_wizard._capabilities import declaration_issues
+from edid_wizard._frl import dsc_fits, primary, uncompressed_fits
 from edid_wizard._invariants import validate_complete_edid
 from edid_wizard.diagnostics import observations
 from edid_wizard.format import cta_record_summary, format_hf_vsdb
 from edid_wizard.modes import CTA_MODES
 from edid_wizard.modifier import add_localized_table, blocks, hdmi
 from edid_wizard.parser import parse_cta_block, parse_edid
-from edid_wizard.signals import HDMI_VICS, Signal
+from edid_wizard.signals import HDMI_VICS, Signal, _table_signal, inventory
 from edid_wizard.validation import (
+    _DSC_PRIMARY,
+    _DSC_PRIMARY_420,
+    _FRL_8BPC,
     LinkLimits,
     _can_retain_dsc,
+    _check_signal,
     _fits_link,
+    _hdmi_420_timing,
+    hdmi_vrr_signals,
     link_limits,
     validate_candidate,
     validate_export,
@@ -96,6 +107,18 @@ def check_legacy():
     address = hdmi.set_hdmi_physical_address(minimal, "a.b.c.d")
     assert address.raw == document(cta(TAIL, hexbytes("65 03 0c 00 ab cd")))
     assert address.cta.hdmi_vsdb.source_physical_address == "10.11.12.13"
+    # Test the four fields independently of the address assignment in a CEC tree.
+    for index, shift in enumerate((12, 8, 4, 0)):
+        for digit in range(16):
+            values = ["1", "2", "3", "4"]
+            values[index] = str(digit)
+            dotted = ".".join(values)
+            expected = ((0x1234 & ~(15 << shift)) | (digit << shift)).to_bytes(2, "big")
+            edited = hdmi.set_hdmi_physical_address(minimal, dotted)
+            assert edited.raw == document(cta(TAIL, record(LEGACY[:3] + expected)))
+            assert edited.cta.hdmi_vsdb.source_physical_address == dotted
+    for bad_address in ("1.2.3", "16.2.3.4", "1.2.-1.4", "1.2.3.g"):
+        rejects("out-of-range address " + bad_address, hdmi.set_hdmi_physical_address, minimal, bad_address)
     base = parse_edid(document(cta(record(LEGACY), TAIL)))
     for name, mask in (("supports_ai", 128), ("dc_48bit", 64), ("dc_36bit", 32),
                        ("dc_30bit", 16), ("dc_y444", 8), ("dual_link_dvi", 1)):
@@ -132,7 +155,14 @@ def check_legacy():
 
 def check_video():
     rows = read("vic")
-    assert len(rows) == 4
+    # Compare nominal HDMI timings and the CTA aliases identified by Linux DRM.
+    # CTA VIC 98 also has a fractional variant absent from 1.4b HDMI VIC 4.
+    assert [tuple(map(int, row.values())) for row in rows] == [
+        (1, 95, 3840, 2160, 30, 297000, 4400, 2250),
+        (2, 94, 3840, 2160, 25, 297000, 5280, 2250),
+        (3, 93, 3840, 2160, 24, 297000, 5500, 2250),
+        (4, 98, 4096, 2160, 24, 297000, 5500, 2250),
+    ]
     for row in rows:
         code, alias, width, height, rate, khz, ht, vt = map(int, row.values())
         mode = CTA_MODES[alias]
@@ -142,7 +172,16 @@ def check_video():
         assert ht * vt * rate == khz * 1000
         source = parse_edid(document(cta(record(bytes([alias]), 2), record(LEGACY))))
         target = hdmi.set_hdmi_vics(source, [code])
-        assert target.cta.hdmi_vsdb.raw_payload == LEGACY + bytes([32, 0, 32, code])
+        payload = LEGACY + bytes([32, 0, 32, code])
+        assert target.cta.hdmi_vsdb.raw_payload == payload
+        # HDMI sinks declare both forms. Keep this advisory distinct from authoring checks.
+        hdmi_only = parse_edid(document(cta(record(payload))))
+        cta_only = parse_edid(document(cta(record(bytes([alias]), 2))))
+        for sample, expected in ((source, True), (hdmi_only, True), (target, False), (cta_only, False)):
+            assert any(
+                "HDMI code pairing" in note and f"CTA VIC {alias}" in note and f"HDMI VIC {code}" in note
+                for note in observations(sample)
+            ) is expected, (code, alias, expected)
         rejects("HDMI VIC without corresponding SVD", hdmi.set_hdmi_vics,
                 parse_edid(document(cta(record(LEGACY)))), [code])
     svds = record(bytes([95, 94, 93, 98, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 32]), 2)
@@ -174,6 +213,7 @@ def check_video():
 
 def check_forum():
     fields = read("bits")
+    assert {row["source"] for row in fields} <= {source["id"] for source in read("sources")}
     assert len(fields) == len({r["field"] for r in fields}) == 28
     assert len({(r["payload_index"], r["bit"]) for r in fields}) == 28
     for tag, prefix in ((3, VSDB), (7, SCDB)):
@@ -245,11 +285,28 @@ def check_vrr():
                 rejects(f"VRR {lo}..{hi}", hdmi.set_vrr_range, original, lo, hi)
         rejects("VRR overflow", hdmi.set_vrr_range, original, 48, 1024)
 
+    # Xilinx SampleEdid_1 and _3. Isolate VIC 63 and both vendor records.
+    # The inherited 300 MHz legacy limit is below our FVA authoring profile.
+    legacy = hexbytes("03 0c 00 10 00 38 3c 20 00 20 03")
+    for body, frl in (("78 80 63 1e 18 78", 6), ("78 80 03 1e 18 78", 0)):
+        sample = sink(VSDB, hexbytes(body), legacy=legacy, vic=63)
+        hf = sample.cta.hf_vsdb
+        assert hf.vrr_enabled and hf.fva and hf.negative_mvrr
+        assert (hf.vrr_min_hz, hf.vrr_max_hz) == (24, 120)
+        link = link_limits(sample)
+        assert (link.tmds_mhz, link.forum_mhz, link.frl) == (300, 600, frl)
+        usable = hdmi_vrr_signals(sample, inventory(sample), link)
+        assert any((s.width, s.height, s.hz, s.interlaced) == (1920, 1080, 120, False) for s in usable)
+
 
 def check_selectors():
     rates, slices = read("frl"), read("slices")
     assert [int(r["selector"]) for r in rates] == list(range(10))
     assert [int(r["selector"]) for r in slices] == list(range(8))
+    # Physical lane rates from Unigraf Fig. 2, selector numbers from Linux DRM.
+    assert [tuple(map(int, list(row.values())[:4])) for row in rates[7:]] == [
+        (7, 4, 16, 64), (8, 4, 20, 80), (9, 4, 24, 96),
+    ]
     for prefix in (VSDB, SCDB):
         source = sink(prefix, DSC + b"\x05")
         for row in rates:
@@ -282,7 +339,209 @@ def check_selectors():
                     hdmi.set_hdmi_forum_features(source, scdc_present=False).raw)
 
 
+class _ReferenceLine:
+    """Independent calculation for the first six FRL rates. Express time as a fraction of a line."""
+
+    def __init__(self, signal, frl, *, audio_hz=48_000, packets_per_sample=4):
+        self.blank = signal.h_blanking
+        self.width = signal.h_total - self.blank
+        self.active_share = Fraction(self.width, signal.h_total)
+        lanes = 3 if frl <= 2 else 4
+        lane_rate = (0, 3, 6, 6, 8, 10, 12)[frl] * 10**9
+        # Fast pixel clock, slow link and fast audio clock. Framing, parity,
+        # map characters and margin consume the same fraction in both transports.
+        period = Fraction(signal.h_total, signal.pixel_clock_khz * 1000) / Fraction(1005, 1000)
+        gross = period * lane_rate * lanes * Fraction(9997, 10000) / 18
+        overhead = (lanes + 32 + Fraction(5, 2)) / (2040 + lanes) + Fraction(3, 1000)
+        self.characters = floor(gross)
+        self.available = floor(self.characters * (1 - overhead))
+        self.capacity = gross * (1 - overhead)  # Metering uses the continuous rate.
+        self.packets = ceil(period * audio_hz * Fraction(1001, 1000) * packets_per_sample)
+        self.min_blank = 64 + 32 * self.packets
+
+    def uncompressed(self, bpc, half):
+        # Steps 1.17–1.37. Only control characters qualify for repeat compression.
+        scale = Fraction(bpc, 16 if half else 8)
+        free = self.blank * scale - 32 * (1 + self.packets) - 7
+        saved = max(0, floor(floor(free) * Fraction(7, 8)) - 4)
+        active, blank = ceil(self.width * scale), ceil(self.blank * scale)
+        active_time = Fraction(3 * active, 2) / self.capacity
+        blank_time = blank / self.capacity
+        borrowed = ceil(max(0, active_time - self.active_share) * (active + blank))
+        used = ceil(Fraction(3 * active, 2)) + blank - saved
+        fits = (blank >= self.min_blank and blank_time <= 1 - self.active_share
+                and borrowed <= 400 and used <= self.available)
+        return fits, (active, blank, saved, borrowed, used)
+
+    def compressed(self, count, width, bpp_x16):
+        # Steps 2.20–2.26. Each slice rounds to bytes before the line rounds to tri-bytes.
+        size = count * ceil(Fraction(width * bpp_x16, 128))
+        active = ceil(Fraction(size, 3))
+        target = max(ceil(Fraction(active * self.blank, self.width)), self.min_blank)
+        cost = Fraction(3 * active, 2)
+        blank = 4 * (min(target, self.available - cost) // 4)
+        if blank < self.min_blank:
+            return False, (size, active, blank, None, None)
+        # Steps 2.27–2.39. Either part of the line can borrow transmission time.
+        active_time = max(Fraction(active, active + blank), cost / self.capacity)
+        borrowed = abs(active_time - self.active_share) * (active + blank)
+        used = ceil(cost) + blank
+        return borrowed <= 400 and used <= self.available, (size, active, blank, round(1000 * borrowed), used)
+
+
+def check_frl_examples():
+    # Check intermediate values separately from the product decision.
+    for vic, frl, depth, half, gross, audio, expected in (
+        (97, 3, 10, False, 9824, 128, (4800, 700, 518, 0, 7382)),
+        (199, 6, 12, True, 10047, 96, (5760, 990, 800, 174, 8830)),
+        (64, 1, 10, False, 4421, 128, (2400, 900, 693, 346, 3807)),
+    ):
+        signal = _table_signal(CTA_MODES[vic])
+        line = _ReferenceLine(signal, frl)
+        assert (line.characters, line.min_blank) == (gross, audio)
+        assert line.uncompressed(depth, half) == (True, expected)
+        assert uncompressed_fits(signal, frl, bpc=depth, only_420=half)
+
+    # Both clocks have identical rounded capacity. One crosses the 400 tri-byte limit.
+    for khz, fits in ((1_273_316, True), (1_273_317, False)):
+        signal = Signal(3840, 2160, khz * 1000 / (4400 * 2250), pixel_clock_khz=khz, h_total=4400, v_total=2250)
+        line = _ReferenceLine(signal, 4)
+        assert line.available == 5976
+        assert line.uncompressed(8, False) == (fits, (3840, 560, 423, 400 if fits else 401, 5897))
+        assert uncompressed_fits(signal, 4) is fits
+
+    # 25 free characters save 17 after four alignment characters, not 18.
+    edge = Signal(3840, 2160, 1_166_000_000 / (3936 * 2250), pixel_clock_khz=1_166_000, h_total=3936, v_total=2250)
+    line = _ReferenceLine(edge, 4)
+    fits, (_, _, saved, _, used) = line.uncompressed(8, False)
+    assert (line.packets, saved, used, line.available) == (1, 17, 5839, 5838)
+    assert not fits and not uncompressed_fits(edge, 4)
+
+    # Compare packet factors at 44.1 kHz with a 96-character blanking interval.
+    narrow = Signal(3840, 2160, 120, pixel_clock_khz=1_062_720, h_total=3936, v_total=2250)
+    for factor, packets, fits in ((4, 1, True), (Fraction(4 * 64, 28), 2, False)):
+        line = _ReferenceLine(narrow, 4, audio_hz=44_100, packets_per_sample=factor)
+        assert line.packets == packets and line.uncompressed(8, False)[0] is fits
+        assert uncompressed_fits(narrow, 4, audio_hz=44_100, packets_per_sample=factor) is fits
+
+    # A 128-character blank fits two packets. At 64/7 packets per sample, compare
+    # 3968 * 44100 * (64/7) * 1001 = 1601497497600 with 2 * 1005 * kHz * 1000.
+    # At 796400 kHz the latter is 1600764000000. Omitting the 1000 ppm tolerance
+    # would give 1599897600000 on the left and incorrectly allow the line.
+    # At 810000 kHz the right side is 1628100000000. Rounding 64/7 up fails here.
+    for khz, factor, packets, fits in (
+        (796_400, 9, 2, True), (796_400, Fraction(64, 7), 3, False),
+        (810_000, Fraction(64, 7), 2, True), (810_000, 10, 3, False),
+    ):
+        signal = Signal(3840, 2160, khz * 1000 / (3968 * 2250), pixel_clock_khz=khz, h_total=3968, v_total=2250)
+        line = _ReferenceLine(signal, 4, audio_hz=44_100, packets_per_sample=factor)
+        assert line.packets == packets and line.uncompressed(8, False)[0] is fits
+        assert uncompressed_fits(signal, 4, audio_hz=44_100, packets_per_sample=factor) is fits
+
+    # AP=0 still reserves 64 blanking characters. An 80-character interval
+    # cannot accommodate even one audio packet plus the fixed reserve.
+    silent = Signal(3840, 2160, 120, pixel_clock_khz=1_058_400, h_total=3920, v_total=2250)
+    assert uncompressed_fits(silent, 4, audio_hz=0, packets_per_sample=0)
+    assert not uncompressed_fits(silent, 4, packets_per_sample=1)
+    assert not uncompressed_fits(replace(silent, h_total=3900), 4, packets_per_sample=0)
+
+    # Keep CVT-RBv2's kHz precision instead of rounding to 1.082 GHz.
+    cvt_khz = 10320 * 4369 * 24 // 1000
+    cvt = Signal(10240, 4320, 24, pixel_clock_khz=cvt_khz, h_total=10320, v_total=4369)
+    uhd = _table_signal(CTA_MODES[199])
+    # DSC metrics are bytes, active, blank, borrowed in thousandths, and payload.
+    for signal, frl, width, bpp, gross, available, expected in (
+        (uhd, 2, 1920, 116, 3767, 3686, (6960, 2320, 204, 228198, 3684)),
+        (cvt, 2, 2560, 128, 9486, 9283, (10240, 3414, 128, 100543, 5249)),
+        (_table_signal(CTA_MODES[194]), 3, 1920, 116, 12280, 12011, (6960, 2320, 1000, 2036, 4480)),
+    ):
+        line = _ReferenceLine(signal, frl)
+        assert (line.characters, line.available) == (gross, available)
+        assert line.compressed(4, width, bpp) == (True, expected)
+        assert dsc_fits(signal, frl, 4, width, bpp)
+
+    # Compare packet loads for VIC 199, native 4:2:2 at FRL2.
+    # These cases use 4 for 32-channel PCM and 4 × 64/28 for one-bit 3D.
+    for hz, factor, maximum in ((48_000, 4, 119), (96_000, 4, 118), (44_100, Fraction(4 * 64, 28), 118)):
+        line = _ReferenceLine(uhd, 2, audio_hz=hz, packets_per_sample=factor)
+        best = next(bpp for bpp in range(192, 111, -1) if line.compressed(4, 1920, bpp)[0])
+        assert best == maximum
+        assert primary(uhd, 6, 4, 1920, 112, audio_hz=hz, packets_per_sample=factor) == (2, best)
+        for bpp in range(112, 193):
+            fits, _ = line.compressed(4, 1920, bpp)
+            assert dsc_fits(uhd, 2, 4, 1920, bpp, audio_hz=hz, packets_per_sample=factor) is fits
+
+    # Arithmetic only. Silence can fit in 84 blanking tri-bytes, but this
+    # does not change the reference audio required for the primary format.
+    assert _ReferenceLine(uhd, 2, packets_per_sample=0).compressed(4, 1920, 120)[0]
+    assert dsc_fits(uhd, 2, 4, 1920, 120, audio_hz=0, packets_per_sample=0)
+    assert primary(uhd, 1, 4, 1920, 112) is None
+    assert primary(uhd, 6, 8, 960, 128) == (3, 159)
+    assert primary(_table_signal(CTA_MODES[194]), 6, 4, 1920, 128) == (2, 192)
+
+    # Same raster and target, different per-slice rounding. The 8-slice
+    # layout crosses the metering limit despite fitting the payload. This
+    # is a calculation check only. The editor keeps a separate listed-timing limit.
+    fast = _table_signal(CTA_MODES[200])
+    line = _ReferenceLine(fast, 5)
+    for count, width, fits, expected in (
+        (12, 640, True, (8100, 2700, 752, 399068, 4802)),
+        (8, 960, False, (8104, 2702, 748, 400991, 4801)),
+    ):
+        assert line.compressed(count, width, 135) == (fits, expected)
+        assert dsc_fits(fast, 5, count, width, 135) is fits
+
+
+def check_frl_formats():
+    # Group the reference full and 4:2:0 limits by nominal clock
+    # within these 60 VICs only. They cannot be inferred for other timings.
+    vics = (63, 64, 77, 78, *range(93, 108), *range(114, 128), *range(193, 220))
+    by_khz = {
+        297000: (1, None), 396000: (2, None), 594000: (2, 1), 742500: (3, 2), 1188000: (4, 2),
+        1485000: (5, 3), 2376000: (None, 4), 2970000: (None, 5), 4752000: (None, None), 5940000: (None, None),
+    }
+    for vic in vics:
+        signal = _table_signal(CTA_MODES[vic])
+        wire = replace(signal, nominal_hz=None)
+        for half, minimum in zip((False, True), by_khz[signal.pixel_clock_khz], strict=True):
+            assert _FRL_8BPC.get((wire, half)) == minimum, (vic, half)
+            if half and signal.pixel_clock_khz in (297000, 396000):
+                continue  # Footnote 2 prohibits this sampling.
+            for frl in range(1, 7):
+                expected, _ = _ReferenceLine(signal, frl).uncompressed(8, half)
+                assert uncompressed_fits(signal, frl, only_420=half) is expected, (vic, half, frl)
+                # The calculation alone permits one lower rate in these three cases.
+                extra = half and ((vic in (124, 125) and frl == 1) or (vic == 127 and frl == 2))
+                assert expected == (extra or (minimum is not None and frl >= minimum)), (vic, half, frl)
+                if extra:
+                    # Keep TMDS below this timing to isolate the table's minimum FRL selector.
+                    link = LinkLimits(hdmi=True, tmds_mhz=340, forum_mhz=345 if frl == 1 else 600, scdc=True, frl=frl)
+                    assert not _fits_link(signal, link, frozenset({(wire, half)}), only_420=half)
+
+
 def check_dsc_paths():
+    # Recover all 44 primary combinations independently from the AMD DML
+    # active tri-byte counts. See README.md for the pin and tuple format.
+    rows = []
+    native_rows = []
+    for vic in (96, 97, 101, 102, 106, 107, *range(114, 121), *range(124, 128), *range(193, 220)):
+        wire = replace(_table_signal(CTA_MODES[vic]), nominal_hz=None)
+        rgb, y422 = _DSC_PRIMARY[wire]
+        selector, q = _DSC_PRIMARY_420[wire]
+        native_rows.append(f"{vic},{selector},{q}\n")
+        row = (vic, *(rgb or (0, 0)), *y422)
+        rows.append(",".join(map(str, row)) + "\n")
+    normalized = "".join(rows).encode("ascii")
+    assert len(rows) == 44 and len(normalized) == 698
+    assert hashlib.sha256(normalized).hexdigest() == "2918784e2e4aaf021d6acf93606978e5e1f11d238bd5e8b2f6f6c55a9ff0f800"
+    # AMD DC fixed rates joined with DML native selector pairs, indexed by CTA code.
+    native_data = "".join(native_rows).encode("ascii")
+    assert len(native_data) == 434
+    assert hashlib.sha256(native_data).hexdigest() == "4c33a8ade083a458cae8c938c1d22823bd24ecaec59536c9b3859cca1f68bbe2"
+    # At the limit a one-sixteenth increase exceeds the metering allowance.
+    tight = _table_signal(CTA_MODES[210])
+    assert dsc_fits(tight, 2, 8, 1280, 182)
+    assert not dsc_fits(tight, 2, 8, 1280, 183)
     # The decode and the effective PPS limits come from distinct tagged source paths.
     sources = {r["id"]: r["url"] for r in read("sources")}
     base = "https://github.com/NVIDIA/open-gpu-kernel-modules/blob/"
@@ -306,7 +565,24 @@ def check_dsc_paths():
                 assert note.count(f"{gbps} Gbit/s") == 2 and note.count("48 Gbit/s") == 2
                 assert sink(prefix, body).cta.hf_vsdb.dsc_max_slices_code == selector
         notes = observations(sink(prefix, DSC[:-1] + hexbytes("67 05")))
-        assert any("615.71.09" in s and "620.85.02" in s and "340 Mpixel/s" in s for s in notes)
+        # AMD DC and NVIDIA share the 12/600 decode. DRM and libdisplay-info give 16/400.
+        assert any(all(term in note for term in (
+            "615.71.09", "620.85.02", "16 slices at 400 MHz", "12 at 600 MHz", "340 Mpixel/s",
+        )) for note in notes)
+    # The model gives 7.6875 bpp for VIC 197 at FRL2. VIC 200 cannot reach
+    # 6 bpp at FRL3 using the 32-channel 48 kHz reference and four lanes.
+    cinema = Signal(7680, 4320, 48, pixel_clock_khz=2376000, h_total=11000, v_total=4500,
+                    sync=(2552, 176, 16, 20, 1, 1))
+    fast = Signal(7680, 4320, 100, pixel_clock_khz=4752000, h_total=10560, v_total=4500,
+                  sync=(2112, 176, 16, 20, 1, 1))
+    line = _ReferenceLine(fast, 3)
+    fits, (size, active, blank, _, _) = line.compressed(8, 960, 96)
+    assert (line.characters, line.available, active, line.min_blank) == (2947, 2882, 1920, 96)
+    assert ceil(Fraction(3 * active, 2)) + line.min_blank > line.available
+    assert (size, blank, fits) == (5760, 0, False)
+    assert not dsc_fits(fast, 3, 8, 960, 96)
+    assert dsc_fits(fast, 4, 8, 960, 96)
+
     # Independent CTA vectors for VICs 219, 118, 199 and 212, including sync placement.
     wide = Signal(4096, 2160, 120, pixel_clock_khz=1188000, h_total=4400, v_total=2250,
                   sync=(88, 88, 8, 10, 1, 1))
@@ -317,12 +593,32 @@ def check_dsc_paths():
                        sync=(288, 176, 16, 20, 1, 1))
     for prefix in (VSDB, SCDB):
         def path(signal, flags, chunk, *, colors=0, selector=0x23, half=False, prefix=prefix):
-            vdb = record(b"\x0e\xdb", 7) if half else record(bytes([219, 118, 199, 212]), 2)
+            vdb = (record(bytes([14, 219, 200]), 7) if half else
+                   record(bytes([219, 118, 199, 212, 197, 117, 119, 201]), 2))
             params = HIGH + bytes([0, 0, 0, flags, selector, chunk])
             ext = bytearray(cta(vdb, record(LEGACY), forum(prefix, params)))
             ext[3] = colors
             link = link_limits(parse_edid(document(checksum(ext[:127]))))
             return _can_retain_dsc(signal, link, only_420=half)
+
+        # WO2021155869A1 Table 1 example. Eight slices at 8K120 allow
+        # paired 4:2:2 here. The 8 KiB line buffer is a test assumption.
+        mode = _table_signal(CTA_MODES[201])
+        assert path(mode, 0x80, 7, colors=0x30, selector=0x55)
+        assert not path(mode, 0x80, 7, selector=0x55)
+
+        # At FRL1 4K100 reaches 8.5625 bpp, while 4K120 only reaches 7.0625.
+        for vic in (117, 119):
+            assert path(_table_signal(CTA_MODES[vic]), 0x88, 3, selector=0x13)
+        assert not path(uhd, 0x88, 3, selector=0x13)
+        assert not path(cinema, 0x88, 7, selector=0x24)
+        assert path(cinema, 0x88, 7, colors=0x30, selector=0x24)
+        assert path(cinema, 0x88, 7, selector=0x34)
+        # VIC 200. Fixed 7 bpp uses 6720 bytes. Flexible 6 bpp uses 5760.
+        for flags, chunk in ((0xC0, 6), (0xC8, 5)):
+            assert not path(fast, flags, chunk, selector=0x34, half=True)
+            assert path(fast, flags, chunk, selector=0x44, half=True)
+            assert not path(fast, flags, chunk - 1, selector=0x44, half=True)
 
         # 4096 pixels at 12 bpp take 6144 bytes. All_bpp also permits 4096 bytes.
         assert path(wide, 0x80, 5) and not path(wide, 0x83, 4)
@@ -331,7 +627,33 @@ def check_dsc_paths():
         alternate = replace(wide, hz=1186813000 / (4400 * 2250), pixel_clock_khz=1186813)
         assert path(alternate, 0x80, 5) and not path(alternate, 0x80, 4)
         custom = replace(wide, sync=(86, 88, 8, 10, 1, 1))
-        assert not path(custom, 0x80, 5) and path(custom, 0x88, 5)
+        assert wide in _DSC_PRIMARY and custom not in _DSC_PRIMARY
+        assert primary(custom, 2, 4, 1024, 128) == (2, 192)
+        assert path(custom, 0x80, 5) and not path(custom, 0x80, 4)
+        assert path(custom, 0x88, 3) and not path(custom, 0x88, 2)
+        # A retained custom timing can rely on the computed primary. A new
+        # timing with the same dimensions and clock still needs an uncompressed link.
+        link = link_limits(sink(prefix, hexbytes("78 80 20 00 00 00 80 23 05"), vic=219))
+        assert _can_retain_dsc(custom, link, only_420=False)
+        try:
+            _check_signal(custom, None, link, {wide}, frozenset({(wide, False)}),
+                          only_420=False, revision=4, static_range=False)
+        except ValueError as exc:
+            assert "uncompressed HDMI link budget" in str(exc)
+        else:
+            raise AssertionError("new mode relied on a retained DSC path")
+        # VICs 121–123 fall outside our 44-code subset. AMD DML lines 70–72 and 132–134 give FRL1 at 12 bpp.
+        # At 345 MHz TMDS and FRL1 the raw link fails. The computed primary requires
+        # two 2560-pixel slices and 7680 bytes. A smaller buffer cannot lower its bpp.
+        for vic in (121, 122, 123):
+            mode = _table_signal(CTA_MODES[vic])
+            wire = replace(mode, nominal_hz=None)
+            assert _FRL_8BPC[wire, False] == 2 and wire not in _DSC_PRIMARY
+            link = link_limits(sink(prefix, hexbytes("45 80 10 00 00 00 80 12 07"), vic=vic))
+            assert not _fits_link(mode, link) and not uncompressed_fits(mode, 1)
+            assert primary(mode, 1, 2, 2560, 128) == (1, 192)
+            assert _can_retain_dsc(mode, link, only_420=False)
+            assert not _can_retain_dsc(mode, replace(link, dsc_kib=7), only_420=False)
         # A 4:2:2 primary fits VIC 118 in 3390 bytes. HDMI requires both color flags.
         for color in (0, 0x10, 0x20, 0x30):
             assert path(uhd, 0x80, 3, colors=color, selector=0x12) is (color == 0x30)
@@ -347,16 +669,30 @@ def check_dsc_paths():
 
         assert path(test_clock(2720000), 0x88, 7, selector=0x67)
         assert not path(test_clock(3000000), 0x88, 7, selector=0x67)
-        assert path(test_clock(4080000), 0x88, 7, selector=0x67)
-        assert not path(test_clock(4080001), 0x88, 7, selector=0x67)
+        # Compare the 615.71.09 PPS throughput predicate for twelve selected slices.
+        # Its integer MHz division admits a narrow range above the editor's kHz ceiling.
+        for khz, driver_limit, editor_limit in (
+            (4080000, True, True), (4080001, True, False), (4091999, True, False), (4092000, False, False),
+        ):
+            assert (khz // 1000 // 12 <= 340) is driver_limit
+            assert path(test_clock(khz), 0x88, 7, selector=0x67) is editor_limit
         assert path(test_clock(4800000), 0x88, 7, selector=0x66)
         assert not path(test_clock(4800000), 0x88, 7, selector=0x67)
-        # Native pairs get twice the rate. Both lines fit the independent FRL 6 budget.
+        # These wider lines fit a nominal byte count, but exceed either the
+        # metering limit (504 tri-bytes) or the available 2861 payload characters.
+        assert not path(test_clock(8160000, 6144), 0x88, 7, colors=0x30, selector=0x67)
+        assert not path(test_clock(8160000), 0xC0, 7, selector=0x67, half=True)
+        # Isolate the doubled per-slice rate with two lines that meet the FRL limits.
         for rate, fits in ((8160000, True), (8160001, False)):
-            assert path(test_clock(rate, 6144), 0x88, 7, colors=0x30, selector=0x67) is fits
-            assert path(test_clock(rate), 0xC0, 7, selector=0x67, half=True) is fits
-        # Native 4:2:0 is a separate conditional minimum, not an RGB primary.
-        assert path(wide, 0xC0, 2, half=True) and not path(wide, 0x80, 2, half=True)
+            y422, native = test_clock(rate, 3840), test_clock(rate, 6144)
+            assert _ReferenceLine(y422, 6).compressed(12, 320, 112)[0]
+            assert _ReferenceLine(native, 6).compressed(12, 512, 96)[0]
+            assert path(y422, 0x88, 7, colors=0x30, selector=0x67) is fits
+            assert path(native, 0xC0, 7, selector=0x67, half=True) is fits
+        # VIC 219. Native support is required independently of the rate flag.
+        assert path(wide, 0xC8, 2, half=True) and not path(wide, 0x88, 2, half=True)
+        assert not path(wide, 0xC0, 2, half=True) and path(wide, 0xC0, 3, half=True)
+        assert not path(wide, 0x80, 3, half=True)
 
 
 def check_chunks():
@@ -377,7 +713,10 @@ def check_chunks():
             expect = (code, code + 1, 1024 * (code + 1))
             actual = (decoded.dsc_max_chunk_code, decoded.dsc_max_chunk_kib, decoded.dsc_max_chunk_bytes)
             assert actual == expect, (prefix.hex(), code, actual, expect)
-            assert any(warning in s for s in observations(explicit)) == (code == 0)
+            notes = [s for s in observations(explicit) if warning in s]
+            assert bool(notes) == (code == 0)
+            if not code:
+                assert "1 KiB per line" in notes[0] and "620.85.02 records zero" in notes[0]
             assert link_limits(explicit).dsc_kib == code + 1
             assert format_hf_vsdb(explicit)["DSC Max Chunk (KiB)"] == str(code + 1)
             assert hdmi.set_dsc_max_chunk_bytes(short, code + 1).raw == explicit.raw
@@ -389,9 +728,6 @@ def check_chunks():
 
 
 def check_420():
-    from edid_wizard.signals import inventory
-    from edid_wizard.validation import _hdmi_420_timing, hdmi_vrr_signals
-
     for khz, interlaced, fits in ((589999, False, False), (590000, False, True), (590000, True, False)):
         signal = Signal(3840, 2160, 60, interlaced, khz)
         assert _hdmi_420_timing(signal) == fits, (khz, interlaced)
@@ -410,6 +746,40 @@ def check_420():
 
 
 def check_link():
+    # Only the matching sampling and exact timing can
+    # justify a rate above the nominal 16b18b pixel-clock estimate.
+    for vic, half, minimum in (
+        (118, False, 4), (219, False, 4), (194, False, 4), (199, True, 4),
+        (193, False, 5), (212, False, 5), (215, True, 5),
+    ):
+        mode = _table_signal(CTA_MODES[vic])
+        link = LinkLimits(hdmi=True, tmds_mhz=340, forum_mhz=600, scdc=True, frl=minimum)
+        assert _fits_link(mode, link, only_420=half)
+        # Require the matching format in the original display.
+        wire = replace(mode, nominal_hz=None)
+        assert _fits_link(mode, link, frozenset({(wire, half)}), only_420=half)
+        assert not _fits_link(mode, link, frozenset(), only_420=half)
+        assert not _fits_link(mode, link, frozenset({(wire, not half)}), only_420=half)
+        assert not _fits_link(mode, replace(link, frl=minimum - 1), only_420=half)
+        assert not _fits_link(mode, replace(link, scdc=False), only_420=half)
+        other = replace(mode, sync=(mode.sync[0] + 1, *mode.sync[1:]))
+        assert not _fits_link(other, link, only_420=half)
+        original = frozenset({(replace(other, nominal_hz=None), half)})
+        assert _fits_link(other, link, original, only_420=half)
+        if half:
+            assert not _fits_link(mode, link)
+        if vic == 118:
+            partner = replace(mode, hz=1186813000 / (4400 * 2250), pixel_clock_khz=1186813)
+            assert _fits_link(partner, link)
+
+    # The higher selectors still use the 24 or 12 bits/pixel estimate.
+    for code, full, half in ((7, 2370370, 4740740), (8, 2962962, 5925925), (9, 3555555, 7111111)):
+        link = LinkLimits(hdmi=True, tmds_mhz=340, forum_mhz=600, scdc=True, frl=code)
+        for only_420, limit in ((False, full), (True, half)):
+            mode = Signal(7680, 4320, 60, pixel_clock_khz=limit)
+            assert _fits_link(mode, link, only_420=only_420)
+            assert not _fits_link(replace(mode, pixel_clock_khz=limit + 1), link, only_420=only_420)
+            assert not _fits_link(mode, replace(link, scdc=False), only_420=only_420)
     for row in read("link"):
         legacy, high, scdc, frl, half, khz, fits = map(int, row.values())
         link = LinkLimits(hdmi=True, tmds_mhz=legacy, forum_mhz=high, scdc=bool(scdc), frl=frl)
@@ -454,6 +824,32 @@ def check_placement():
 
 def check_override():
     empty = cta()
+    # CTA-861-I Tables 64 and 123. Check multiplicity independently of block placement.
+    # SBTM bytes are opaque here. No assertion about validity of the SBTM body.
+    for control, name in (
+        (hexbytes("e2 78 02"), "extension override"),
+        (forum(SCDB, HIGH), "sink capability"),
+        (hexbytes("e2 7a 00"), "source-based tone mapping"),
+    ):
+        before = cta(control, record(LEGACY)) if control[1] == 120 else cta(record(LEGACY), control)
+        count = 1 if control[1] == 120 else 2
+        problem = f"Duplicate CTA HDMI Forum {name} data block"
+        for extra, expected in ((empty, 0), (cta(control), 1)):
+            issues = declaration_issues(parse_edid(document(before, extra, count=count)))
+            assert issues.count(problem) == expected, (name, issues)
+    # Compare NVIDIA 615.71.09 Edid::getBlockCount with the reader after the first two blocks.
+    # For this fixed revision 3 CTA, only a base count of one selects the override in NVIDIA.
+    first = cta(hexbytes("e2 78 03"), record(LEGACY))
+    for revision in (3, 4):
+        for base, total, extensions in ((0, 1, 0), (1, 4, 3), (2, 3, 3), (3, 4, 3)):
+            raw = document(first, empty, empty, count=base, revision=revision)
+            prefix = raw[:256]
+            nvidia = 1 + (prefix[134] if prefix[126] == 1 else prefix[126])
+            assert (nvidia, layout.extension_count(prefix)) == (total, extensions), (revision, base)
+            if base == 1:
+                validate_complete_edid(raw)
+            else:
+                rejects(f"override with base count {base}", validate_complete_edid, raw)
     for n in (2, 3, 126, 127, 128, 254, 255):
         control = cta(bytes([226, 120, n]), record(LEGACY))
         raw = document(control, *([empty] * (n - 1)), count=1)
@@ -496,7 +892,7 @@ def check_locale():
 
 
 checks = (check_legacy, check_video, check_forum, check_vrr, check_selectors, check_dsc_paths, check_chunks,
-          check_420, check_link, check_placement, check_override, check_locale)
+          check_420, check_link, check_frl_examples, check_frl_formats, check_placement, check_override, check_locale)
 for check in checks:
     try:
         check()

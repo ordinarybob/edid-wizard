@@ -1,4 +1,4 @@
-"""HDMI 2.1b Amendment A2 §10.3.11. Keep the HDMI rules separate from generic DisplayID."""
+"""Keep the editor’s HDMI profile separate from generic DisplayID."""
 
 import pytest
 
@@ -107,7 +107,7 @@ def test_displayid_interface_respects_dvi_and_displayport_precedence(base, port)
     plain = _interface_sink(port, base=base)
     mapped = mod.set_block_map(plain, True)
     reordered = mod.move_extension(plain, 2, 1)
-    assert not any("HDMI 2.1b A2" in message for message in observations(reordered))
+    assert not any("HDMI compatibility profile" in message for message in observations(reordered))
     validate_export(mapped.raw, reordered.raw)
     validate_candidate(mapped.raw, reordered.raw)
 

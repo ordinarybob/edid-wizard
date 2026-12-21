@@ -2,7 +2,9 @@
 
 import pytest
 
+from tests import test_organizer_browser as ui
 from tests import test_web_workspace as workspace
+from tests.test_video_references import _cta, _doc, _nested
 
 pytestmark = pytest.mark.e2e
 browser = workspace.browser
@@ -68,3 +70,24 @@ def test_fields_audio_rate_validation_and_reopen_restore_defaults(display_page):
     assert page.locator("#mod-audio-flags").input_value() == ""
     params = {"format_code": 1, "channels": 2, "sample_rates_khz": [44.1, 48], "bit_depths": [16]}
     workspace._apply_audio_form(display_page, original, params, "09 06 01")
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_hdmi_audio_stream_edit_cannot_clear_hidden_descriptor_bits(display_page, nested):
+    records = "41 10 eb 12 07 01 01 2b 14 05 0f 00 00 10"
+    original = _doc(ui.clean(), _nested("41 01", records) if nested else _cta(records)).raw
+    page = ui.start(display_page, original)
+    ui.view(page, "extensions")
+    if nested:
+        group = page.locator("#organizer .ew-record").filter(has_text="CTA collection").last
+        group.locator("summary").first.click()
+    ui.control(page, "set_hdmi_audio").first.click()
+    d = ui.dialog(page)
+    assert d.locator("[data-field=channels]").input_value() == "12"
+    ui.set_field(page, "max_streams", 3)
+    d.get_by_role("button", name="Review changes").click()
+    d.locator(".ew-error:visible", has_text="Edit raw bytes").wait_for()
+    assert not d.locator(".ew-review").is_visible()
+    ui.dismiss(page)
+    assert ui.current(page) == original
+    assert not display_page.bodies("/api/write") and not display_page.errors

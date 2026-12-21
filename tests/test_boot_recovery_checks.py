@@ -166,6 +166,48 @@ def paired(root):
     return backend, path, sibling, root / "install.d/95-edid-wizard-recovery.install"
 
 
+def test_optionless_bls_removal_is_inert_and_restores_the_original_entry(tmp_path):
+    path = entry(tmp_path)
+    path.write_text(path.read_text().partition("options ")[0])
+    backend = bls(tmp_path, path)
+    before = state(tmp_path)
+    backend.preflight(FIRST)
+    backend.remove_kernel_arg(FIRST)
+    assert state(tmp_path) == before
+    with backend.transaction():
+        backend.add_kernel_arg(FIRST)
+        backend.install_recovery_entry(PREFIX)
+    assert backend.has_kernel_arg(FIRST) and backend.has_recovery_entry()
+    with backend.transaction():
+        backend.remove_kernel_arg(FIRST)
+        backend.remove_recovery_entry()
+    assert state(tmp_path) == before
+
+
+@pytest.mark.parametrize("old,new,reason", [
+    ("quiet", "quiet firmware_class.path=/vendor", "custom firmware_class.path"),
+    ("-- debug", f"-- debug {FIRST}", "EDID option after --"),
+])
+def test_partial_removal_rechecks_late_bls_options_for_the_surviving_display(tmp_path, old, new, reason):
+    backend, path, sibling, _ = paired(tmp_path)
+    before = state(tmp_path)
+    with pytest.raises(BootloaderInvocationError, match=reason), backend.transaction():
+        expected = boot.expected_firmware_mappings(backend, FIRST, remove=True)
+        backend.remove_kernel_arg(FIRST)
+        backend.remove_recovery_entry()
+        assert boot.verify_firmware_mappings(backend, expected)
+        # A builder changes both command lines without changing the kernel's EDID assignment.
+        for target in (path, sibling):
+            text = target.read_text()
+            assert old in text
+            target.write_text(text.replace(old, new))
+        assert boot.has_stored_kernel_arg(backend, OTHER) is True
+        assert boot.has_stored_kernel_arg(backend, FIRST) is False
+        boot.verify_firmware_mappings(backend, expected)
+    assert state(tmp_path) == before
+    assert backend.has_recovery_entry() and backend.has_kernel_arg(FIRST) and backend.has_kernel_arg(OTHER)
+
+
 @pytest.mark.parametrize("change", ["missing", "kernel", "initrd", "identity", "efi"])
 def test_partial_removal_restores_both_owners_if_peer_recovery_would_be_invalid(tmp_path, change):
     backend, _, sibling, _ = paired(tmp_path)

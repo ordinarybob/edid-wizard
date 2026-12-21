@@ -425,6 +425,40 @@ def test_create_identity_and_resize_multibyte_name(version, tag, maker, vendor):
         set_displayid_product_identity(_did(_record(tag, wire), _record(tag, wire), version=version), week=25)
 
 
+def test_displayid_13_preserves_inherited_utf8_but_requires_ascii_for_new_names():
+    from edid_wizard.editor import edit_document
+    from edid_wizard.validation import validate_candidate, validate_export
+    from tests.test_base_extensions import _declaration_source
+
+    def profile(name, week=20):
+        identity = b"ACM" + bytes.fromhex("3412 01000000") + bytes((week, 24, len(name))) + name
+        return _declaration_source(_section(_record(0, identity + b"\xa5"), version=0x12))
+
+    def change(raw, **params):
+        return edit_document(raw, [{"type": "set_displayid_product_identity", "extension": 1, "params": params}]).raw
+
+    original = profile(b"\xc3\x89cran")
+    doc = parse_edid(original)
+    name = doc.displayid.product_identity.model_string
+    assert name == "Écran" and any("ASCII" in message for message in doc.displayid.parse_warnings)
+    assert set_displayid_product_identity(doc, model_string=name).raw == original
+    assert change(original, week=21, model_string=name) == change(original, week=21) == profile(b"\xc3\x89cran", 21)
+    assert change(original, model_string="Screen") == profile(b"Screen")
+    for check in (validate_export, validate_candidate):
+        check(original, profile(b"\xc3\x89cran", 21))
+        check(original, profile(b"Screen"))
+        with pytest.raises(ValueError, match="ASCII"):
+            check(original, profile(b"\xc3\xa9cran"))
+        with pytest.raises(ValueError, match="ASCII"):
+            check(profile(b"Screen"), original)
+    with pytest.raises(ValueError, match="ASCII"):
+        change(original, model_string="écran")
+    with pytest.raises(ValueError, match="ASCII"):
+        set_displayid_product_identity(
+            _did(version=0x12), manufacturer="ACM", product_code=1, model_year=2024, model_string=name, create=True,
+        )
+
+
 @pytest.mark.parametrize("change", [
     {"week": 55}, {"week": -1}, {"week": True}, {"serial_number": 2**32}, {"model_year": 2256},
     {"product_code": 65536}, {"manufacturer": "ACM"}, {"model_string": "\x00"}, {"model_string": "é"},
@@ -489,7 +523,7 @@ def test_reject_nonrepresentable_parameters(change):
 
 
 @pytest.mark.parametrize(("version", "maker", "vendor"), [
-    (0x13, "ACM", b"ACM"), (0x20, "01-23-45", bytes.fromhex("012345")),
+    (0x12, "ACM", b"ACM"), (0x13, "ACM", b"ACM"), (0x20, "01-23-45", bytes.fromhex("012345")),
 ])
 def test_tile_topology_six_bit_grid_and_identity(version, maker, vendor):
     doc = set_displayid_tiled_topology(
@@ -506,7 +540,15 @@ def test_tile_topology_six_bit_grid_and_identity(version, maker, vendor):
     assert tile.pixel_multiplier == 5 and tile.single_enclosure
     moved = set_displayid_tiled_topology(doc, column=49, row=34)
     assert moved.displayid.data_blocks[0].payload == wire[:2] + b"\x12\xee" + wire[4:]
-    for change in ({"columns": 32}, {"row": 35}, {"serial_number": 0}, {"pixel_multiplier": 0}, {"rows": 65}):
+    if version < 0x20:
+        zero = set_displayid_tiled_topology(doc, serial_number=0)
+        assert zero.displayid.tiled_topology.serial_number == 0
+        assert zero.displayid.data_blocks[0].payload == wire[:-4] + bytes(4)
+    else:
+        with pytest.raises(ValueError, match="serial_number"):
+            set_displayid_tiled_topology(doc, serial_number=0)
+    for change in ({"columns": 32}, {"row": 35}, {"pixel_multiplier": 0}, {"rows": 65},
+                   {"serial_number": -1}, {"serial_number": 1 << 32}):
         with pytest.raises(ValueError):
             set_displayid_tiled_topology(doc, **change)
 
@@ -551,16 +593,26 @@ def test_single_enclosure_requires_multiplier_even_with_zero_bezels():
     legacy = set_displayid_tiled_topology(_did(version=0x13), manufacturer="ABC", **fields)
     assert legacy.displayid.tiled_topology.single_enclosure
     assert legacy.displayid.tiled_topology.pixel_multiplier == 0
+    with pytest.raises(ValueError, match="multiple enclosures"):
+        set_displayid_tiled_topology(legacy, single_enclosure=False)
+    multiple = set_displayid_tiled_topology(legacy, single_enclosure=False, pixel_multiplier=1)
+    assert multiple.displayid.data_blocks[0].payload[0] == 0x40
+    assert set_displayid_tiled_topology(multiple, single_enclosure=True, pixel_multiplier=0).raw == legacy.raw
 
 
 @pytest.mark.parametrize("grid", [0x01, 0x10])
-def test_two_tile_partial_behavior_is_ignored_until_the_grid_changes(grid):
-    data = bytes([0x18, grid]) + bytes.fromhex("0000 7f07 3704 00 00000000 012345 0100 01000000")
-    original = _did(_record(0x28, data))
+@pytest.mark.parametrize(("version", "tag", "caps", "vendor"), [
+    (0x12, 0x12, 0x98, "414243"), (0x20, 0x28, 0x18, "012345"),
+])
+def test_two_tile_partial_behavior_is_ignored_until_the_grid_changes(grid, version, tag, caps, vendor):
+    data = bytes([caps, grid]) + bytes.fromhex(f"0000 7f07 3704 00 00000000 {vendor} 0100 01000000")
+    original = _did(_record(tag, data), version=version)
     assert original.displayid.tiled_topology.partial_tile_behavior == 3
+    assert not any("partial-tile" in issue for issue in original.displayid.parse_warnings)
     assert set_displayid_tiled_topology(original, partial_tile_behavior=3).raw == original.raw
-    with pytest.raises(ValueError, match="partial-tile"):
-        set_displayid_tiled_topology(original, columns=3)
+    for columns in (3, 18):  # 18 × 1 and 2 × 1 have the same low grid byte.
+        with pytest.raises(ValueError, match="partial-tile"):
+            set_displayid_tiled_topology(original, columns=columns)
     updated = set_displayid_tiled_topology(original, columns=3, partial_tile_behavior=1)
     assert updated.displayid.tiled_topology.partial_tile_behavior == 1
 
@@ -643,6 +695,81 @@ def test_1x_bitmaps_use_physical_bits(family, size, tag):
     assert [t.offset for t in doc.displayid.enumerated_timings] == [8, 8, 9, 9]
     with pytest.raises(ValueError, match="code"):
         set_displayid_codes(doc, [size * 8 + 1], family=family, bitmap=True)
+
+
+@pytest.mark.parametrize(("family", "size", "tag"), [("dmt", 10, 7), ("cta", 8, 8)])
+def test_displayid_13_expands_only_changed_bitmaps_and_respects_section_space(family, size, tag):
+    from edid_wizard.validation import validate_candidate, validate_export
+    from tests.test_base_extensions import _declaration_source
+
+    compact = _record(tag, b"\x09")
+    full = _record(tag, b"\x08" + bytes(size - 1))
+
+    def set_codes(doc, codes):
+        return set_displayid_codes(doc, codes, family=family, bitmap=True)
+
+    def profile(bitmap, product=2):
+        return _declaration_source(_section(bitmap, version=0x12, product=product))
+
+    source = profile(compact)
+    old = parse_edid(source)
+    assert any(f"bitmap requires {size} bytes" in issue for issue in old.displayid.parse_warnings)
+    assert set_codes(old, [4, 1]).raw == source
+    assert set_displayid_product_type(old, 3).raw == profile(compact, 3)
+    assert set_codes(old, [4]).raw == profile(full)
+    for check in (validate_export, validate_candidate):
+        check(source, profile(full))
+        with pytest.raises(ValueError, match="bitmap requires"):
+            check(source, profile(_record(tag, b"\x08")))
+    validate_export(source, profile(compact, 3))
+
+    # A header and a text block share the final bytes with the repaired bitmap.
+    fits = _record(0x0B, b"A" * (115 - size))
+    crowded = _record(0x0B, b"A" * (116 - size))
+    assert set_codes(_did(compact, fits, version=0x12), [4]).displayid.raw == _section(full, fits, version=0x12)
+    original = _did(compact, crowded, version=0x12)
+    with pytest.raises(ValueError, match="Not enough space in DisplayID"):
+        set_codes(original, [4])
+    assert set_codes(original, [1, 4]).raw == original.raw
+    for version in (0x10, 0x11, 0x13):
+        compatible = _did(compact, version=version)
+        assert set_codes(compatible, [4]).displayid.raw == _section(_record(tag, b"\x08"), version=version)
+
+
+def test_refresh_cap_pads_a_changed_displayid_13_bitmap_only():
+    from edid_wizard.modifier.goals import cap_refresh
+    from tests.test_base_extensions import _declaration_source
+
+    # DMT 04h runs at 60 Hz and 06h at 75 Hz. The cap leaves only 04h.
+    for version, width in ((0x12, 10), (0x13, 1)):
+        mixed = _section(_record(7, b"\x28"), version=version)
+        original = parse_edid(_declaration_source(mixed))
+        assert cap_refresh(original, 90).displayid.raw == mixed
+        capped = cap_refresh(original, 65)
+        assert capped.displayid.raw == _section(_record(7, b"\x08" + bytes(width - 1)), version=version)
+
+
+@pytest.mark.parametrize("invalid", [b"", b"A", b"AB", b"\x00BC", b"AB\xff"])
+def test_displayid_13_vendor_prefix_is_required_for_new_checked_records(invalid):
+    from edid_wizard.validation import validate_candidate, validate_export
+    from tests.test_base_extensions import _declaration_source
+
+    def profile(data, *, version=0x12, revision=0, product=2):
+        return _declaration_source(_section(_record(0x7F, data, revision), version=version, product=product))
+
+    original = profile(b"ABC")
+    broken = profile(invalid)
+    assert any("three-letter vendor ID" in issue for issue in parse_edid(broken).parse_warnings)
+    for check in (validate_export, validate_candidate):
+        with pytest.raises(ValueError, match="three-letter vendor ID"):
+            check(original, broken)
+    validate_export(broken, original)
+    validate_export(broken, profile(invalid, product=3))
+    validate_export(original, profile(b"ABC\xfe"))
+    for options in ({"version": 0x13}, {"revision": 1}):
+        inherited = profile(invalid, **options)
+        assert not any("three-letter vendor ID" in issue for issue in parse_edid(inherited).parse_warnings)
+        validate_export(inherited, profile(invalid, product=3, **options))
 
 
 def test_code_lists_preserve_ordinal_width_and_flags():
