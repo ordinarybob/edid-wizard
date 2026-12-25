@@ -16,7 +16,7 @@ if not (ROOT / "edid_wizard" / "modifier" / "hdmi.py").is_file():
 sys.path.insert(0, str(ROOT))
 from edid_wizard import layout
 from edid_wizard._capabilities import declaration_issues
-from edid_wizard._frl import dsc_fits, primary, uncompressed_fits
+from edid_wizard._frl import chunk_bytes, dsc_fits, primary, uncompressed_fits
 from edid_wizard._invariants import validate_complete_edid
 from edid_wizard.diagnostics import observations
 from edid_wizard.format import cta_record_summary, format_hf_vsdb
@@ -156,7 +156,7 @@ def check_legacy():
 def check_video():
     rows = read("vic")
     # Compare nominal HDMI timings and the CTA aliases identified by Linux DRM.
-    # CTA VIC 98 also has a fractional variant absent from 1.4b HDMI VIC 4.
+    # The comparison is nominal. The 1.4b fractional rules remain unverified.
     assert [tuple(map(int, row.values())) for row in rows] == [
         (1, 95, 3840, 2160, 30, 297000, 4400, 2250),
         (2, 94, 3840, 2160, 25, 297000, 5280, 2250),
@@ -317,6 +317,29 @@ def check_selectors():
             assert result.cta.hf_vsdb.raw_payload == prefix + raw
             fields = format_hf_vsdb(result)
             assert fields["Max FRL (Gbit/s)"] == fields["DSC FRL (Gbit/s)"] == str(total), row
+        # Selectors 7–9 are public driver encodings. These are byte probes,
+        # not combinations certified by the Forum or a link training result.
+        # Even a contradictory DSC-only increase needs an inspection warning.
+        probe = sink(prefix, hexbytes("78 80 60 00 00 00 80 75 09"))
+        assert any("SCDC status reader" in s for s in observations(probe))
+        for regular, compressed in ((7, 3), (8, 7), (9, 8), (9, 2), (6, 3)):
+            body = bytes([120, 128, 16 * regular + 1, 0, 0, 0, 128, 16 * compressed + 5, 9])
+            split = sink(prefix, body)
+            limits = link_limits(split)
+            assert (limits.frl, limits.dsc_frl) == (regular, compressed)
+            tips = [m for m in observations(split) if "SCDC status reader" in m]
+            assert len(tips) == int(regular > 6)
+            if tips:
+                assert "7.4-rc3" in tips[0] and "lane lock" in tips[0]
+            fields = format_hf_vsdb(split)
+            assert fields["Max FRL (Gbit/s)"] == str(tuple(rates[regular].values())[3])
+            assert fields["DSC FRL (Gbit/s)"] == str(tuple(rates[compressed].values())[3])
+            lowered = hdmi.set_dsc_frl_rate(split, 1)
+            reduced = hdmi.set_max_frl_rate(lowered, 4)
+            assert lowered.cta.hf_vsdb.raw_payload == prefix + body[:7] + bytes([0x15, 9])
+            assert reduced.cta.hf_vsdb.raw_payload == prefix + hexbytes("78 80 41 00 00 00 80 15 09")
+            for fn in (validate_candidate, validate_export):
+                rejects("DSC ceiling increased below regular ceiling", fn, lowered.raw, split.raw)
         for row in slices:
             n, count, mhz = map(int, row.values())
             edited = hdmi.set_dsc_max_slices(source, n)
@@ -401,6 +424,25 @@ def check_frl_examples():
         assert (line.characters, line.min_blank) == (gross, audio)
         assert line.uncompressed(depth, half) == (True, expected)
         assert uncompressed_fits(signal, frl, bpc=depth, only_420=half)
+
+    # RTX 5090 Laptop to Odyssey Ark, NVIDIA issue 1446. Identical timing.
+    # Both runs reported audio enabled. Only the second actually played it.
+    # Use the eight-channel 192 kHz reservation, not the undocumented cause
+    # of that failure, and compare our conservative bound with both traces.
+    ark = Signal(3840, 2160, 1_697_380_000 / (4400 * 2338),
+                 pixel_clock_khz=1_697_380, h_total=4400, v_total=2338)
+    for rate, bits, size, active, blank, fits in (
+        (2, 163, 4896, 1632, 72, False),
+        (3, 192, 5760, 1920, 280, True),
+    ):
+        line = _ReferenceLine(ark, rate, audio_hz=192_000, packets_per_sample=1)
+        assert line.min_blank == 96
+        result, counts = line.compressed(8, 480, bits)
+        assert counts[:3] == (size, active, blank)
+        # The AMD calculation reserves 32 fixed units, the editor reserves 64.
+        assert line.packets == 1 and 32 + 32 * line.packets == 64 <= blank
+        assert result is fits and (blank >= line.min_blank) is fits
+        assert dsc_fits(ark, rate, 8, 480, bits, audio_hz=192_000, packets_per_sample=1) is fits
 
     # Both clocks have identical rounded capacity. One crosses the 400 tri-byte limit.
     for khz, fits in ((1_273_316, True), (1_273_317, False)):
@@ -696,6 +738,12 @@ def check_dsc_paths():
 
 
 def check_chunks():
+    # drm_dsc_compute_rc_parameters, slice_chunk_size. Synthetic 3840 pixels,
+    # four slices at 8 + 7/16 bpp. Each slice costs 1012.5 bytes before
+    # rounding. Native 4:2:0 uses half width with the doubled PPS rate.
+    assert chunk_bytes(4, 960, 135) == 4052
+    assert chunk_bytes(4, 480, 270) == 4052
+    assert chunk_bytes(1, 3840, 135) == 4050
     for prefix in (VSDB, SCDB):
         short = sink(prefix, DSC)
         absent = short.cta.hf_vsdb
@@ -746,6 +794,36 @@ def check_420():
 
 
 def check_link():
+    # NVIDIA #1537, SCDC 31h and 40h read back on the same LG OLED65G4.
+    # The same configured rate produced both states. A synthetic 40 Gbit/s
+    # advertisement cannot tell them apart, even if the ready bit is set.
+    advertised = sink(VSDB, hexbytes("78 80 50"))
+    for config, status, locked in ((0x35, 0x5E, 4), (0x35, 0x40, 0)):
+        assert config & 15 == advertised.cta.hf_vsdb.max_frl_rate == 5
+        assert config >> 4 == 3 and status & 0x40
+        assert (status & 0x1E).bit_count() == locked
+        assert format_hf_vsdb(advertised)["Max FRL (Gbit/s)"] == "40"
+
+    # Separate M42h examples on slides 14 and 16. Only the SCDC write is raw.
+    # Model the displayed clock and FRL fields in a synthetic VSDB. A decoded
+    # maximum does not override the editor's supported clock range.
+    config = hexbytes("a8 31 09")[2]
+    example = sink(VSDB, hexbytes("f0 80 90"))
+    hf = example.cta.hf_vsdb
+    assert hf.raw_payload == VSDB + hexbytes("f0 80 90")
+    assert hf.max_tmds_character_rate_mhz == 1200 and hf.max_frl_rate == config & 15
+    assert format_hf_vsdb(example)["Max TMDS Char Rate (MHz)"] == "1200"
+    assert format_hf_vsdb(example)["Max FRL (Gbit/s)"] == "96"
+    assert any("1200 MHz outside" in note for note in hf.issues)
+    load = _table_signal(CTA_MODES[199])
+    assert not _fits_link(load, link_limits(example))
+    assert not _fits_link(load, link_limits(example), only_420=True)
+    fast = link_limits(sink(VSDB, hexbytes("78 80 90")))
+    # VIC 199 fits at half sampling on the original ladder. Full sampling
+    # would need a rate beyond the line model even with this 96 Gbit/s field.
+    assert not _fits_link(load, fast)
+    assert _fits_link(load, fast, only_420=True)
+
     # Only the matching sampling and exact timing can
     # justify a rate above the nominal 16b18b pixel-clock estimate.
     for vic, half, minimum in (
@@ -822,6 +900,47 @@ def check_placement():
             parse_edid(document(empty, with_legacy)).with_extension(2), scdb=True)
 
 
+def check_captured_layouts():
+    # Public extension bytes under a synthetic base. A valid checksum on every
+    # block is insufficient when a reader truncates or repeats a transaction.
+    samples = {}
+    for row in read("extension-captures"):
+        items = samples.setdefault(row["sample"], [])
+        assert len(items) + 1 == int(row["block"])
+        raw = hexbytes(row["hex"])
+        assert len(raw) == 128 and sum(raw) % 256 == 0
+        items.append(raw)
+    for name, count, tags, checksums in (
+        ("AW3425DWM", 1, "02 70", "51 90"),
+        ("TCL9653", 1, "02 02 02", "60 9d 07"),
+        ("C49RG90SSR", 3, "f0 02 70", "9e 7f 90"),
+    ):
+        items = samples.pop(name)
+        assert bytes(b[0] for b in items) == hexbytes(tags)
+        assert bytes(b[-1] for b in items) == hexbytes(checksums)
+        raw = document(*items, count=count)
+        validate_complete_edid(raw)
+        assert layout.extension_count(raw) == len(items)
+        assert layout.extension_override(raw) == (len(items) if count == 1 else None)
+        assert parse_edid(raw).effective_extension_count == len(items)
+        for item in items:
+            if item[0] == 2:
+                assert layout.pack_cta(item, [r.wire for r in layout.cta_records(item)]) == item
+            elif item[0] == 0x70:
+                assert layout.pack_displayid(item, [r.wire for r in layout.displayid_records(item)]) == item
+        if name == "AW3425DWM":
+            assert layout.extension_count(raw[:256]) == 2
+            rejects("truncated after one CTA", validate_complete_edid, raw[:256])
+        if name == "C49RG90SSR":
+            assert items[0][:3] == hexbytes("f0 02 70")
+            rejects("reversed mapped order", validate_complete_edid, document(items[0], items[2], items[1]))
+    block, = samples.pop("XG27UCDMG")
+    assert not samples and block[-1] == 0x28 and block[4:7] == hexbytes("e2 78 02")
+    half = document(block)
+    rejects("duplicated base and CTA", validate_complete_edid, half + half)
+    rejects("repeated base instead of the final block", validate_complete_edid, half + half[:128])
+
+
 def check_override():
     empty = cta()
     # CTA-861-I Tables 64 and 123. Check multiplicity independently of block placement.
@@ -863,7 +982,34 @@ def check_override():
     assert blocks.remove_extension(override, 2).raw == document(cta(record(LEGACY)))
     rejects("author a redundant one-extension override", blocks.set_extension_override,
             parse_edid(document(empty)), True)
-    for raw in (document(cta(hexbytes("e2 78 00"))),
+    one = document(cta(hexbytes("e2 78 01")))
+    zero = document(cta(hexbytes("e2 78 00")))
+    oversized = document(cta(hexbytes("e3 78 02 00")), empty, count=1)
+    assert layout.extension_override(zero) == 0 and layout.extension_count(zero) == 1
+    assert layout.extension_override(oversized) is None and layout.extension_count(oversized) == 1
+    assert layout.extension_override(one) == 1 and layout.extension_count(one) == 1
+    normal = document(empty)
+    correct = document(cta(hexbytes("e2 78 02")), empty, count=1)
+    newer = document(checksum(hexbytes("02 04 07 00 e2 78 02")), empty, count=1)
+    assert layout.extension_override(newer) == 2
+    for validate in (validate_export, validate_candidate):
+        validate(newer, newer)
+        validate(newer, correct)
+        try:
+            validate(correct, newer)
+        except ValueError as exc:
+            assert "Use CTA revision 3" in str(exc), exc
+        else:
+            raise AssertionError("Raw edit introduced an override outside CTA revision 3")
+        validate(one, one)
+        validate(one, normal)
+        try:
+            validate(normal, one)
+        except ValueError as exc:
+            assert "Redundant HF-EEODB" in str(exc), exc
+        else:
+            raise AssertionError("Raw edit introduced a one-extension override")
+    for raw in (zero, oversized,
                 document(cta(hexbytes("e2 78 02")), empty),
                 document(cta(hexbytes("e2 78 03")), empty, count=1),
                 document(cta(hexbytes("e2 78 02 e2 78 02")), empty, count=1),
@@ -892,7 +1038,8 @@ def check_locale():
 
 
 checks = (check_legacy, check_video, check_forum, check_vrr, check_selectors, check_dsc_paths, check_chunks,
-          check_420, check_link, check_frl_examples, check_frl_formats, check_placement, check_override, check_locale)
+          check_420, check_link, check_frl_examples, check_frl_formats, check_placement,
+          check_captured_layouts, check_override, check_locale)
 for check in checks:
     try:
         check()

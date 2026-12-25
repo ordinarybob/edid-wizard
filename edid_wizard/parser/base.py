@@ -149,7 +149,7 @@ def _parse_features(block: bytes) -> BaseBlockFeatures:
             True,
             _DIGITAL_BIT_DEPTH.get((code >> 4) & 7) if modern else None,
             _DIGITAL_INTERFACE.get(code & 15) if modern else None,
-            dfp_compatible=bool(code & 1) if block[19] == 3 else None,
+            dfp_compatible=bool(code & 1) if block[18:20] == b"\x01\x03" else None,
         )
     else:
         video_input = VideoInputDefinition(
@@ -224,14 +224,16 @@ def parse_cvt_timing(code: bytes, *, vtb: bool = False) -> CvtTiming | None:
     if vtb and aspect == "15:9":
         raise ValueError("VTB-EXT reserves aspect code 3")
     preferred = CVT_RATES[(code[2] >> 5) & 3]
+    unsupported = None
     rates = [rate for i, rate in enumerate(CVT_RATES) if code[2] & (16 >> i)]
     reduced = bool(code[2] & 1)
     if preferred not in rates and not (preferred == 60 and reduced):
         if not vtb:
             raise ValueError("The preferred CVT refresh rate is not supported")
         # VTB-EXT Table 2-7 specifies a fallback for this older format.
+        unsupported = preferred
         preferred = max([*rates, 60] if reduced else rates)
-    return CvtTiming(height, aspect, preferred, rates, reduced)
+    return CvtTiming(height, aspect, preferred, rates, reduced, unsupported)
 
 
 def standard_aspects(revision: int) -> tuple[str, ...]:
@@ -428,8 +430,18 @@ def base_declaration_issues(document: EdidData) -> Iterator[str]:
     yield from descriptor_order_issues(base)
     if b[8] & 128 or any(not "A" <= c <= "Z" for c in base.manufacturer_id):
         yield f"Invalid manufacturer ID 0x{b[8:10].hex()}. Use three letters A–Z and clear the reserved bit."
+    # A raw record edit must follow the same policy as set_extension_override.
+    # Existing one-extension overrides can still be read, replaced or removed.
+    override = extension_override(document.raw)
+    if override == 1:
+        yield "Redundant HF-EEODB. Author an override only for two or more extensions."
+    if override is not None and document.raw[129] != 3:
+        yield (f"HF-EEODB count {override} in CTA revision {document.raw[129]}. "
+               "Use CTA revision 3 so readers agree on the number of extensions.")
     # DPVL 1.0 §5.2.1.1. Count each extension so a new copy cannot inherit an old exception.
     if base.edid_version == 1 and revision < 3:
+        if b[23] == 255:
+            yield "EDID Wizard requires EDID 1.3 or later for clearing gamma."
         for ext in document.extensions:
             if ext.tag == 0x60:
                 yield "DPVL-EXT (0x60) requires EDID 1.3 or newer."
@@ -457,8 +469,10 @@ def base_declaration_issues(document: EdidData) -> Iterator[str]:
         if b[17] < 16:
             yield f"Invalid EDID 1.4 manufacture or model year {1990 + b[17]}."
         if b[20] & 128:
-            if b[20] & 112 == 112 or b[20] & 15 > 5:
-                yield f"Reserved digital input depth or interface in EDID 1.4 (0x{b[20]:02X})."
+            if b[20] & 112 == 112:
+                yield "Reserved digital input depth code 7 in EDID 1.4."
+            if b[20] & 15 > 5:
+                yield f"Reserved digital input interface code {b[20] & 15} in EDID 1.4."
         elif issue := _analog_issue(b):
             yield issue
         # A2 Table 3.16 note 5. For digital input the same two feature

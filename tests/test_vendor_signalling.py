@@ -2,7 +2,7 @@
 
 import pytest
 
-from edid_wizard.editor import inspect_document
+from edid_wizard.editor import inspect_document, review_document
 from edid_wizard.format import format_all_fields
 from edid_wizard.layout import checksum_block, encode_displayid, pack_displayid
 from edid_wizard.modifier.goals import set_vrr_goal
@@ -156,13 +156,28 @@ def test_first_vendor_profile_is_pinned_per_service_and_version(lg_g4, carrier, 
 
     original = document(other_version, first, later)
     validate_candidate(original, original)
-    validate_candidate(original, document(first, other_version))
+    validate_candidate(original, document(other_version, first))
     validate_candidate(original, document(first))
     validate_candidate(original, document(other_version))
-    for changed in (document(other_version, later), document(other_version, later, first)):
+    # Keeping the first payload of each version does not authorize reversing
+    # the private parts of one service, even across CTA collections.
+    swapped = document(first, other_version)
+    for changed in (swapped, document(other_version, later), document(other_version, later, first)):
         validate_export(original, changed)
         with pytest.raises(ValueError, match="vendor-specific"):
             validate_candidate(original, changed)
+    review = review_document(original, swapped)
+    assert review["can_draft"] and review["valid_export"] and not review["can_activate"]
+    assert "vendor-specific" in review["activation_errors"][0]
+
+
+@pytest.mark.parametrize("embedded", [False, True])
+def test_vendor_order_is_independent_for_video_and_audio_with_the_same_identifier(lg_g4, embedded):
+    video, audio = "e5 01 8b8490 01", "e5 11 8b8490 01"
+    original = _sink(lg_g4, f"{video} {audio}", embedded=embedded).raw
+    swapped = _sink(lg_g4, f"{audio} {video}", embedded=embedded).raw
+    validate_export(original, swapped)
+    validate_candidate(original, swapped)
 
 
 @pytest.mark.parametrize("interface", ["81", "83"])
@@ -356,3 +371,96 @@ def test_opaque_vendor_occurrences_are_counted_per_payload(carrier, header):
                 validate_export(source, repeated)
         with pytest.raises(ValueError, match="DisplayID record" if carrier == "displayid" else "vendor-specific"):
             validate_candidate(source, repeated)
+
+
+def test_hdr_vivid_record_summaries_cover_lengths_and_flags():
+    from edid_wizard.format import cta_record_summary
+    from edid_wizard.parser._cta_aux import OUI_UWA
+
+    prefix = b"\x01" + OUI_UWA
+    assert "Unrecognized length (10 payload bytes)" in cta_record_summary(7, prefix + b"\x01\x10" + bytes(4))
+
+    bad_short = prefix + b"\x02\x10" + bytes(8)
+    bad_note = cta_record_summary(7, bad_short)
+    assert "Short record · Common fields only" in bad_note and "Unrecognized profile · Kept raw" in bad_note
+
+    short_levels = (10000000).to_bytes(4, "little") + (500).to_bytes(2, "little")
+    short_ok = prefix + b"\x01\x10" + short_levels + bytes([0x40, 0x00])
+    short_note = cta_record_summary(7, short_ok)
+    assert "Monitor adaptation False" in short_note and "Receiver adaptation True" in short_note
+    assert "Declared D65 minimum 0.0500, maximum 1000.0000 cd/m²" in short_note
+    assert "Luminance set without monitor adaptation" in short_note
+
+    inverted = (10000).to_bytes(4, "little") + (20000).to_bytes(2, "little")
+    long_dirty = prefix + b"\x01\x11" + inverted + bytes([0x81]) + bytes(13) + b"\x01"
+    dirty_note = cta_record_summary(7, long_dirty)
+    assert "Minimum above maximum" in dirty_note and "Nonzero reserved data" in dirty_note
+
+    long_clean = prefix + b"\x01\x10" + bytes(21)
+    clean_note = cta_record_summary(7, long_clean)
+    assert "Monitor adaptation False" in clean_note and "Receiver adaptation False" in clean_note
+    assert "Declared D65" not in clean_note and "Nonzero reserved" not in clean_note
+
+
+def test_legacy_pre_rev3_cta_prefix_and_vision_sequence_guards():
+    raw_base = bytearray(127)
+    raw_base[:10] = bytes.fromhex("00 ff ff ff ff ff ff 00 04 43")
+    raw_base[16:21] = bytes.fromhex("01 21 01 04 80")
+    raw_base[24] = 3
+    raw_base[35] = 32
+    raw_base[38:54] = bytes.fromhex("01 01") * 8
+    raw_base[54:72] = bytes.fromhex("02 3a 80 18 71 38 2d 40 58 2c 45 00 28 96 21 00 00 1e")
+    raw_base[72:90] = bytes.fromhex("00 00 00 fd 00 18 90 0f aa 41 00 0a") + b" " * 6
+    raw_base[90:126] = bytes.fromhex("00 00 00 10").ljust(18, b"\0") * 2
+    raw_base[126] = 1
+    base_single = checksum_block(raw_base + b"\0")
+    raw_base2 = bytearray(raw_base)
+    raw_base2[126] = 2
+    base_two = checksum_block(raw_base2 + b"\0")
+
+    short = bytes.fromhex("eb 01 46 d0 00 20 00 00 03 00 00 04")
+    other = bytes.fromhex("eb 01 46 d0 00 20 00 00 01 00 00 04")
+    empty_cta = checksum_block(bytes([2, 3, 4, 64]).ljust(128, b"\0"))
+    blank_cta = checksum_block(bytes([2, 3, 4, 0]).ljust(128, b"\0"))
+    first_dv = checksum_block((bytes([2, 3, len(other) + 4, 64]) + other).ljust(128, b"\0"))
+    last_dv = checksum_block((bytes([2, 3, len(short) + 4, 64]) + short).ljust(128, b"\0"))
+
+    # Legacy CTA rev 1 single-block vs two-block exposure path.
+    old_v1 = base_single + checksum_block((bytes([2, 1, 16, 64]) + short).ljust(128, b"\0"))
+    exposed_v1 = base_two + old_v1[128:] + blank_cta
+    validate_export(old_v1, exposed_v1)
+    with pytest.raises(ValueError, match="legacy CTA"):
+        validate_candidate(old_v1, exposed_v1)
+    with pytest.raises(ValueError, match="legacy CTA"):
+        validate_candidate(exposed_v1, old_v1)
+
+    # Legacy CTA rev 2 overlapping into the first DTD slot.
+    prefix = bytes.fromhex("02 02 0c 40 eb 01 46 d0 00 20 00 00")
+    first_dtd = base_single[54:72]
+    next_dtd = bytes.fromhex("01 1d 00 72 51 d0 1e 20 6e 28 55 00 28 96 21 00 00 1e")
+    both = base_single + checksum_block((prefix + first_dtd + next_dtd).ljust(128, b"\0"))
+    trimmed = base_single + checksum_block((prefix + first_dtd).ljust(128, b"\0"))
+    shifted = base_single + checksum_block((prefix + next_dtd).ljust(128, b"\0"))
+    validate_candidate(both, both)
+    validate_candidate(both, trimmed)
+    validate_export(both, shifted)
+    with pytest.raises(ValueError, match="legacy CTA"):
+        validate_candidate(both, shifted)
+
+    # Multi-block legacy CTA and Dolby Vision low-latency exposure guards.
+    legacy_one = checksum_block((bytes.fromhex("02 02 10 40") + other).ljust(128, b"\0"))
+    legacy_three = checksum_block((bytes.fromhex("02 02 10 40") + short).ljust(128, b"\0"))
+    for left, right, after, reason in (
+        (legacy_one, last_dv, legacy_one + empty_cta, "legacy CTA"),
+        (first_dv, legacy_three, first_dv + empty_cta, "Dolby Vision low latency"),
+        (legacy_one, legacy_three, legacy_one + empty_cta, "legacy CTA"),
+    ):
+        original, edited = base_two + left + right, base_two + after
+        validate_candidate(original, original)
+        validate_export(original, edited)
+        with pytest.raises(ValueError, match=reason):
+            validate_candidate(original, edited)
+        validate_candidate(original, base_two + empty_cta + empty_cta)
+    validate_candidate(base_two + legacy_one + legacy_three, base_two + empty_cta + legacy_three)
+    with pytest.raises(ValueError, match="change to legacy CTA data"):
+        validate_candidate(base_two + legacy_one + legacy_three, base_two + empty_cta + legacy_one)

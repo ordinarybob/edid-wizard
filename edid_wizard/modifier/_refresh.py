@@ -95,7 +95,10 @@ def _cvt_entries(
         reduced = 0 in keep
         available = rates + ([60] if reduced else [])
         if available:
-            preferred = t.preferred_rate if t.preferred_rate in available else max(available)
+            if t.unsupported_preference is not None and rates == t.rates and reduced == t.reduced_blanking:
+                preferred = t.unsupported_preference
+            else:
+                preferred = t.preferred_rate if t.preferred_rate in available else max(available)
             retained.append((t.v_active, t.aspect_ratio, preferred, rates, reduced))
     return retained
 

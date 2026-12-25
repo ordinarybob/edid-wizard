@@ -98,3 +98,9 @@ The [CTA catalogue](https://www.cta.tech/standards/a-dtv-profile-for-uncompresse
 The [VESA criteria](https://displayhdr.org/performance-criteria/) and [DisplayHDR CTS 1.2](https://vesa.app.box.com/s/vcocw3z73ta09txiskj7cnk6289j356b/file/1612636845344) distinguish an 8% patch, a full-screen flash and sustained white. Section 4.1 requires accurate peak metadata based on the 8% patch. External displays must report maximum luminance and RGB primaries through DisplayID or EDID. Integrated panels may provide these values through other means, such as the video BIOS. The specification recommends a frame-average declaration based on 30 minutes of full-screen white and a minimum based on black-level measurements. Sections 5.1.1–5.1.3 use 30 center-patch readings, five flash readings and 30 sustained readings.
 
 The probe uses the five Table 5-2 patch levels as numerical inputs. The editor maps 400, 500, 600, 1000 and 1400 cd/m² to CTA codes 96, 106, 115, 138 and 154. The nearest logarithmic code can fall below the target. For example, code 138 decodes to approximately 993.49 cd/m². No declaration establishes the panel’s measured performance or certification tier.
+
+## Compare content metadata with measurements
+
+The [iXBT cases](rules.csv) pair three DisplayPort reports with the authors' EDID text. The probes replay the CTA record and any adjacent AMD luminance codes under synthetic headers. The Aorus report lacks a later block. The probes make no claim about that block. Brightness at the panel depends on the measurement conditions.
+
+An HEVC transfer value of 14 can accompany a preferred value of 18 in an alternative transfer message. UHDTV2 also permits 18 directly. The two HLG examples use the same declared CTA capability. A stream tuple cannot by itself justify a sink edit.

@@ -346,6 +346,37 @@ def test_displayid_native_gamma_can_be_in_another_section(params_first):
         _reject_new(source, document(255, bad), "Reserved DisplayID color space")
 
 
+@pytest.mark.parametrize("first", [True, False])
+def test_displayid_native_gamma_must_be_unambiguous_for_eotf_7(first):
+    def document(gamma, code=0x67):
+        a, b = (120, gamma) if first else (gamma, 120)
+        return _declaration_source(_section(_parameters(a), _interface(code), following=1),
+                                   _section(_parameters(b), product=0))
+
+    original, conflict = document(120), document(140)
+    _reject_new(original, conflict, "conflicting native gamma values.*2.20, 2.40.*0x67")
+    _reject_new(conflict, document(150), "conflicting native gamma values.*2.20, 2.50")
+    for validate in (validate_export, validate_candidate):
+        validate(conflict, original)
+        validate(original, document(255))
+        validate(document(120, 0x68), document(140, 0x68))
+
+
+def test_displayid_partial_gamma_repair_keeps_the_warning_without_licensing_another_conflict():
+    def profile(gamma, codes=(0x67,)):
+        interface = _record(0x26, bytes(8) + bytes([len(codes), *codes]))
+        return _declaration_source(_section(_parameters(120), interface, following=2),
+                                   _section(_parameters(140), product=0), _section(_parameters(gamma), product=0))
+
+    original, partial = profile(150), profile(255)
+    for validate in (validate_export, validate_candidate):
+        validate(original, partial)
+    assert any("2.20, 2.40)" in issue for issue in declaration_issues(parse_edid(partial)))
+    _reject_new(partial, original, "conflicting native gamma values")
+    _reject_new(original, profile(255, (0x67, 0x67)), "conflicting native gamma values")
+    _reject_new(original, profile(255, (0x57,)), "conflicting native gamma values")
+
+
 def test_displayid_native_gamma_tracks_each_unresolved_combination():
     params = _parameters(gamma=255)
     interface = _interface(0x67)

@@ -344,12 +344,16 @@ def test_moving_inherited_reserved_bits_cannot_promote_md0(embedded: bool) -> No
 
 
 @pytest.mark.parametrize("embedded", [False, True])
-def test_speaker_deprecation_is_advisory_for_all_positions_outside_the_low_seven(embedded: bool) -> None:
+def test_speaker_deprecation_distinguishes_legacy_from_reserved_bits(embedded: bool) -> None:
     for bit in range(24):
         source = _source(embedded, b"\x83" + (1 << bit).to_bytes(3, "little"))
         review = review_document(source, source)
         assert review["can_activate"]
-        assert any("deprecated speaker" in w for w in review["warnings"]) == (bit >= 7)
+        warnings = review["warnings"]
+        assert any("deprecated speaker" in w for w in warnings) == (7 <= bit <= 19)
+        assert any("Use Room Configuration" in w for w in warnings) == (7 <= bit <= 18)
+        assert any("Room Configuration reserves this bit" in w for w in warnings) == (bit == 19)
+        assert any(f"Reserved Speaker Allocation bit {bit} " in w for w in warnings) == (bit >= 20)
         assert any("sets speaker bit 6" in w for w in review["warnings"]) == (bit == 6)
 
 
@@ -365,6 +369,8 @@ def test_speaker_presets_preserve_cru_masks_and_warn_for_extended_positions(
     assert next(collections(edited))[-1].wire.hex() == wire
     warnings = review_document(source.raw, edited.raw)["new_warnings"]
     assert any("deprecated speaker" in w and "Room Configuration" in w for w in warnings) == deprecated
+    assert any("no six-channel PCM match" in w for w in warnings) == (layout == "5.1")
+    assert any("six positions (allocation 0Bh)" in w for w in warnings) == (layout == "7.1")
 
 
 @pytest.mark.parametrize("wire", ["41ff", "6b030c0010000000200020ff", "238784ff", "23ff84ff", "e305800f"])

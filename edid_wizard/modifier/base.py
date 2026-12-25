@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from decimal import Decimal
 
 from .._pnp_id_codec import encode_pnp_id
-from ..layout import checksum_block
+from ..layout import checksum_block, vtb_sections
 from ..modes import ESTABLISHED_III
 from ..parser._common import ESTABLISHED_TIMINGS, SRGB_CHROMATICITY
 from ..parser.base import (
@@ -451,23 +452,56 @@ def _standard_descriptors(pairs: list[bytes]) -> list[bytes]:
     ]
 
 
+def _timing_list_offsets(edid: EdidData, tag: int | None = None) -> list[int]:
+    """Find each occupied row. Do not let an unreadable entry disappear on a neighboring edit."""
+    raw = edid.base.raw
+    offsets: list[int] = []
+    if tag is None:
+        offsets.extend(range(38, 54, 2))
+    else:
+        slots = base_slots(raw)
+        for i in matching_slots(slots, tag, multiple=True):
+            start = 54 + 18 * i
+            if tag == 0xFA:
+                offsets.extend(range(start + 5, start + 17, 2))
+            elif tag == 0xF8:
+                if slots[i][5] != 1:
+                    raise ValueError(f"Unsupported CVT descriptor revision in slot {i + 1}")
+                offsets.extend(range(start + 6, start + 18, 3))
+            elif tag == 0xF7 and slots[i][5] != 10:
+                raise ValueError(f"Unsupported Established Timings III descriptor revision in slot {i + 1}")
+    used = []
+    for offset in offsets:
+        try:
+            if tag == 0xF8:
+                present = parse_cvt_timing(raw[offset:offset + 3]) is not None
+            else:
+                present = parse_standard_timing(raw[offset:offset + 2], edid.base.edid_revision) is not None
+        except ValueError as exc:
+            where = f"descriptor slot {(offset - 54) // 18 + 1}, " if tag is not None else ""
+            raise ValueError(f"Repair {where}byte {offset} before editing this list. {exc}") from exc
+        if present:
+            used.append(offset)
+    return used
+
+
+def _replace_timing_rows(edid: EdidData, offsets: list[int], rows: list[bytes]) -> EdidData:
+    base = bytearray(edid.base.raw)
+    for offset, row in zip(offsets, rows, strict=True):
+        base[offset:offset + len(row)] = row
+    return _commit(edid, base)
+
+
 def _combined_standard(edid: EdidData, pairs: list[bytes]) -> EdidData:
     """Edit the eight base slots and all six-entry 0xFA descriptors as one ordered list."""
     raw = edid.base.raw
     slots = base_slots(raw)
     existing = matching_slots(slots, 0xFA, multiple=True)
-    offsets = list(range(38, 54, 2))
-    for i in existing:
-        start = 54 + 18 * i + 5
-        offsets.extend(range(start, start + 12, 2))
-    # Do not mistake an unreadable row for a free slot omitted by inspection.
-    occupied = [i for i in offsets if parse_standard_timing(raw[i:i + 2], edid.base.edid_revision) is not None]
-    base = bytearray(raw)
+    occupied = _timing_list_offsets(edid) + _timing_list_offsets(edid, 0xFA)
     if len(pairs) == len(occupied):
-        # A reorder changes only the occupied pairs, even across sparse lists.
-        for i, pair in zip(occupied, pairs, strict=True):
-            base[i:i + 2] = pair
+        result = _replace_timing_rows(edid, occupied, pairs)
     else:
+        base = bytearray(raw)
         # CRU fills the base first. Reuse existing descriptors before claiming space.
         records = _standard_descriptors(pairs[8:])
         preferred = edid.base.edid_revision >= 3 or raw[24] & 2
@@ -481,7 +515,7 @@ def _combined_standard(edid: EdidData, pairs: list[bytes]) -> EdidData:
             slots[i] = record[:17] + slots[i][17:] if i in existing else record
         base[38:54] = b"".join(pairs[:8]).ljust(16, b"\1")
         base[54:126] = b"".join(slots)
-    result = _commit(edid, base)
+        result = _commit(edid, base)
     validate_vtb_links(result)
     return result
 
@@ -518,23 +552,25 @@ def set_standard_timings(
             raise ValueError("Additional standard timing descriptors require EDID 1.2 or later")
         if target == "combined":
             return _combined_standard(edid, pairs)
+        used = _timing_list_offsets(edid, 0xFA)
+        if pairs and len(pairs) == len(used):
+            return _replace_timing_rows(edid, used, pairs)
         return replace_descriptors(edid, 0xFA, _standard_descriptors(pairs), multiple=True)
     if target != "base":
         raise ValueError("Expected 'base', 'additional', 'combined' or 'vtb' for standard timings")
     if len(pairs) < 8 and any(e.tag == 0x10 and e.raw[4] for e in edid.extensions):
         raise ValueError("Remove VTB standard timings before reducing the base standard timing count")
-    base = bytearray(edid.base.raw)
-    # Preserve untouched records, holes and firmware padding on same-size edits.
-    used = [i for i in range(38, 54, 2) if base[i] and base[i:i + 2] != b"\1\1"]
+    used = _timing_list_offsets(edid)
     if len(pairs) == len(used):
-        for i, pair in zip(used, pairs, strict=True):
-            base[i:i + 2] = pair
-    else:
-        base[38:54] = b"".join(pairs).ljust(16, b"\1")
+        return _replace_timing_rows(edid, used, pairs)
+    base = bytearray(edid.base.raw)
+    base[38:54] = b"".join(pairs).ljust(16, b"\1")
     return _commit(edid, base)
 
 
-def _cvt_code(entry: tuple[int, str, int, list[int], bool], vtb: bool) -> bytes:
+def _cvt_code(
+    entry: tuple[int, str, int, list[int], bool], vtb: bool, inherited: Counter[bytes] | None = None,
+) -> bytes:
     if not isinstance(entry, (list, tuple)) or len(entry) != 5:
         raise ValueError("CVT requires height, aspect, preferred rate, supported rates and 60 Hz RB support")
     height, aspect, preferred, rates, reduced = entry
@@ -546,11 +582,15 @@ def _cvt_code(entry: tuple[int, str, int, list[int], bool], vtb: bool) -> bytes:
     if not isinstance(rates, (tuple, list)) or any(type(r) is not int or r not in CVT_RATES for r in rates):
         raise ValueError("CVT supported rates must use 50, 60, 75 or 85 Hz")
     boolean("reduced_blanking", reduced)
-    if preferred not in rates and not (preferred == 60 and reduced):
-        raise ValueError("The preferred CVT rate must be supported")
     size = height // 2 - 1
     mask = sum(16 >> i for i, r in enumerate(CVT_RATES) if r in rates) | int(reduced)
     row = bytes([size & 255, (size >> 8) << 4 | CVT_ASPECTS.index(aspect) << 2, CVT_RATES.index(preferred) << 5 | mask])
+    if preferred not in rates and not (preferred == 60 and reduced):
+        # A VTB can contain the printed DMT fallback codes. Preserve an
+        # existing triple through moves and edits to other rows only.
+        if not vtb or not inherited or not inherited[row]:
+            raise ValueError("The preferred CVT rate must be supported")
+        inherited[row] -= 1
     parsed = parse_cvt_timing(row, vtb=vtb)
     if parsed is None or not parsed.h_active or (not vtb and not row[0]):
         raise ValueError("Reserved CVT size code")
@@ -564,16 +604,18 @@ def set_cvt_timings(
     """Set CVT code priority. Each row gives lines, aspect, preferred Hz, standard rates and RB60."""
     if not isinstance(timings, (list, tuple)):
         raise ValueError("Expected a list of CVT codes")
-    codes = [_cvt_code(row, target == "vtb") for row in timings]
     if target == "vtb":
-        return write_vtb(edid, vtb_index(edid, extension_index), 1, codes)
+        index = vtb_index(edid, extension_index)
+        inherited = Counter(vtb_sections(edid.extension(index).raw)[1])
+        return write_vtb(edid, index, 1, [_cvt_code(row, True, inherited) for row in timings])
+    codes = [_cvt_code(row, False) for row in timings]
     if target != "base" or extension_index is not None:
         raise ValueError("Expected a base or VTB timing list")
     if edid.base.edid_revision != 4:
         raise ValueError("CVT code descriptors require EDID 1.4")
-    slots = base_slots(edid.base.raw)
-    if any(slots[i][5] != 1 for i in matching_slots(slots, 0xF8, multiple=True)):
-        raise ValueError("Unsupported CVT descriptor revision")
+    used = _timing_list_offsets(edid, 0xF8)
+    if codes and len(codes) == len(used):
+        return _replace_timing_rows(edid, used, codes)
     rows = [b"\0\0\0\xf8\0\1" + b"".join(codes[i:i + 4]).ljust(12, b"\0") for i in range(0, len(codes), 4)]
     return replace_descriptors(edid, 0xF8, rows, multiple=True)
 
@@ -657,7 +699,7 @@ def set_base_features(
         if digital_interface is not None:
             base[20] = (base[20] & 0xF0) | integer("digital_interface", digital_interface, 0, 5)
     if dfp_compatible is not None:
-        if base[19] != 3:
+        if base[18:20] != b"\x01\x03":
             raise ValueError("DFP compatibility requires EDID 1.3")
         base[20] = _apply_bit(base[20], 1, dfp_compatible)
 
@@ -683,6 +725,8 @@ def set_base_features(
     if boolean("gamma_unspecified", gamma_unspecified):
         if gamma is not None:
             raise ValueError("gamma and gamma_unspecified cannot be set together")
+        if base[19] < 3 and base[23] != 255:
+            raise ValueError("The editor only supports clearing gamma on EDID 1.3 or 1.4")
         base[23] = 255
     elif gamma is not None:
         value100 = Decimal(str(_number("gamma", gamma, 1.0, 3.54))) * 100

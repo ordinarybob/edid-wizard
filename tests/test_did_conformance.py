@@ -2,6 +2,7 @@
 
 import pytest
 
+from edid_wizard._capabilities import cta_420_vics, drm_420_vics
 from edid_wizard.diagnostics import _displayid_420_signals, drm_mode_signal, observations
 from edid_wizard.editor import edit_document, inspect_document, review_document
 from edid_wizard.format import format_displayid
@@ -157,7 +158,8 @@ def test_requirements_can_span_a_chain_and_survive_reordering_of_records():
     nested = _record(0x81, b"\xf6\x22\x02" + _TIMING)
     missing = _issues(_document(first, _section(nested, product=0)))
     assert "Type VII detailed timing" in missing and "preferred timing" in missing
-    assert "without display interface" not in missing
+    # The CTA timing declares 4:2:0 but cannot replace a native Type VII descriptor.
+    assert "without display interface features" in missing
 
 
 def test_revision_two_bit_seven_never_supplies_preference():
@@ -683,7 +685,10 @@ def test_unknown_cta_collection_header_is_visible_but_cannot_be_authored(version
     opaque = edit_record(known, 1, "replace", position=0, wire=_record(0x81, payload, flags))
     # DRM still sees the VIC. Suppressing it here could conceal a delivery risk.
     assert opaque.displayid.nested_cta_records[0].payload == b"\x10"
-    assert any(m.block == 1 and m.signal.width == 1920 for m in inventory(opaque).supported())
+    modes = inventory(opaque)
+    vic, = (mode for mode in modes.modes if mode.block == 1 and mode.code == 16)
+    assert vic.signal.width == 1920 and drm_mode_signal(opaque, vic) == vic.signal
+    assert vic in modes.misplaced and vic not in modes.supported()
     validate_draft(opaque.raw)
     for check in (validate_export, validate_candidate):
         check(opaque.raw, opaque.raw)
@@ -832,6 +837,95 @@ def test_moving_interface_to_correct_section_repairs_file_without_proving_input_
     validate_candidate(fixed.raw, fixed.raw)
     with pytest.raises(ValueError):
         validate_candidate(mixed.raw, fixed.raw)
+
+
+def test_nested_cta_420_only_vic_requires_interface_on_2x_displays():
+    nested = _record(0x81, bytes.fromhex("e2 0e 61"))  # VIC 97
+    display = _fixed(_PARAMS, _TYPE_VII, nested)
+    warning = "without display interface features"
+    assert _issues(_panel(display)).count(warning) == 1
+    interface = _record(0x26, bytes.fromhex("02 00 00 02 00 00 00 00 00"))
+    assert warning not in _issues(_panel(display, _fixed(interface, product=0)))
+    assert warning not in _issues(_panel(_fixed(nested, product=1)))
+    assert warning not in _issues(_panel(_fixed(nested, version=0x12)))
+    reserved = _record(0x81, bytes.fromhex("e2 0e 00"))
+    assert warning not in _issues(_panel(_fixed(_PARAMS, _TYPE_VII, reserved)))
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["physical", "split"])
+def test_physical_cta_420_map_must_link_to_a_timing(nested):
+    # The second map bit selects VIC 97 even across the collection boundary.
+    def panel(mask):
+        child = (_record(0x81, bytes.fromhex("41 61")),) if nested else ()
+        video = "41 10" if nested else "42 10 61"
+        return _panel(_cta(f"{video} e2 0f {mask:02x}"), _fixed(_PARAMS, _TYPE_VII, *child))
+
+    warning = "without display interface features"
+    assert warning in _issues(panel(2))
+    assert warning not in _issues(panel(4))  # No third SVD.
+
+
+def test_vendor_claim_in_an_unknown_collection_cannot_establish_activation_support():
+    def panel(flags):
+        child = _record(0x81, bytes.fromhex("e5 01 8b 84 90 79"), flags)
+        return _panel(_fixed(_PARAMS, _TYPE_VII, child)).raw
+
+    opaque, repaired = panel(1), panel(0)
+    validate_candidate(opaque, opaque)
+    validate_candidate(repaired, repaired)
+    validate_export(opaque, repaired)
+    with pytest.raises(ValueError, match="changed vendor-specific"):
+        validate_candidate(opaque, repaired)
+
+
+def test_unsupported_cta_collection_keeps_420_only_vic_visible_without_restricting_native_timings():
+    def panel(flags, *records):
+        child = _record(0x81, bytes.fromhex("e2 0e 61"), flags)
+        return _panel(_fixed(_PARAMS, *records, child))
+
+    opaque = panel(1, _TYPE_VII)
+    vic, = (m for m in inventory(opaque).modes if m.code == 97)
+    assert drm_mode_signal(opaque, vic) == vic.signal
+    assert not cta_420_vics(opaque)
+    assert "without display interface features" not in _issues(opaque)
+
+    # Only the supported wrapper restricts native 1080p60 to a set containing just VIC 97.
+    timing = _record(0x22, _TIMING, 2)
+    interface = _record(0x26, bytes.fromhex("02 00 00 02 00 00 00 00 00"))
+    warning = "outside the restricted CTA timing set"
+    assert warning not in _issues(panel(1, timing, interface))
+    assert warning in _issues(panel(0, timing, interface))
+
+
+@pytest.mark.parametrize("mapping", ["e2 0f 01", "e1 0f"], ids=["indexed", "all"])
+def test_repairing_unsupported_cta_map_cannot_prove_420_support(mapping):
+    def panel(flags):
+        child = _record(0x81, bytes.fromhex(mapping), flags)
+        return _panel(_cta("41 61"), _fixed(_PARAMS, _TYPE_VII, child))
+
+    opaque, repaired = panel(1), panel(0)
+    assert drm_420_vics(opaque) == drm_420_vics(repaired) == {97}
+    assert not cta_420_vics(opaque)
+    assert cta_420_vics(repaired) == {97}
+    warning = "without display interface features"
+    assert warning not in _issues(opaque)
+    assert warning in _issues(repaired)
+    validate_candidate(opaque.raw, opaque.raw)
+    validate_candidate(repaired.raw, repaired.raw)
+    validate_export(opaque.raw, repaired.raw)
+    with pytest.raises(ValueError, match="4:2:0"):
+        validate_candidate(opaque.raw, repaired.raw)
+
+
+@pytest.mark.parametrize("mask,linux,verified", [(1, {16}, set()), (2, {97}, {97}), (3, {16, 97}, {97})])
+def test_unsupported_cta_video_entry_keeps_its_map_position(mask, linux, verified):
+    # The reserved header bit affects VIC 16 only. VIC 97 still owns the second bit.
+    first = _record(0x81, bytes.fromhex("41 10"), 0x80)
+    second = _record(0x81, bytes.fromhex("41 61"))
+    doc = _panel(_cta(f"e2 0f {mask:02x}"), _fixed(_PARAMS, _TYPE_VII, first, second))
+    assert drm_420_vics(doc) == linux
+    assert cta_420_vics(doc) == verified
+    assert ("without display interface features" in _issues(doc)) is bool(verified)
 
 
 def _continued_420_panel(*timings):

@@ -316,12 +316,14 @@ def test_hdmi22_both_selectors_use_the_same_rate_table_and_original_limits(scdb,
     reduced = mod.set_max_frl_rate(intermediate, code - 1)
     assert intermediate.raw == _sink(scdb=scdb, frl=code, dsc=code - 1).raw
     assert reduced.raw == _sink(scdb=scdb, frl=code - 1, dsc=code - 1).raw
-    assert mod.set_dsc_frl_rate(mod.set_max_frl_rate(reduced, code), code).raw == source.raw
+    restored = mod.set_dsc_frl_rate(mod.set_max_frl_rate(reduced, code), code)
+    assert restored.raw == source.raw
+    assert restored.parse_warnings == source.parse_warnings
     for validate in (validate_export, validate_candidate):
         validate(source.raw, reduced.raw)
         with pytest.raises(ValueError, match="FRL rate exceeds the original"):
             validate(reduced.raw, intermediate.raw)
-        with pytest.raises(ValueError, match="DSC FRL rate exceeds the original"):
+        with pytest.raises(ValueError, match=rf"DSC FRL rate exceeds.*requested code {code}, original code {code - 1}"):
             validate(intermediate.raw, source.raw)
         with pytest.raises(ValueError, match="DSC.*exceeds"):
             validate(source.raw, mod.set_max_frl_rate(source, code - 1).raw)
@@ -370,6 +372,7 @@ def test_hdmi22_uncompressed_ceiling_in_whole_khz(code, full, half):
         mode = Signal(7680, 4320, 60, pixel_clock_khz=limit)
         link = LinkLimits(hdmi=True, forum_mhz=600, scdc=True, frl=code)
         assert _fits_link(mode, link, only_420=subsampled)
+        assert not _fits_link(mode, link, frozenset(), only_420=subsampled)
         assert not _fits_link(Signal(7680, 4320, 60, pixel_clock_khz=limit + 1), link, only_420=subsampled)
         for rate, scdc in ((595, True), (600, False)):
             invalid = LinkLimits(hdmi=True, forum_mhz=rate, scdc=scdc, frl=code)
@@ -399,23 +402,73 @@ def test_unlisted_frl_timing_needs_line_capacity_and_the_original_sampling():
         assert _fits_link(mode, link) is (blanking == 96)
 
 
-def test_frl_reference_audio_can_need_another_packet_one_khz_below_the_boundary():
+@pytest.mark.parametrize("frl", [3, 6, 7, 8, 9])
+def test_frl_reference_audio_can_need_another_packet_one_khz_below_the_boundary(frl):
     # 3840 x 2160 with 96 blanking characters can carry exactly one packet.
     # At 48 kHz and four packets per sample the one-packet threshold is
     # 3936 * 48000 * 4 * 1001 / 1005000 = 752704.191... kHz.
     def timing(clock):
         encoded = (clock - 1).to_bytes(3, "little").hex()
         record = f"22 02 14 {encoded} 04 ff0e 5f00 1f80 1f00 6f08 5900 0780 0900"
-        proposed = parse_edid(_frl_profile(16, displayid(record), frl=3))
+        proposed = parse_edid(_frl_profile(16, displayid(record), frl=frl))
         return mod.set_block_map(proposed, True).raw
 
-    source = _frl_profile(16, frl=3)
+    source = _frl_profile(16, frl=frl)
     one, two = timing(752_705), timing(752_704)
     validate_draft(two, edited_from=source)
     for validate in (validate_export, validate_candidate):
         validate(source, one)
         with pytest.raises(ValueError, match="uncompressed HDMI link budget"):
             validate(source, two)
+
+
+@pytest.mark.parametrize("frl", [8, 9])
+def test_nominal_ceiling_cannot_authorize_a_new_unmodeled_signal(frl):
+    span = bytearray(limits(h_high=45, mhz=2400))
+    span[4] = 8
+
+    def profile(vic):
+        return edid(_sink(frl=frl, vic=vic).cta.raw, span=bytes(span), continuous=True)
+
+    source, proposal = profile(16), profile(199)
+    validate_draft(proposal, edited_from=source)
+    inherited = mod.set_vrr_range(parse_edid(proposal), 40, 100)
+    for validate in (validate_export, validate_candidate):
+        with pytest.raises(ValueError, match="uncompressed HDMI link budget.*48 Gbit/s"):
+            validate(source, proposal)
+        validate(inherited.raw, mod.set_base_features(inherited, gamma=2.3).raw)
+
+
+def test_following_an_unmodeled_high_rate_can_widen_vrr_but_cannot_prove_a_higher_limit():
+    # This 120 Hz timing is outside FRL6. Its actual receiver might support
+    # the higher rate, so following the mode is unsafe under a 100 Hz cap.
+    doc = parse_edid(edid(_sink(frl=8, vic=201, half=True).cta.raw))
+    source = mod.set_vrr_range(doc, 40, 100)
+    following = mod.set_vrr_range(source, 40, 0)
+    with pytest.raises(ValueError, match="fastest eligible"):
+        mod.set_vrr_goal(source, 48, 60)
+    for validate in (validate_export, validate_candidate):
+        validate(source.raw, mod.set_base_features(source, gamma=2.3).raw)
+        with pytest.raises(ValueError, match="HDMI VRR exceeds the original display range"):
+            validate(source.raw, following.raw)
+        with pytest.raises(ValueError, match="120 Hz.*60 Hz"):
+            validate(mod.set_vrr_range(doc, 40, 144).raw, mod.set_vrr_range(doc, 40, 120).raw)
+
+
+def test_reducing_only_the_dsc_selector_can_preserve_a_verified_lower_rate():
+    source = _sink(frl=8, vic=199, dsc=8)
+    for rate in (6, 7):
+        changed = mod.set_dsc_frl_rate(source, rate)
+        for validate in (validate_export, validate_candidate):
+            validate(source.raw, changed.raw)
+
+
+def test_higher_dsc_maximum_does_not_bypass_all_bpp_metering():
+    mode = Signal(10240, 4320, 140, pixel_clock_khz=7_000_000, h_total=11000, v_total=4500)
+    for code in (6, 7, 8, 9):
+        link = LinkLimits(hdmi=True, forum_mhz=600, scdc=True, frl=9, dsc_frl=code,
+                          dsc_flags=0x88, dsc_ycbcr=True, dsc_slices=12, dsc_mhz=400, dsc_kib=16)
+        assert not _can_retain_dsc(mode, link, only_420=False)
 
 
 def test_frl_blanking_must_fit_its_own_period_after_the_line_fits():

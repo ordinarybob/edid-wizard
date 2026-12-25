@@ -651,6 +651,45 @@ def test_later_cta_video_capability_cannot_become_effective(first, ignored, reas
             validate_candidate(inherited, promoted)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_linux_exact_vcdb_length_can_change_effective_rgb_range(nested):
+    def profile(wire, **kwargs):
+        block = displayid(f"81 00 {len(bytes.fromhex(wire)):02x} " + wire) if nested else cta(wire)
+        return edid(block, **kwargs)
+
+    inherited, repaired = "e3 00 4a 00", "e2 00 4a"
+    validate_export(profile(inherited), profile(repaired))
+    with pytest.raises(ValueError, match="selectable RGB quantization in Linux DRM"):
+        validate_candidate(profile(inherited), profile(repaired))
+    validate_candidate(profile(inherited), profile("e3 00 4b 00"))
+    validate_candidate(profile("e3 00 0a 00"), profile("e2 00 0a"))
+    validate_candidate(profile(inherited, revision=2), profile(repaired, revision=2))
+    validate_candidate(profile(inherited + " " + repaired), profile(repaired))
+
+
+@pytest.mark.parametrize(("original", "changed", "narrowed"), [
+    ("e3 00 0a 01", "e3 00 0a 02", "e3 00 0b 01"),
+    ("e4 05 80 00 01", "e4 05 80 00 02", "e4 05 00 00 01"),
+])
+def test_unrecognized_video_suffixes_cannot_be_changed_for_activation(original, changed, narrowed):
+    raw = edid(cta(original))
+    validate_candidate(raw, edid(cta(narrowed)))
+    validate_export(raw, edid(cta(changed)))
+    with pytest.raises(ValueError, match="trailing bytes"):
+        validate_candidate(raw, edid(cta(changed)))
+
+
+@pytest.mark.parametrize(("first", "last"), [
+    ("e3 00 4a", "e3 00 0a"), ("e4 05 80 00", "e4 05 00 00"),
+])
+def test_exchanging_unknown_cta_suffixes_cannot_change_the_effective_first_block(first, last):
+    source = edid(cta(first + " 01 " + last + " 02"))
+    altered = edid(cta(first + " 02 " + last + " 01"))
+    validate_export(source, altered)
+    with pytest.raises(ValueError, match="trailing bytes"):
+        validate_candidate(source, altered)
+
+
 def test_analog_digital_switch_needs_a_different_target():
     source, changed = edid(), edid(interface=0)
     validate_export(source, changed)
@@ -713,6 +752,22 @@ def _unsupported_cta(rows, flags):
     return displayid(f"81 {flags:02x} {len(bytes.fromhex(rows)):02x} {rows}")
 
 
+@pytest.mark.parametrize("flags", [1, 0x80], ids=["nested-revision", "nested-reserved"])
+def test_unsupported_cta_collection_cannot_authorize_hdmi_forum_deep_color(flags):
+    # The only Forum feature is 10 bpc for 4:2:0. The legacy HDMI record is already valid.
+    forum = "67 d8 5d c4 01 00 00 01"
+    unknown = _unsupported_cta(forum, flags)
+    source = edid(cta(HDMI), unknown)
+    physical = cta(HDMI + " " + forum)
+    repaired = edid(physical)
+
+    validate_candidate(source, source)
+    validate_export(source, repaired)
+    with pytest.raises(ValueError, match="HDMI Forum support"):
+        validate_candidate(source, repaired)
+    validate_candidate(edid(physical, unknown), repaired)
+
+
 @pytest.mark.parametrize("flags", [None, 1, 0x80], ids=["cta4", "nested-revision", "nested-reserved"])
 def test_unsupported_cta_container_cannot_authorize_native_type_vii(flags):
     # 74,249 kHz cannot be represented as an EDID DTD. The base has only 1080p and no range.
@@ -738,10 +793,9 @@ def test_unsupported_cta_container_cannot_authorize_native_type_vii(flags):
     validate_candidate(edid(cta(row), unsupported), native)
 
 
-@pytest.mark.parametrize("flags", [None, 1], ids=["cta4", "nested-revision"])
-def test_unsupported_cta_container_keeps_visible_vic_but_not_video_format_evidence(flags):
+def test_future_physical_cta_keeps_visible_vic_but_not_video_format_evidence():
     rows = "41 04 c3 01 08 82"
-    source = edid(_unsupported_cta(rows, flags))
+    source = edid(_unsupported_cta(rows, None))
     modes = inventory(parse_edid(source))
     base, vic, video_format = modes.modes
     assert list(modes.supported()) == [base, vic] and vic.code == 4
@@ -750,6 +804,27 @@ def test_unsupported_cta_container_keeps_visible_vic_but_not_video_format_eviden
     validate_candidate(source, edid(cta("41 04")))
     with pytest.raises(ValueError, match="no original display range"):
         validate_candidate(source, edid(cta(rows)))
+
+
+@pytest.mark.parametrize("flags", [1, 0x80], ids=["nested-revision", "nested-reserved"])
+@pytest.mark.parametrize("row", ["41 04", "e2 0e 04"], ids=["regular", "420-only"])
+def test_unsupported_nested_cta_projects_vic_without_authorizing_it(flags, row):
+    unsupported = _unsupported_cta(row + " c3 01 08 82", flags)
+    source = edid(unsupported)
+    document = parse_edid(source)
+    modes = inventory(document)
+    base, vic, video_format = modes.modes
+    assert vic.code == 4 and drm_mode_signal(document, vic) == vic.signal
+    assert vic in modes.misplaced and list(modes.supported()) == [base]
+    assert video_format in modes.misplaced and video_format.fractional_signal is not None
+
+    repaired = edid(cta(row))
+    validate_candidate(source, source)
+    validate_candidate(source, edid())
+    validate_export(source, repaired)
+    with pytest.raises(ValueError, match="no original display range"):
+        validate_candidate(source, repaired)
+    validate_candidate(edid(cta(row), unsupported), repaired)
 
 
 def test_future_cta_revision_binds_skipped_timing_but_keeps_dtd_evidence():
@@ -993,10 +1068,10 @@ def test_type_x_rb3_rate_boundary_and_exact_detailed_equivalent():
 
 def test_repeated_product_identity_in_later_section_is_reported():
     identity = "20 00 10 123456 3412 78563412 341a 04 54657374"
-    doc = parse_edid(edid(displayid(identity), displayid(identity, product=0)))
-    notes = observations(doc)
-    assert any("More than one DisplayID section declares a product identification" in note for note in notes)
-    assert any("identification belongs first" in note for note in notes)
+    for raw in (edid(displayid(identity + " " + identity)), edid(displayid(identity), displayid(identity, product=0))):
+        notes = observations(parse_edid(raw))
+        assert any("more than one product identification record" in note for note in notes)
+        assert any("identification belongs first" in note for note in notes)
 
 
 @pytest.mark.parametrize(("width", "warning"), [(5399, False), (5400, True)])
@@ -1140,3 +1215,50 @@ def test_two_spaces_cannot_invent_a_standard_timing_clock():
     notes = observations(doc)
     assert any("Advertised vertical rates" in s for s in notes)
     assert not any("Advertised horizontal rates" in s for s in notes)
+
+
+@pytest.mark.parametrize(("carrier", "expected"), [
+    ("base", 106500), ("base-rb", 88750), ("cta", 88750), ("vtb", 88750), ("pad", 88750),
+    ("bad-header", 106500), ("unknown-vtb", 106500), ("bad-cta-offset", 106500),
+])
+def test_drm_standard_timing_range_slots(carrier, expected):
+    # DMT Table 2-1 maps 9500h to 2Fh. DRM may prefer reduced blanking
+    # 2Eh, even when only an extension advertises support.
+    rb = limits(support=4)
+    extra = {
+        "base": (),
+        "base-rb": (),
+        "cta": (block(bytes.fromhex("02 03 04 00") + rb + limits(support=0)),),
+        "vtb": (block(bytes.fromhex("10 01 01 00 00") + rb),),
+        "pad": (block(bytes.fromhex("02 03 04 00") + bytes(18) + rb),),
+        "bad-header": (block(bytes.fromhex("02 03 04 00 00 00 01") + rb[3:]),),
+        "unknown-vtb": (block(bytes.fromhex("10 02 01 00 00") + rb),),
+        "bad-cta-offset": (block(bytes.fromhex("02 03 03") + rb),),
+    }[carrier]
+    base_rb = carrier == "base-rb"
+    raw = edid(*extra, span=rb if base_rb else limits(), continuous=base_rb)
+    source = parse_edid(block(raw[:38] + bytes.fromhex("95 00") + raw[40:127]) + raw[128:])
+    mode, = [m for m in inventory(source).modes if m.source == "Standard"]
+    assert mode.signal.pixel_clock_khz == 106500
+    assert drm_mode_signal(source, mode).pixel_clock_khz == expected
+    assert any("88.75 MHz" in note for note in observations(source)) == (expected == 88750)
+    if carrier == "cta":
+        from edid_wizard.validation import checked_display_range
+
+        with pytest.raises(ValueError, match="unambiguous display range"):
+            checked_display_range(source)
+
+
+def test_drm_standard_uses_last_recognized_range_formula():
+    # 1288 × 805 at 61 Hz has no DMT. DRM chooses its formula separately
+    # from the monitor-wide reduced-blanking test.
+    def clock_for(*descriptors):
+        raw = edid(block(bytes.fromhex("02 03 04 00") + b"".join(descriptors)))
+        doc = parse_edid(block(raw[:38] + bytes.fromhex("82 01") + raw[40:127]) + raw[128:])
+        mode, = [m for m in inventory(doc).modes if m.source == "Standard"]
+        return drm_mode_signal(doc, mode).pixel_clock_khz
+
+    gtf, cvt, bare = limits(support=0), limits(support=4), limits()
+    assert clock_for(gtf) != clock_for(cvt)
+    assert clock_for(cvt, gtf, bare) == clock_for(gtf)
+    assert clock_for(gtf, cvt) == clock_for(cvt)

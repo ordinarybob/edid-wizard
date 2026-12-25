@@ -185,11 +185,57 @@ def identity():
 
 
 def features():
+    from edid_wizard.format import format_base_features
+
+    for revision in (0, 1, 2):
+        for code in (0x80, 0x81):
+            doc = parse_edid(base(revision, inp=code))
+            assert format_base_features(doc)["Video Input"] == f"digital (input byte 0x{code:02X})"
+            assert doc.base.features.video_input.dfp_compatible is None
+            rejects(edit.set_base_features, doc, dfp_compatible=True)
+            rejects(edit.set_base_features, doc, gamma_unspecified=True)
+            unspecified = replace(doc.raw, 23, bytes([255]))
+            for source in (doc.raw, unspecified):
+                changed = edit.set_base_features(parse_edid(source), manufacture_week=11)
+                assert changed.raw == replace(source, 16, bytes([11]))
+                validate_export(source, changed.raw)
+                validate_candidate(source, changed.raw)
+            for validate in (validate_export, validate_candidate):
+                rejects(validate, doc.raw, unspecified)
+                validate(unspecified, unspecified)
+                validate(unspecified, doc.raw)
+            validate_candidate(doc.raw, doc.raw)
+            for mask in (1, 2, 64):
+                other = base(revision, inp=code ^ mask)
+                validate_export(doc.raw, other)
+                try:
+                    validate_candidate(doc.raw, other)
+                except ValueError as exc:
+                    assert "digital input byte before EDID 1.3" in str(exc), exc
+                else:
+                    raise AssertionError("Changed opaque digital input accepted for activation")
     sink = parse_edid(base())
     old = parse_edid(base(3))
     assert old.base.features.video_input.dfp_compatible
+    assert format_base_features(old)["Video Input"] == "digital, DFP compatible"
+    assert format_base_features(sink)["Video Input"].endswith("DVI")
     assert old.base.features.preferred_timing_present and not old.base.features.preferred_timing_native
     assert sink.base.features.preferred_timing_native
+    # Reserved depth is not evidence for more than the existing
+    # undefined-depth policy. Keep independent repairs possible.
+    reserved = base(4, inp=0xF1)
+    for validate in (validate_export, validate_candidate):
+        for code in range(8):
+            proposal = base(4, inp=0x81 | (code << 4))
+            if 3 <= code < 7:
+                rejects(validate, reserved, proposal)
+            else:
+                validate(reserved, proposal)
+        validate(base(4, inp=0xF7), base(4, inp=0xF0))
+        rejects(validate, base(4, inp=0xF7), base(4, inp=0xF8))
+    digital, analog = (replace(base(4, inp=value), 24, bytes([10])) for value in (0x81, 0x70))
+    validate_export(digital, analog)
+    rejects(validate_candidate, digital, analog)
     for depth, bits in enumerate((0, 6, 8, 10, 12, 14, 16)):
         for code, name in enumerate((None, "DVI", "HDMI-a", "HDMI-b", "MDDI", "DisplayPort")):
             d = edit.set_base_features(sink, digital_bit_depth=depth, digital_interface=code)
@@ -479,6 +525,35 @@ def dpvl():
 
 
 def vtb():
+    from edid_wizard.diagnostics import observations
+
+    # VTB table 2-7 supplies a fallback while F8 rejects the unsupported
+    # preference. Check both printed DMT codes and valid alternatives.
+    for prefix in ("c1 18", "0c 28"):
+        for last, effective in ((0x68, 60), (0x28, 60), (0x62, 85)):
+            triple = bytes.fromhex(prefix) + bytes([last])
+            extension = block(bytes.fromhex("1001010100") + DTD + triple)
+            doc = parse_edid(base(count=1, standard=BASE_ST) + extension)
+            assert doc.extension(1).decoded.cvt_timings[0].preferred_rate == effective
+            notes = [w for w in observations(doc) if "VTB fallback" in w]
+            assert len(notes) == int(last == 0x68)
+            if notes:
+                assert triple.hex(" ").upper() in notes[0] and "85 Hz" in notes[0] and "60 Hz" in notes[0]
+                row = doc.extension(1).decoded.cvt_timings[0]
+                assert row.unsupported_preference == 85
+                keep = (row.v_active, row.aspect_ratio, 85, [60], False)
+                other = (768, "16:9", 60, [60], False)
+                updated = edit.set_cvt_timings(doc, [other, keep], target="vtb")
+                assert vtb_sections(updated.extension(1).raw)[1] == (bytes.fromhex("7f1428"), triple)
+                assert edit.set_cvt_timings(updated, [keep], target="vtb").raw == doc.raw
+                rejects(edit.set_cvt_timings, doc, [keep, keep], target="vtb")
+                changed = (row.v_active + 2, row.aspect_ratio, 85, [60], False)
+                rejects(edit.set_cvt_timings, doc, [changed], target="vtb")
+                rejects(edit.set_cvt_timings, doc, [keep])
+                repaired = edit.set_cvt_timings(doc, [(row.v_active, row.aspect_ratio, 60, [60], False)], target="vtb")
+                assert repaired.extension(1).raw[23:26] == triple[:2] + b"\x28"
+                rejects(edit.set_cvt_timings, repaired, [keep], target="vtb")
+            assert doc.extension(1).raw[23:26] == triple
     for a, b, c in ((6, 0, 7), (0, 40, 1), (0, 0, 61), (1, 1, 1)):
         payload = bytes([16, 1, a, b, c]) + DTD * a + bytes.fromhex("7f1828") * b + b"\x81\x80" * c
         decoded = read.parse_vtb_block(block(payload))
@@ -702,6 +777,13 @@ def compare(probe, doc, start=0):
             rejects(test, good, bad)
         except (ValueError, AssertionError) as exc:
             yield f"{probe['id']} {probe['rule']} {test.__name__} {exc}"
+    # F1 (reserved) does not establish the E1 (16 bpc) capability.
+    # The accepted 6 and 8 bpc repairs are exercised separately above.
+    if probe["id"] == "depth":
+        assert (invalid, valid) == (bytes([0xF1]), bytes([0xE1]))
+        for test in (validate_export, validate_candidate):
+            rejects(test, bad, good)
+        return
     # Replacing an inverted lower limit would expand the hardware claim.
     if probe["id"] in ("range-v-inverted", "range-h-inverted"):
         return

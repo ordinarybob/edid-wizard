@@ -253,6 +253,7 @@ def check_amd_vcp():
         doc = sink(AMD[:8] + bytes([vcp]) + AMD[9:])
         amd = doc.cta.amd_vsdb
         assert amd.freesync_supported and amd.freesync_vcp_code == vcp
+        assert dict(format_all_fields(doc))["AMD FreeSync VCP Code"] == f"0x{vcp:02X}"
         assert (link_limits(doc).amd_min, link_limits(doc).amd_max) == (40, 360)
 
     # October connector fixture with the control code varied alone.
@@ -375,6 +376,170 @@ def check_vision_sizes():
                 validate_candidate(doc.raw, doc.raw)
 
 
+def check_vendor_readers():
+    # Control 6Dh occurs both directly and through the Pioneer in the U7N report.
+    for code, version, full, peak in ((0x6D, 1, 3, 6), (0x05, 1, 1, 0), (0x01, 1, 0, 0)):
+        record = HDR[:-1] + bytes([code])
+        fields = inspect_document(sink(record))["extensions"][0]["records"][0]
+        assert fields["summary"] == (f"HDR10+ · Control byte 0x{code:02X} · Application version {version}"
+                                     f" · Full-frame index {full} · Peak index {peak}")
+    short = hx("eb 01 46d000 20 00 00 03 00 00 04")
+    long = hx("ee 01 46d000 20 00 00 01 00 00 00 00 00 00")
+    for wire, note in ((short, "latency selector 3 and red y"), (long, "skips the latency byte")):
+        doc = sink(wire)
+        view = inspect_document(doc)["extensions"][0]
+        summary = view["records"][0]["summary"]
+        assert note in summary
+        assert view["decoded"]["dolby_vision_vsdb"]["profile"]["reader_note"] == summary
+        assert dict(format_all_fields(doc))["Dolby Vision Reader Note"] == summary
+        validate_candidate(doc.raw, doc.raw)
+    # Clearing the second selector bit could enable low latency on one reader.
+    other = short[:8] + hx("01") + short[9:]
+    latency_only = cta_record_summary(7, short[1:-1] + hx("00"))
+    coordinate_only = cta_record_summary(7, other[1:])
+    assert "latency selector 3" in latency_only and "red y" not in latency_only
+    assert "red y" in coordinate_only and "latency selector" not in coordinate_only
+    rejected("Dolby Vision", validate_candidate, document(short), document(other))
+    # Removing or replacing a later duplicate can change the effective
+    # compact-v1 selector without introducing any new bits in the first.
+    duplicates = document(other, short)
+    validate_candidate(duplicates, duplicates)
+    validate_candidate(duplicates, document())
+    for rows in ((other,), (other, other)):
+        candidate = document(*rows)
+        validate_export(duplicates, candidate)
+        rejected("Dolby Vision low latency", validate_candidate, duplicates, candidate)
+        validate_candidate(document(other, short, embedded=True), document(*rows, embedded=True))
+    # The physical reader skips offset 127 and uses the base count.
+    padded = document(other, bytes(111))
+    visible = document(other, bytes(110))
+    assert padded[130] == 127 and visible[130] == 126
+    hidden = document(hx("e2 78 02")) + document(other)[128:]
+    counted = checksum(hidden[:126] + bytes([2])) + document()[128:] + document(other)[128:]
+    for before, after in ((padded, visible), (hidden, counted)):
+        validate_export(before, after)
+        rejected("Dolby Vision low latency", validate_candidate, before, after)
+        validate_candidate(after, before)
+    # Older CEA revisions have no standard data block collection. Preserve
+    # unknown pre-DTD bytes, even where a physical receiver walks that area.
+    base = document()[:128]
+    for revision in (1, 2):
+        prefix = bytes([2, revision, 16, 64])
+        old = base + checksum(prefix + short)
+        new = base + checksum(prefix + other)
+        assert not parse_edid(old).cta.records
+        validate_candidate(old, old)
+        validate_export(old, new)
+        rejected("legacy CTA", validate_candidate, old, new)
+        empty = base + checksum(prefix)
+        validate_candidate(old, empty)
+        rejected("legacy CTA", validate_candidate, empty, new)
+        if revision == 1:
+            # A second block takes the receiver out of its single-v1 path.
+            exposed = checksum(base[:126] + bytes([2])) + old[128:] + document(flags=0)[128:]
+            validate_export(old, exposed)
+            rejected("legacy CTA", validate_candidate, old, exposed)
+            # Returning to the single-v1 path selects the receiver defaults.
+            rejected("legacy CTA", validate_candidate, exposed, old)
+    # The last four bytes of a physical record can also be timing bytes.
+    # Removing only the first timing changes the two-bit selector from 2
+    # to 1. Removing only the later timing leaves the record untouched.
+    prefix = hx("02 02 0c 40 eb 01 46 d0 00 20 00 00")
+    first_dtd = base[54:72]
+    next_dtd = hx("01 1d 00 72 51 d0 1e 20 6e 28 55 00 28 96 21 00 00 1e")
+    both = base + checksum(prefix + first_dtd + next_dtd)
+    shifted = base + checksum(prefix + next_dtd)
+    assert both[140] & 3 == 2 and shifted[140] & 3 == 1
+    validate_candidate(both, both)
+    validate_candidate(both, base + checksum(prefix + first_dtd))
+    validate_export(both, shifted)
+    rejected("legacy CTA", validate_candidate, both, shifted)
+    # Keeping the same legacy bytes does not prove they remain hidden.
+    # A later physical profile can overwrite them, or be overwritten by them.
+    base2 = checksum(document()[:126] + bytes([2]))
+    legacy_one = checksum(hx("02 02 10 40") + other)
+    legacy_three = checksum(hx("02 02 10 40") + short)
+    empty_cta = document()[128:]
+    first = document(other)[128:]
+    last = document(short)[128:]
+    for left, right, after, reason in (
+        (legacy_one, last, legacy_one + empty_cta, "legacy CTA"),
+        (first, legacy_three, first + empty_cta, "Dolby Vision low latency"),
+        (legacy_one, legacy_three, legacy_one + empty_cta, "legacy CTA"),
+    ):
+        original, edited = base2 + left + right, base2 + after
+        validate_candidate(original, original)
+        validate_export(original, edited)
+        rejected(reason, validate_candidate, original, edited)
+        validate_candidate(original, base2 + empty_cta + empty_cta)
+    validate_candidate(base2 + legacy_one + legacy_three, base2 + empty_cta + legacy_three)
+    rejected("change to legacy CTA data", validate_candidate,
+             base2 + legacy_one + legacy_three, base2 + empty_cta + legacy_one)
+    clear = sink(short[:8] + hx("01 00 00 00"))
+    profile = inspect_document(clear)["extensions"][0]["decoded"]["dolby_vision_vsdb"]["profile"]
+    assert "reader_note" not in profile and "Dolby Vision Reader Note" not in dict(format_all_fields(clear))
+
+
+def check_vivid():
+    # GQ65S95F record reconstructed from the 10 bytes after the OUI,
+    # the 108 unused bytes and the reported checksum. This is not a full EDID.
+    short = hx("ee 01 03 75 04 01 10 00 00 00 00 00 00 40 00")
+    assert checksum(hx("02 03 13 f0") + short)[127] == 0x3C
+    prefix = hx("fb 01 03 75 04 01 10")
+    # 1000.0001 and 0.0258, little-endian. Both mode bits independently exercised.
+    levels = hx("81 96 98 00 02 01")
+    for flags in (0, 0x40, 0x80, 0xC0):
+        wire = prefix + levels + bytes([flags]) + bytes(14)
+        for nested in (True, False):
+            before = document(wire, VIDEO, embedded=nested)
+            doc = parse_edid(before)
+            records = inspect_document(doc)["extensions"][0]["records"]
+            item = records[0]["children"][0] if nested else records[0]
+            assert item["name"] == "UWA video" and hx(item["wire"]) == wire
+            note = item["summary"]
+            assert "Start code 1 · Version 1" in note
+            assert f"Monitor adaptation {bool(flags & 128)}" in note
+            assert f"Receiver adaptation {bool(flags & 64)}" in note
+            assert "minimum 0.0258, maximum 1000.0001 cd/m²" in note
+            assert ("without monitor" in note) == (flags < 128)
+            assert "reserved" not in note
+            validate_candidate(before, before)
+            changed = wire[:-1] + hx("01")
+            after = edit_record(doc, 1, "replace", position=0, wire=changed,
+                                collection_index=0 if nested else None).raw
+            assert after == document(changed, VIDEO, embedded=nested)
+            validate_export(before, after)
+            rejected("vendor-specific", validate_candidate, before, after)
+    # Both unsigned fields use the high byte. Exercise each reserved location.
+    wide = prefix + hx("81 96 98 80 02 81 80") + bytes(14)
+    assert "minimum 3.3026, maximum 215748.3649 cd/m²" in cta_record_summary(7, wide[1:])
+    for pos in (6, 13, *range(14, 28)):
+        dirty = bytearray(wire)
+        dirty[pos] |= 1
+        assert "Nonzero reserved" in cta_record_summary(7, bytes(dirty[1:]))
+    short_note = cta_record_summary(7, short[1:])
+    assert "Short record" in short_note
+    assert "Receiver adaptation True" in short_note and "Monitor adaptation False" in short_note
+    assert "Short record" not in cta_record_summary(7, wire[1:])
+    opaque = short[:-1] + hx("ff")
+    assert cta_record_summary(7, opaque[1:]) == short_note
+    assert hx(inspect_document(sink(opaque))["extensions"][0]["records"][0]["wire"]) == opaque
+    for pos, code in ((5, 2), (6, 0x20)):
+        unknown = wire[:pos] + bytes([code]) + wire[pos + 1:]
+        item = inspect_document(sink(unknown))["extensions"][0]["records"][0]
+        assert hx(item["wire"]) == unknown and "Unrecognized profile" in item["summary"]
+        assert "adaptation" not in item["summary"] and "D65" not in item["summary"]
+    assert "Minimum above maximum" in cta_record_summary(7, prefix[1:] + bytes(4) + hx("01 00 80") + bytes(14))
+    for size in range(4, 32):
+        if size in (14, 27):
+            continue
+        raw = short[1:].ljust(31, b"\0")[:size]
+        assert "Unrecognized length" in cta_record_summary(7, raw)
+    assert cta_record_summary(7, hx("11 03 75 04") + bytes(10)) is None
+    assert cta_record_summary(3, short[2:]) is None
+    assert cta_record_summary(7, hx("01 04 75 03") + bytes(10)) is None
+
+
 def check_hdr10():
     # Construct the three fields separately, including values only preserved
     # as numeric indices by the more permissive decoder.
@@ -466,6 +631,43 @@ def check_opaque_counts():
             single, distinct = document(a, embedded=embedded), document(a, b, embedded=embedded)
             validate_export(single, distinct)
             compare(single, document(a, a, embedded=embedded), distinct, "vendor-specific")
+            # A private format can concatenate parts. Activation must not silently
+            # replace AB CD with CD AB, even though the byte counts agree.
+            reversed_parts = document(b, a, embedded=embedded)
+            validate_export(distinct, reversed_parts)
+            rejected("vendor-specific", validate_candidate, distinct, reversed_parts)
+            validate_candidate(distinct, document(b, embedded=embedded))
+            other = hx(header + " 563411 ef")
+            validate_candidate(document(a, other, b, embedded=embedded), document(other, a, b, embedded=embedded))
+            # Equal identifiers in different CTA vendor classes are independent.
+            unrelated = hx(("e5 11" if header == "64" else "64") + " 563412 ef")
+            validate_candidate(document(a, unrelated, b, embedded=embedded),
+                               document(unrelated, a, b, embedded=embedded))
+        # A change may cross a collection boundary in either direction.
+        for nested_first in (False, True):
+            def mixed(left, right, *, first_nested=nested_first):
+                base = checksum(document()[:126] + bytes([2]))
+                first = document(left, embedded=first_nested)[128:]
+                second = document(right, embedded=not first_nested)[128:]
+                return base + first + second
+
+            validate_candidate(mixed(a, b), mixed(a, b))
+            validate_export(mixed(a, b), mixed(b, a))
+            rejected("vendor-specific", validate_candidate, mixed(a, b), mixed(b, a))
+    # An unknown version or an overlength AMD declaration also carries
+    # opaque bytes even when the parser recognizes its common prefix.
+    body = hx("01 28 90 42 c4 10 20 30 40 68 01")
+    oversized = hx("76 1a0000 03") + body + bytes(7)
+    future = hx("6f 1a0000 04") + body
+    second = oversized[:-1] + bytes([1])
+    assert len(oversized) == 23 and len(future) == 16
+    for first in (oversized, future):
+        for nested in (False, True):
+            original = document(first, second, embedded=nested)
+            swapped = document(second, first, embedded=nested)
+            validate_candidate(original, original)
+            validate_export(original, swapped)
+            rejected("vendor-specific", validate_candidate, original, swapped)
     a, b = hx("7e 00 04 123456 ab"), hx("7e 00 04 123456 cd")
     base = document()[:128]
     compare(base + displayid(a), base + displayid(a + a), base + displayid(a + b), "DisplayID record")
@@ -557,8 +759,9 @@ if __name__ == "__main__":
     sys.path.insert(0, str(source))
 
     from edid_wizard.editor import inspect_document
-    from edid_wizard.format import format_all_fields
+    from edid_wizard.format import cta_record_summary, format_all_fields
     from edid_wizard.layout import encode_cta
+    from edid_wizard.modifier.blocks import edit_record
     from edid_wizard.modifier.cta import set_dolby_audio, set_hdr10_plus
     from edid_wizard.modifier.goals import set_vrr_goal
     from edid_wizard.modifier.hdmi import set_dolby_vision, set_freesync_range
@@ -575,6 +778,8 @@ if __name__ == "__main__":
     check_vision()
     check_vision_v2()
     check_vision_sizes()
+    check_vendor_readers()
+    check_vivid()
     check_hdr10()
     check_audio()
     check_mixed()

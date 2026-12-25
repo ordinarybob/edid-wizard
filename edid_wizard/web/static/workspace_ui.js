@@ -62,10 +62,26 @@
             ". In Resolutions → Base EDID → Four descriptor slots, review the copies and remove extras before editing.";
     };
 
-    api.opaqueAudioLabel = item => {
-        if (item.cru_channels == null) return "";
-        const kind = item.format_code_extension == null ? "format 0" : "extension " + item.format_code_extension;
-        return "Other · " + kind + " · " + item.cru_channels + " ch (CRU)";
+    // The same profile identifies a row when editing, restoring or confirming removal.
+    api.audioProfile = item => {
+        const rates = item.sample_rates_khz.length ? item.sample_rates_khz.join(", ") + " kHz" : "No sample rates";
+        let label, caption;
+        if (item.cru_channels != null) {
+            const kind = item.format_code_extension == null ? "format 0" : "extension " + item.format_code_extension;
+            label = "Other · " + kind + " · " + item.cru_channels + " ch (CRU)";
+            caption = rates + " · Hex bytes " + item.raw.match(/../g).join(" ");
+        } else {
+            const fields = [item.codec_name];
+            if (item.format_code_extension != null) fields.push("extension " + item.format_code_extension);
+            if (item.format_flags != null) fields.push("flags 0x" + item.format_flags.toString(16).toUpperCase().padStart(2, "0"));
+            if (item.profile != null) fields.push("profile " + item.profile);
+            if (item.level != null) fields.push("level " + item.level);
+            if (item.max_bitrate_kbps != null) fields.push(item.max_bitrate_kbps + " kbit/s");
+            label = fields.join(" · ");
+            caption = [item.max_channels ? item.max_channels + " channels" : null, rates,
+                item.bit_depths.length ? item.bit_depths.join("/") + " bit" : null].filter(Boolean).join(" · ");
+        }
+        return {label, caption, description: label + " · " + caption};
     };
 
     api.isForumRecord = row => (row.tag === 3 && row.payload.startsWith("d85dc4")) ||

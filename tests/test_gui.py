@@ -522,12 +522,12 @@ class TestFormatBaseFeaturesBranches:
         assert "unspecified depth" in result["Video Input"]
         assert "unspecified" in result["Video Input"]
 
-    def test_gamma_none_shown_as_extension(self):
+    def test_gamma_none_requires_extension_data(self):
         from edid_wizard.format import format_base_features
         feats = _make_features(gamma=None)
         edid = _make_edid(base=_make_base(features=feats))
         result = format_base_features(edid)
-        assert result["Gamma"] == "(in extension)"
+        assert result["Gamma"] == "extension data required"
 
     def test_dpms_flags_joined(self):
         from edid_wizard.format import format_base_features
@@ -576,10 +576,10 @@ class TestFormatVideoModesBranches:
         assert "(native)" in result["VIC 16"]
 
 
-# --- format_speaker_allocation empty branch -------------------------------
+# --- Missing and empty speaker allocation --------------------------------
 
 class TestFormatSpeakerAllocationBranches:
-    def test_no_channels_returns_empty(self):
+    def test_zero_mask_is_distinct_from_absent_allocation(self):
         from edid_wizard.format import format_speaker_allocation
         sa = SpeakerAllocation(
             raw_payload=b"\x00\x00\x00",
@@ -588,7 +588,9 @@ class TestFormatSpeakerAllocationBranches:
         )
         cta = CtaBlock(raw=b"\x00" * 128, revision=3, speaker_allocation=sa)
         edid = _make_edid(cta=cta)
-        assert format_speaker_allocation(edid) == {}
+        assert format_speaker_allocation(edid) == {"Speakers": "No named positions (mask 0x000000)"}
+        missing = _make_edid(cta=CtaBlock(raw=bytes(128), revision=3))
+        assert format_speaker_allocation(missing) == {}
 
 
 # --- format_hdr branch coverage -------------------------------------------

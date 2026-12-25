@@ -245,7 +245,7 @@
         set_video_formats: "Pick a resolution ID and its frame rates. Each row is encoded as a Video Format Descriptor.",
         add_audio_format: "For LPCM choose sample sizes. Compressed formats use bitrate, profile or format-specific flags.",
         set_hdmi_audio: "Leave the list empty for multistream audio. Legacy HDMI 3D rows use a shared speaker layout. Enter 9–12 channels for layout 1, 9–24 for layout 2 or 9–32 for layout 3.",
-        set_hdr_static: "Enter luminance in cd/m² or provide the raw codes. Review the encoded values before accepting.",
+        set_hdr_static: "Enter desired content luminance in cd/m² or provide the raw codes. This metadata guides tone mapping. It does not measure the screen.",
         set_cta_header: "All physical CTA sections share this header. The native count includes base detailed timings.",
         edit_record: "A record includes its header. Editing raw data requires valid field lengths. Check every change before saving.",
         copy_resolutions: "Review the imported timing lists, ranges and extensions. Local product identity and HDMI address are retained.",
@@ -261,7 +261,7 @@
         set_displayid_timing: "Enter full-frame counts. Detailed DisplayID timings use the clock precision of their section.",
         set_detailed_timing: "Raw EDID stores vertical counts per field for interlaced timings. The resolution calculator uses full frames.",
         set_speaker_allocation: "The 5.1 and 7.1 presets use CTA-861.7 labels. Bit 6 is an alias for the back pair. "
-            + "Legacy presets match the corrected edid-decode CTA-861-J map, with surrounds on bit 3 and backs on bit 6. "
+            + "Legacy presets match CRU. The corrected edid-decode CTA-861-J map reads their bits 3 and 6 as surrounds and backs. "
             + "Use Room configuration for extended positions.",
         set_room_configuration: "One LPCM 3D format must cover both the speaker mask and the active location count. Leave the count blank without locations. Measure axis maxima from the listener in decimetres, with X to the right, Y forward and Z up.",
         set_speaker_locations: "Use one active speaker per channel. Coordinates are fractions of the room maxima in steps of 1/64. Unnamed speakers require coordinates.",
@@ -539,9 +539,15 @@
                     keys.map(key => schema.item.fields[key]);
                 const readouts = keys.map((key,i) => {
                     const item = Array.isArray(row) ? row[i] : row?.[key];
-                    return generator(key, {...keyTypes[i], required:true}, ctx, item);
+                    const value = key === "preferred_rate" ? row?.unsupported_preference ?? item : item;
+                    return generator(key, {...keyTypes[i], required:true}, ctx, value);
                 });
                 const line = node("div", {class:"ew-data-row"}, ...readouts.map(f => f.el));
+                if (row?.unsupported_preference != null) {
+                    line.append(node("p", {class:"ew-hint"}, "Original preference " + row.unsupported_preference +
+                        " Hz is unsupported. This timing falls back to " + row.preferred_rate +
+                        " Hz. Choose a supported preference if you change this row."));
+                }
                 if (standard) {
                     const [width, aspect, rate] = readouts;
                     const mode = node("select", {"data-field":"standard_mode"});
@@ -993,8 +999,8 @@
         const hasSpeakers = ctx.doc.extensions.some(ext => ext.records.some(row =>
             (ext.tag === 2 && row.tag === 4) || row.children.some(item => item.tag === 4)));
         layout.control.options[0].text = "Do not add a layout";
-        layout.el.append(node("small", {}, "Adds four bytes to this collection. Check the speaker positions " +
-            "on the receiver before use."));
+        layout.el.append(node("small", {}, "Adds four bytes. Legacy layouts match CRU. The 5.1 and 7.1 layouts use " +
+            "CTA-861.7. Check the speaker positions on the receiver."));
         el.append(parts.channels.el, layout.el, parts.level.el, parts.sample_rates_khz.el, parts.bit_depths.el,
             parts.max_bitrate_kbps.el, parts.format_flags.el, parts.profile.el, flags);
         if (parts.position) el.append(parts.position.el);
@@ -1408,7 +1414,8 @@
             if (name === "record_index" && ctx.hideRecord) continue;
             if (["digital_interface","digital_bit_depth","preferred_timing_native","continuous_frequency","model_year"]
                 .includes(name) && doc.base.edid_revision < 4 && operation === "set_base_features") continue;
-            if (["dfp_compatible","default_gtf"].includes(name) && doc.base.edid_revision >= 4) continue;
+            if (name === "dfp_compatible" && (doc.base.edid_version !== 1 || doc.base.edid_revision !== 3)) continue;
+            if (name === "default_gtf" && doc.base.edid_revision >= 4) continue;
             if (name === "gamma_unspecified" && operation === "set_base_features" && doc.base.edid_revision < 3) continue;
             if (name === "clear_luminance" && ctx.ext?.decoded?.version_major === 1) continue;
             if (operation === "set_hdmi_latency" && name === "unknown") continue;
@@ -2375,7 +2382,7 @@
         }};
     }
 
-    shell.editorFields = Object.freeze({node,button,choices,option,hint,labelled,title,pretty,labelOf,pictureAspects,audioName,
+    shell.editorFields = Object.freeze({node,button,choices,option,hint,labelled,title,pretty,labelOf,pictureAspects,
         audioRateMask: extension => cruExtensionRates[extension] ?? 127,
         otherVideoModes, videoParams, standardSize,
         timingUnits, timingLineUnits, timingTransition, timingProbe, timingReadout, calculateTiming, encodedTiming,

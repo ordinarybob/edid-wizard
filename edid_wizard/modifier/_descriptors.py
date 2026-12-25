@@ -43,14 +43,18 @@ def write_slots(edid: EdidData, slots: Sequence[bytes]) -> EdidData:
     return rebuild_base_edid(edid, checksum_block(base[:54] + b"".join(slots) + base[126:]))
 
 
+class InvalidDescriptorHeader(ValueError):
+    """A list cannot even be cleared until the malformed descriptor is removed."""
+
+
 def matching_slots(slots: Sequence[bytes], tag: int, *, multiple: bool = False) -> list[int]:
     """Reject ambiguous singleton records and malformed headers before editing."""
     matches = [i for i, row in enumerate(slots) if not is_timing(row) and row[3] == tag]
     if not multiple and len(matches) > 1:
-        raise ValueError(f"Ambiguous base descriptor 0x{tag:02X} in slots {matches}")
+        raise ValueError(f"Ambiguous base descriptor 0x{tag:02X} in slots {[i + 1 for i in matches]}")
     for i in matches:
         if slots[i][2] or (tag != 0xFD and slots[i][4]):
-            raise ValueError(f"Invalid header in base descriptor slot {i}")
+            raise InvalidDescriptorHeader(f"Invalid header in base descriptor slot {i + 1}.")
     return matches
 
 

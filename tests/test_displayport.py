@@ -3,6 +3,7 @@
 import pytest
 
 from edid_wizard.diagnostics import observations
+from edid_wizard.editor import review_document
 from edid_wizard.format import format_displayid
 from edid_wizard.layout import checksum_block, displayid_records
 from edid_wizard.modifier import set_base_features
@@ -10,7 +11,7 @@ from edid_wizard.modifier.transfer import copy_resolutions, cru_file_copy
 from edid_wizard.parser import parse_edid
 from edid_wizard.validation import validate_candidate, validate_draft, validate_export
 from tests.test_displayid_records import _TIMING, _document, _record, _section
-from tests.test_signal_limits_checks import edid
+from tests.test_signal_limits_checks import clock, cta, edid
 
 
 def _port(*values, interface=0x85, flags=9, split=False):
@@ -108,12 +109,44 @@ def test_linux_edp_overlap_compares_the_last_five_byte_block(split):
     validate_candidate(port("3a0292 00 08"), port())  # MSO disabled, so the overlap is ignored.
 
 
+def test_review_reports_effective_stream_count_without_inventing_links():
+    def advice(before, after):
+        review = review_document(_port(*before, flags=1), _port(*after, flags=1))
+        return [s for s in review["new_warnings"] if "multi-SST stream count" in s]
+
+    two, four, off = "3a0292 00 20", "3a0292 00 40", "3a0292 00 00"
+    longer = four + " 09 0b"
+    (lost,) = advice([two], [])
+    assert "from 2 to 0" in lost and "separate eDP link configuration" in lost
+    assert "from 4 to 2" in advice([two, four], [two])[0]
+    assert not advice([four, two], [two])
+    assert not advice([two, off], [])
+    assert not advice([two, longer], [two])
+
+
+def test_unreadable_displayid_does_not_imply_a_stream_count_change():
+    original = _port("3a0292 00 20", flags=1)
+    section = bytearray(original[128:])
+    section[5 + section[2]] ^= 1  # Damage the section checksum but keep the EDID checksum valid.
+    damaged = original[:128] + checksum_block(section)
+    assert parse_edid(damaged).extension(1).error
+    for old, new in ((original, damaged), (damaged, original)):
+        review = review_document(old, new)
+        assert not review["can_activate"]
+        assert not any("multi-SST stream count" in note for note in review["warnings"])
+
+
 def test_linux_does_not_use_mso_on_digital_edid_13():
     def legacy(*records):
         raw = _port(*records, flags=1, interface=0x80)
         return checksum_block(raw[:19] + b"\x03" + raw[20:128]) + raw[128:]
 
     validate_candidate(legacy("3a0292 00 28"), legacy())
+    current = _port("3a0292 00 20", flags=1, interface=0x80)
+    earlier = legacy("3a0292 00 20")
+    assert current[128:] == earlier[128:]
+    review = review_document(current, earlier)
+    assert any("multi-SST stream count change from 2 to 0" in note for note in review["new_warnings"])
 
 
 def test_inspect_both_displayport_structures_and_preserve_unrecognized_vendor():
@@ -175,14 +208,127 @@ def test_dsc_activation_requires_the_original_compression_target(revision, contr
         validate_export(original, target)
         with pytest.raises(ValueError, match="Original display does not advertise the DisplayPort DSC target"):
             validate_candidate(original, target)
-        # Clearing pass-through leaves the original VESA record intact. Replacing that
-        # record still requires offline editing even when no timing uses compression.
+        # A valid or unresolved target cannot establish ordinary support for the same timing.
+        validate_candidate(original, set_base_features(parse_edid(original), gamma=2.2).raw)
         inactive = profile(prior, passthrough=False)
-        validate_candidate(original, inactive)
+        validate_export(original, inactive)
+        with pytest.raises(ValueError, match="only with DSC pass-through"):
+            validate_candidate(original, inactive)
         replacement = profile("0a 0f", passthrough=False)
         validate_export(inactive, replacement)
         with pytest.raises(ValueError, match="changed DisplayID record"):
             validate_candidate(inactive, replacement)
+
+
+@pytest.mark.parametrize("target", ["0a 0f", "00 01"])
+def test_dsc_only_timing_needs_independent_support_for_the_exact_signal(target):
+    port = f"3a0292 81 00 {target}"
+    mixed = _copy_source(port, flags=9)
+    # The ordinary base DTD matches the Type VII timing at 148500 kHz.
+    validate_candidate(mixed, _copy_source(port, flags=1))
+
+    # A DTD one clock step away does not authorize adding the matching DTD,
+    # even when the original pass-through declaration remains in place.
+    different = edid(mixed[128:], timings=(clock(148490),), interface=0x85)
+    validate_export(different, mixed)
+    with pytest.raises(ValueError, match="only with DSC pass-through"):
+        validate_candidate(different, mixed)
+
+
+@pytest.mark.parametrize("revision, options", [
+    pytest.param(1, 0x44, id="optional-stereo"),
+    pytest.param(1, 0x24, id="stereo-only"),
+    pytest.param(2, 0x84, id="optional-420"),
+    pytest.param(2, 0xC4, id="optional-stereo-and-420"),
+])
+def test_clearing_dsc_needs_independent_support_for_timing_options(revision, options):
+    detail = _TIMING[:3] + bytes([options]) + _TIMING[4:]
+    vendor = _record(0x7E, bytes.fromhex("3a0292 81 00 0a 0f"))
+    interfaces = []
+    if options & 0x80:
+        # RGB 8 bpc, 4:2:0 10 bpc, minimum 74.25 MHz.
+        interfaces.append(_record(0x26, bytes.fromhex("02 00 00 02 01 00 00 00 00")))
+    if options & 0x60:
+        interfaces.append(_record(0x27, bytes.fromhex("02 00 00")))
+
+    def profile(flags, *extra):
+        timing = _record(0x22, detail, flags)
+        return edid(_section(timing, *extra, *interfaces, vendor), interface=0x85)
+
+    # The matching 148.5 MHz base DTD establishes full-rate mono only.
+    original, cleared = profile(revision | 8), profile(revision)
+    validate_candidate(original, original)
+    validate_export(original, cleared)
+    with pytest.raises(ValueError, match="only with DSC pass-through"):
+        validate_candidate(original, cleared)
+
+    independent = _record(0x22, detail, revision)
+    validate_candidate(profile(revision | 8, independent), cleared)
+
+
+def test_ordinary_stereo_does_not_authorize_stereo_with_dsc_passthrough():
+    vendor = _record(0x7E, bytes.fromhex("3a0292 81 00 0a 0f"))
+    method = _record(0x27, bytes.fromhex("02 00 00"))
+    mono = _TIMING[:3] + b"\x04" + _TIMING[4:]
+    stereo = _TIMING[:3] + b"\x44" + _TIMING[4:]
+    ordinary = _record(0x22, stereo, 1)
+
+    def profile(detail):
+        return edid(_section(_record(0x22, detail, 9), ordinary, method, vendor), interface=0x85)
+
+    original, expanded = profile(mono), profile(stereo)
+    validate_candidate(original, original)
+    validate_export(original, expanded)
+    with pytest.raises(ValueError, match="DSC pass-through"):
+        validate_candidate(original, expanded)
+    validate_candidate(expanded, original)
+
+
+@pytest.mark.parametrize("flags, code, allowed", [
+    pytest.param(0x41, 16, True, id="cta-full"),
+    pytest.param(0x61, 16, True, id="cta-full-and-420"),
+    pytest.param(0x21, 0x52, False, id="dmt-nominal-only"),
+])
+def test_clearing_dsc_at_fractional_clock_depends_on_type_viii_family(flags, code, allowed):
+    # CTA VIC 16 includes 148352 kHz and 148500 kHz. DMT 52h and the base DTD supply only 148500 kHz.
+    options = 0x84 if flags & 0x20 else 0x04
+    detail = (148352 - 1).to_bytes(3, "little") + bytes([options]) + _TIMING[4:]
+    independent = _record(0x23, bytes([code]), flags)
+    interface = _record(0x26, bytes.fromhex("02 00 00 02 01 00 00 00 00"))
+    vendor = _record(0x7E, bytes.fromhex("3a0292 81 00 0a 0f"))
+
+    def profile(revision):
+        timing = _record(0x22, detail, revision)
+        return edid(_section(timing, independent, interface, vendor), interface=0x85)
+
+    original, cleared = profile(0x0A), profile(0x02)
+    validate_candidate(original, original)
+    validate_export(original, cleared)
+    if allowed:
+        validate_candidate(original, cleared)
+    else:
+        with pytest.raises(ValueError, match="DSC pass-through"):
+            validate_candidate(original, cleared)
+
+
+@pytest.mark.parametrize("alternative", ["420-only", "stereo-only"])
+def test_other_limited_declarations_do_not_remove_dsc_restriction(alternative):
+    vendor = _record(0x7E, bytes.fromhex("3a0292 81 00 0a 0f"))
+    stereo = _TIMING[:3] + b"\x24" + _TIMING[4:]
+
+    def profile(flags):
+        timing = _record(0x22, _TIMING, flags)
+        if alternative == "420-only":
+            blocks = cta("e2 0e 10"), _section(timing, vendor)
+        else:
+            blocks = (_section(timing, _record(0x22, stereo, 1), vendor),)
+        return edid(*blocks, timings=(clock(148490),), interface=0x85)
+
+    original, cleared = profile(9), profile(1)
+    validate_candidate(original, original)
+    validate_export(original, cleared)
+    with pytest.raises(ValueError, match="only with DSC pass-through"):
+        validate_candidate(original, cleared)
 
 
 @pytest.mark.parametrize("bits", [

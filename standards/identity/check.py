@@ -15,6 +15,7 @@ if not (SOURCE / "edid_wizard/_pnp_id_codec.py").is_file():
     raise SystemExit("The specified source directory does not contain EDID Wizard")
 sys.path.insert(0, str(SOURCE))
 from edid_wizard._pnp_id_codec import decode_pnp_id, encode_pnp_id
+from edid_wizard.diagnostics import observations
 from edid_wizard.modifier.displayid import _manufacturer as encode_vendor
 from edid_wizard.parser import parse_edid
 from edid_wizard.parser._common import OUI_HDMI, OUI_HF_VSDB
@@ -121,7 +122,7 @@ def vendors():
 def transports():
     cid = bytes.fromhex("0d24")
     b = base(cid, 1)
-    # Independent DisplayID 2.1 product ID with the IEEE bytes in display order.
+    # Independent DisplayID 2.0 product ID with the IEEE bytes in display order.
     body = bytes.fromhex("20 00 0c 12 34 56 01 00 01 00 00 00 01 1a 00")
     body = body.ljust(121, b"\0")
     header = bytes([0x20, 0x79, 2, 0])
@@ -140,6 +141,27 @@ def transports():
     validate_export(base(cid), b + section)
     validate_export(old, cta)
     validate_candidate(old, cta)
+    # JetKVM d5afd0ac2a15, video.go:21. The PIDB length includes its
+    # version, even when no product name follows. Two byte orders can
+    # produce the same checksum. Never reverse a target ID automatically.
+    for first in range(256):
+        payload = bytes.fromhex("02 03 0c 00 41 01 e5 21 30 52") + bytes([first, 0])
+        sample = parse_edid(b + checksum(payload))
+        assert sample.product_information.identifier == f"{first:02X}-52-30"
+        assert sample.display_name == "Original"
+        assert any("group bit" in s for s in observations(sample)) == bool(first & 1)
+        assert any("without a name" in s for s in observations(sample))
+    supplied = b + checksum(bytes.fromhex("02 03 0c 00 41 01 e5 21 30 52 53 00"))
+    reversed_id = b + checksum(bytes.fromhex("02 03 0c 00 41 01 e5 21 53 52 30 00"))
+    assert supplied[-1] == reversed_id[-1]
+    assert parse_edid(reversed_id).product_information.identifier == "30-52-53"
+    try:
+        validate_candidate(supplied, reversed_id)
+    except ValueError as error:
+        assert "CTA product identifier differs" in str(error)
+    else:
+        raise AssertionError("Byte reversal replaced the target CID")
+
     # UEFI ADV and the IEEE MA-L example 00-00-1A. Use actual assignments
     # to test preservation, without deriving a general rule from the names.
     adv = bytes.fromhex("04 96")

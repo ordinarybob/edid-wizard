@@ -95,6 +95,18 @@ def test_promote_existing_cta_timing_when_last_base_timing_is_removed(lg_g4):
     assert result.cta.native_dtds == 1 and result.cta.video_preferences == [129]
 
 
+@pytest.mark.parametrize("triple", ["c1 18 68", "0c 28 68"])
+def test_refresh_preserves_untouched_vtb_preference(lg_g4, triple):
+    def vtb(codes):
+        return checksum_block((bytes((16, 1, 0, len(codes) // 3, 0)) + codes).ljust(128, b"\0"))
+
+    original = bytes.fromhex(triple)
+    source = _document(lg_g4, vtb(bytes.fromhex("7f 14 62") + original), modern=True)
+    result = cap_refresh(source, 60)
+    assert result.extension(1).raw == vtb(original)
+    _confirmed(source, result, 60)
+
+
 def test_base_vtb_and_cvt_lists_preserve_remaining_order(lg_g4):
     vtb = checksum_block(b"\x10\x01".ljust(128, b"\0"))
     d = _document(lg_g4, vtb, modern=True)

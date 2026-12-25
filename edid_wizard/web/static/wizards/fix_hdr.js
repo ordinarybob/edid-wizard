@@ -72,7 +72,7 @@ window.registerWizard({
                 });
             }
 
-            const box = group(pane, "Luminance", "Use measured values. The review shows actual encoded brightness.");
+            const box = group(pane, "Luminance", "Set the desired content levels for this display mode. Review the encoded values. Screen brightness can vary with the size of the bright area.");
             const mode = select(box, "hdr-units", "Brightness entry", [
                 ["physical", "Edit in cd/m² (nits)"], ["codes", "Replace raw codes"], ["clear", "Remove brightness codes"],
             ]);

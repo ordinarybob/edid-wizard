@@ -194,6 +194,49 @@ def test_product_information_precedence_and_identifier_order(lg_g4, nested):
     validate_export(original.raw, named.raw)
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["cta", "embedded"])
+def test_activation_compares_every_product_identifier(lg_g4, nested):
+    from edid_wizard.validation import validate_candidate, validate_export
+
+    first = "41 01 e5 21 30 52 53 00"
+    source = _edid(lg_g4, first + " e5 21 30 52 53 00", nested=nested)
+    changed = _edid(lg_g4, first + " e5 21 53 52 30 00", nested=nested)
+    assert source.base.manufacturer_id != "CID"
+    assert source.raw[-1] == changed.raw[-1]
+    assert source.product_information.identifier == changed.product_information.identifier == "53-52-30"
+    validate_candidate(source.raw, source.raw)
+    validate_candidate(source.raw, _edid(lg_g4, first, nested=nested).raw)
+    validate_export(source.raw, changed.raw)
+    with pytest.raises(ValueError, match="CTA product identifier"):
+        validate_candidate(source.raw, changed.raw)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_product_identifier_group_bit_warns_without_changing_the_record(lg_g4, nested):
+    from edid_wizard.editor import inspect_document
+
+    # Public JetKVM default at d5afd0ac2a15 and a comparison with only
+    # the three identifier bytes reversed. Either order passes the checksum.
+    source = _edid(lg_g4, "41 01 e5 21 30 52 53 00", nested=nested)
+    other = _edid(lg_g4, "41 01 e5 21 53 52 30 00", nested=nested)
+    assert source.raw[-1] == other.raw[-1]
+    original = source.raw
+    assert source.product_information.identifier == "53-52-30"
+    assert other.product_information.identifier == "30-52-53"
+    for doc in (source, other):
+        assert doc.product_information.version == 0 and doc.product_information.name is None
+        assert doc.display_name == lg_g4.base.monitor_name
+    note, = (s for s in inspect_document(source)["warnings"] if "group bit" in s)
+    assert "53-52-30" in note and "least significant first" in note
+    assert not any("group bit" in s for s in inspect_document(other)["warnings"])
+    assert source.raw == original
+
+    duplicate = _edid(lg_g4, "41 01 e6 21 56 34 12 00 41 e5 21 56 34 12 00", nested=nested)
+    assert duplicate.display_name == "A"
+    note, = (s for s in inspect_document(duplicate)["warnings"] if "without a name" in s)
+    assert "base name" not in note
+
+
 def test_product_information_identity_and_future_versions(lg_g4):
     from edid_wizard.validation import validate_candidate, validate_export
 

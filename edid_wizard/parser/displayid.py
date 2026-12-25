@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import re
 import struct
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -222,16 +223,19 @@ def _parameter_issues(params: DisplayIdDisplayParams, panel: int, flags: int) ->
         yield "DisplayID requires three positive native luminance values or three negative zeros"
 
 
-def displayid_color_issues(sections: Iterable[DisplayIdBlock]) -> Iterator[str]:
+def displayid_color_issues(
+    sections: Iterable[DisplayIdBlock], *, original: Iterable[DisplayIdBlock] = (),
+) -> Iterator[str]:
     """DisplayID 2.1a Tables 4-10, 4-13 to 4-15 and 4-27 to 4-30, across continuation sections."""
-    has_gamma = False
+    gammas: set[float] = set()
     native_gamma_codes: list[int] = []
     for section in sections:
         if section.version_major != 2:
             continue
         params = section.display_params
         if params and params.chromaticity:  # Only a 2.x parameters record has these fields.
-            has_gamma |= params.gamma is not None
+            if params.gamma is not None:
+                gammas.add(params.gamma)
             yield from params.issues
         for interface in section.interfaces:
             if interface.color_eotf_flags is None:
@@ -260,7 +264,23 @@ def displayid_color_issues(sections: Iterable[DisplayIdBlock]) -> Iterator[str]:
                 if code & 15 == 7:
                     native_gamma_codes.append(code)
     # A continuation can supply gamma. Compare each unresolved occurrence by code, independent of section order.
-    if not has_gamma:
+    if len(gammas) > 1 and native_gamma_codes:
+        # A partial repair changes the displayed values. Exempt only the
+        # original occurrences when the new values are a strict subset.
+        prior = [section for section in original if section.version_major == 2]
+        previous = {p.gamma for section in prior if (p := section.display_params)
+                    and p.chromaticity and p.gamma is not None}
+        inherited: Counter[int] = Counter()
+        if gammas < previous:
+            inherited.update(code for section in prior for i in section.interfaces
+                             if i.color_eotf_flags is not None for code in i.color_combinations if code & 15 == 7)
+        values = ", ".join(f"{value:.2f}" for value in sorted(gammas))
+        for code in native_gamma_codes:
+            if inherited[code]:
+                inherited[code] -= 1
+                continue
+            yield f"DisplayID EOTF 7 has conflicting native gamma values ({values}) for combination 0x{code:02X}"
+    elif not gammas:
         for code in native_gamma_codes:
             yield (
                 "DisplayID EOTF 7 requires a native gamma in the DisplayID 2.x parameters "

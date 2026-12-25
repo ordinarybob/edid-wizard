@@ -22,6 +22,7 @@ from edid_wizard.modifier.dtd import remove_detailed_timing
 from edid_wizard.modifier.transfer import copy_extension
 from edid_wizard.parser import EdidData, parse_edid
 from edid_wizard.validation import validate_candidate, validate_draft, validate_export, validated_document
+from tests.test_signal_limits_checks import edid as signal_edid
 from tests.test_video_formats import _document
 
 
@@ -243,6 +244,17 @@ def test_type8_preserves_imported_timings_and_guides_new_declarations(lg_g4, wir
             validate(source.raw, issued.raw)
     if code == 59:
         check_declarations(_filled(source), _filled(issued))
+
+
+@pytest.mark.parametrize("revision", [2, 3, 4])
+def test_cta_type8_base_slot_advice_requires_the_same_aspect(revision):
+    from tests.test_signal_limits_checks import cta, edid
+
+    doc = parse_edid(edid(cta("e4 23 09 95 00"), revision=revision))
+    assert doc.cta.displayid_enumerated_timings[0].code == 47
+    issues = list(declaration_issues(doc))
+    assert any("Use an available base Standard Timing slot for DMT 47" in row for row in issues) == (revision == 4)
+    assert any("Linux may select a different timing" in row for row in issues) == (revision == 3)
 
 
 @pytest.mark.parametrize(("wide", "limit"), [(False, 29), (True, 14)])
@@ -481,6 +493,25 @@ def test_cta_type7_detailed_timing_precision_and_reserved_dsc(lg_g4, nested):
             validate(edited.raw, edited.raw)
             with pytest.raises(ValueError, match=reason):
                 validate(source.raw, edited.raw)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_cta_type7_reserved_dsc_follows_the_record_not_its_position(nested):
+    base = parse_edid(signal_edid())
+    wrap = _nested if nested else _cta
+    flagged = _TYPE7.replace("22 02", "22 0a")
+    different = flagged.replace("14 44", "15 44")  # Change only the pixel clock by 1 kHz.
+    original = _doc(base, wrap(f"{flagged} {_TYPE7}"))
+    reordered = _doc(base, wrap(f"{_TYPE7} {flagged}"))
+    swapped = _doc(base, wrap(f"{different} {_TYPE7}"))
+    repaired = _doc(base, wrap(f"{_TYPE7} {_TYPE7}"))
+
+    validate_draft(swapped.raw)
+    for validate in (validate_export, validate_candidate):
+        validate(original.raw, reordered.raw)
+        with pytest.raises(ValueError, match="CTA Type VII reserves the DisplayID DSC pass-through flag"):
+            validate(original.raw, swapped.raw)
+    validate_export(original.raw, repaired.raw)
 
 
 def test_cta_type10_size_is_stricter_than_standalone_displayid(lg_g4):

@@ -12,10 +12,12 @@ from .layout import EXTENSIONS
 from .modes import cta_avi_pr_codes, cta_timing_variants
 from .parser import EdidData
 from .parser._common import AUDIO_EXTENSION_NAMES, AUDIO_FORMAT_NAMES, SPEAKERS
+from .parser._cta_aux import HDR10_PREFIX, OUI_UWA, parse_hdr10_plus
 from .parser.cta import (
     DSC_SLICES,
     FRL_GBPS,
     HF_FLAGS,
+    OUI_DOLBY,
     _is_microsoft_display_vsdb,
     _parse_hdr_dynamic_metadata,
     _parse_hf_vsdb,
@@ -342,11 +344,14 @@ def format_base_features(edid: EdidData) -> dict[str, str]:
     result: dict[str, str] = {}
     vi = f.video_input
     if vi.is_digital:
-        if vi.dfp_compatible is not None:
-            result["Video Input"] = "digital, DFP compatible" if vi.dfp_compatible else "digital"
-        else:
+        version = edid.base.edid_version, edid.base.edid_revision
+        if version == (1, 4):
             depth = f"{vi.bit_depth}-bit" if vi.bit_depth else "unspecified depth"
             result["Video Input"] = f"digital, {depth}, {vi.interface or 'unspecified'}"
+        elif version == (1, 3):
+            result["Video Input"] = "digital, DFP compatible" if vi.dfp_compatible else "digital"
+        else:
+            result["Video Input"] = f"digital (input byte 0x{edid.base.raw[20]:02X})"
     else:
         result["Video Input"] = "analog"
         if vi.analog_level is not None:
@@ -358,7 +363,8 @@ def format_base_features(edid: EdidData) -> dict[str, str]:
     else:
         result["Screen Size"] = "unspecified"
     if f.gamma is None:
-        result["Gamma"] = "(in extension)" if edid.base.edid_revision == 4 else "unspecified"
+        result["Gamma"] = ("extension data required" if (edid.base.edid_version, edid.base.edid_revision) == (1, 4)
+                           else "unspecified")
     else:
         result["Gamma"] = str(round(f.gamma, 2))
     if f.model_year is not None:
@@ -484,7 +490,8 @@ def format_speaker_allocation(edid: EdidData) -> dict[str, str]:
             " (CTA-861.7 uses bit 3 for BL/BR, bit 6 as its legacy alias and bit 11 for LS/RS. "
             "The corrected edid-decode CTA-861-J map reads bit 3 as LS/RS and bit 6 as BL/BR.)"
         )
-    return {"Speakers": summary} if names else {}
+    mask = int.from_bytes(allocation.raw_payload, "little")
+    return {"Speakers": f"{summary or 'No named positions'} (mask 0x{mask:06X})"}
 
 
 def _static_hdr(hs: HdrStaticMetadata | None) -> dict[str, str]:
@@ -543,10 +550,67 @@ def _forum_driver_note(payload: bytes) -> str | None:
     return " ".join(notes) or None
 
 
+def _hdr_vivid_summary(payload: bytes) -> str:
+    # Table 14 counts the CTA header as byte 0. This slice starts at byte 1.
+    # Some TVs send a 14-byte payload. Only read the common prefix in that case.
+    size = len(payload)
+    if size not in (14, 27):
+        return f"HDR Vivid · Unrecognized length ({size} payload bytes) · Kept raw"
+    start, version = payload[4], payload[5] >> 4
+    details = ["HDR Vivid", f"Start code {start}", f"Version {version}"]
+    if size == 14:
+        details.append("Short record · Common fields only")
+    if start != 1 or version != 1:
+        return " · ".join([*details, "Unrecognized profile · Kept raw"])
+    high = int.from_bytes(payload[6:10], "little")
+    low = int.from_bytes(payload[10:12], "little")
+    flags = payload[12]
+    monitor, receiver = bool(flags & 0x80), bool(flags & 0x40)
+    details.extend([f"Monitor adaptation {monitor}", f"Receiver adaptation {receiver}"])
+    if monitor or high or low:
+        details.append(f"Declared D65 minimum {low / 10000:.4f}, maximum {high / 10000:.4f} cd/m²")
+    if (high or low) and not monitor:
+        details.append("Luminance set without monitor adaptation")
+    if monitor and low > high:
+        details.append("Minimum above maximum")
+    if size == 27 and (payload[5] & 15 or flags & 63 or any(payload[13:])):
+        details.append("Nonzero reserved data")
+    return " · ".join(details)
+
+
+def _vision_v1_note(payload: bytes) -> str | None:
+    raw = payload[3:]  # Skip the Dolby OUI in the vendor payload.
+    # The edid-decode and Amlogic readers disagree only for specific bits.
+    if len(raw) not in (7, 10) or raw[0] >> 5 != 1:
+        return None
+    if len(raw) == 10:
+        if raw[3]:
+            return f"Dolby Vision v1 · Amlogic skips the latency byte (0x{raw[3]:02X}) in this layout"
+        return None
+    fields = []
+    if raw[3] & 2:
+        fields.append(f"latency selector {raw[3] & 3}")
+    if raw[6] & 4:
+        fields.append("red y coordinate")
+    if fields:
+        return "Dolby Vision v1 · Readers differ on the " + " and ".join(fields)
+    return None
+
+
 def cta_record_summary(tag: int, payload: bytes) -> str | None:
     """Describe an individual record without changing its bytes or activation policy."""
     if (tag == 3 and payload[:3] == b"\xd8\x5d\xc4") or (tag == 7 and payload[:3] == b"\x79\x00\x00"):
         return _forum_driver_note(payload)
+    if tag == 7:
+        if payload.startswith(b"\x01" + OUI_UWA):
+            return _hdr_vivid_summary(payload)
+        if payload.startswith(b"\x01" + OUI_DOLBY):
+            return _vision_v1_note(payload[1:])
+        if payload.startswith(HDR10_PREFIX) and len(payload) >= 5:
+            metadata = parse_hdr10_plus(payload[4:])
+            return (f"HDR10+ · Control byte 0x{payload[4]:02X} · Application version {metadata.application_version}"
+                    f" · Full-frame index {metadata.full_frame_peak_luminance_index}"
+                    f" · Peak index {metadata.peak_luminance_index}")
     if tag == 3 and _is_microsoft_display_vsdb(payload):
         # The final 16 bytes identify this particular device. Leave them in the raw record.
         version, flags = payload[3:5]
@@ -850,6 +914,7 @@ def _cta_details(cta: CtaBlock) -> dict[str, str]:
                 "AMD FreeSync Min (Hz)": str(amd.min_refresh_rate_hz),
                 "AMD FreeSync Max (Hz)": str(amd.max_refresh_rate_hz),
                 "AMD FreeSync Capabilities": f"0x{amd.feature_caps:02X}",
+                "AMD FreeSync VCP Code": f"0x{amd.freesync_vcp_code:02X}",
             }
         )
         if amd.version >= 3:
@@ -860,6 +925,8 @@ def _cta_details(cta: CtaBlock) -> dict[str, str]:
         dv = cta.dolby_vision_vsdb
         result["Dolby Vision Version"] = str(dv.version)
         if dv.profile:
+            if note := _vision_v1_note(dv.raw_payload):
+                result["Dolby Vision Reader Note"] = note
             profile = dv.profile
             for item in fields(profile):
                 key = item.name

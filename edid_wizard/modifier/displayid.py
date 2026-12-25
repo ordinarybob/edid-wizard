@@ -146,6 +146,8 @@ def _detailed(
     result = bytes(data)
     # Check the merged geometry, including untouched fields and both porches.
     timing = decode_displayid_timing(result, type7=type7, flags=flags)
+    if result != raw and timing.stereo == 3:
+        raise ValueError("Reserved DisplayID stereo code")
     if timing.interlaced and timing.v_active % 2 and (interlaced is not None or v_active is not None):
         raise ValueError("Interlaced v_active must be even")
     return result

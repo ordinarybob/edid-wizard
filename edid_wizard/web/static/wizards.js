@@ -140,12 +140,12 @@
     }
 
     function adaptiveRefresh(data) {
-        let hasAdaptiveSync = false;
+        let hasAdaptiveSync = false, hasDynamicVideo = false;
         const rows = [], features = [];
         const append = (source, low, high) => rows.push(source + " · " + low + " Hz to "
             + (high ? high + " Hz" : "the active mode rate"));
         if (data.drm_vrr_range) {
-            append("Linux DisplayPort range", data.drm_vrr_range.min_hz, data.drm_vrr_range.max_hz);
+            append("Linux DisplayPort range (base EDID)", data.drm_vrr_range.min_hz, data.drm_vrr_range.max_hz);
         }
         for (const {rows: records, label} of ctaGroups(data)) {
             for (const {decoded: block} of records) {
@@ -166,11 +166,12 @@
                 if (band.calculated_rates) rows.push("Calculated rates · " + band.calculated_rates);
             }
             for (const band of ext.decoded.timing_ranges.filter(r => r.min_h_khz === null)) {
+                hasDynamicVideo = true;
                 rows.push("DisplayID " + ext.index + " dynamic video · " + band.min_hz
                     + " Hz to " + band.max_hz + " Hz");
             }
         }
-        return {entries: rows.concat(features), hasRange: rows.length > 0, hasAdaptiveSync};
+        return {entries: rows.concat(features), hasRange: rows.length > 0, hasAdaptiveSync, hasDynamicVideo};
     }
 
     const tools = Object.freeze({

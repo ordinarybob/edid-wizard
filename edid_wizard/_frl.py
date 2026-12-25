@@ -14,6 +14,9 @@ from typing import NamedTuple
 from .parser.cta import FRL_GBPS
 from .signals import Signal
 
+# Highest selector covered by the line and packet model.
+MAX_MODELED_RATE = 6
+
 
 class _Line(NamedTuple):
     payload: Fraction  # Continuous character rate times one scanline
@@ -29,7 +32,7 @@ def _line(
     signal: Signal, frl: int, audio_hz: int, packets_per_sample: int | Fraction,
 ) -> _Line | None:
     # Use fast pixel and audio clocks and a slow lane clock. Round total characters before overhead.
-    if not (1 <= frl <= 6 and signal.pixel_clock_khz > 0
+    if not (1 <= frl <= MAX_MODELED_RATE and signal.pixel_clock_khz > 0
             and 0 < signal.width <= signal.transmitted_width < signal.h_total):
         return None
     if audio_hz < 0 or packets_per_sample < 0 or (audio_hz == 0 and packets_per_sample != 0):
@@ -116,7 +119,7 @@ def primary(
     choose the lowest working rate and highest bpp up to 12 at that rate.
     A small sink buffer cannot lower the required primary bpp.
     """
-    if max_frl not in range(1, 7) or min_bpp_x16 not in (7 * 16, 8 * 16):
+    if not 1 <= max_frl <= MAX_MODELED_RATE or min_bpp_x16 not in (7 * 16, 8 * 16):
         return None
     if slice_count <= 0 or not (slice_count - 1) * slice_width < signal.transmitted_width <= slice_count * slice_width:
         return None

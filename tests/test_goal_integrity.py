@@ -10,7 +10,7 @@ from edid_wizard.modifier.goals import cap_refresh, limit_color_depth, set_vrr_g
 from edid_wizard.modifier.hdmi import set_hdmi_forum_features, set_vrr_range
 from edid_wizard.parser import parse_edid
 from edid_wizard.signals import inventory
-from edid_wizard.validation import drm_inferred_modes, validate_candidate
+from edid_wizard.validation import drm_inferred_modes, validate_candidate, validate_export
 from tests import browser_workspace
 from tests.test_goals import _cta, _did, _document
 from tests.test_wizards_browser import _commit, _launch, _review
@@ -275,6 +275,62 @@ def test_unspecified_input_with_hdmi_vsdb_retains_scan_limits(lg_g4):
         assert _fixed(result) == _fixed(source)
 
 
+def test_boe_descriptor_order_and_independent_refresh_limits():
+    from tests.test_signal_limits_checks import edid, limits
+
+    # Only the three 2Bh descriptors and base rate endpoints are from the
+    # NE180QA1-MM1 report. The Type X timings, 25h and headers are synthetic.
+    bands = bytes.fromhex("2b 00 12 27 00 30 ef 00 00 27 00 30 77 00 00 27 00 30 3b 00 00")
+    timing = encode_displayid(0x2A, 0, b"".join(
+        bytes.fromhex("03 7f07 3704") + bytes([hz - 1]) for hz in (240, 120, 100, 60)
+    ))
+    dynamic = encode_displayid(0x25, 1, bytes.fromhex("ff0000 ffff0f 30 78 80"))
+
+    def profile(rows):
+        return edid(_did(timing, rows, dynamic), interface=0x85, continuous=True, span=limits(low=48, high=120))
+
+    raw = profile(bands)
+    source = parse_edid(raw)
+    result = cap_refresh(source, 110)
+    _confirmed(source, result, cap_refresh, 110)
+    validate_export(raw, result.raw)
+    parsed = parse_edid(result.raw)
+    base = parsed.base.display_range_limits
+    assert (base.min_v_rate_hz, base.max_v_rate_hz) == (48, 110)
+    assert [(r.slot, r.min_hz, r.max_hz) for r in parsed.displayid.adaptive_sync] == [
+        (0, 48, 100), (1, 48, 100), (2, 48, 60),
+    ]
+    assert bytes.fromhex("2b 00 12 27 00 30 63 00 00 27 00 30 63 00 00 27 00 30 3b 00 00") in result.raw
+    assert dynamic[:-2] + bytes.fromhex("6e 80") in result.raw
+    assert _fixed(parsed) == Counter(m.signal for m in inventory(source).modes if m.signal.ceiling_hz <= 110)
+    with pytest.raises(ValueError, match="Adaptive-Sync limits of 48–60 Hz"):
+        set_vrr_goal(source, 50, 120)
+    unmatched = profile(bands[:6] + bytes([109]) + bands[7:])
+    for validate in (validate_export, validate_candidate):
+        with pytest.raises(ValueError, match="110 Hz.*CVT-RB3"):
+            validate(raw, unmatched)
+    assert source.raw == raw
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("adaptive", [True, False])
+def test_displayid_only_wizard_still_explains_receiver_state(display_page, lg_g4, adaptive):  # noqa: F811
+    timing = encode_displayid(0x2A, 0, bytes.fromhex("03 7f07 3704 77"))
+    band = (encode_displayid(0x2B, 0, bytes.fromhex("05 0a 30 77 00 05")) if adaptive
+            else encode_displayid(0x25, 1, bytes.fromhex("ff0000 ffff0f 30 78 80")))
+    source = _document(_dp(lg_g4, continuous=False), _did(timing if adaptive else b"", band))
+    assert inspect_document(source)["drm_vrr_range"] is None
+    display_page.upload(source.raw)
+    page = _launch(display_page, "fix-vrr-range")
+    settings = page.locator("#wiz-settings").inner_text()
+    assert ("DisplayID Adaptive-Sync" in settings) is adaptive
+    assert ("dynamic video" in settings) is not adaptive
+    assert ("listed CVT-RB3 timing" in settings) is adaptive
+    assert "On DisplayPort connections, the driver checks the receiver separately" in settings
+    assert "cannot confirm that variable refresh is active on the link" in settings
+    assert "base EDID range must cover" not in settings
+
+
 @pytest.mark.e2e
 def test_displayport_wizard_reviews_firmware_range_and_inference(display_page, lg_g4):  # noqa: F811
     model = display_page
@@ -282,8 +338,9 @@ def test_displayport_wizard_reviews_firmware_range_and_inference(display_page, l
     model.upload(source.raw)
     page = _launch(model, "fix-vrr-range")
     settings = page.locator("#wiz-settings").inner_text()
-    assert "Linux DisplayPort range" in settings and "HDMI VRR" not in settings
-    assert "driver checks the DisplayPort receiver separately" in settings
+    assert "Linux DisplayPort range (base EDID)" in settings and "HDMI VRR" not in settings
+    assert "when DisplayID lists a wider range" in settings
+    assert "On DisplayPort connections, the driver checks the receiver separately" in settings
     assert "dynamic video · 0 Hz to 120 Hz" in settings
     assert "minimum code 0, maximum 120 Hz" in settings and "CVT-RB3" in settings
     assert "DisplayID" in page.evaluate("window.TOOLTIPS.min_hz.label")

@@ -14,6 +14,7 @@ from edid_wizard.modifier import (
     remove_detailed_timing,
     set_allm,
     set_block_map,
+    set_cvt_timings,
     set_detailed_timing,
     set_displayid_product_type,
     set_displayid_timing,
@@ -77,6 +78,44 @@ def test_reset_one_base_timing_group_keeps_its_neighbors(group, slot):
 
 def _standard_group(raw):
     return bytes.fromhex("00 00 00 fa 00") + raw.ljust(12, b"\1") + b"\n"
+
+
+def test_bad_base_cvt_preference_cannot_disappear_when_editing_a_neighbor():
+    cvt = bytes.fromhex("00 00 00 f8 00 01 c1 18 68 7f 14 28") + bytes(6)
+    raw = _edid(descriptors=_NAME + cvt + _standard_group(b"\x81\xc0"))
+    doc = parse_edid(raw)
+    assert len(doc.base.cvt_timings) == 1
+    assert not inspect_document(doc)["timing_list_issues"]["cvt"]["blocked"]
+    rows = [(768, "16:9", 60, [], True)]
+    with pytest.raises(ValueError, match="Repair descriptor slot 3.*preferred CVT"):
+        set_cvt_timings(doc, rows)
+    assert doc.raw == raw
+    cleared = edit_list(doc, "cvt", "clear")
+    assert cleared.raw[72:90] == _NAME and cleared.raw[108:126] == raw[108:126]
+    assert edit_list(cleared, "cvt", "reset", source=raw).raw == raw
+    assert len(set_cvt_timings(cleared, rows).base.cvt_timings) == 1
+
+
+def test_bad_standard_pairs_are_not_free_slots_and_sparse_valid_entries_stay_in_place():
+    group = _standard_group(bytes.fromhex("00 12 81 c0"))
+    raw = _edid(descriptors=group + _NAME + _DUMMY)
+    doc = parse_edid(raw)
+    rows = [(1280, "16:9", 61)]
+    for target in ("combined", "additional"):
+        with pytest.raises(ValueError, match="Repair descriptor slot 2.*reserved horizontal"):
+            set_standard_timings(doc, rows, target=target)
+    assert doc.raw == raw
+    broken = parse_edid(_block(raw[:38] + bytes.fromhex("00 12") + raw[40:127]))
+    with pytest.raises(ValueError, match="Repair byte 38.*reserved horizontal"):
+        set_standard_timings(broken, rows)
+    sparse = _standard_group(bytes.fromhex("00 00 81 c0"))[:-1] + b"\0"
+    cvt = bytes.fromhex("00 00 00 f8 00 01 00 00 00 7f 14 28") + bytes(6)
+    doc = parse_edid(_edid(descriptors=sparse + _NAME + cvt))
+    standard = set_standard_timings(doc, rows, target="additional")
+    edited = set_cvt_timings(standard, [(768, "16:9", 60, [], True)])
+    expected = bytearray(doc.raw)
+    expected[80], expected[119] = 0xC1, 0x21
+    assert edited.raw == checksum_block(expected)
 
 
 def test_combined_standard_reorder_preserves_sparse_slots_headers_and_unrelated_bytes():

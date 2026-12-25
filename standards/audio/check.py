@@ -12,7 +12,8 @@ if not (ROOT / "edid_wizard" / "modifier" / "_cta_audio.py").is_file():
     raise SystemExit("SOURCE_DIR must contain the edid_wizard application package")
 sys.path.insert(0, str(ROOT))
 
-from edid_wizard.diagnostics import observations
+from edid_wizard.diagnostics import _asoc_allocation, observations
+from edid_wizard.format import format_speaker_allocation
 from edid_wizard.modifier import cta as edit
 from edid_wizard.modifier.blocks import set_cta_header
 from edid_wizard.parser import parse_cta_block, parse_edid
@@ -187,6 +188,12 @@ def check_sads():
             old = sink(STEREO, bytes([35]) + wire)
             changed = edit.set_audio_format(old, 0, sample_rates_khz=[44.1])
             assert changed.raw == document(cta(STEREO, bytes([35, 8 * code + 1, 2, flags])))
+    # Amlogic edid_14_aud. The apparent 7F 07 3D DRA sequence spans two SADs.
+    adjacent = sink(hx("26 0f 7f 07 3d 07 c0"), STEREO)
+    assert [(d.format_code, d.format_code_extension) for d in adjacent.cta.audio_data_block] == [
+        (1, None), (7, None),
+    ]
+    assert edit.remove_audio_format(adjacent, 1).raw == document(cta(hx("23 0f 7f 07"), STEREO))
     assert AUDIO_EXTENSION_NAMES[7] == "DRA"
     for extension in (7, 12, 14):
         for flags in range(8):
@@ -212,11 +219,20 @@ def check_sads():
             assert encoded.cta.audio_data_block[0].raw == bytes([120 + level, 4, 88])
         else:
             rejected("level", edit.add_audio_format, source, 15, None, [48], format_code_extension=11, level=level)
+    # Reduced TV and AVR examples. These pairs share a synthetic CTA header.
+    # Different third bytes remain independent even under the same ELD name.
+    for pair in ("26 5f 7e 07 5f 7e 01", "26 5f 7e 03 5f 7e 01"):
+        original = sink(hx(pair))
+        first, second = original.cta.audio_data_block
+        assert [first.format_flags, second.format_flags] == [hx(pair)[3], 1]
+        out = edit.set_audio_format(original, 0, sample_rates_khz=[48])
+        assert out.raw == document(cta(hx(pair)[:2] + b"\x04" + hx(pair)[3:]))
     for ext in set(range(32)) - extensions:
         rejected("extension", edit.add_audio_format, source, 15, 2, [48], format_code_extension=ext)
         unknown = document(cta(STEREO, bytes([35, 121, 4, ext << 3])))
         rejected("unsupported CTA audio", validate_export, source.raw, unknown)
         validate_candidate(unknown, unknown)
+        check_descriptor(parse_edid(unknown), 0, bytes([121, 4, ext << 3]))
     for raw, reason in (("01 04 01", "format 0"), ("89 07 01", "reserved"), ("09 87 01", "reserved"),
                         ("09 07 81", "reserved"), ("71 07 08", "reserved"), ("79 04 60", "reserved"),
                         ("79 04 70", "reserved"), ("ff 80 69", "sample rate"), ("ff 84 68", "bit depth")):
@@ -282,7 +298,10 @@ def check_speakers():
         wire = b"\x83" + raw
         doc = sink(wire)
         warnings = observations(doc)
-        assert any("deprecated speaker" in s for s in warnings) == (row["sadb_decoder_j"] == "0")
+        assert f"0x{mask:06X}" in format_speaker_allocation(doc)["Speakers"]
+        assert any("deprecated speaker" in s for s in warnings) == (7 <= bit <= 19)
+        assert any("Use Room Configuration" in s for s in warnings) == (7 <= bit <= 18)
+        assert any("Reserved Speaker Allocation bit " in s for s in warnings) == (bit >= 20)
         assert any("bit 3 for LS/RS and bit 6 for BL/BR" in s for s in warnings) == (bit == 6)
         if row["field"]:
             assert getattr(doc.cta.speaker_allocation, row["field"])
@@ -296,6 +315,7 @@ def check_speakers():
             result = edit.set_room_configuration(sink(audio), mask)
             assert result.raw == document(cta(audio, hx("e5 13 00") + raw))
             validate_export(source.raw, result.raw)
+            assert not any("deprecated speaker" in note for note in observations(result)), bit
             if count > 1:
                 smaller = edit.set_audio_format(result, 0, channels=1)
                 rejected("requires 2 channels", validate_export, result.raw, smaller.raw)
@@ -305,6 +325,48 @@ def check_speakers():
     for name, wire in (("stereo", "01 00 00"), ("5.1", "07 08 00"), ("7.1", "0f 08 00"),
                        ("legacy-5.1", "0f 00 00"), ("legacy-7.1", "4f 00 00")):
         assert edit.set_speaker_allocation(source, layout=name).raw == document(cta(b"\x83" + hx(wire)))
+
+
+def check_eld_stereo():
+    # Number of ELD masks yielding each speaker count in the pinned
+    # hdmi-codec table. Index zero counts requests with no matching allocation.
+    for channels, expected in (
+        (2, [63, 0, 65]), (4, [79, 0, 1, 32, 16]), (6, [79, 0, 1, 4, 16, 20, 8]),
+        (8, [65, 0, 1, 6, 9, 11, 15, 15, 6]),
+    ):
+        counts = [0] * (channels + 1)
+        for mask in range(128):
+            choice = _asoc_allocation(mask, channels)
+            counts[choice[1] if choice else 0] += 1
+        assert counts == expected, (channels, counts)
+    for channels in (3, 5, 7):
+        assert _asoc_allocation(0, channels) == (0, 2)
+        assert all(_asoc_allocation(mask, channels) is None for mask in range(1, 128))
+    assert _asoc_allocation(7, 6) is None
+    assert _asoc_allocation(15, 8) == (0x0B, 6)
+    assert _asoc_allocation(15, 6) == (0x0B, 6)
+    assert _asoc_allocation(79, 8) == (0x13, 8)
+    assert _asoc_allocation(127, 8) == (0x13, 8)
+
+    # Raspberry Pi #7603. Only the LPCM row and speaker allocation are from
+    # the posted bridge path. Keep unknown upper positions untouched.
+    report = sink(hx("23 09 1f 07 83 7e 03 57"))
+    assert report.cta.speaker_allocation.raw_payload == hx("7e 03 57")
+    assert any("reject even stereo PCM" in note for note in observations(report))
+    assert edit.set_audio_format(report, 0, sample_rates_khz=[48]).raw == document(cta(
+        hx("23 09 04 07 83 7e 03 57"),
+    ))
+    # 7.4-rc3 drm_eld.h, hdmi-codec.c. Even nonzero allocations omit FL/FR.
+    # 00h and 80h both present a zero allocation to the PCM selector.
+    for low in range(256):
+        doc = sink(hx("23 09 07 01 83") + bytes([low, 0, 0]))
+        warned = any("reject even stereo PCM" in note for note in observations(doc))
+        assert warned == (low % 128 in range(2, 128, 2)), low
+    # ELD loses upper positions in CTA-861.7 layouts and other extended masks.
+    for bit in range(7, 19):
+        for low, routing in ((7, "no six-channel PCM match"), (15, "eight-channel PCM to six positions")):
+            wire = ((1 << bit) | low).to_bytes(3, "little")
+            assert any(routing in note for note in observations(sink(b"\x83" + wire)))
 
 
 def check_multiplicity():
@@ -509,6 +571,24 @@ def _check_hdmi_fields(source):
 
 
 def check_hdmi():
+    # TCL5655, CTA offset 33, identical in linuxhw cff7fe4d44 and the current transcription.
+    # Keep both rows readable despite the contradictory single-stream header.
+    wire = hx("ef 12 04 02 01 0b 03 01 01 0b 03 01 0f 00 00 10")
+    for carrier in (cta, nested):
+        raw = document(carrier(wire))
+        sample = parse_edid(raw)
+        row, = sample.cta.records if carrier is cta else sample.displayid.nested_cta_records
+        audio = row.decoded
+        assert row.error and "non-mixed" in row.error and any("non-mixed" in w for w in observations(sample))
+        assert audio.max_streams == 1 and audio.non_mixed and (audio.speaker_mask, audio.layout) == (15, 1)
+        assert [(s.format_code, s.max_channels, s.sample_rates_khz, s.bit_depths) for s in audio.descriptors] == [
+            (1, 12, [32, 44.1], [16]), (1, 12, [32, 44.1], [16]),
+        ]
+        assert sample.raw == raw
+        rejected("non-mixed", validate_draft, raw)
+        for check in (validate_export, validate_candidate):
+            rejected("non-mixed", check, document(cta()), raw)
+
     source = sink()
     _check_hdmi_fields(source)
     table = rows("hdmi")
@@ -583,6 +663,18 @@ def check_hdmi():
         validate_export(document(cta(HDMI)), document(cta(HDMI, audio, required)))
 
 
+def check_descriptor(doc, pos, raw):
+    # Reserved SADs have no typed rewrite. An unrelated header edit must
+    # preserve the descriptor exactly, including otherwise unassigned bits.
+    code = raw[0] >> 3 & 15
+    if not code or (code == 15 and raw[2] >> 3 not in AUDIO_EXTENSION_NAMES):
+        rejected("extension" if code else "format_code", edit.set_audio_format, doc, pos)
+        changed = set_cta_header(doc, underscan=not bool(doc.cta.raw[3] & 128))
+        assert changed.cta.audio_data_block[pos].raw == raw
+    else:
+        assert edit.set_audio_format(doc, pos).raw == doc.raw
+
+
 def check_capture(path):
     # Optional local confirmation. Keep the EDID, its identity and hashes out
     # of the evidence directory and out of the normal report.
@@ -614,7 +706,7 @@ def check_capture(path):
             offset += length + 1
         assert sads == [s.raw for s in parsed.audio_data_block]
         for pos, raw in enumerate(sads):
-            assert edit.set_audio_format(doc.with_extension(index), pos).raw == original
+            check_descriptor(doc.with_extension(index), pos, raw)
             assert parsed.audio_data_block[pos].sample_rates_khz == [
                 rate for bit, rate in enumerate(RATES) if raw[1] & (1 << bit)
             ]
@@ -622,8 +714,8 @@ def check_capture(path):
     assert descriptors and path.read_bytes() == original
 
 
-checks = (check_basic, check_sads, check_alternatives, check_speakers, check_multiplicity,
-          check_room, check_locations, check_hdmi)
+checks = (check_basic, check_sads, check_alternatives, check_speakers, check_eld_stereo,
+          check_multiplicity, check_room, check_locations, check_hdmi)
 for check in checks:
     try:
         check()

@@ -432,6 +432,39 @@ def test_cru_other_audio_count_is_separate_from_codec_limits(wire, count):
     assert dra.raw == bytes.fromhex("79 04 38") and dra.max_channels == 2 and dra.cru_channels is None
 
 
+def test_dra_requires_a_matching_original_profile():
+    source = _edid(_cta("41 10 26 79 06 3f 79 06 3d"))
+    changed = _edid(_cta("41 10 26 79 06 3b 79 06 3d"))
+    validate_export(source, changed)
+    with pytest.raises(ValueError, match="Audio format 15 exceeds"):
+        validate_candidate(source, changed)
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize(("third", "profile", "markers"), [
+    (("3f", "3d"), "DRA · extension 7", ("flags 0x07", "flags 0x05")),
+    (("f9", "fb"), "Other · extension 31", ("Hex bytes 79 06 f9", "Hex bytes 79 06 fb")),
+])
+def test_distinguish_audio_profiles_before_removal(display_page, third, profile, markers):
+    source = _edid(_cta(f"41 10 26 79 06 {third[0]} 79 06 {third[1]}"))
+    page = _start(display_page, source)
+    buttons = page.locator("#mod-audio-list button")
+    descriptions = page.locator("#mod-audio-list .workspace-list-row span").all_text_contents()
+    assert buttons.count() == len(descriptions) == 2
+    for index, marker in enumerate(markers):
+        assert profile in descriptions[index] and marker in descriptions[index]
+        assert buttons.nth(index).get_attribute("aria-label") == "Remove " + descriptions[index]
+    page.get_by_text("Show 2 audio formats", exact=True).click()
+    for marker in markers:
+        assert marker in page.locator("#organizer").inner_text()
+    ui.control(page, "remove_audio_format").nth(1).click()
+    ui.review(page, direct=True)
+    assert ui.dialog(page).locator("#ew-title").inner_text() == "Remove " + descriptions[1]
+    ui.accept(page)
+    assert ui.current(page) == _edid(_cta(f"41 10 23 79 06 {third[0]}"))
+    assert not display_page.bodies("/api/write") and not display_page.errors
+
+
 def test_cru_other_audio_count_does_not_override_assigned_layouts():
     source = parse_edid(_edid(_cta("2c fb 84 38 fb 84 68 7b 04 58 78 04 60")))
     dra, pcm, mpeg, ac4 = source.cta.audio_data_block

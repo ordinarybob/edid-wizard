@@ -469,7 +469,7 @@ def test_cru_property_pack_preserves_timing_and_prioritizes_range_name_serial():
     assert packed.raw == checksum_block(bytes(expected))
     assert copy_resolutions(packed, packed.raw, cru_mask=True).raw == packed.raw
     duplicate = _edid(descriptors=_NAME + _NAME + _DUMMY)
-    with pytest.raises(ValueError, match="Ambiguous"):
+    with pytest.raises(ValueError, match=r"^Ambiguous base descriptor 0xFC in slots \[2, 3\]$"):
         copy_resolutions(parse_edid(duplicate), duplicate, cru_mask=True)
 
 

@@ -15,6 +15,7 @@ from ..validation import (
     drm_inferred_modes,
     hdmi_vrr_ceiling,
     hdmi_vrr_signals,
+    hdmi_vrr_unmodeled,
     link_limits,
     validated_document,
 )
@@ -110,7 +111,8 @@ def _refresh(
     if maximum and link.vrr_min:
         modes = inventory(edid)
         listed = hdmi_vrr_signals(edid, modes, link)
-        by_mode = hdmi_vrr_ceiling(link, listed, by_mode=True)
+        possible = hdmi_vrr_unmodeled(edid, modes, link)
+        by_mode = hdmi_vrr_ceiling(link, (*listed, *possible), by_mode=True)
         achievable = hdmi_vrr_ceiling(link, listed)
         previous = achievable if prior is None else hdmi_vrr_ceiling(link, hdmi_vrr_signals(*prior, link))
         if minimum is None and 0 < link.vrr_max < maximum:

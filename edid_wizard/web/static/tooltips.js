@@ -95,7 +95,7 @@ window.TOOLTIPS = {
     },
     "new_frl_rate": {
         label: "Fixed Rate Link",
-        description: "The rate is the total across all lanes. Codes 1 and 2 use three lanes. Codes 3 through 9 use four. HDMI 2.2 codes 7, 8 and 9 mean 64, 80 and 96 Gbit/s. Zero disables FRL.",
+        description: "This is the advertised limit across all lanes. The active link can run at a lower rate. EDID cannot report lane lock or the negotiated rate. Codes 1 and 2 use three lanes. Codes 3 through 9 use four. HDMI 2.2 codes 7, 8 and 9 mean 64, 80 and 96 Gbit/s. Zero disables FRL.",
     },
     "min_hz": {
         label: "DisplayID minimum refresh rate",
@@ -297,11 +297,11 @@ window.TOOLTIPS = {
     },
     "qs": {
         label: "Selectable RGB range",
-        description: "Allows the source to select full or limited RGB range. CTA-861-I requires this on new displays. Preserve the actual display capability.",
+        description: "Advertises support for full and limited RGB. CTA-861-I requires this on new displays. This setting cannot set or verify the active output range.",
     },
     "qy": {
         label: "Selectable YCbCr range",
-        description: "Allows the source to select full or limited YCbCr range. CTA-861-I ties this bit to YCbCr support on new displays. Do not assume an older display supports both ranges.",
+        description: "Advertises support for full and limited YCbCr. CTA-861-I ties this bit to YCbCr support on new displays. This setting cannot set or verify the active output range.",
     },
     "vic": {
         label: "Video identification code",

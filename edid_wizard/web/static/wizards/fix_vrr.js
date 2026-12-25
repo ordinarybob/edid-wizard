@@ -6,7 +6,7 @@ window.registerWizard({
     description: "Narrow supported VRR and FreeSync ranges together, or turn variable refresh off.",
     build({root, doc, ui}) {
         const {group, add, adaptiveRefresh, numeric, read, select, list, visible, invalid} = ui;
-        const {entries, hasRange, hasAdaptiveSync} = adaptiveRefresh(doc);
+        const {entries, hasRange, hasAdaptiveSync, hasDynamicVideo} = adaptiveRefresh(doc);
         if (!entries.length) {
             add(root, "p", "This EDID has no enabled adaptive refresh range. A continuous frequency range alone "
                 + "does not establish VRR support.", "wiz-warning");
@@ -22,10 +22,13 @@ window.registerWizard({
                 + "a listed CVT-RB3 timing.", "wiz-help");
         }
         if (doc.drm_vrr_range) {
-            add(current, "p", "Linux can use the scan range for DisplayPort VRR. It must include the listed "
-                + "fixed timings. Disabling it also stops Linux from inferring modes from that range. "
-                + "The driver checks the DisplayPort receiver separately. This EDID cannot confirm that "
-                + "variable refresh will work on the link.", "wiz-help");
+            add(current, "p", "The base EDID range must cover fixed timings. Linux may use it for "
+                + "DisplayPort VRR even when DisplayID lists a wider range. Disabling it also stops Linux "
+                + "from inferring modes from that range.", "wiz-help");
+        }
+        if (doc.drm_vrr_range || hasAdaptiveSync || hasDynamicVideo) {
+            add(current, "p", "On DisplayPort connections, the driver checks the receiver separately. "
+                + "Changing the advertised range cannot confirm that variable refresh is active on the link.", "wiz-help");
         }
         const settings = group(root, "Choose a restriction");
         const choices = [["off", "Disable variable refresh"]];

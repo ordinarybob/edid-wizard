@@ -395,6 +395,7 @@ class TestInspectDetailed:
         output = self._run_inspect(capsys)
         assert "DSC 1.2:                yes" in output
         assert "SCDC Present:           yes" in output
+        assert "EDID does not report the negotiated rate or lane lock." in output
 
     def test_displayid_section(self, capsys):
         output = self._run_inspect(capsys)

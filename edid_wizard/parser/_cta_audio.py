@@ -140,13 +140,11 @@ def speaker_location_issues(
 
 
 def parse_hdmi_audio(payload: bytes) -> HdmiAudio:
-    """HDMI stream flags or the older 3D descriptor layout."""
+    """Decode bounded HDMI rows. Check non-mixed stream semantics on the containing record."""
     if not payload:
         raise ValueError("HDMI Audio header too short")
     streams = (payload[0] & 3) + 1
     mixed = bool(payload[0] & 4)
-    if mixed and streams == 1:
-        raise ValueError("HDMI non-mixed audio needs multiple streams")
     if len(payload) == 1:
         return HdmiAudio(streams, mixed, [], None, None)
     count = payload[1] & 7

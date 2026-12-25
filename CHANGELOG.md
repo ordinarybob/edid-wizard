@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.2
+
+### Display inspection and delivery
+
+- Report ambiguous HDMI clock declarations and distinguish the advertised FRL maximum from negotiated rate and lane lock. A repaired rate no longer leaves a stale warning. The higher FRL selectors cannot bypass line and audio checks on a new timing.
+- Keep DisplayPort base limits separate from DisplayID operation ranges. Warn even in a draft when the last tile topology is removed or the effective multi-SST stream count changes.
+- Report missing or repeated EDID blocks, legacy timing headers with reserved versions, conflicting CTA scan flags and invalid group bits in product identifiers. Restrict DFP compatibility to digital EDID 1.3. Keep the gamma clearing option consistent across editors for older records.
+- Preserve unsupported VTB preference bytes while moving rows or filtering other timings. Show the rate actually used alongside the original choice.
+- Compare manufacturer identifiers on every retained CTA product record before activation, including embedded duplicates.
+- Block activation if retained private CTA parts move out of order within one vendor’s record. Keep any nonzero data before detailed timings in older CTA revisions intact or remove it explicitly.
+- Inspect HDR Vivid without rewriting it. Show raw HDR10+ indices and explain ambiguous Dolby Vision fields and AMD switching codes.
+- Show readable audio rows under a contradictory NonMixed flag, while rejecting the invalid declaration for delivery. Keep DTS-HD descriptors distinct. Show the flags of DRA entries and the bytes of unknown formats before removal. Report Linux routing limits for the CTA-861.7 speaker presets and possible stereo failures when the front pair is missing.
+- Distinguish DMT catalogue timing from Linux’s reduced-blanking selection, including flags carried in extension descriptors.
+- Keep unreadable timing slots intact when editing other lists. Protect base timings required by a VTB extension.
+- Check the channel layout Linux will receive and identify original audio rows by their complete profiles. Warn about a lost LPCM route even when another channel count still works. Flag a new stereo risk if removing a later speaker record makes an earlier mask effective.
+- Check VRR limits when the maximum follows the selected mode. Treat reserved digital depth as unknown and allow unrelated interface repairs. Allow a partial repair that reduces a pre-existing DisplayID gamma conflict.
+- Reject native DisplayID Type VII pass-through activation changes when stereo or 4:2:0 timings are involved. Align missing DisplayID 2.x interface-feature warnings with 4:2:0 displays, flag alternate vertical-blanking bytes on eight-byte Type X timings, and keep timings inside unsupported nested CTA wrappers visible without authorizing new live modes.
+
+### Evidence
+
+- Revisited the 77 original open questions. Added separate checks for specific published fields, named readers and public captures. Current HDMI, CTA and DisplayPort edition coverage remains bounded by the sources listed in each family.
+
 ## 0.3.1
 
 ### Standards and editing

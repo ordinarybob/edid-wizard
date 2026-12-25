@@ -185,6 +185,9 @@ class CvtTiming:
     preferred_rate: int
     rates: list[int]
     reduced_blanking: bool
+    # An unsupported VTB preference remains on the wire even when the
+    # effective rate above is the Table 2-7 fallback.
+    unsupported_preference: int | None = None
 
     @property
     def h_active(self) -> int:

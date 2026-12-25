@@ -42,9 +42,17 @@ class TestModifier:
 
     @pytest.mark.parametrize("rate", [7, 8, 9])
     def test_hdmi_22_frl_rate(self, lg_g4, rate):
+        from edid_wizard.validation import validate_candidate, validate_export
+
+        # The rate is meaningful only relative to a particular receiver.
+        assert any(f"FRL rate {rate} exceeds" in message for message in validate_frl_rate(lg_g4, rate))
         modified = set_max_frl_rate(lg_g4, rate)
-        assert parse_edid(serialize(modified)).cta.hf_vsdb.max_frl_rate == rate
-        assert any("exceeds" in message for message in modified.parse_warnings)
+        reparsed = parse_edid(serialize(modified))
+        assert reparsed.cta.hf_vsdb.max_frl_rate == rate
+        assert modified.parse_warnings == reparsed.parse_warnings
+        for check in (validate_export, validate_candidate):
+            with pytest.raises(ValueError, match=rf"FRL rate exceeds.*requested code {rate}, original code 5"):
+                check(lg_g4.raw, modified.raw)
 
     @pytest.mark.parametrize("rate", range(10, 16))
     def test_frl_rate_too_high(self, lg_g4, rate):
@@ -108,11 +116,11 @@ class TestValidateFrlRate:
         for proposed in (3, 5):
             assert validate_frl_rate(unknown, proposed) == ["Unsupported HDMI Forum version 2"]
 
-    def test_no_hdmi14_warning_at_340(self, lg_g4):
+    def test_no_gap_warning_at_340(self, lg_g4):
         warnings = validate_frl_rate(lg_g4, 3)
-        assert not any("HDMI 1.4" in w for w in warnings)
+        assert not any("legacy HDMI TMDS clock" in w for w in warnings)
 
-    def test_hdmi14_warning_low_tmds(self, lg_g4_raw):
+    def test_tmds_gap_does_not_imply_an_hdmi_version(self, lg_g4_raw):
         # Patch HDMI VSDB max TMDS clock to 165 MHz (below 340)
         raw = bytearray(lg_g4_raw)
         cta_start = 2 * BLOCK_SIZE
@@ -128,15 +136,26 @@ class TestValidateFrlRate:
         patched = parse_edid(bytes(raw))
         assert patched.cta.hdmi_vsdb.max_tmds_clock_mhz == 165
         warnings = validate_frl_rate(patched, 3)
-        assert any("HDMI 1.4" in w for w in warnings)
-        assert any("165 MHz" in w for w in warnings)
+        assert any("165 MHz" in w and "340 Mcsc" in w for w in warnings)
+        assert not any("HDMI 1.4" in w for w in warnings)
+        assert validate_frl_rate(patched, 0) == []
 
 
 class TestSetFrlRateWarnings:
-    def test_adds_warnings_when_exceeding(self, lg_g4):
-        modified = set_max_frl_rate(lg_g4, 6)
-        assert modified.cta.hf_vsdb.max_frl_rate == 6
-        assert any("exceeds display's current max" in w for w in modified.parse_warnings)
+    def test_proposal_warnings_do_not_follow_edits(self, lg_g4):
+        from edid_wizard.validation import validate_export
+
+        edited = lg_g4
+        for rate in (6, 5, 6, 5):
+            edited = set_max_frl_rate(edited, rate)
+            assert edited.cta.hf_vsdb.max_frl_rate == rate
+            assert edited.parse_warnings == parse_edid(edited.raw).parse_warnings
+            if rate == 6:
+                with pytest.raises(ValueError, match="FRL rate exceeds.*requested code 6, original code 5"):
+                    validate_export(lg_g4.raw, edited.raw)
+            else:
+                assert edited.raw == lg_g4.raw
+                validate_export(lg_g4.raw, edited.raw)
 
     def test_no_warnings_when_lowering(self, lg_g4):
         modified = set_max_frl_rate(lg_g4, 3)

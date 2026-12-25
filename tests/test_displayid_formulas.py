@@ -139,6 +139,8 @@ def test_type3_aspect_and_field_rate_are_independent():
 
 
 def test_type10_expands_the_entire_row_and_preserves_unedited_slots():
+    from edid_wizard.diagnostics import observations
+
     doc = _did(_record(0x2A, _X * 2), _UNRELATED, version=0x21)
     seven = set_displayid_formula(doc, 10, 1, h_blank=200, min_vblank_us=705, refresh_hz=320)
     second = bytes.fromhex("13 7f07 3704 3f f5")
@@ -151,6 +153,8 @@ def test_type10_expands_the_entire_row_and_preserves_unedited_slots():
     assert (b.nominal_hz, b.h_blank, b.min_vblank_us, b.early_vsync, b.ycbcr420) == (320, 144, 300, True, True)
     assert (a.pixel_clock_khz, a.h_total, a.v_total) == (133367, 2000, 1111)
     assert (b.pixel_clock_khz, b.h_total, b.v_total) == (789550, 2064, 1195)
+    note, = (w for w in observations(eight) if "eight-byte Type X" in w)
+    assert "320 Hz" in note and "144 pixels" in note
     rb2 = set_displayid_formula(eight, 10, 1, method="cvt-rb2", alternate_rate=True)
     assert rb2.displayid.data_blocks[0].payload[-8:] == bytes.fromhex("92 7f07 3704 3f 01 00")
     assert rb2.displayid.enumerated_timings[1].alternate_rate
@@ -176,6 +180,36 @@ def test_type10_rb2_vertical_minimum(descriptor, minimum, horizontal, vertical, 
     assert (t.h_total, t.v_total, t.pixel_clock_khz) == (horizontal, vertical, clock)
     assert t.sync == (8, 32, front, 8, 1, 0)
     assert set_displayid_formula(doc, 10, 0, min_vblank_us=minimum) is doc
+
+
+def test_type10_widening_reports_only_affected_siblings_and_tracks_moves():
+    from edid_wizard.diagnostics import compare_observations, observations
+
+    # DisplayID 2.1a Table 4-23 distinguishes byte 6[4:0] from the vertical field in [7:5].
+    rate = bytes.fromhex("02 7f07 3704 3f 01")
+    delta = bytes.fromhex("13 7f07 3704 3b 18")
+    both = bytes.fromhex("03 7f07 3704 3f 06")
+    vertical = bytes.fromhex("13 7f07 3704 3b e0")
+    seven = _did(_record(0x2A, rate + delta + both + vertical, 0x10), version=0x21)
+    assert not any("eight-byte Type X" in w for w in observations(seven))
+
+    eight = set_displayid_formula(seven, 10, 3, min_vblank_us=440)
+    payload = rate + b"\0" + delta + b"\0" + both + b"\0" + vertical + b"\1"
+    assert eight.displayid.raw == _section(_record(0x2A, payload, 0x20), version=0x21)
+    a, b, c, d = eight.displayid.enumerated_timings
+    assert (a.nominal_hz, b.h_blank, c.nominal_hz, c.h_blank) == (320, 152, 576, 88)
+    assert (d.h_blank, d.min_vblank_us) == (160, 440)
+    warnings, existing = compare_observations(seven, eight)
+    notes = [w for w in warnings if "eight-byte Type X" in w]
+    assert len(notes) == 3 and existing.isdisjoint(notes)
+    assert "320 Hz" in notes[0] and "152 pixels" in notes[1]
+    assert "576 Hz" in notes[2] and "88 pixels" in notes[2]
+
+    moved = move_displayid_descriptor(eight, 0, 2, 0)
+    warnings, existing = compare_observations(eight, moved)
+    notes = [w for w in warnings if "eight-byte Type X" in w]
+    assert len(notes) == 3 and existing.issuperset(notes)
+    assert "576 Hz" in notes[0] and "88 pixels" in notes[0]
 
 
 def test_type10_rb2_promotes_row_and_keeps_minimum_across_edits():

@@ -3836,10 +3836,8 @@ class TestValidateFrlRateByteLevel:
         return lg_g4
 
     def test_zero_proposed_skips_tmds_check(self, edid):
-        """proposed_rate=0 → no TMDS-clock warning even if HDMI 1.4."""
-        warnings = validate_frl_rate(edid, 0)
-        for w in warnings:
-            assert "HDMI 1.4" not in w
+        """A request to disable FRL has no TMDS compatibility advisory."""
+        assert validate_frl_rate(edid, 0) == []
 
     def test_warning_only_when_strictly_greater(self, edid):
         """No 'exceeds' warning when proposed == current."""

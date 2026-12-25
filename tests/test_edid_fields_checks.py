@@ -131,6 +131,14 @@ def test_input_nibbles_and_date_are_revision_specific():
     assert edit.set_base_features(dfp, dfp_compatible=False, manufacture_week=1).raw == old.raw
 
 
+def test_relabelled_edid_does_not_decode_or_edit_the_dfp_bit():
+    source = parse_edid(_expected(_source(3), {18: bytes.fromhex("02 03 81")}))
+    assert source.base.features.video_input.dfp_compatible is None
+    _refuse(source, edit.set_base_features, "DFP compatibility", dfp_compatible=False)
+    with pytest.raises(ValueError, match="Unsupported EDID version"):
+        validate_export(source.raw, source.raw)
+
+
 @pytest.mark.parametrize("revision,change,reason", [
     (3, dict(manufacture_week=54), "manufacture_week"),
     (3, dict(continuous_frequency=True), "EDID 1.4"),
@@ -140,6 +148,7 @@ def test_input_nibbles_and_date_are_revision_specific():
     (4, dict(dfp_compatible=True), "DFP compatibility"),
     (4, dict(default_gtf=True), "continuous frequency"),
     (4, dict(digital_interface=6), "digital_interface"),
+    (2, dict(gamma_unspecified=True), "clearing gamma"),
     (4, dict(gamma=2.201), "steps"),
     (4, dict(gamma=2.2, gamma_unspecified=True), "cannot be set together"),
     (4, dict(aspect_ratio=1.5, screen_height_cm=10), "aspect-only"),

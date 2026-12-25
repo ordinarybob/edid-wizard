@@ -74,7 +74,9 @@ For example, if two sections report 400 and 1,000 cd/m², a suggestion of 500 cd
 
 ## Type VII compression
 
-[DisplayID 2.1a §4.3.1, Table 4-17](https://vesa.box.com/v/VESADisplayID) defines the DSC pass-through flag in bit 3 of the Type VII block’s revision and flags byte for revisions 1 and 2. The editor accepts `09h` and `0Ah` in native DisplayID. Its CTA parser accepts `02h` and rejects `0Ah` in the CTA wrapper.
+[DisplayID 2.1a §4.3.1, Table 4-17](https://vesa.box.com/v/VESADisplayID) defines the DSC pass-through flag in bit 3 of the Type VII block’s revision and flags byte for revisions 1 and 2. In native DisplayID, `09h` and `0Ah` restrict every listed timing to DSC RGB pass-through at the specified target. Activation blocks advertising such a signal without that restriction unless the original display independently advertises the same signal as an ordinary timing.
+
+In a CTA wrapper, bit 3 must be clear (`02h` for revision 2). The editor decodes `0Ah` for inspection. Checked export and activation reject a newly set pass-through bit in either a physical CTA extension or a nested CTA collection.
 
 For DisplayPort, [Appendix B, Table B-1](https://vesa.box.com/v/VESADisplayID) supplies the compression target. The [DisplayPort check](../displayport/check.py) pairs the timing with a target in another section and checks for missing or conflicting targets. [Linux DRM](https://codebrowser.dev/linux/linux/include/drm/display/drm_dp.h.html#244) separately identifies receiver support for DSC decoding and pass-through in bits 0 and 1 of DPCD address `060h`. The file check cannot establish either capability. See [what Linux reads from the receiver](../displayport/README.md#what-linux-reads-from-the-receiver).
 
@@ -116,7 +118,9 @@ Bit 4 can add a 1000/1001 rate to Type IX. For standard CVT and RB1, the editor 
 
 At 1920 × 1080 and 60 Hz, the native RB2 descriptor `02 7F 07 37 04 3B 00 01` requests 300 µs. Byte 0 bit 4 separately advertises the fractional rate on RB2. It controls horizontal blanking on RB3 and is reserved for standard CVT and RB1. The older Type IX uses that bit for fractional support on all three of its formulas. See the [clock calculations](../timing/README.md#type-x-reduced-blanking).
 
-The revision text calls out the seven-byte form for the upper refresh bits. The eight-byte layout retains those positions. The editor follows [edid-decode 1.32.0](sources.csv) in both longer forms. For the eight-byte RB3 example in [timings.csv](timings.csv), the low byte is 63 and the upper field is 1. Adding one to the stored value gives 320 Hz. The alternative of reading only the low byte would give 64 Hz. Treat rates above 256 Hz in the eight-byte form as an implementation interpretation pending clarification.
+Table 4-23 on page 74 explicitly limits the upper refresh bits to seven-byte descriptors. The RB3 horizontal blanking delta has a check mark only in the seven-byte column. Page 75 marks the RB3 vertical blanking adjustment for both seven and eight bytes.
+
+For eight-byte descriptors, the editor issues an advisory for rates above 256 Hz or a nonzero RB3 horizontal blanking delta. It still decodes both fields. The refresh calculation follows [edid-decode 1.32.0](sources.csv). In the [eight-byte RB3 example](timings.csv), an upper field of 1 and a low byte of 63 give 320 Hz after adding one. Reading the low byte alone would give 64 Hz.
 
 ## Adaptive-Sync
 
@@ -142,6 +146,8 @@ Normal export and activation reject a new or changed Adaptive-Sync maximum witho
 The older 25h Dynamic Video Timing Range Limits block uses absolute rates for both fields, including zero (Table 4-24). Its maximum reaches 255 Hz in revision 0 and 1023 Hz in revision 1. In the variable refresh wizard, explicitly turning refresh control off removes the block. Bit 7 describes seamless changes with a fixed horizontal rate and varying vertical blanking. A clear bit does not disable the range. Revision 1 assigns the low two bits to the maximum rate. The remaining reserved bits can be preserved or cleared during repairs.
 
 ### Interface depth and restricted 4:2:0 modes
+
+For embedded DisplayID, [2.0 E9, Table 3-1, pp. 82–84](https://app.box.com/s/vcocw3z73ta09txiskj7cnk6289j356b/file/869992683659) requires block `26h` for all display use cases (`2h` through `8h`). [DisplayID 2.1a Table 3-1](https://vesa.box.com/v/VESADisplayID) requires it for those displays only when they support YCbCr 4:2:0. The editor applies the 2.1a rule and checks native DisplayID timings, physical CTA extensions and nested CTA collections for 4:2:0 support.
 
 [DisplayID 2.1a Tables 4-26 through 4-29](https://vesa.box.com/v/VESADisplayID) define the interface flags in block 26h. Depth masks use six bits for RGB and 4:4:4 and five for 4:2:2 and 4:2:0. Audio flags run from bit 7 down to bit 5 for 32, 44.1 and 48 kHz. The Appendix A example uses 60h for the last two rates.
 
@@ -178,3 +184,9 @@ The March 2022 version of edid-decode rejected both inputs. Its checks assume a 
 Native standalone DisplayID, AR/VR layer semantics, private vendor formats and physical DSC pass-through remain outside this embedded-format check. Unsupported metadata is kept as raw data. The [CTA evidence](../cta/README.md) describes the edition limits of the reverse transport, including CTA-861-J.
 
 **Using an export on another system.** [Microsoft’s display guidance](https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/display) describes how Windows 11 decides which descriptor to use. It checks for valid product identification first, valid display parameters and a Type VII native timing in the first mode block. For HDR it looks for colorimetry and transfer support in the DisplayID records. A nested CTA HDR declaration alone is insufficient. The [conversion example](../../tests/test_list_editor.py) can export a Type VII timing, a CTA collection and display parameters, with no product record at the start. These criteria describe Windows behavior. Windows 11 prefers a qualifying standalone descriptor, then a qualifying embedded one, then EDID. PnP identification is an exception. Windows 10 ignores embedded DisplayID 2.0. The Linux conversion preserves encodable information and does not invent the missing records.
+
+## Comparisons with reported panels
+
+The [panel cases](rules.csv) use the original 128-byte extensions of two embedded displays with a synthetic base. Both carry a Type VII timing and valid inner and outer checksums. Only the Samsung section includes the parameters block. The ChromiumOS cases exercise the converse problem, valid outer checksums with invalid inner sums.
+
+In the paired LG 5B74 example the nine-byte topology and the container bytes match across two positions. A tag from the wrong generation still produces a warning. Review the loss of the last topology block before exporting a modified display.

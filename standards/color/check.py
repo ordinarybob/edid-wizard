@@ -184,6 +184,13 @@ def check_srgb_transfer():
         for linear, encoded in ((0.0031308, 0.040449936), (0.00313081, 0.040450034513346),
                                 (0.5, 0.7353569830524495)):
             assert isclose(encode(sign * linear), sign * encoded, abs_tol=1e-15, rel_tol=0)
+    # TS 102 728 V1.2.1 prints a joint RGB test against 0.00304.
+    # It diverges both with a low neighbor and between the two cutoffs.
+    sample = (0.0, 0.0031, 0.5)
+    assert not all(c > 0.00304 for c in sample)
+    assert 12.92 * sample[2] > 1 > encode(sample[2])
+    assert encode(sample[1]) == 12.92 * 0.0031
+    assert abs(encode(sample[1]) - (1.055 * 0.0031 ** (1 / 2.4) - 0.055)) > 1e-8
     # ISO 12640-2 section 5.2.2 and ITU-R BT.2380-2 Table 2.3 put every octet on the same branch.
     assert 10 / 255 < 0.040449936 < 0.04045 < 11 / 255
     # The rounded breakpoints differ, even though all eight-bit codes return.
@@ -258,12 +265,17 @@ def check_dtcdb():
 
 
 def check_gamma():
+    from edid_wizard.diagnostics import observations
+
     for revision in (3, 4):
         src = parse_edid(file(revision=revision))
         for code in range(255):
             gamma = (100 + code) / 100
             out = edit.set_base_features(src, gamma=gamma)
             assert out.raw == file(revision=revision, gamma=code) and out.base.features.gamma == gamma
+        for code in (0, 1, 120, 254, 255):
+            doc = parse_edid(file(revision=revision, gamma=code))
+            assert any("Table 3.13" in note for note in observations(doc)) == (revision == 4 and code == 0)
         for invalid in (0.99, 2.205, 3.55):
             reject(edit.set_base_features, src, gamma=invalid)
         absent = edit.set_base_features(src, gamma_unspecified=True)
@@ -400,6 +412,15 @@ def check_h273_signals():
     )
     assert {s[:3] for s in narrow} == {s for s in examples if s[0] == 9} - {(9, 14, 10), (9, 18, 14)}
     assert all(s[3] == 0 for s in narrow)
+    # ETSI TS 101 154 V2.10.1 §§5.14.4.4 and 5.14.6.4. Two HEVC
+    # profiles can signal HLG differently. A VUI tuple alone cannot choose
+    # a CTA flag. Pair each stream example with a separately selected sink.
+    for vui, preferred, has_hlg in ((14, 18, True), (14, 14, False), (18, None, True)):
+        assert (9, vui, 9, 0) in narrow
+        effective = preferred if preferred is not None else vui
+        example = parse_edid(file(cta(bytes.fromhex(examples[9, effective, 9][2]))))
+        assert format_colorimetry(example) == {"Colorimetry": "BT.2020 YCC"}
+        assert (format_hdr(example).get("HDR Static EOTF") == "HLG") == has_hlg
     # H.273 §8.3 equations 27-35. PNG §11.3.2.6 uses identity matrix and
     # full range in examples 1-2. The CTA flags do not encode these levels.
     for cicp, expected in (("09 10 00 01", "PQ"), ("09 12 00 01", "HLG")):
@@ -474,6 +495,28 @@ def check_luminance():
         peak = out.cta.hdr_static.max_luminance_cd_m2
         assert (peak < target) == (target in (500, 1000))
         assert 2 ** (-1 / 64) <= peak / target <= 2 ** (1 / 64)
+    # iXBT DP captures. Replay just the two independent records in their
+    # original order. The Aorus listing omits a later extension. None of
+    # these desired-content fields represents a measured brightness.
+    for before, wire, after, declared, codes in (
+        ("72 1a0000 03033090008464024c029000000000", "e6060d01664f02", "",
+         (455.515, 276.782), [100, 2, 76, 2]),  # Aorus CO49DQ
+        ("", "e606070175751b", "", (630.392, 630.392), None),  # Dell U3225QE
+        ("", "e6060701626004", "74 1a0000 030130f000840000000018010000000000",
+         (417.710, 400.0), [0, 0, 0, 0]),  # Titan Army G27W9S
+    ):
+        meta = bytes.fromhex(wire)
+        doc = parse_edid(file(cta(bytes.fromhex(before + wire + after))))
+        active = doc.cta.hdr_static
+        assert (active.max_luminance, active.max_frame_avg_luminance) == tuple(meta[4:6])
+        for value, target in zip((active.max_luminance_cd_m2, active.max_frame_avg_luminance_cd_m2),
+                                 declared, strict=True):
+            assert isclose(value, target, rel_tol=0, abs_tol=0.0005)
+        assert edit.set_hdr_static(doc, luminance_codes=list(meta[4:])).raw == doc.raw
+        revised = edit.set_hdr_static(doc, max_luminance_cd_m2=800)
+        assert revised.raw == file(cta(bytes.fromhex(before) + meta[:4] + b"\x80" + meta[5:] + bytes.fromhex(after)))
+        amd = revised.cta.amd_vsdb
+        assert (amd.luminance_codes if amd else None) == codes
     fixtures = rows("luminance.csv")
     assert len(fixtures) == 15
     for row in fixtures:

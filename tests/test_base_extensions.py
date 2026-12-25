@@ -147,6 +147,20 @@ def test_standard_timing_preserves_holes_and_pre_13_one_to_one(lg_g4):
         set_standard_timings(edid, [(256, "1:1", 61)])
 
 
+def test_established_iii_advertises_both_85_hz_widescreen_modes():
+    # E-EDID A2 Table 3.36 assigns bit 3 of bytes 8 and 9 to separate DMTs.
+    edid = set_established_timings_iii(_base(parse_edid(_display())), [0x31, 0x3C])
+    assert edid.raw[72:90] == bytes.fromhex("00 00 00 f7 00 0a 00 00 08 08") + bytes(8)
+    assert edid.base.established_timings_iii == [0x31, 0x3C]
+    assert not edid.base.cvt_timings
+    modes = inventory(edid)
+    modes.require_complete()
+    assert [
+        (m.slot, m.code, m.signal.width, m.signal.height, m.signal.rate, m.signal.pixel_clock_khz)
+        for m in modes.supported() if m.source == "Established III"
+    ] == [(20, 0x31, 1440, 900, 85, 157000), (28, 0x3C, 1680, 1050, 85, 214750)]
+
+
 def test_established_iii_additional_standards_and_cvt_slots(lg_g4):
     raw = bytearray(_base(lg_g4).raw)
     raw[37] = 0xB5

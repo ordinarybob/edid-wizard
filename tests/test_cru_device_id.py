@@ -14,6 +14,19 @@ browser = expert.browser
 display_page = expert.display_page
 
 
+def test_model_change_requires_clear_reserved_manufacturer_bit():
+    raw = _edid(_block(bytes.fromhex("02 03 0b 00 41 01 e4 21 56 34 12")))
+    original = _block(raw[:8] + bytes.fromhex("8d 24") + raw[10:127]) + raw[128:]
+    doc = parse_edid(original)
+    validate_export(original, set_serial_number(doc, 123).raw)
+    with pytest.raises(ValueError, match="reserved bit"):
+        validate_export(original, set_model_code(doc, 777).raw)
+    repaired = set_manufacturer_id(doc, "CID0309", cru_device_id=True)
+    assert repaired.raw[8:12] == bytes.fromhex("0d 24 09 03")
+    assert repaired.raw[128:] == raw[128:]
+    validate_export(original, repaired.raw)
+
+
 def test_combined_cru_id_is_one_edit_and_preserves_the_numeric_serial():
     source = _edid()
     result = edit_document(source, [

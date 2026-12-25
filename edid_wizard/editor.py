@@ -17,6 +17,8 @@ from typing import Any
 from ._invariants import validate_complete_edid
 from .diagnostics import compare_observations, observations
 from .format import (
+    _audio_codec_name,
+    _vision_v1_note,
     cta_record_summary,
     cta_transmission_note,
     displayid_adaptive_rates,
@@ -38,10 +40,10 @@ from .modes import CTA_MODES, DMT_MODES, DMT_STANDARD_CODES, ESTABLISHED_III, Vi
 from .modifier._adaptive import drm_vrr_range
 from .modifier._common import EditingDocument
 from .modifier._depth import six_bpc_restriction
-from .modifier._descriptors import base_slots, integer, is_padding
+from .modifier._descriptors import InvalidDescriptorHeader, base_slots, integer, is_padding
 from .modifier._displayid_section import _Section as _DisplayIdSection
 from .modifier._parameters import describe_parameters, parameters
-from .modifier.base import CRU_ESTABLISHED_TIMINGS, _property_payload
+from .modifier.base import CRU_ESTABLISHED_TIMINGS, _property_payload, _timing_list_offsets
 from .modifier.blocks import EXTENSION_KINDS
 from .modifier.dispatch import _select, apply_modification_from_op, iter_modifier_specs
 from .modifier.displayid import _timing_insertion
@@ -57,14 +59,17 @@ from .parser import (
     DisplayIdBlock,
     DisplayIdEotf,
     DisplayIdTiming,
+    DolbyVisionVsdb,
     DpvlBlock,
     EdidData,
     Extension,
     LocalizedBlock,
+    ShortAudioDescriptor,
     StandardTiming,
     parse_edid,
 )
 from .parser._common import AUDIO_CODEC_FLAGS, SPEAKER_IDS, SPEAKER_LAYOUTS
+from .parser._cta_aux import OUI_UWA
 from .parser.displayid import displayid_version_issue, tile_fields
 from .signals import HDMI_VICS, Inventory, Mode, Signal, displayid_aspect_code, inventory
 from .timing import TIMING_METHODS, TimingParams, _cru_starting_signal, _recover_refresh_hz
@@ -112,7 +117,7 @@ _DISPLAYID = {
 }
 _VENDOR_NAMES = {
     b"\x03\x0c\x00": "HDMI", b"\xd8\x5d\xc4": "HDMI Forum", b"\x1a\x00\x00": "AMD FreeSync",
-    b"\x46\xd0\x00": "Dolby", b"\x8b\x84\x90": "HDR10+",
+    b"\x46\xd0\x00": "Dolby", b"\x8b\x84\x90": "HDR10+", OUI_UWA: "UWA",
     b"\x5c\x12\xca": "Microsoft", b"\xfb\xbb\x1a": "UHD Alliance",
     b"\x4b\x04\x00": "NVIDIA", b"\xfa\x10\x00": "Apple", b"\x6e\x0c\x00": "ASUS",
     b"\xb9\x14\x00": "MStar", b"\x47\xe0\x00": "InFocus", b"\xfa\x12\x00": "THX",
@@ -263,6 +268,10 @@ def _json_value(value: Any) -> Any:
             for name in ("h_total", "frame_v_total", "frame_v_active", "frame_v_blanking",
                          "frame_v_front_porch", "frame_v_sync_width", "refresh_rate", "h_rate_khz", "frame_rate"):
                 result[name] = getattr(value, name)
+        if isinstance(value, ShortAudioDescriptor):
+            result["codec_name"] = _audio_codec_name(value)
+        if isinstance(value, DolbyVisionVsdb) and value.profile and (note := _vision_v1_note(value.raw_payload)):
+            result["profile"] = {"reader_note": note, **result["profile"]}
         if isinstance(value, StandardTiming):
             result["v_active"] = value.v_active
         if isinstance(value, CvtTiming):
@@ -392,6 +401,21 @@ def _property_text(edid: EdidData) -> dict[str, str]:
     return values
 
 
+def _timing_list_issues(edid: EdidData) -> dict[str, dict[str, str | bool]]:
+    """A damaged entry can still be cleared deliberately. A bad header needs a slot repair."""
+    issues: dict[str, dict[str, str | bool]] = {}
+    for name, tag in (("standard", None), ("additional", 0xFA), ("cvt", 0xF8), ("established-iii", 0xF7)):
+        try:
+            _timing_list_offsets(edid, tag)
+        except ValueError as exc:
+            reason = str(exc)
+            blocked = isinstance(exc, InvalidDescriptorHeader)
+            if blocked:
+                reason += " In Four descriptor slots, remove that descriptor, then re-enter the valid rows."
+            issues[name] = {"message": reason, "blocked": blocked}
+    return issues
+
+
 def inspect_document(
     edid: EdidData, *, modes: Inventory | None = None,
     calculated_rates: Mapping[tuple[int, int], str] | None = None,
@@ -413,7 +437,7 @@ def inspect_document(
     return {
         "sha256": hashlib.sha256(edid.raw).hexdigest(), "size": len(edid.raw),
         "display_name": edid.display_name, "product_information": _json_value(edid.product_information),
-        "property_text": _property_text(edid),
+        "property_text": _property_text(edid), "timing_list_issues": _timing_list_issues(edid),
         "base": _json_value(edid.base), "free_descriptors": sum(is_padding(s) for s in base_slots(edid.base.raw)),
         "extensions": [_extension(e, calculated_rates) for e in edid.extensions],
         "extension_override": extension_override(edid.raw),
@@ -603,7 +627,7 @@ def edit_with_origins(
 
 
 def change_advice(before: EdidData, after: EdidData) -> list[str]:
-    """Explain driver effects of changed ranges after validating the proposed bytes."""
+    """Explain driver effects of the changes after validating the proposed bytes."""
     if before.raw == after.raw:
         return []
     warnings = []

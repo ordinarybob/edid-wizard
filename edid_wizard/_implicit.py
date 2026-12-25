@@ -134,7 +134,7 @@ def _cvt(width: int, height: int, rate: int, *, reduced: bool = False) -> VideoM
 
 def standard(
     width: int, height: int, rate: int, revision: int, limits: DisplayRangeLimits | None, digital: bool,
-    *, drm: bool = False,
+    *, drm: bool = False, drm_ranges: list[bytes] | None = None,
 ) -> VideoMode | None:
     if rate == 60 and (width, height) in ((1360, 765), (1368, 769)):
         # drm_mode_std applies a 1366-wide HDTV fixup after CVT rounds down to 1360.
@@ -143,6 +143,18 @@ def standard(
     formula = limits.timing_support if limits else None
     data = limits.formula_data if limits else b""
     reduced = digital if revision < 4 else formula == 4 and len(data) == 7 and bool(data[4] & 16)
+    if drm and drm_ranges is not None:
+        # drm_monitor_supports_rb accepts any CVT RB declaration. The
+        # formula fallback uses the last recognized timing level.
+        # EDID 1.3 only looks for the last secondary GTF descriptor.
+        formula, data = None, b""
+        reduced = revision < 4 and digital
+        for row in drm_ranges:
+            kind = row[10]
+            if revision >= 4 and kind == 4 and row[15] & 16:
+                reduced = True
+            if (revision >= 4 and kind in (0, 2, 4)) or (revision == 3 and kind == 2):
+                formula, data = kind, row[11:18]
     if drm:
         match = _DRM_DMT.get((width, height, rate, reduced)) or _DRM_DMT.get((width, height, rate, False))
     else:

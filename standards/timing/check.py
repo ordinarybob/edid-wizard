@@ -112,6 +112,8 @@ def codes(row, doc):
 
 def dmt():
     from edid_wizard.modes import DMT_MODES, DMT_STANDARD_CODES, dmt_id_from_standard
+    from edid_wizard.parser import parse_standard_timing
+    from edid_wizard.signals import standard_signal
     from edid_wizard.timing import calculate_timing
 
     table = rows("dmt", DMT_SHA)
@@ -122,6 +124,18 @@ def dmt():
     assert pairs == DMT_STANDARD_CODES and len(pairs) == 49
     inverse = {raw: code for code, raw in pairs.items()}
     assert len(inverse) == len(pairs)
+    # fbdev repeats 9500h for 2Eh and 2Fh with null mode pointers.
+    # Both published DMT tables assign it only to normal blanking.
+    assert 0x2E not in pairs and pairs[0x2F] == bytes.fromhex("9500")
+    assert dmt_id_from_standard(bytes.fromhex("9500")) == 0x2F
+    for revision in range(5):
+        height, aspect = (1440, "1:1") if revision < 3 else (900, "16:10")
+        std = parse_standard_timing(pairs[0x2F], revision)
+        assert (std.h_active, std.v_active, std.aspect_ratio, std.refresh_rate) == (1440, height, aspect, 60)
+        signal = standard_signal(pairs[0x2F], revision)
+        assert (signal.width, signal.height) == (1440, height)
+        if revision >= 3:
+            assert signal.pixel_clock_khz == 106500
     for n in range(65536):
         raw = n.to_bytes(2, "big")
         assert dmt_id_from_standard(raw) == inverse.get(raw), raw.hex()

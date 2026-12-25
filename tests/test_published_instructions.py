@@ -76,6 +76,8 @@ def test_summaries_describe_the_records_in_all_extensions(lg_g4, monkeypatch, ca
         assert "Conflicting FORUM" in summary
     else:
         assert all(value in summary for value in expected if value != "-")
+        if kind == "mixed":
+            assert "DP range 24-120 Hz (base EDID)" in summary
 
 
 def _bind_status(monkeypatch, roots):

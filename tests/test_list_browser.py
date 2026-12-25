@@ -73,6 +73,44 @@ def test_video_scan_zero_inherits_only_for_preferred_timing(display_page):
     assert not display_page.bodies("/api/write")
 
 
+def test_unreadable_list_and_malformed_header_only_block_affected_actions(display_page):
+    cvt = bytes.fromhex("00 00 00 f8 00 01 c1 18 68 7f 14 28") + bytes(6)
+    additional = bytes.fromhex("00 00 01 fa 00 81 c0") + bytes([1] * 10) + bytes([10])
+    page = start(display_page, _edid(descriptors=_NAME + cvt + additional))
+    panel = page.locator("#organizer")
+    assert panel.locator("[data-operation=set_cvt_timings]").is_disabled()
+    assert page.get_by_label("CVT codes list actions", exact=True).is_enabled()
+    assert "Repair descriptor slot 3" in panel.inner_text()
+    assert "Invalid header in base descriptor slot 4" in panel.inner_text()
+    assert page.get_by_label("Additional standard list actions", exact=True).is_disabled()
+    assert page.get_by_label("Combined standard list actions", exact=True).is_disabled()
+    assert panel.get_by_role("button", name="Edit together", exact=True).is_disabled()
+    assert page.get_by_label("Standard list actions", exact=True).is_enabled()
+    page.get_by_text("Four descriptor slots", exact=True).click()
+    slot = panel.locator(".ew-row", has_text="Slot 4 ·")
+    slot.get_by_role("button", name="Remove", exact=True).click()
+    review(page, direct=True)
+    accept(page, draft=dialog(page).get_by_role("button", name="Keep as offline draft").is_visible())
+    assert current(page) == _edid(descriptors=_NAME + cvt + _DUMMY)
+    for name in ("Combined standard", "Additional standard"):
+        menu = page.get_by_label(name + " list actions", exact=True)
+        assert menu.is_enabled()
+        assert menu.locator("option", has_text="Delete all").is_enabled()
+        assert menu.locator("option", has_text="Invalid original descriptor header").is_disabled()
+    assert panel.get_by_role("button", name="Edit together", exact=True).is_enabled()
+
+
+def test_occupied_vtb_list_restricts_base_clear_and_reset_controls(display_page):
+    source = _edid(_block(bytes.fromhex("10 01 00 00 01 81 c0")))
+    page = start(display_page, source)
+    for name in ("Combined standard", "Standard"):
+        menu = page.get_by_label(name + " list actions", exact=True)
+        for action in ("Delete all", "Reset list"):
+            item = menu.locator("option", has_text=action)
+            assert item.is_disabled() and "Clear VTB standard timings first" in item.text_content()
+    assert page.locator("#organizer [data-operation=set_standard_timings]").first.is_enabled()
+
+
 def test_base_and_vtb_cvt_choices_and_reduced_only_review(display_page):
     # The legacy VTB reserves the fourth aspect. Bits 3 and 0 select
     # standard and reduced 60 Hz at 1360×768. Reduced blanking takes preference.
@@ -101,6 +139,28 @@ def test_base_and_vtb_cvt_choices_and_reduced_only_review(display_page):
         "params": {"target": "vtb", "timings": [[768, "16:9", 60, [], True]]},
     }]
     panel.get_by_text("1360×768 @ 60 Hz RB", exact=True).wait_for()
+
+
+def test_moving_a_vtb_row_keeps_the_wire_preference_until_edited(display_page):
+    def document(codes):
+        return _edid(_block(bytes.fromhex("10 01 00 02 00 " + codes)))
+
+    source = document("c1 18 68 7f 14 28")
+    moved = document("7f 14 28 c1 18 68")
+    page = start(display_page, source)
+    page.get_by_label("Resolution block", exact=True).select_option("1")
+    edit = page.locator("#organizer [data-operation=set_cvt_timings]")
+    edit.click()
+    form = dialog(page)
+    preference = form.locator("[data-field=preferred_rate]")
+    assert preference.first.input_value() == "85"
+    assert "falls back to 60 Hz" in form.inner_text()
+    form.get_by_role("button", name="Move row 1 down", exact=True).click()
+    _check_and_apply(page, source, moved)
+    edit.click()
+    preference.last.select_option("60")
+    _check_and_apply(page, moved, document("7f 14 28 c1 18 28"))
+    assert not display_page.bodies("/api/write") and not display_page.errors
 
 
 def test_combined_standard_reorder_crosses_both_physical_boundaries_and_resets(display_page):
@@ -723,7 +783,7 @@ def _stage_record_edits(page, changes):
 @pytest.mark.parametrize(("first", "second", "replacement", "summary"), [
     ("4104", "4110", "411f", "TV · VIC 16"),
     ("e20e60", "e20e61", "e20e62", "4:2:0 only · VIC 97"),
-    ("23150750", "23090707", "23090701", "Audio · LPCM 2 ch"),
+    ("23150750", "23090707", "23090701", "Audio · LPCM · 2 channels · 32, 44.1, 48 kHz · 16/20/24 bit"),
 ])
 def test_select_original_list_after_removal_and_reinsert_independently(
     display_page, first, second, replacement, summary,
@@ -747,6 +807,7 @@ def test_select_original_list_after_removal_and_reinsert_independently(
     assert "Reset from original record 1" not in labels
     assert sum(label.startswith("Replace from original block 1, record ") for label in labels) == 2
     label = "Replace from original block 1, record 2 · " + summary
+    assert labels.count(label) == 1, labels
     menu.select_option(label=label)
     review(page, direct=True)
     dismiss(page)

@@ -38,6 +38,33 @@ def test_hdmi_uhd_pairs_across_physical_video_lists_are_advisory(vic, hdmi):
     validate_candidate(before, before)
 
 
+@pytest.mark.parametrize("prefix", ["67 d8 5d c4", "e7 79 00 00"])
+@pytest.mark.parametrize("clock,rate,warning", [
+    (0, 345, "unspecified"), (300, 600, "300 MHz"), (335, 345, "335 MHz"),
+    (340, 600, None), (300, 0, None), (300, 340, None), (300, 605, None),
+])
+def test_tmds_compatibility_is_advice_for_the_physical_hdmi_pair(prefix, clock, rate, warning):
+    # Samsung C49RG9x reports 300 MHz next to 600 Mcsc. The rest is synthetic.
+    legacy = f"67 03 0c 00 10 00 00 {clock // 5:02x}"
+
+    def messages(interface=0x80, version=1):
+        data = edid(cta(f"{legacy} {prefix} {version:02x} {rate // 5:02x} 80 00"), interface=interface)
+        doc = parse_edid(data)
+        advice = [s for s in observations(doc) if "legacy HDMI TMDS clock" in s]
+        assert doc.raw == data
+        return advice
+
+    assert messages(interface=0x85) == []
+    assert messages(version=2) == []
+    if warning:
+        note, = messages()
+        assert warning in note and f"{rate} Mcsc" in note and "HDMI 1.4" not in note
+        split = parse_edid(edid(cta(legacy), cta(f"{prefix} 01 {rate // 5:02x} 80 00")))
+        assert not any("legacy HDMI TMDS clock" in s for s in observations(split))
+    else:
+        assert messages() == []
+
+
 def test_hdmi_uhd_pairing_does_not_infer_an_hdmi_sink_or_regular_video_code():
     video = cta("41 5f")
     assert not _pairs(video)
@@ -357,3 +384,47 @@ def test_hdmi_profile_advice_allows_existing_displayid_transport():
     validate_export(source.raw, result.raw)
     validate_candidate(source.raw, result.raw)
     assert message in review_document(source.raw, result.raw)["existing_warnings"]
+
+
+def test_jetson_type_i_height_cannot_wrap_to_a_base_timing():
+    # Jetson Xavier NX report 293403, complete 384-byte read. The two
+    # structures coexist. Their similarity gives no basis for merging them.
+    raw = bytes.fromhex(
+        "00ffffffffffff004db0906801000000321b010380462778ee4455a9554d9d26"
+        "0f505400000001010101010101010101010101010101da6618b4b0e028007814"
+        "440418e0c04b0a1eda6618b4b0e028007814440418e0c000001e000000100000"
+        "00000000000000000000000000000010000000000000000000000000000002af"
+        "02032f7040230000008300000068030c001000983c006dd85dc4017880000000"
+        "00000023056000e30600e40f0100000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000057"
+        "7012790000030114d6660080170bb30077001300df1027001300030000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000001690"
+    )
+    assert all(sum(raw[i:i + 128]) % 256 == 0 for i in (0, 128, 256))
+    assert sum(raw[257:262 + raw[258]]) % 256 == 0
+    doc = parse_edid(raw)
+    assert len(doc.base.detailed_timings) == 2
+    for mode in doc.base.detailed_timings:
+        assert (mode.h_active, mode.v_active, mode.pixel_clock_khz) == (2840, 224, 263300)
+        assert mode.h_sync_positive and mode.v_sync_positive
+    timing, = doc.extension(2).decoded.timings
+    assert (timing.h_active, timing.v_active, timing.pixel_clock_khz) == (2840, 4320, 263270)
+    assert not timing.h_sync_positive and not timing.v_sync_positive
+    assert timing.v_active & 0xFFF == doc.base.detailed_timings[0].v_active
+    assert not any("fit 18-byte" in message for message in _notes(doc))
+    with pytest.raises(ValueError, match="v_active"):
+        _converted_cta(cta(HDMI), timing, 0, 0)
+    assert doc.raw == raw
+
+
+@pytest.mark.parametrize("height", [4095, 4096])
+def test_hdmi_type_i_vertical_limit_independent_of_aspect(height):
+    # The same porches and clock as the Jetson Type I, with aspect undefined.
+    signal = bytearray.fromhex("d66600 88 170b b300 7700 1300 df10 2700 1300 0300")
+    signal[12:14] = (height - 1).to_bytes(2, "little")
+    section = _section(_record(3, bytes(signal), 1), version=0x12)
+    source = parse_edid(edid(cta(HDMI), section))
+    assert any("fit 18-byte" in note for note in _notes(source)) == (height == 4095)

@@ -70,8 +70,9 @@ def extension_override(data: bytes) -> int | None:
 
 
 def extension_count(data: bytes) -> int:
-    override = extension_override(data)
-    return data[126] if override is None else override
+    # Preserve a raw zero for diagnostics. DRM ignores it when counting blocks.
+    # Structural checks still reject the malformed override.
+    return extension_override(data) or data[126]
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,8 +227,12 @@ def displayid_header_issue(sections: list[bytes], *, missing: int = 0) -> str | 
         return "DisplayID section versions differ within a structure"
     count = sections[0][4]
     bad_count = count and not len(sections) <= count + 1 <= len(sections) + missing
-    if bad_count or any(s[3] or s[4] for s in sections[1:]):
-        return "Inconsistent DisplayID section count or continuation header"
+    message = "Inconsistent DisplayID section count or continuation header"
+    for number, section in enumerate(sections[1:], 2):
+        if section[3]:
+            return f"{message}. Section {number} has product type {section[3]}, expected 0."
+    if bad_count or any(s[4] for s in sections[1:]):
+        return message
     return None
 
 
@@ -295,6 +300,25 @@ def vtb_sections(raw: bytes) -> tuple[tuple[bytes, ...], tuple[bytes, ...], tupl
     if any(raw[pos:127]):
         raise ValueError("Unexpected bytes after VTB-EXT timings")
     return result
+
+
+def range_records(document: EdidData, *, drm: bool = False) -> list[bytes]:
+    """Use strict framing for edits and physical Linux slots for timing predictions."""
+    base = document.base.raw
+    rows = [base[i:i + 18] for i in range(54, 126, 18)]
+    for ext in document.extensions:
+        if drm:
+            # drm_for_each_detailed_block also visits slots after a blank.
+            raw = ext.raw
+            if ext.tag == 2 and 4 <= raw[2] <= 127:
+                rows.extend(raw[i:i + 18] for i in range(raw[2], 110, 18))
+            elif ext.tag == 0x10 and raw[1] == 1:
+                rows.extend(raw[i:i + 18] for i in range(5, 5 + 18 * min(raw[2], 6), 18))
+        elif ext.tag == 2:
+            rows.extend(cta_descriptors(ext.raw))
+        elif ext.tag == 0x10:
+            rows.extend(vtb_sections(ext.raw)[0])
+    return [row for row in rows if row[:2] == b"\0\0" and row[3] == 0xFD and (not drm or row[2] == 0)]
 
 
 def record_groups(raw: bytes) -> Iterator[tuple[Record, ...]]:

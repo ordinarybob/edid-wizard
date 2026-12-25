@@ -60,6 +60,19 @@ def reject(function, *args, **kwargs):
 
 
 def headers():
+    # ChromiumOS runtime_probe 63a1817 test inputs use a four-byte header.
+    # Each outer checksum balances. The inner checksum after the five-byte
+    # extension header rules out treating the apparent timing as usable.
+    for wire, outer, residue in (
+        ("7020170022001400d40a853f0bc700000000000707770000000000", 0x2A, 0x66),
+        ("70201700030014b8880080ff099f00000000003f06630000000000", 0x33, 0x5D),
+        ("70201d0020000300000022001400d40a853f0bc700000000000707770000000000", 0x01, 0x8F),
+        ("70202b00220028000000000000000000000000000000000000000000d40a853f0bc700000000000707770000000000", 0x02, 0x8E),
+    ):
+        data = bytes.fromhex(wire).ljust(127, bytes(1)) + bytes([outer])
+        assert sum(data) % 256 == 0 and sum(data[1:6 + data[2]]) % 256 == residue
+        reject(parse_displayid_block, data)
+        reject(validated_document, edid(data))
     first = did(version=0x12, use=0)
     second = did()
     more = did(use=0)
@@ -197,6 +210,13 @@ def legacy_compatibility():
                 assert mode.displayid_stereo == stereo
                 assert any("reserved stereo code" in w for w in doc.parse_warnings) == (stereo == 3)
                 assert (mode in modes.supported()) == (stereo != 3)
+                if stereo == 3:
+                    fn = edit.set_displayid_timing if tag == 3 else edit.set_displayid_compact_timing
+                    args = (doc, 0) if tag == 3 else (doc, 2, 0)
+                    reject(fn, *args, preferred=not preferred)
+                    repaired = fn(*args, stereo=0)
+                    data[3] &= ~0x60
+                    assert repaired.raw == edid(did(record(tag, bytes(data)), version=0x11, use=3))
 
 
 def order():
@@ -286,7 +306,7 @@ def timings():
         assert actual == expected and not signal.interlaced, (case["case"], actual, expected)
         assert code == (int(case["code"]) if case["code"] else None)
         if tag == 0x22:
-            assert mode.preferred == (flags != 2) and mode.ycbcr420 == (flags == 2)
+            assert mode.preferred == ((flags & 7) < 2) and mode.ycbcr420 == ((flags & 7) == 2)
             assert mode.dsc_passthrough == bool(flags & 8)
         elif tag == 0x23:
             assert mode.ycbcr420 == bool(flags & 32)
@@ -301,6 +321,12 @@ def timings():
             if len(raw) == 8:
                 # This vector interprets byte 6 bits 1:0 as the high refresh bits.
                 assert mode.nominal_hz == signal.nominal_hz == 320
+            notes = observations(parse_edid(edid(original)))
+            affected = [w for w in notes if "eight-byte Type X" in w]
+            if len(raw) == 8:
+                assert len(affected) == 1 and "320 Hz" in affected[0] and "144 pixels" in affected[0]
+            else:
+                assert not affected
         if tag not in (7, 8):
             shorter = did(record(tag, raw[:-1], flags), version=version)
             assert parse_displayid_block(shorter).parse_warnings, case["case"]
@@ -367,6 +393,9 @@ def revisions():
         assert displayid_timing_issue(tag, flags)
     for flags in (0, 1, 2, 9, 10):
         assert displayid_timing_issue(0x22, flags) is None
+        timing, = parse_displayid_block(did(record(0x22, descriptor, flags))).timings
+        assert timing.preferred == ((flags & 7) < 2)
+        assert timing.ycbcr420 == ((flags & 7) == 2) and timing.dsc_passthrough == bool(flags & 8)
     assert displayid_timing_issue(0x22, 2, cta=True) is None
     assert displayid_timing_issue(0x22, 10, cta=True)
     for flags in range(256):
@@ -549,6 +578,8 @@ def stereo_delivery():
 
 
 def tile_caps():
+    from edid_wizard.editor import review_document
+
     # Dell UP3218K, did-dell-xrandr. Only the two 12h payloads are captured.
     # Synthetic 1.2 sections isolate the shared topology ID and the two TILE positions.
     for column, wire in (
@@ -562,6 +593,29 @@ def tile_caps():
         assert (tile.manufacturer, tile.product_code, tile.serial_number) == ("DEL", 0x4147, 0x3030334C)
         assert tile.single_enclosure and (tile.columns, tile.rows, tile.column, tile.row) == (2, 1, column, 0)
         assert (tile.tile_width, tile.tile_height) == (3840, 4320)
+
+    # LG 5B74. Preserve the two record placements, flags and tile dimensions.
+    # Replace the shared ContainerID and serial in these synthetic sections.
+    shared = bytes.fromhex("01234567 89ab 4def 8234 56789abcdef0")
+    cid = record(0x29, shared)
+    suffix = bytes.fromhex("00 ff09 3f0b 0000000000 47534d 745b") + bytes(range(1, 5))
+    for column, flags in enumerate((0x82, 0x80)):
+        data = bytes((flags, 0x10, column << 4)) + suffix
+        tile_record = record(0x12, data)
+        groups = ((cid,), (tile_record,)) if column == 0 else ((cid, tile_record),)
+        sections = [parse_displayid_block(did(*g, version=0x12, use=3)) for g in groups]
+        assert sections[0].data_blocks[0].payload == shared
+        assert sections[-1].data_blocks[-1].payload == data
+        tile = sections[-1].tiled_topology
+        assert tile.single_enclosure and (tile.columns, tile.rows, tile.column, tile.row) == (2, 1, column, 0)
+        assert (tile.manufacturer, tile.product_code, tile.tile_width, tile.tile_height) == ("GSM", 0x5B74, 2560, 2880)
+        if column == 1:
+            original = edid(did(cid, tile_record, version=0x12, use=3))
+            removed = edid(did(cid, version=0x12, use=3))
+            review = review_document(original, removed)
+            assert review["can_draft"] and not review["valid_export"] and not review["can_activate"]
+            assert any("DisplayID 0x29" in msg for msg in review["errors"])
+            assert any("Linux DRM will lose the tile topology" in msg for msg in review["new_warnings"])
 
     # A 1920 × 1080 tile at (0, 0). Grid 10h is two columns and one row.
     def payload(caps, grid=0x10, bezel=bytes(5)):
@@ -867,11 +921,53 @@ def luminance():
 
 def metadata():
     generation_tags()
+    # BOE and Samsung extensions published by superm1 and wyzdwdz, respectively.
+    # Standalone extension bytes with synthetic base blocks, preserving both checksums.
+    boe = bytes.fromhex(
+        "70207902002200147f0d0c85ff099f002f001f003f069f003e0005002500097f"
+        "0d0c7f0d0c3ca580810013721a000003c13ca500006a426a42a5002faa0c0000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000009090"
+    )
+    samsung = bytes.fromhex(
+        "702079020020000cba415997410000000000160021001db80b6c07400b080700"
+        "f2ea50d7d3b63d420b014554405ed06018102378260009070603000000500000"
+        "220014e6f309843f0b63001f000700070717000700070081001f731a00000303"
+        "307800a07402600278000000008de3058000e606050174600200000000002f90"
+    )
+    for wire, tags, missing in (
+        (boe, [0x22, 0x25, 0x81], True),
+        (samsung, [0x20, 0x21, 0x26, 0x22, 0x81], False),
+    ):
+        assert wire[:5] == bytes.fromhex("70 20 79 02 00")
+        assert sum(wire) % 256 == sum(wire[1:127]) % 256 == 0
+        panel = parse_edid(edid(wire))
+        assert panel.displayid.raw == wire and [r.tag for r in panel.displayid.data_blocks] == tags
+        notes = list(observations(panel))
+        assert any("omits its display parameters" in w for w in notes) == missing
+        assert not any("omits a Type VII" in w for w in notes)
+
     for version, use in [(0x12, 3), *((0x20, n) for n in range(1, 9))]:
         notes = list(observations(parse_edid(edid(did(version=version, use=use)))))
         required = version == 0x20 and use >= 2
         assert any("omits its display parameters" in w for w in notes) == required
         assert any("omits a Type" in w for w in notes) == required
+        # Table 4-58 requires revision zero and clear reserved bits on the CTA wrapper.
+        for vic, flags in ((0, 0), (97, 0), (97, 1), (97, 0x80)):
+            nested = record(0x81, bytes((0xE2, 0x0E, vic)), flags)
+            mixed = parse_edid(edid(did(nested, version=version, use=use)))
+            missing = [w for w in observations(mixed) if "without display interface features" in w]
+            assert len(missing) == int(required and vic == 97 and flags == 0)
+
+    # A capability map and its target can occupy separate CTA collections.
+    # Both wrappers must be supported, including for the map that covers all SVDs.
+    for mapping in (bytes.fromhex("e2 0f 01"), bytes.fromhex("e1 0f")):
+        for video_flags, map_flags in ((0, 0), (1, 0), (0, 1)):
+            video = record(0x81, bytes.fromhex("41 61"), video_flags)
+            capability = record(0x81, mapping, map_flags)
+            mixed = parse_edid(edid(did(video, capability)))
+            missing = [w for w in observations(mixed) if "without display interface features" in w]
+            assert len(missing) == int(video_flags == map_flags == 0)
     for revision, maximum, suffix in ((0, 255, "00 ff 80"), (1, 1023, "00 ff 83")):
         payload = bytes.fromhex("ff0000 ffff0f 00 00 80")
         zero = edid(did(record(0x25, payload, revision)))
@@ -946,6 +1042,45 @@ def metadata():
     reject(validated_document, edid(did(record(0x27, bytes.fromhex("020000e110"), 0x40))))
 
 
+def samsung_continuation():
+    from edid_wizard.format import format_all_fields
+
+    # SDC420B, KDE report 499673 comment 14. The second header repeats
+    # product type 2. Preserve both sections for inspection.
+    raw = bytes.fromhex(
+        "00ffffffffffff004c830b420000000000220104b5221678036685ae5138b924"
+        "0a50540000000101010101010101010101010101010100000000000000000000"
+        "0000000000000000000000fd0c30f0b1b175010a202020202020000000fe0053"
+        "444320202020202020202020000000fc0041544e413630485530312d302002b8"
+        "702079020020000cba41590b420000000000180021001d740d6908000a400600"
+        "e57a5185a3b94a020a024554d05f4c6400452378260009060000000000500000"
+        "22002880c51185ff09870007001f003f06c7007f00070080c51105ff09870007"
+        "001f003f06df159715070081000be3058000e60605018f6a020000000000f190"
+        "70207902002b000c27003cef00002700303b00002e00060045d05f4c64810014"
+        "731a0000030b30f000a08f016a02f0000000008d000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000008990"
+    )
+    assert all(sum(raw[i:i + 128]) % 256 == 0 for i in (0, 128, 256))
+    assert all(sum(raw[i + 1:i + 127]) % 256 == 0 for i in (128, 256))
+    doc = parse_edid(raw)
+    assert [r.tag for r in doc.displayid.data_blocks] == [0x20, 0x21, 0x26, 0x22, 0x81]
+    second = doc.extension(2).decoded
+    assert [r.tag for r in second.data_blocks] == [0x2B, 0x2E, 0x81]
+    assert [(r.min_hz, r.max_hz) for r in second.adaptive_sync] == [(60, 240), (48, 60)]
+    fields = format_displayid(doc)
+    assert fields["DID CTA Record 1 Colorimetry"] == "BT.2020 RGB"
+    assert fields["DID CTA Record 2 HDR Static EOTF"] == "Traditional SDR, PQ"
+    all_fields = dict(format_all_fields(doc))
+    assert [all_fields[f"Extension {i} · DID Product Type"] for i in (1, 2)] == ["2", "2"]
+    for index, low, high in ((1, 60, 240), (2, 48, 60)):
+        label = all_fields[f"Extension 2 · DID Adaptive Sync {index}"]
+        assert f"min hz {low}" in label and f"max hz {high}" in label
+    assert any("continuation header. Section 2 has product type 2, expected 0." in note for note in observations(doc))
+    reject(validated_document, raw)
+    assert doc.raw == raw
+
+
 def catalogue():
     rules, sources, tags = map(rows, ("rules.csv", "sources.csv", "tags.csv"))
     for table in (rules, sources):
@@ -982,6 +1117,6 @@ def catalogue():
 if __name__ == "__main__":
     for function in (headers, legacy_compatibility, order, identity, timings, blanking, nesting, revisions, adaptive,
                      stereo_methods, stereo_delivery, tile_caps, metadata, interface_and_range,
-                     retained_420, luminance, catalogue):
+                     retained_420, luminance, samsung_continuation, catalogue):
         function()
         print("PASS", function.__name__)

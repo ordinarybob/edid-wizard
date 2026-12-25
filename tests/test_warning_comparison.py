@@ -69,6 +69,63 @@ def test_changed_legacy_bits_at_the_same_location_are_new_even_if_the_text_match
     assert any(warning in message for message in new)
 
 
+@pytest.mark.parametrize("embedded", [True, False])
+def test_effective_eld_warning_tracks_the_selected_mask_independently(embedded):
+    audio = bytes.fromhex("23 0d 07 01")
+    extended, legacy = bytes.fromhex("83 07 08 00"), bytes.fromhex("83 0f 00 00")
+    before = _source(embedded, audio, extended, legacy)
+    after = _source(embedded, audio, extended)
+    existing, added = _check(before, after)
+    assert any("deprecated speaker" in w for w in existing)
+    assert any("ELD selects speaker mask 07h" in w and "no matching allocation" in w for w in added)
+    assert not any("ELD selects" in w for w in observations(parse_edid(before)))
+    assert not any("ELD selects" in w for w in _check(after, after)[1])
+
+
+@pytest.mark.parametrize("embedded", [True, False])
+@pytest.mark.parametrize("speaker", ["83 02 00 00", "83 82 00 00"])
+def test_stereo_risk_becomes_new_when_the_bad_mask_is_selected(embedded, speaker):
+    audio = bytes.fromhex("23 09 07 01")
+    bad, good = bytes.fromhex(speaker), bytes.fromhex("83 03 00 00")
+    before = _source(embedded, audio, bad, good)
+    after = _source(embedded, audio, bad)
+    _, added = _check(before, after)
+    assert any("ELD selects speaker mask 02h" in w and "reject even stereo PCM" in w for w in added)
+    assert not any("reject even stereo PCM" in w for w in _check(after, after)[1])
+    # Moving the same risk back to an ignored block cannot introduce it again.
+    assert not any("reject even stereo PCM" in w for w in _check(after, before)[1])
+
+
+def test_eld_uses_the_last_speaker_even_after_the_audio_descriptor_limit():
+    from tests.test_signal_limits_checks import cta, displayid, edid
+
+    def route(audio, first="83 4f 00 00", last="83 0f 00 00"):
+        raw = edid(displayid("81 00 04 " + last), cta(audio + first))
+        return [w for w in observations(parse_edid(raw)) if "ELD selects" in w]
+
+    result, = route("23 0f 07 01 ")
+    assert "mask 0Fh" in result and "allocation 0Bh with 6 speaker positions" in result
+    # Bit 11 survives in the file but is absent from Linux's seven ELD bits.
+    fallback, = route("23 0f 07 01 ", last="83 00 08 00")
+    assert "mask 00h" in fallback and "8-channel PCM request" in fallback
+    assert "allocation 00h with 2 speaker positions" in fallback
+    assert not route("23 0f 07 01 ", first="83 0f 00 00", last="83 4f 00 00")
+    assert not route("23 15 07 01 ")  # Compressed audio is independent.
+    stereo = "09 07 01 "
+    assert not route("3e " + stereo * 10 + "32 " + stereo * 5 + "0f 07 01 ")
+    assert route("3e " + stereo * 10 + "32 " + stereo * 4 + "0f 07 01 " + stereo)
+
+
+def test_distinct_pcm_maxima_are_checked_separately_in_eld_order():
+    speakers = bytes.fromhex("83 07 00 00")
+    for wire in ("26 0d 07 01 0e 10 01", "29 0e 10 01 0d 07 01 0d 04 01"):
+        raw = _source(False, bytes.fromhex(wire), speakers)
+        notes = [s for s in observations(parse_edid(raw)) if "ELD selects" in s]
+        assert len(notes) == 2
+        for count, message in zip((6, 7), notes, strict=True):
+            assert f"{count}-channel PCM request" in message and "no matching allocation" in message
+
+
 def test_repeated_video_codes_follow_their_values_and_current_positions():
     before = _source(False, bytes.fromhex("41 10"))
     after = _source(False, bytes.fromhex("43 04 10 04"))
@@ -249,3 +306,15 @@ def test_connector_rejection_keeps_export_advice_and_target(monkeypatch, tmp_pat
     text = capsys.readouterr().out
     assert text.startswith("FAIL - ") and port in text.splitlines()[0]
     assert report["issues"][0] in text and f"New warning: {advice}" in text
+
+
+def test_removing_lfe_leaves_seven_positions_for_eight_pcm_channels():
+    audio = bytes.fromhex("23 0f 7f 07")
+    before = _source(False, audio, bytes.fromhex("83 4f 00 00"))
+    after = _source(False, audio, bytes.fromhex("83 4d 00 00"))
+    _, new = _check(before, after)
+    note, = [w for w in new if "ELD selects" in w]
+    assert "mask 4Dh" in note and "8-channel PCM request" in note
+    assert "allocation 12h with 7 speaker positions" in note
+    assert note in _check(after, after)[0]
+    assert not any("ELD selects" in w for w in _check(after, before)[1])

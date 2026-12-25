@@ -400,20 +400,41 @@ def check_fields():
     vc = edit.set_video_capability(d, qs=True, qy=False, ce_overunderscan=1,
                                    it_overunderscan=2, pt_overunderscan=3)
     assert vc.cta.raw == block(unhex("e2 00 79"))
+    from edid_wizard.diagnostics import observations
+
+    # 113E153F4C9E advertises F9h with bit 7 clear in its CTA header.
+    # Check both fixed scan directions and leave selectable behavior alone.
+    for header in (0x70, 0xF0):
+        for it in range(4):
+            vcdb = bytes((0xE2, 0, 0xF1 | (it << 2)))
+            sample = parse_edid(document(block(vcdb, flags=header)))
+            flagged = any("Check both scan settings" in note for note in observations(sample))
+            assert flagged == (it in (1, 2) and bool(header & 128) != (it == 2))
     # A scan edit must not claim either selectable range for a legacy display.
-    for colors in (0, 0x10, 0x20, 0x30):
-        previous = document(block(unhex("41 01 e2 00 0a"), flags=colors))
+    # Also exercise a 4:2:0-only VIC with both header color bits clear.
+    for colors, video in ((0, "41 01"), (0x10, "41 01"), (0x20, "41 01"), (0x30, "41 01"),
+                          (0, "41 01 e2 0e 61")):
+        previous = document(block(unhex(video + " e2 00 0a"), flags=colors | 0x80))
         legacy = parse_edid(previous)
         scan = edit.set_video_capability(legacy, pt_overunderscan=1)
-        assert scan.cta.raw == block(unhex("41 01 e2 00 1a"), flags=colors)
+        assert scan.cta.raw == block(unhex(video + " e2 00 1a"), flags=colors | 0x80)
         validate_candidate(previous, scan.raw)
-        design = edit.set_video_capability(legacy, qs=True, qy=bool(colors))
-        expected = 0xCA if colors else 0x4A
-        assert design.cta.raw == block(unhex("41 01 e2 00") + bytes([expected]), flags=colors)
+        include_ycc = bool(colors or legacy.cta.y420_video_data_block)
+        design = edit.set_video_capability(legacy, qs=True, qy=include_ycc)
+        expected = 0xCA if colors or "0e 61" in video else 0x4A
+        assert design.cta.raw == block(unhex(video + " e2 00") + bytes([expected]), flags=colors | 0x80)
         validate_export(previous, design.raw)
+        rescan = edit.set_video_capability(design, pt_overunderscan=1)
+        assert rescan.cta.raw == block(unhex(video + " e2 00") + bytes([expected | 0x10]), flags=colors | 0x80)
+        validate_candidate(design.raw, rescan.raw)
         for choice in ({"qs": True}, {"qy": True}):
             changed = edit.set_video_capability(legacy, **choice)
-            rejects("unverified selectable range", validate_candidate, previous, changed.raw)
+            try:
+                validate_candidate(previous, changed.raw)
+            except ValueError as error:
+                assert "selectable video quantization" in str(error), error
+            else:
+                failures.append("unverified selectable range accepted")
     names = ("xvycc601", "xvycc709", "sycc601", "opycc601", "oprgb", "bt2020_cycc",
              "bt2020_ycc", "bt2020_rgb", "md0", "md1", "md2", "md3",
              "default_rgb", "srgb", "ictcp", "dci_p3")

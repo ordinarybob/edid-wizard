@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
 from . import _implicit
-from .layout import Record, cta_collection, cta_descriptors, cta_start, displayid_records, vtb_sections
+from .layout import Record, cta_collection, cta_descriptors, cta_start, displayid_records, range_records, vtb_sections
 from .modes import CTA_MODES, DMT_MODES, ESTABLISHED_III, VideoMode, dmt_id_from_standard
 from .parser import ESTABLISHED_TIMINGS, BaseBlock, EdidData, parse_dpvl_block
 from .parser.base import (
@@ -166,6 +166,8 @@ class Inventory:
     reserved_stereo: dict[Mode, bytes] = field(default_factory=dict)
     # Preserve records recognizable by tag but invalid in their containing format.
     misplaced: dict[Mode, bytes] = field(default_factory=dict)
+    # Compare the original bytes even if a damaged F7, F8 or FA advertises no modes.
+    invalid_lists: dict[tuple[int, int], bytes] = field(default_factory=dict)
 
     def supported(self) -> Iterator[Mode]:
         """Return only timings that can establish support for a new claim."""
@@ -209,6 +211,17 @@ def _formula_signal(t: TimingParams, rate: float) -> Signal:
         t.h_total, t.v_total, rate, (t.h_front_porch, t.h_sync_width, t.v_front_porch,
                                     t.v_sync_width, int(t.h_sync_positive), int(t.v_sync_positive)),
     )
+
+
+def drm_standard_signal(document: EdidData, signal: Signal) -> Signal | None:
+    base = document.base
+    if signal.width == 1366:  # The inventory already applied drm_mode_std's HDTV fixup.
+        return signal
+    match = _implicit.standard(
+        signal.width, signal.height, int(signal.rate), base.edid_revision, None, bool(base.raw[20] & 128),
+        drm=True, drm_ranges=range_records(document, drm=True),
+    )
+    return _table_signal(match) if match else None
 
 
 def standard_signal(pair: bytes, revision: int, base: BaseBlock | None = None, *, vtb: bool = False) -> Signal | None:
@@ -522,10 +535,11 @@ def _cta_modes(
     index: int, records: Iterable[Record], prefix: str = "", *, warnings: list[str] | None = None,
     result: Inventory | None = None, unsupported_header: bytes = b"",
 ) -> Iterator[Mode]:
-    def skipped_timing(record: Record, mode: Mode, *, invalid: bool = False) -> Mode:
-        # DRM skips these two timing families even when it reads the VICs.
-        # Keep them inspectable without trusting an unknown container layout.
-        if result is not None and (invalid or unsupported_header):
+    def checked_timing(record: Record, mode: Mode, *, vic: bool = False, invalid: bool = False) -> Mode:
+        # Keep the driver's view intact. A physical CTA extension retains the
+        # VIC layout across revisions. An unknown DisplayID 81h header does
+        # not establish that layout, even when Linux can see the inner VIC.
+        if result is not None and (invalid or (unsupported_header and (prefix or not vic))):
             result.misplaced[mode] = unsupported_header + record.wire
         return mode
 
@@ -538,18 +552,20 @@ def _cta_modes(
                 for slot, svd in enumerate(p if r.tag == 2 else p[1:]):
                     vic = video_code(svd)
                     with _timing_entry(warnings, f"{position}, {source} slot {slot}"):
-                        yield Mode(index, prefix + source, row, slot, _lookup(1, vic), vic)
+                        mode = Mode(index, prefix + source, row, slot, _lookup(1, vic), vic)
+                        yield checked_timing(r, mode, vic=True)
             elif r.tag == 3 and p[:3] == b"\x03\x0c\x00":
                 for slot, v in enumerate(hdmi_codes(p)):
                     with _timing_entry(warnings, f"{position}, HDMI VIC slot {slot}"):
-                        yield Mode(index, prefix + "HDMI VIC", row, slot, _lookup(2, v), v)
+                        mode = Mode(index, prefix + "HDMI VIC", row, slot, _lookup(2, v), v)
+                        yield checked_timing(r, mode, vic=True)
             elif r.tag == 6:
                 from .video_formats import video_format_companion, video_format_signals
 
                 for slot, signal, rid in video_format_signals(p, warnings=warnings, location=f"{position}, "):
                     mode = Mode(index, prefix + "Video format", row, slot, signal, rid,
                                 fractional_signal=video_format_companion(signal), ycbcr420=bool(p[0] & 128))
-                    yield skipped_timing(r, mode)
+                    yield checked_timing(r, mode)
             elif r.tag == 7 and p[0] in (0x22, 0x23, 0x2A):
                 if len(p) < 2:
                     raise ValueError("Missing CTA DisplayID timing flags")
@@ -566,11 +582,12 @@ def _cta_modes(
                     # A CTA VII record holds one 20-byte timing. Its fourth byte
                     # must describe progressive scan and a defined aspect (§7.5.17.1).
                     invalid_vii = p[0] == 0x22 and (signal.interlaced or p[5] & 15 > 8)
-                    yield skipped_timing(r, mode, invalid=bool(misplaced) or invalid_vii)
+                    yield checked_timing(r, mode, invalid=bool(misplaced) or invalid_vii)
 
 
 def _descriptor_modes(
-    index: int, descriptors: Sequence[bytes], base: BaseBlock, offset: int, issues: list[str], *, vtb: bool = False,
+    index: int, descriptors: Sequence[bytes], base: BaseBlock, offset: int, issues: list[str],
+    result: Inventory, *, vtb: bool = False,
 ) -> Iterator[Mode]:
     for row, d in enumerate(descriptors):
         pos = offset + row * 18
@@ -578,7 +595,12 @@ def _descriptor_modes(
         if vtb or d[:2] != b"\0\0":
             with _timing_entry(issues, f"DTD at byte {pos}"):
                 yield Mode(index, "DTD", row, 0, detailed_signal(d, base=base.raw if index == 0 else b""))
-        elif d[3] == 0xFA:
+            continue
+        if d[3] in (0xF7, 0xF8, 0xFA) and (
+            _header_issue(d) or (d[3] == 0xF7 and d[5] != 10) or (d[3] == 0xF8 and d[5] != 1)
+        ):
+            result.invalid_lists[index, row] = d
+        if d[3] == 0xFA:
             for slot, pair in enumerate(_chunks(d[5:17], 2)):
                 with _timing_entry(issues, f"Additional standard timing at byte {pos + 5 + slot * 2}"):
                     signal = standard_signal(pair, base.edid_revision, base)
@@ -610,7 +632,7 @@ def _modes(
                 standard = standard_signal(pair, base.edid_revision, base)
                 if standard:
                     yield Mode(0, "Standard", slot, 0, standard)
-        yield from _descriptor_modes(0, tuple(_chunks(raw[54:126], 18)), base, 54, issues)
+        yield from _descriptor_modes(0, tuple(_chunks(raw[54:126], 18)), base, 54, issues, result)
     elif raw[0] == 2:
         start = cta_start(raw)
         if raw[1] >= 3:
@@ -618,10 +640,10 @@ def _modes(
                 index, cta_collection(raw, 4, start), warnings=issues, result=result,
                 unsupported_header=raw[:2] if raw[1] != 3 else b"",
             )
-        yield from _descriptor_modes(index, cta_descriptors(raw), base, start, issues)
+        yield from _descriptor_modes(index, cta_descriptors(raw), base, start, issues, result)
     elif raw[0] == 0x10:
         detailed, cvt, standards = vtb_sections(raw)
-        yield from _descriptor_modes(index, detailed, base, 5, issues, vtb=True)
+        yield from _descriptor_modes(index, detailed, base, 5, issues, result, vtb=True)
         pos = 5 + 18 * len(detailed)
         for row, timing in enumerate(cvt):
             with _timing_entry(issues, f"VTB CVT timing at byte {pos + 3 * row}"):
@@ -687,10 +709,11 @@ def inventory(edid: EdidData) -> Inventory:
         issues: list[str] = []
         try:
             for mode in _modes(index, block, edid.base, issues, result):
-                # E-EDID A2 Table 3.23. Keep malformed lists inspectable, but
-                # do not let them authorize a newly usable timing on repair.
-                descriptor = _timing_descriptor(edid, mode)
-                if descriptor and _header_issue(descriptor):
+                # E-EDID A2 Table 3.23. Keep these lists visible without using
+                # a malformed header to prove display support on repair.
+                if mode.source in ("Established III", "CVT", "Additional standard") and (
+                    descriptor := result.invalid_lists.get((mode.block, mode.record))
+                ):
                     result.misplaced[mode] = descriptor
                 result.modes.append(mode)
         except ValueError as exc:

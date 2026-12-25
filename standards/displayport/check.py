@@ -16,7 +16,7 @@ if not (ROOT / "edid_wizard/parser/displayid.py").is_file():
     raise SystemExit("Expected an EDID Wizard source or installation directory")
 sys.path.insert(0, str(ROOT))
 
-from edid_wizard._capabilities import _drm_mso_overlap
+from edid_wizard._capabilities import drm_mso
 from edid_wizard.modifier._adaptive import drm_vrr_range
 from edid_wizard.parser import parse_edid
 from edid_wizard.parser.displayid import _displayport
@@ -128,6 +128,25 @@ def embedded_ranges():
         assert drm_vrr_range(doc) == (48, 60)
         assert [(r.min_hz, r.max_hz) for r in doc.displayid.adaptive_sync] == expected
 
+    # BOE NE180QA1-MM1, drm/edid posting of 13 November 2026. The three
+    # published descriptors share synthetic EDID and DisplayID headers.
+    # Neither the maximum of the three nor their intersection is the base range.
+    panel[60] = 120
+    bands = bytes.fromhex("2b 00 12 27 00 30 ef 00 00 27 00 30 77 00 00 27 00 30 3b 00 00")
+    raw = bytes(checked(panel)) + section(bands, True)
+    sample = parse_edid(raw)
+    assert sample.raw == raw and drm_vrr_range(sample) == (48, 120)
+    assert [(r.slot, r.min_hz, r.max_hz) for r in sample.displayid.adaptive_sync] == [
+        (0, 48, 240), (1, 48, 120), (2, 48, 60),
+    ]
+    assert all(r.native and r.seamless and r.adaptive_vtotal and r.increase_no_jitter
+               and r.decrease_no_jitter for r in sample.displayid.adaptive_sync)
+    # Move the synthetic base maximum off all three descriptors.
+    panel[60] = 110
+    control = parse_edid(bytes(checked(panel)) + section(bands, True))
+    assert drm_vrr_range(control) == (48, 110)
+    assert control.displayid.adaptive_sync == sample.displayid.adaptive_sync
+
     # DisplayID 2.1a Table 4-52, pp.113–114. Two 3840 × 2160 Type X RB3
     # descriptors, deliberately in descending order, share one 48–120 Hz band.
     timings = bytes.fromhex("2a 00 0c 03 ff0e 6f08 77 03 ff0e 6f08 3b")
@@ -157,10 +176,10 @@ def receiver_reads():
     """Check expected receiver selections independently of the kernel helper run."""
     with (HERE / "receiver.csv").open(encoding="ascii", newline="") as stream:
         rows = list(csv.DictReader(stream, strict=True))
-    assert len(rows) == 8
+    assert len(rows) == 11
     assert {r["case"] for r in rows} == {
         "no-flag", "identical", "older", "equal-revision", "xiaomi-a24i",
-        "base-failed", "extended-failed", "zero-revision",
+        "base-failed", "extended-failed", "zero-revision", "lgd0727", "studio-xdr", "pro-xdr",
     }
     for row in rows:
         base_data, extended = (bytes.fromhex(row[k]) for k in ("base", "extended"))
@@ -176,6 +195,43 @@ def receiver_reads():
         if row["case"] == "xiaomi-a24i":
             assert (base_data[0], base_data[2], base_data[14]) == (0x12, 0xC4, 0x81)
             assert (chosen[0], chosen[2]) == (0x14, 0x44)
+        elif row["case"] == "lgd0727":
+            # The working and blank X13s boots returned the same capabilities.
+            assert not request and (chosen[1], chosen[2] & 31, chosen[7]) == (10, 2, 0xC0)
+            # X13s MSM logs, 107h write and 202h read. The owner reported
+            # different pictures despite matching successful training status.
+            # Observations from the two boots, not a rule predicting the picture.
+            states = {
+                "visible": (0xC0, "10 01", "77 00 81 00 00 11"),
+                "blank": (0xC0, "90 01", "77 00 81 00 00 11"),
+            }
+            for outcome, (capability, config, status) in states.items():
+                assert capability == chosen[7]
+                write = bytes.fromhex(config)
+                assert bool(write[0] & 0x80) == (outcome == "blank") and write[0] & 127 == 0x10
+                lanes = bytes.fromhex(status)
+                assert lanes[0] & 0x77 == 0x77 and lanes[2] & 1
+        elif row["case"] in ("studio-xdr", "pro-xdr"):
+            # The two XDRs report different base/extended pairs. Both pairs
+            # have equal revisions and differ by exactly one byte.
+            offset, old, new = (4, 0, 1) if row["case"] == "studio-xdr" else (12, 32, 15)
+            assert request and base_data[0] == extended[0] == 0x14
+            assert [(i, a, b) for i, (a, b) in enumerate(zip(base_data, chosen, strict=True))
+                    if a != b] == [(offset, old, new)]
+            if row["case"] == "studio-xdr":
+                # Same 060h capabilities and 100h link, DSC disabled and enabled at 160h.
+                caps = bytes.fromhex("05 21 00 0f 2b 04 00 00 00 01 0e 22 0c 00 00 00")
+                assert caps[0] & 3 == 1  # Sink decoding, no passthrough.
+                # Receiver registers 060h, 100h, 101h and 160h, grouped by
+                # firmware and EDID override state in sections 8 and 14.4.
+                states = {
+                    ("26.3", False): bytes.fromhex("05 1e 84 00"),
+                    ("26.4", True): bytes.fromhex("05 1e 84 01"),
+                }
+                for sample in states.values():
+                    assert sample[:3] == bytes((caps[0], chosen[1], 0x80 | (chosen[2] & 31)))
+                    assert sample[0] == 0x05
+                assert states["26.3", False][3] == 0 and states["26.4", True][3] == 1
 
 
 def wire():
@@ -222,6 +278,16 @@ def wire():
                     assert expected in str(exc), exc
                 else:
                     raise AssertionError("Missing or ambiguous DSC target accepted")
+        # The target is retained but the only Type VII declaration would become unrestricted.
+        ordinary = section(bytes((34, revision, 20)) + frame, True)
+        cleared = good[:128] + ordinary + good[256:]
+        validate_export(good, cleared)
+        try:
+            validate_candidate(good, cleared)
+        except ValueError as exc:
+            assert "only with DSC pass-through" in str(exc), exc
+        else:
+            raise AssertionError("Activation removed the only DSC restriction")
         # Repairing an unresolved target or replacing a different one cannot grant hardware support.
         for previous in (unresolved, vendor[:-2] + b"\x0a\x0e"):
             original = prefix + section(previous, False)
@@ -233,8 +299,40 @@ def wire():
             else:
                 raise AssertionError("New DSC target accepted for activation")
 
+    # Synthetic 8 bpp profiles. Code 2 permits mono and stereo. The 27h method covers marked timings only.
+    stereo = frame[:3] + b"\x44" + frame[4:]
+    method = bytes.fromhex("27 00 03 02 00 00")
+    for independent, allowed in ((frame, False), (stereo, True)):
+        rest = bytes.fromhex("22 02 14") + independent + method + target
+        original = header + section(bytes.fromhex("22 0a 14") + stereo + rest, True)
+        cleared = header + section(bytes.fromhex("22 02 14") + stereo + rest, True)
+        validate_candidate(original, original)
+        validate_export(original, cleared)
+        try:
+            validate_candidate(original, cleared)
+        except ValueError as exc:
+            assert not allowed and "only with DSC pass-through" in str(exc), exc
+        else:
+            assert allowed, "Independent mono timing authorized stereo without DSC pass-through"
+
 
 def mso_layout():
+    # B135QAN01.0 DTD and DisplayID section, synthetic base identity.
+    # The EDID identifies streams. The link count would come from DPCD.
+    panel = base(0xA5, extensions=1)
+    panel[54:72] = bytes.fromhex("d5 2b 68 50 40 e0 2c 50 18 10 3a 00 1c bd 10 00 00 18")
+    ext = bytes.fromhex("70 20 08 06 00 7e 00 05 3a 02 92 00 20 61") + bytes(113) + b"\x90"
+    assert not sum(ext) % 256 and not sum(ext[1:14]) % 256
+    doc = parse_edid(bytes(checked(panel)) + ext)
+    dtd, = doc.base.detailed_timings
+    split, = doc.displayid.displayport
+    assert drm_mso(doc) == (split.streams, split.overlap_pixels) == (2, 0)
+    assert (dtd.h_active, dtd.v_active, dtd.h_total, dtd.frame_v_total) == (1128, 1504, 1208, 1548)
+    assumed_links = 2
+    width = (dtd.h_active - split.overlap_pixels) * assumed_links
+    assert (width, assumed_links * dtd.pixel_clock_khz) == (2256, 224420)
+    assert isclose(dtd.frame_rate, 224_420_000 / (2416 * 1548))
+
     # Linux v6.19 drm_displayid_internal.h:148–153 and drm_edid.c:6530–6602.
     # The decoder retains every declaration. DRM applies only the five-byte payloads.
     header = bytes(checked(base(0x85, extensions=1)))
@@ -248,7 +346,7 @@ def mso_layout():
                 row, = doc.displayid.displayport
                 assert (row.streams, row.overlap_pixels, row.dsc_target_bpp) == (streams, overlap, target)
                 assert doc.displayid.data_blocks[0].payload == raw[3:]
-                assert _drm_mso_overlap(doc) == expected
+                assert drm_mso(doc) == (streams if mode and raw == short else 0, expected)
 
     # A longer record is skipped even if it advertises a different overlap.
     active = bytes.fromhex("7e 00 05 3a0292 00 26")
@@ -257,7 +355,7 @@ def mso_layout():
     for last, effective in ((longer, 6), (off, 0)):
         doc = parse_edid(header + section(active + last, True))
         assert [r.payload for r in doc.displayid.data_blocks] == [active[3:], last[3:]]
-        assert _drm_mso_overlap(doc) == effective
+        assert drm_mso(doc) == (2 if last == longer else 0, effective)
 
 
 def mso():
@@ -296,7 +394,7 @@ if __name__ == "__main__":
     receiver_reads()
     mso_layout()
     mso()
-    print("DisplayPort verified 10 ranges, 2 eDP declarations, 8 DPCD cases, 131072 field pairs, "
+    print("DisplayPort verified 10 ranges, 2 eDP declarations, 11 DPCD cases, 131072 field pairs, "
           "16 intact and 96 rejected DSC comparisons, 16 repairs with blocked activation, "
-          "259 frame-duration pairs, "
-          "54 individual and 2 paired MSO layouts and 6 MSO transitions.")
+          "8 DSC-only activation refusals, 2 optional stereo controls, 259 frame-duration pairs, "
+          "one panel timing, 54 individual and 2 paired MSO layouts and 6 MSO transitions.")

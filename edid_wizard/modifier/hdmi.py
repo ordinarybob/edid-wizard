@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from .._capabilities import _rows
+from .._capabilities import _rows, hdmi_sink_profile, hdmi_tmds_advice
 from ..layout import Record, encode_cta
 from ..parser import OUI_HDMI, OUI_HF_VSDB, DisplayIdBlock, DisplayInfoBlock, EdidData
 from ..parser.cta import (
@@ -108,12 +108,7 @@ def _forum(edid: EdidData, record_index: int | None) -> tuple[int, bytearray]:
 
 def _replace(edid: EdidData, index: int, data: bytes | bytearray) -> EdidData:
     tag = 7 if data[0] == 0x79 else 3
-    result = write_record(edid, index, tag, bytes(data))
-    if result is not edid:
-        for warning in edid.parse_warnings:
-            if warning.startswith("Proposed ") and warning not in result.parse_warnings:
-                result.parse_warnings.append(warning)
-    return result
+    return write_record(edid, index, tag, bytes(data))
 
 
 def _address(address: str) -> bytes:
@@ -167,11 +162,8 @@ def validate_frl_rate(edid: EdidData, proposed_rate: int) -> list[str]:
                 f"Proposed FRL rate {proposed_rate} exceeds display's current max ({hf.max_frl_rate}). "
                 "Display Protection requires the original link limit."
             )
-    if proposed_rate > 0 and edid.cta and edid.cta.hdmi_vsdb and edid.cta.hdmi_vsdb.max_tmds_clock_mhz < 340:
-        clock = edid.cta.hdmi_vsdb.max_tmds_clock_mhz
-        warnings.append(
-            f"Display's HDMI VSDB max TMDS clock ({clock} MHz) suggests HDMI 1.4 — FRL may not be supported."
-        )
+    if proposed_rate > 0 and edid.cta and hdmi_sink_profile(edid) and (advice := hdmi_tmds_advice(edid.cta)):
+        warnings.append(advice)
     return warnings
 
 
@@ -179,14 +171,8 @@ def set_max_frl_rate(edid: EdidData, new_frl_rate: int, *, record_index: int | N
     """Set the HDMI Forum FRL selector, including HDMI 2.2 rates."""
     _number(new_frl_rate, 0, len(FRL_GBPS) - 1, "Max FRL Rate")
     index, data = _forum(edid, record_index)
-    current = data[6] >> 4
     _put(data, 6, 240, new_frl_rate << 4)
-    result = _replace(edid, index, data)
-    if new_frl_rate > current:
-        warning = f"Proposed FRL rate {new_frl_rate} exceeds display's current max ({current})."
-        if warning not in result.parse_warnings:
-            result.parse_warnings.append(warning)
-    return result
+    return _replace(edid, index, data)
 
 
 def _pack_forum(data: bytes | bytearray, cru_packing: bool) -> bytes:

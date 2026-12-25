@@ -1270,6 +1270,53 @@ def test_transactional_edit_failure_announces_discarded_operations_and_keeps_inp
     assert not screen.bodies("/api/write")
 
 
+@pytest.mark.parametrize("depth", [0, 2, 7])
+def test_digital_depth_field_distinguishes_undefined_and_reserved_codes(display_page, depth):
+    screen, page = display_page, display_page.page
+    block = bytearray(compact(gamma=120))
+    block[19:21] = bytes([4, 0x81 | depth << 4])
+    block[127] = -sum(block[:127]) & 255
+    expert(screen)
+    screen.upload(bytes(block))
+    show_fields(screen)
+    field = page.locator("#mod-digital-bit-depth")
+    assert field.input_value() == str(depth)
+    assert field.locator('option[value="7"]').is_disabled()
+    assert ("reserved" in field.locator("option:checked").text_content()) == (depth == 7)
+    assert not screen.bodies("/api/modify")
+
+
+def test_standard_fields_do_not_drop_unreadable_pairs(display_page):
+    screen, page = display_page, display_page.page
+    raw = bytearray(compact(gamma=120))
+    raw[38:42] = bytes.fromhex("00 12 81 c0")
+    raw[127] = -sum(raw[:127]) & 255
+    expert(screen)
+    screen.upload(bytes(raw))
+    show_fields(screen)
+    assert "Repair byte 38" in page.locator("#mod-standard-timings").inner_text()
+    assert page.locator("#mod-std-timing-0-hactive").is_disabled()
+    assert page.locator("#mod-gamma").is_enabled()
+    assert not screen.bodies("/api/modify")
+
+
+def test_early_gamma_requires_a_number_in_fields(display_page):
+    screen, page = display_page, display_page.page
+    block = bytearray(compact(gamma=80))
+    block[19:21] = b"\x02\x80"
+    block[127] = -sum(block[:127]) & 255
+    expert(screen)
+    screen.upload(bytes(block))
+    show_fields(screen)
+    gamma = page.locator("#mod-gamma")
+    assert float(gamma.input_value()) == 1.8
+    gamma.fill("")
+    page.locator("#mod-apply-btn").click()
+    page.locator('#mod-gamma[aria-invalid="true"]').wait_for()
+    assert not screen.bodies("/api/modify")
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == block.hex()
+
+
 def test_native_picker_and_preview_controls_work_from_keyboard(display_page):
     screen, page = display_page, display_page.page
     expert(screen)

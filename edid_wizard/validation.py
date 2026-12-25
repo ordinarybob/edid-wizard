@@ -20,6 +20,7 @@ from ._capabilities import (
     check_declarations,
     check_displayid_timing,
     check_hardware_claims,
+    cta_420_vics,
     displayid_420_limit,
     drm_420_vics,
     drm_reads_vdb,
@@ -49,6 +50,7 @@ from .layout import (
     displayid_order_issue,
     displayid_records,
     physical_blocks,
+    range_records,
     requires_basic_audio,
     vtb_sections,
 )
@@ -208,6 +210,18 @@ def hdmi_vrr_signals(document: EdidData, modes: Inventory, link: LinkLimits) -> 
     return _hdmi_transport_signals(routes, link, _hdmi_formats(routes))
 
 
+def hdmi_vrr_unmodeled(document: EdidData, modes: Inventory, link: LinkLimits) -> set[Signal]:
+    """Conservative extra timings for a maximum that follows the active mode.
+
+    A rate above the line model cannot prove an explicit limit. A retained
+    mode may still work there and must not silently widen a variable range.
+    """
+    if not link.hdmi or link.frl <= _frl.MAX_MODELED_RATE or not _can_train_frl(link):
+        return set()
+    return {signal for signal, options in _hdmi_routes(document, modes)
+            if False in options or _hdmi_420_timing(signal)}
+
+
 def _hdmi_path(signal: Signal, link: LinkLimits, formats: _HdmiFormats, *, half: bool) -> bool:
     if half and (not link.hdmi or not _hdmi_420_timing(signal)):
         return False
@@ -259,7 +273,7 @@ def hdmi_vrr_ceiling(link: LinkLimits, signals: Iterable[Signal], *, by_mode: bo
         if _can_train_frl(link):
             # Our FVA estimate uses the four-lane overhead (2.184%) for all
             # six original rates. Do not extrapolate beyond 12 Gbit/s per lane.
-            rate = FRL_GBPS[min(link.frl, 6)]
+            rate = FRL_GBPS[min(link.frl, _frl.MAX_MODELED_RATE)]
             frl_khz = rate * 1_000_000 * 16 * 97_816 // (18 * 24 * 100_000)
             budget = max(budget, frl_khz)
 
@@ -296,8 +310,10 @@ def _check_link(
         ("frl", "FRL rate"), ("dsc_frl", "DSC FRL rate"), ("dsc_slices", "DSC slice count"),
         ("dsc_mhz", "DSC slice clock"), ("dsc_kib", "DSC chunk limit"),
     ):
-        if getattr(final, name) > getattr(original, name):
-            raise ValueError(f"{label} exceeds the original display capability")
+        proposed, limit = getattr(final, name), getattr(original, name)
+        if proposed > limit:
+            detail = f" (requested code {proposed}, original code {limit})" if name in {"frl", "dsc_frl"} else ""
+            raise ValueError(f"{label} exceeds the original display capability{detail}")
     for name, label in (("deep_color", "Deep Color"), ("deep_420", "4:2:0 Deep Color"), ("dsc_flags", "DSC")):
         if getattr(final, name) & ~getattr(original, name):
             raise ValueError(f"{label} capability is absent from the original display")
@@ -367,21 +383,9 @@ def _check_range(original: DisplayRangeLimits | None, final: DisplayRangeLimits 
             raise ValueError(f"{name} expands the original display range")
 
 
-def _range_records(document: EdidData) -> list[bytes]:
-    """DRM visits every 18-byte slot, including non-timing descriptors in CTA and VTB."""
-    base = document.base.raw
-    rows = [base[i:i + 18] for i in range(54, 126, 18)]
-    for ext in document.extensions:
-        if ext.tag == 2:
-            rows.extend(cta_descriptors(ext.raw))
-        elif ext.tag == 0x10:
-            rows.extend(vtb_sections(ext.raw)[0])
-    return [row for row in rows if row[:2] == b"\0\0" and row[3] == 0xFD]
-
-
 def checked_display_range(document: EdidData) -> DisplayRangeLimits | None:
-    """Only one well-formed base descriptor can authorize new timings or certify a cap."""
-    records = _range_records(document)
+    """Return the single well-formed base range if present. Static DisplayID limits are checked separately."""
+    records = range_records(document)
     if not records:
         return None
     limits = document.base.display_range_limits
@@ -440,7 +444,7 @@ def _wire_signal(signal: Signal, *, drm_transport: bool = False) -> Signal:
         hb, vb, flags = sync[-3:]
         # E-EDID Table 3.22: bits 6–5 = 00 mean no stereo regardless of bit 0.
         equivalent = not hb and not vb and flags & 0x78 == 0x18
-        # For 4:2:0 and stereo refusals only, also match what drm_mode_detailed reads.
+        # For transport restrictions only, also match what drm_mode_detailed reads.
         # It skips DTDs with bit 5 set, ignores borders and takes polarity from bits 1–2
         # even for composite sync. Such a match cannot prove sink support.
         if equivalent or (drm_transport and not flags & 0x20):
@@ -533,17 +537,49 @@ def _hdmi_stereo(
 class _TimingSupport:
     interface_present: bool
     features: set[tuple[str, Signal]] = field(default_factory=set)
+    without_passthrough: set[tuple[Signal, bool, bool]] = field(default_factory=set)
     mono: set[Signal] = field(default_factory=set)
     stereo_only: set[Signal] = field(default_factory=set)
     unmatched_420: set[Signal] = field(default_factory=set)
     outside_cta_420: set[Signal] = field(default_factory=set)
 
 
-def _timing_support(document: EdidData, modes: Inventory) -> _TimingSupport:
+def _ordinary_paths(
+    document: EdidData, mode: Mode, all_stereo: bool, half_vics: set[int],
+) -> Iterable[tuple[Signal, bool, bool]]:
+    """Expand one declaration into (timing, 4:2:0, stereo) paths without a DSC-only constraint."""
+    views: tuple[bool, ...]
+    if mode.displayid_stereo == 1:
+        views = (True,)
+    elif mode.displayid_stereo == 2 or all_stereo:
+        views = (False, True)
+    else:
+        views = (False,)
+    half_only = mode.source.endswith("4:2:0 only")
+    mapped = mode.source.endswith("VIC") and not mode.source.endswith("HDMI VIC") and mode.code in half_vics
+    signals: Iterable[Signal] = (
+        _displayid_420_signals(document, mode) if mode.source == "DisplayID 23"
+        else _hdmi_timing_variants(mode)
+    )
+    for signal in signals:
+        wire = _wire_signal(signal)
+        for stereo in views:
+            if not half_only:
+                yield wire, False, stereo
+            if half_only or mapped:
+                yield wire, True, stereo
+    if mode.ycbcr420:
+        for wire in _displayid_420_signals(document, mode):
+            for stereo in views:
+                yield wire, True, stereo
+
+
+def _timing_support(document: EdidData, modes: Inventory, *, paths: bool = False) -> _TimingSupport:
     """Compare transport features on each usable signal, including fractional companions."""
     sections = {e.index: e.decoded for e in document.extensions if isinstance(e.decoded, DisplayIdBlock)}
     all_timings = stereo_interfaces(list(sections.values())).all_timings
     present, minimum = displayid_420_limit(sections.values())
+    half_vics = cta_420_vics(document) if paths else set()
     allowed = _cta_420_signals(document) if present else set()
     support = _TimingSupport(present)
     for mode in modes.supported():
@@ -564,11 +600,17 @@ def _timing_support(document: EdidData, modes: Inventory) -> _TimingSupport:
         if mode.ycbcr420:
             for wire in _displayid_420_signals(document, mode):
                 support.features.add(("4:2:0", wire))
+                if mode.dsc_passthrough:
+                    support.features.add(("4:2:0 with DSC pass-through", wire))
                 if version == 2:
                     if minimum is None or wire.pixel_clock_khz < minimum:
                         support.unmatched_420.add(wire)
                     if allowed and wire not in allowed:
                         support.outside_cta_420.add(wire)
+        if paths and not mode.dsc_passthrough:
+            # Expand before merging: stereo in one record and 4:2:0 in another
+            # are not evidence that the combination works on this timing.
+            support.without_passthrough.update(_ordinary_paths(document, mode, version in all_timings, half_vics))
         for signal in mode.signals():
             wire = _wire_signal(signal)
             if mode.dsc_passthrough:
@@ -576,13 +618,24 @@ def _timing_support(document: EdidData, modes: Inventory) -> _TimingSupport:
             if mode.displayid_stereo:
                 carrier = f"DisplayID {version}.x" if version else "CTA"
                 support.features.add((f"{carrier} stereo code {mode.displayid_stereo}", wire))
+                if mode.dsc_passthrough:
+                    feature = f"{carrier} stereo code {mode.displayid_stereo} with DSC pass-through"
+                    support.features.add((feature, wire))
             if version in all_timings:
                 support.features.add((f"DisplayID {version}.x all-timings stereo", wire))
+                if mode.dsc_passthrough:
+                    feature = f"DisplayID {version}.x all-timings stereo with DSC pass-through"
+                    support.features.add((feature, wire))
             if mode.displayid_stereo == 1:
                 support.stereo_only.add(wire)
             else:
                 support.mono.add(wire)
     return support
+
+
+def _matches_restriction(wire: Signal, restricted: set[Signal]) -> bool:
+    """A Linux alias counts for a refusal, never as evidence of independent support."""
+    return wire in restricted or _wire_signal(wire, drm_transport=True) in restricted
 
 
 def _displayid_rb3_timings(modes: Inventory, *, one_per_rate: bool) -> Iterable[tuple[Signal, int]]:
@@ -762,7 +815,7 @@ def _check_range_claims(
     )
     additions.update(dict.fromkeys(added_aliases))
     changed = (before.base.display_range_limits != after.base.display_range_limits
-               or _range_records(before) != _range_records(after))
+               or range_records(before) != range_records(after))
     # A previously hidden timing can be listed on a discrete display. Check
     # any declared limits for ambiguity without requiring a range to exist.
     if (not changed and not additions and not new_projection
@@ -809,7 +862,7 @@ def _check_range_claims(
 
 
 def _can_train_frl(link: LinkLimits) -> bool:
-    # FRL training uses SCDC and selectors 2–9 require 600 MHz TMDS.
+    # This editor models FRL training with SCDC and limits selectors 2–9 to 600 MHz TMDS.
     return (link.scdc and 340 < link.forum_mhz <= 600 and 0 < link.frl < len(FRL_GBPS)
             and (link.frl == 1 or link.forum_mhz == 600))
 
@@ -861,9 +914,14 @@ def _fits_link(s: Signal, link: LinkLimits, formats: _HdmiFormats | None = None,
         return True
     if not _can_train_frl(link):
         return False
-    if link.frl > 6 or not s.h_total:
-        # Our metering model stops at selector 6 and needs a complete line.
-        return s.pixel_clock_khz <= nominal
+    if not s.h_total:
+        # A clock-only estimate cannot authorize a new FRL signal.
+        return formats is None and s.pixel_clock_khz <= nominal
+    if link.frl > _frl.MAX_MODELED_RATE:
+        # Prove a route at a modeled rate. Retain the actual selectors in
+        # both inventories for reductions and comparisons of inherited modes.
+        link = replace(link, frl=_frl.MAX_MODELED_RATE)
+        _, nominal = _clock_limits(s, link, only_420)
     wire = _wire_signal(s)
     key = (wire, only_420)
     if s.pixel_clock_khz > nominal:
@@ -969,7 +1027,7 @@ _DSC_MIN_FRL = {
 def _dsc_targets(s: Signal, link: LinkLimits, *, only_420: bool) -> Iterable[tuple[int | None, bool]]:
     """Yield bpp × 16 and paired sampling. None requests a calculated primary."""
     wire = _wire_signal(s)
-    minimum = _DSC_MIN_FRL.get(wire) if link.dsc_frl <= 6 else None
+    minimum = _DSC_MIN_FRL.get(wire)
     if only_420:
         # A listed native primary cannot be lowered to fit a smaller buffer.
         if not link.dsc_flags & 8 and (native := _DSC_PRIMARY_420.get(wire)):
@@ -1003,12 +1061,9 @@ def _can_retain_dsc(s: Signal, link: LinkLimits, *, only_420: bool) -> bool:
     if (s.interlaced or not link.hdmi or not _can_train_frl(link) or not 0 < link.dsc_frl <= link.frl
             or link.dsc_flags & required != required or not s.h_total or not s.pixel_clock_khz):
         return False
+    if link.dsc_frl > _frl.MAX_MODELED_RATE:
+        link = replace(link, dsc_frl=_frl.MAX_MODELED_RATE)
     line_limit = link.dsc_kib * 1024
-    if link.dsc_frl > 6:
-        # No detailed metering for newer selectors. Retain the driver-derived
-        # scanline limit of two bytes per complete character.
-        chars = FRL_GBPS[link.dsc_frl] * 1_000_000 * s.h_total // (18 * s.pixel_clock_khz)
-        line_limit = min(line_limit, chars * 2)
     for bpp_x16, paired in _dsc_targets(s, link, only_420=only_420):
         # Select the first supported slice count for this format.
         divisor = 2 if paired else 1
@@ -1030,11 +1085,11 @@ def _can_retain_dsc(s: Signal, link: LinkLimits, *, only_420: bool) -> bool:
             if link.dsc_slices == 16 and (count > 12 or s.pixel_clock_khz > count * 340_000 * divisor):
                 break
             if bpp_x16 is None:
-                choice = _frl.primary(s, min(link.dsc_frl, 6), count, width, (7 if paired else 8) * 16)
+                choice = _frl.primary(s, link.dsc_frl, count, width, (7 if paired else 8) * 16)
                 if choice is None:
                     break
                 _, bpp_x16 = choice
-            elif link.dsc_frl <= 6 and not _frl.dsc_fits(s, link.dsc_frl, count, width, bpp_x16):
+            elif not _frl.dsc_fits(s, link.dsc_frl, count, width, bpp_x16):
                 break
             if _frl.chunk_bytes(count, width, bpp_x16) <= line_limit:
                 return True
@@ -1080,7 +1135,8 @@ def _check_signal(
     elif limits:
         _check_declared_range(s, limits, known, revision)
     if not _fits_link(s, link, formats, only_420=only_420):
-        raise ValueError(f"{context} exceeds the uncompressed HDMI link budget")
+        detail = " verified through 48 Gbit/s" if link.frl > _frl.MAX_MODELED_RATE else ""
+        raise ValueError(f"{context} exceeds the uncompressed HDMI link budget{detail}")
 
 
 def _check_references(edid: EdidData, *, draft: bool = False, repair_source: bool = False) -> None:
@@ -1358,7 +1414,8 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
     check_declarations(before, after, activation=activation)
     if Counter(new.reserved_stereo.values()) - Counter(old.reserved_stereo.values()):
         raise ValueError("Reserved DisplayID timing stereo code")
-    if Counter(new.misplaced.values()) - Counter(old.misplaced.values()):
+    if (Counter(new.invalid_lists.values()) - Counter(old.invalid_lists.values())
+            or Counter(new.misplaced.values()) - Counter(old.misplaced.values())):
         raise ValueError("Cannot change a timing in an unsupported carrier layout")
     unsupported = _unmatched_adaptive(after, new)
     if unsupported and (added := unsupported - _unmatched_adaptive(before, old)):
@@ -1367,9 +1424,11 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
     _check_range(old_range, new_range)
     if (old.modes and not new.modes) or (known and not any(new.supported())):
         raise ValueError("The candidate removes every advertised mode")
-    if before.base.edid_revision >= 4 and after.base.edid_revision >= 4:
+    if all(e.base.edid_revision >= 4 and e.base.raw[20] & 128 for e in (before, after)):
         old_bpc, new_bpc = (e.base.raw[20] >> 4 & 7 for e in (before, after))
-        if before.base.raw[20] & 128 and new_bpc > old_bpc and (old_bpc or new_bpc > 2):
+        # A reserved source is no stronger evidence than undefined depth.
+        # Reject a newly reserved destination with the field-specific checks.
+        if new_bpc != 7 and new_bpc > (2 if old_bpc in (0, 7) else old_bpc):
             raise ValueError("Digital color depth exceeds the original display capability")
     listed = _advertised(old)
     old_full = _advertised(old, full_only=True)
@@ -1384,7 +1443,8 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
         half = mode.source.endswith("4:2:0 only")
         # Preserve an inherited restriction outside our authoring profile.
         # An optional map entry cannot justify removing the full-rate path.
-        if half and new_link.hdmi and mode.code not in prior_half and not _hdmi_420_timing(mode.signal):
+        if (half and new_link.hdmi and mode not in new.misplaced and mode.code not in prior_half
+                and not _hdmi_420_timing(mode.signal)):
             raise ValueError(
                 f"In this editor, HDMI 4:2:0-only VIC {mode.code} requires "
                 "a progressive base timing of at least 590 MHz"
@@ -1473,6 +1533,9 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
         # Switching to a mode-dependent maximum also exposes unchanged aliases.
         old_extra = prior | {s for s, _ in retained}
         new_extra = inferred | {s for m, s in new_visible if s != m.signal}
+    if new_link.vrr_min and not new_link.vrr_max:
+        old_extra = old_extra | hdmi_vrr_unmodeled(before, old, old_link)
+        new_extra = new_extra | hdmi_vrr_unmodeled(after, new, new_link)
     _check_link(old_link, new_link, old_paths if old_link.vrr_min else (),
                 new_paths if new_link.vrr_min else (), old_extra, new_extra)
     if new_link.hdmi:
@@ -1538,9 +1601,15 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
             continue
         # DSC 1.2, the supported compressed bpp range, and native 4:2:0 when needed.
         dsc = 0xC8 if half else 0x88
+        changed_dsc_rate = old_link.dsc_frl != new_link.dsc_frl
+        if (changed_dsc_rate and new_link.dsc_frl >= _frl.MAX_MODELED_RATE
+                and _can_retain_dsc(signal, old_link, only_420=half)
+                and _can_retain_dsc(signal, new_link, only_420=half)):
+            # Both limits still include the same verified lower-rate route.
+            changed_dsc_rate = False
         if (_fits_link(signal, old_link, formats, only_420=half) or (old_link.scdc and not new_link.scdc)
                 or loses_transport(signal, half)
-                or old_link.dsc_frl != new_link.dsc_frl or old_link.dsc_slices != new_link.dsc_slices
+                or changed_dsc_rate or old_link.dsc_slices != new_link.dsc_slices
                 or old_link.dsc_mhz != new_link.dsc_mhz or old_link.dsc_kib != new_link.dsc_kib
                 or old_link.dsc_flags & dsc != new_link.dsc_flags & dsc):
             raise ValueError(f"Existing timing {signal.label} conflicts with the edited HDMI link budget")
@@ -1621,13 +1690,30 @@ def _tile_wires(document: EdidData, *, revision_zero: bool) -> Counter[bytes]:
     )
 
 
-def _legacy_displayid_issues(document: EdidData) -> Counter[tuple[str, bytes]]:
-    # Raw replacements and CRU drafts must pass the same check as the typed field editors.
-    return Counter(
-        issue for ext in document.extensions if ext.tag == 0x70 and ext.raw[1] < 0x20
-        for r in displayid_records(ext.raw) if r.revision == 0
-        for issue in legacy_field_issues(ext.raw[1], r.tag, r.payload)
-    )
+_LegacyFault = tuple[str, bytes]
+
+
+def _legacy_displayid_issues(
+    document: EdidData,
+) -> tuple[Counter[_LegacyFault], dict[bytes, tuple[int, Counter[_LegacyFault]]]]:
+    # An unrelated identity edit may retain a quirk, but repairing one
+    # topology cannot transfer its exception to a different retained ID.
+    total: Counter[_LegacyFault] = Counter()
+    tiles: dict[bytes, tuple[int, Counter[_LegacyFault]]] = {}
+    for ext in document.extensions:
+        if ext.tag != 0x70 or ext.raw[1] >= 0x20:
+            continue
+        for record in displayid_records(ext.raw):
+            if record.revision != 0:
+                continue
+            issues = tuple(legacy_field_issues(ext.raw[1], record.tag, record.payload))
+            total.update(issues)
+            if record.tag == 0x12:
+                identity = record.payload[13:22]
+                count, faults = tiles.get(identity, (0, Counter()))
+                faults.update(issues)
+                tiles[identity] = count + 1, faults
+    return total, tiles
 
 
 def _comparison(
@@ -1639,8 +1725,20 @@ def _comparison(
     if (_tile_wires(before, revision_zero=False) - _tile_wires(after, revision_zero=False)
             and _tile_wires(after, revision_zero=True) - _tile_wires(before, revision_zero=True)):
         raise ValueError("Rewriting a tile with an unknown header requires an offline draft")
-    if issues := _legacy_displayid_issues(after) - _legacy_displayid_issues(before):
-        issue, _ = next(iter(issues))
+    inherited, prior_tiles = _legacy_displayid_issues(before)
+    issues, tiles = _legacy_displayid_issues(after)
+    added = issues - inherited
+    for identity, (count, faults) in tiles.items():
+        if identity in prior_tiles:
+            prior_count, previous = prior_tiles[identity]
+            # Renaming a tile can merge two groups. Only new occurrences
+            # beyond the number of incoming records imply a transfer.
+            incoming = max(0, count - prior_count)
+            for fault, delta in (faults - previous).items():
+                if delta > incoming:
+                    added[fault] += delta - incoming
+    if added:
+        issue, _ = next(iter(added))
         raise ValueError(f"DisplayID 1.x: {issue}")
     old, new = inventory(before), inventory(after)
     new.require_complete()
@@ -1662,7 +1760,9 @@ def validate_candidate(original: bytes, candidate: bytes) -> None:
     if original[18:20] != candidate[18:20] or (original[20] ^ candidate[20]) & 128:
         raise ValueError("EDID version or analog/digital interface differs from the target")
     check_hardware_claims(before, after)
-    prior, proposed = _timing_support(before, old), _timing_support(after, new)
+    restricted = any(mode.dsc_passthrough for mode in old.supported())
+    prior = _timing_support(before, old, paths=restricted)
+    proposed = _timing_support(after, new, paths=restricted)
     if added := proposed.features - prior.features:
         feature = min(name for name, _ in added)
         raise ValueError(f"Original display does not advertise {feature} for this timing")
@@ -1674,13 +1774,17 @@ def validate_candidate(original: bytes, candidate: bytes) -> None:
     # A retained depth or clock conflict cannot excuse a new loss of CTA coverage.
     if proposed.outside_cta_420 - prior.outside_cta_420:
         raise ValueError("DisplayID 4:2:0 timing falls outside the restricted CTA timing set")
-    # A DTD border or composite sync can still yield the same mono signal
-    # in Linux. An inherited alias is never positive evidence for a new mode.
-    stereo_only = prior.stereo_only - prior.mono
-    if stereo_only and any(
-        wire in stereo_only or _wire_signal(wire, drm_transport=True) in stereo_only
-        for wire in proposed.mono - prior.mono
+    # DisplayID 2.1a Table 4-17 restricts the whole Type VII block. An
+    # unchanged target or a second copy of the flag cannot authorize clearing it.
+    passthrough = {wire for feature, wire in prior.features if feature == "DSC pass-through"}
+    if passthrough and any(
+        _matches_restriction(wire, passthrough)
+        for wire, _, _ in proposed.without_passthrough - prior.without_passthrough
     ):
+        raise ValueError("The original display advertises this timing only with DSC pass-through "
+                         "for the requested stereo and color sampling options")
+    stereo_only = prior.stereo_only - prior.mono
+    if stereo_only and any(_matches_restriction(wire, stereo_only) for wire in proposed.mono - prior.mono):
         raise ValueError("The original display advertises this timing only in stereo")
     if not any(new.supported()):
         raise ValueError("Display override contains no usable video modes")

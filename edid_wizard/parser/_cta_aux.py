@@ -10,6 +10,7 @@ from __future__ import annotations
 from .models import DolbyAudio, Hdr10Plus, InfoFrameBlock, ProductInformation
 
 HDR10_PREFIX = b"\x01\x8b\x84\x90"
+OUI_UWA = b"\x03\x75\x04"
 DOLBY_AUDIO_PREFIX = b"\x11\x46\xd0\0"
 
 

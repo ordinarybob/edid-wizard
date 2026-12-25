@@ -117,6 +117,7 @@ def test_dpvl_bad_checksum_is_inspectable_and_explicit_removal_only_recovers_a_d
     (0x0D, "64", "transmission blanking"),
     (0x0E, "06", "transmission blanking"),
     (0x0F, "3f", "bits at byte 0x0F"),
+    (0x14, "19 99", "bits at byte 0x15"),  # Appendix F sets reserved bit 15.
     (0x15, "d9", "bits at byte 0x15"),
     (0x1B, "17", "bits at byte 0x1B"),
     (0x22, "2a", "bits at byte 0x22"),
@@ -128,6 +129,7 @@ def test_dpvl_bad_checksum_is_inspectable_and_explicit_removal_only_recovers_a_d
     (0x23, "11 29", "gamma table depth"),  # Blue, green and red independently exceed 16.
     (0x23, "2a 2a", "gamma table depth"),
     (0x23, "0a 45", "gamma table depth"),
+    (0x23, "29 4a", "gamma table depth"),  # Appendix F gives 18 red bits in little-endian order.
 ])
 def test_invalid_dpvl_fields_survive_inspection_but_cannot_be_delivered(offset, wire, reason):
     valid = _source(extensions=(_packet(),))
@@ -238,14 +240,15 @@ def test_resolution_copy_reserves_dpvl_defaults_before_matching():
 
 def test_dpvl_packet_mask_follows_the_example_without_reversing_16_bit_words():
     # Appendix F, p. 84 shows 00 00 00 FF for all optional packets.
-    # For the 16-bit color word, Tables 5-2 and 5-8 take precedence over the example.
+    # Tables 5-2, 5-8 and 5-11 encode its 10-bit RGB 5/4 and gamma as little-endian words.
     data = bytearray(_packet()[:127])
     data[0x14:0x16] = bytes.fromhex("99 19")
+    data[0x23:0x25] = bytes.fromhex("4a 29")
     for mask in range(256):
         data[0x1A] = mask
         info = parse_dpvl_block(_block(data))
         assert info.packet_mask == mask
-        assert info.color_formats == 1 and info.rgb_bits == (10, 10, 10)
+        assert info.color_formats == 1 and info.rgb_bits == info.gamma_bits == (10, 10, 10)
     for pos in (0x17, 0x18, 0x19):
         data[pos] = 1
         with pytest.raises(ValueError, match="packet bits"):

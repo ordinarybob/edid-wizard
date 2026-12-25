@@ -94,7 +94,7 @@
         }
 
         const standardSizes = [];
-        function standardTimings(base) {
+        function standardTimings(base, issue) {
             const first = base.edid_revision < 3 ? "1:1" : "16:10";
             const rows = Array.from({length: 8}, (_, index) => {
                 const row = base.standard_timings[index];
@@ -112,6 +112,12 @@
                 values.set(height, fingerprint(height));
                 return [...controls, height];
             });
+            if (issue) {
+                const body = field("standard-timings-body");
+                for (const input of list("input,select", body)) input.disabled = true;
+                body.prepend(ui.node("p", issue.message, "workspace-warning mod-record-choice"));
+                return;
+            }
             sections.set(rows, () => {
                 if (!rows.flat().some(changed)) return null;
                 const timings = [];
@@ -136,7 +142,7 @@
                 ui.node("p", warning, "workspace-warning mod-record-choice"));
         }
 
-        function baseFields(base, propertyText) {
+        function baseFields(base, propertyText, timingIssues) {
             for (const section of ["base-identity", "established-timings", "standard-timings", "detailed-timings"]) {
                 field(section).hidden = false;
             }
@@ -150,10 +156,11 @@
                 const entries = [
                     ["screen-width", "screen_width_cm", features.screen_width_cm],
                     ["screen-height", "screen_height_cm", features.screen_height_cm],
-                    ["gamma", "gamma", features.gamma, "gamma"],
+                    ["gamma", "gamma", features.gamma, base.edid_revision < 3 ? "float" : "gamma"],
                 ];
                 if (base.edid_revision === 4 && features.video_input.is_digital) {
-                    const code = [null, 6, 8, 10, 12, 14, 16].indexOf(features.video_input.bit_depth);
+                    const code = (parseInt(base.raw.slice(40, 42), 16) >> 4) & 7;
+                    field("digital-bit-depth").querySelector('[value="7"]').hidden = code !== 7;
                     entries.push(["digital-bit-depth", "digital_bit_depth", code]);
                 }
                 bindOperation("set_base_features", entries);
@@ -187,7 +194,7 @@
             sections.set(existing, () => existing.some(changed) ? operation("set_established_timings", {
                 timings: existing.filter(input => input.checked).map(input => input.dataset.timing),
             }) : null);
-            standardTimings(base);
+            standardTimings(base, timingIssues?.standard);
         }
 
         function singleRecord(cta, anchor, matches) {
@@ -337,10 +344,7 @@
             }
             for (const item of cta.audio_data_block || []) {
                 const row = ui.node("div", null, "workspace-list-row");
-                const channels = item.max_channels == null ? "" : ` · ${item.max_channels} ch`;
-                const label = api.opaqueAudioLabel(item) || `Format ${item.format_code}${channels}`;
-                const rates = item.sample_rates_khz.length ? item.sample_rates_khz.join(", ") + " kHz" : "No sample rates";
-                const description = label + " · " + rates;
+                const {description} = api.audioProfile(item);
                 row.append(ui.node("span", description), removeButton(operation("remove_audio_format",
                     {record_index: item.record_index, index: item.index}, index), description));
                 field("audio-list").append(row);
@@ -627,7 +631,7 @@
             if (!snapshot) return;
             const parsed = snapshot.data.parsed;
             selected = {cta: parsed.cta, cta_index: parsed.cta_index, free: snapshot.data.document.free_descriptors};
-            baseFields(parsed.base, snapshot.data.document.property_text);
+            baseFields(parsed.base, snapshot.data.document.property_text, snapshot.data.document.timing_list_issues);
             parsed.base.detailed_timings.forEach((item, i) => timing(item, i, "base"));
             if (parsed.cta && parsed.cta_index != null) {
                 const cta = parsed.cta;

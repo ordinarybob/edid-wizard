@@ -93,6 +93,23 @@ def select_did(page):
     page.get_by_label("Resolution block", exact=True).select_option(label="Block 3 · DisplayID 1.2")
 
 
+@pytest.mark.parametrize(("version", "revision", "digital"), [
+    (1, 2, True), (1, 3, True), (1, 3, False), (1, 4, True), (2, 3, True),
+])
+def test_input_controls_follow_base_revision(display_page, version, revision, digital):
+    block = bytearray(_display())
+    block[18:20] = bytes([version, revision])
+    block[20] = 128 if digital else 0
+    page = start(display_page, checksum_block(block))
+    page.get_by_label("Edit properties…", exact=True).select_option("0")
+    form = dialog(page)
+    form.wait_for()
+    assert form.locator("[data-field=dfp_compatible]").count() == int(digital and (version, revision) == (1, 3))
+    assert form.locator("[data-field=default_gtf]").count() == int(revision < 4)
+    assert form.locator("[data-field=digital_interface]").count() == int(digital and revision == 4)
+    assert current(page) == checksum_block(block)
+
+
 @pytest.mark.parametrize(("tag", "operation", "label"), [
     (0xFC, "set_monitor_name", "Monitor name"),
     (0xFF, "set_monitor_serial", "Serial text descriptor"),

@@ -123,14 +123,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     # Base block features
     if b.features is not None:
         feat = b.features
-        vi = feat.video_input
-        if vi.is_digital:
-            depth_str = f"{vi.bit_depth}-bit" if vi.bit_depth else "unspecified depth"
-            iface_str = vi.interface if vi.interface else "unspecified"
-            print(f"Video input:     digital, {depth_str}, {iface_str}")
-        else:
-            print("Video input:     analog")
         labels = dict(fields)
+        print(f"Video input:     {labels['Video Input']}")
         if feat.aspect_ratio is not None:
             print(f"Screen aspect:   {labels['Screen Aspect Ratio']}")
         else:
@@ -163,6 +157,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             for name, code in (("Max FRL Rate", hf.max_frl_rate), ("DSC FRL Rate", hf.dsc_frl_rate)):
                 speed = f"{validation.FRL_GBPS[code]} Gbit/s" if code < len(validation.FRL_GBPS) else "reserved"
                 print(f"  {name}:           {code} ({speed})")
+            if hf.version == 1 and 0 < hf.max_frl_rate < len(validation.FRL_GBPS):
+                print("  FRL training:           EDID does not report the negotiated rate or lane lock.")
             vrr = _format_vrr(edid)
             if vrr == "-":
                 vrr = "disabled" if hf.vrr_min_present else "not advertised"
@@ -208,6 +204,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             hdr = format_hdr(edid)
             print(f"  HDR Static EOTF: {hdr['HDR Static EOTF']}")
             print(f"  HDR Static Metadata Type 1: {hdr['HDR Static Metadata Type 1']}")
+            if "Max Luminance Code" in hdr:
+                print("  Desired content luminance from EDID")
             for label, key in (("Max luminance", "Max Luminance"), ("Max frame avg", "Max Frame Avg Luminance"),
                                ("Min luminance", "Min Luminance")):
                 if key + " Code" in hdr:
@@ -378,7 +376,8 @@ def _link_summary(edid: EdidData, *, raw: bool = False) -> tuple[str, str, str, 
             ranges.extend(f"DisplayID {band.min_hz}-{band.max_hz} Hz" for band in ext.decoded.adaptive_sync)
     try:
         if interval := drm_vrr_range(edid):
-            ranges.append(f"DP range {interval[0]}-{interval[1]} Hz")
+            source = "" if raw else " (base EDID)"
+            ranges.append(f"DP range {interval[0]}-{interval[1]} Hz{source}")
     except ValueError:
         ranges.append("DP range ?")
     vrr = ", ".join(dict.fromkeys(ranges)) or "-"

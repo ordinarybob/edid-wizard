@@ -15,12 +15,16 @@ from ._capabilities import (
     cta_420_vics,
     declaration_issues,
     displayid_420_limit,
+    drm_eld_audio,
+    drm_mso,
     drm_reads_vdb,
+    drm_tile,
     hdmi_sink_profile,
+    hdmi_tmds_advice,
     sdr_bound_issues,
     stereo_interfaces,
 )
-from .layout import displayid_header_issue, displayid_order_issue
+from .layout import displayid_header_issue, displayid_order_issue, vtb_sections
 from .modes import CTA_MODES, DMT_MODES, DMT_STANDARD_CODES, VideoMode, cta_timing_variants
 from .parser import CtaBlock, DisplayIdBlock, DisplayRangeLimits, EdidData, Y420CapabilityMap
 from .parser._common import SRGB_CHROMATICITY
@@ -34,6 +38,9 @@ from .parser.models import (
     HdmiVsdb,
     HfVsdb,
     NativeVideoResolution,
+    ProductInformation,
+    VideoCapability,
+    VtbBlock,
 )
 from .signals import (
     _DISPLAYID_ASPECTS,
@@ -45,6 +52,7 @@ from .signals import (
     _table_signal,
     _timing_descriptor,
     displayid_aspect_code,
+    drm_standard_signal,
     inventory,
     standard_signal,
     video_code,
@@ -61,15 +69,6 @@ class _Observation:
     # Each aggregate range has one observation. Treat its ends independently.
     below: float = 0
     above: float = 0
-
-
-def _drm_standard(document: EdidData, signal: Signal) -> Signal | None:
-    base = document.base
-    if signal.width == 1366:  # The inventory already applied drm_mode_std's HDTV fixup.
-        return signal
-    match = _implicit.standard(signal.width, signal.height, int(signal.rate), base.edid_revision,
-                               base.display_range_limits, bool(base.raw[20] & 128), drm=True)
-    return _table_signal(match) if match else None
 
 
 def _drm_dtd_size(width: int, height: int, interlaced: bool) -> bool:
@@ -98,7 +97,7 @@ def drm_mode_omission(document: EdidData, mode: Mode) -> str:
         return f"{name} descriptors in EDID 1.0"
     if name in ("Standard", "Additional standard"):
         if revision < 2:
-            if not _drm_standard(document, signal):
+            if not drm_standard_signal(document, signal):
                 return "standard timings without a DMT match in EDID 1.0 or 1.1"
         elif not signal.pixel_clock_khz:
             return "standard timing code 20 20 (legacy padding)"
@@ -194,7 +193,7 @@ def drm_mode_signal(document: EdidData, mode: Mode) -> Signal | None:
         # edid_est_modes substitutes DMT 15h only for EDID byte 37, bit 7.
         return _table_signal(DMT_MODES[0x15])
     if mode.source in ("Standard", "Additional standard"):
-        return _drm_standard(document, signal)
+        return drm_standard_signal(document, signal)
     # drm_cvt_modes and drm_mode_displayid_formula both call drm_cvt_mode.
     # The kernel keeps the whole-kHz clock and selects sync from the width
     # before cell rounding. Keep the separate VESA interpretation in inventory.
@@ -420,6 +419,9 @@ def _base(document: EdidData) -> Iterator[str]:
     b = document.base.raw
     if b[18] != 1 or b[19] > 4:
         yield f"Unrecognized EDID version {b[18]}.{b[19]}."
+    if b[18:20] == b"\x01\x04" and not b[23]:
+        yield ("Base gamma byte 00h decodes to 1.00 by the EDID 1.4 formula. "
+               "Table 3.13 starts at 01h. Verify the display’s transfer characteristic.")
     # Setting the flag is optional. Invalid affirmative claims are checked by declaration_issues.
     if b[19] >= 3 and b[25:35] == SRGB_CHROMATICITY and not b[24] & 4 and b[23] == 120:
         yield "The chromaticity coordinates match sRGB, but the sRGB flag is clear."
@@ -562,25 +564,51 @@ def _displayid(document: EdidData, sections: list[DisplayIdBlock], modes: Invent
     if display and not (first.timings or first.enumerated_timings or any(t.preferred for t in timings)):
         yield "DisplayID does not identify a preferred timing."
     if display:
-        # Embedded CTA timings follow CTA rules.
+        # CTA can establish 4:2:0 support for Table 3-1. Only native timings
+        # participate in the DisplayID clock and restricted-set comparisons.
         explicit = {
             wire for mode in modes.supported() if mode.ycbcr420 and mode.source.startswith("DisplayID ")
             for wire in _displayid_420_signals(document, mode)
         }
-        if not explicit:
-            return
         present, minimum = displayid_420_limit(sections)
         if not present:
-            yield "DisplayID declares 4:2:0 timings without display interface features."
-        elif minimum is None:
+            if explicit or cta_420_vics(document) or any(mode.ycbcr420 for mode in modes.supported()):
+                yield "This display advertises 4:2:0 timings without display interface features in DisplayID."
+            return
+        if not explicit:
+            return
+        if minimum is None:
             yield "DisplayID declares 4:2:0 timings but no interface specifies a 4:2:0 color depth."
         elif any(s.pixel_clock_khz < minimum for s in explicit):
             yield "DisplayID declares a 4:2:0 timing below the minimum interface pixel rate."
-        if present and (allowed := _cta_420_signals(document)) and explicit - allowed:
+        if (allowed := _cta_420_signals(document)) and explicit - allowed:
             yield "DisplayID declares a 4:2:0 timing outside the restricted CTA timing set."
 
 
 _STANDARD_PAIRS = {_table_signal(DMT_MODES[code]): pair for code, pair in DMT_STANDARD_CODES.items()}
+
+
+def _type_x_interpretations(index: int, block: DisplayIdBlock) -> Iterator[_Observation]:
+    """Table 4-23 marks byte 6's refresh and horizontal fields for seven bytes only."""
+    for timing in block.enumerated_timings:
+        if timing.timing_type != "Type X":
+            continue
+        row = block.data_blocks[timing.record_index]
+        if row.revision != 0x20:
+            continue
+        start = timing.slot * 8
+        raw = row.payload[start:start + 8]
+        fields = []
+        if raw[6] & 3 and timing.nominal_hz is not None:
+            fields.append(f"{timing.nominal_hz:g} Hz")
+        if raw[6] & 0x1C and timing.h_blank is not None:
+            fields.append(f"{timing.h_blank} pixels of horizontal blanking")
+        if fields:
+            yield _Observation(
+                f"Extension {index}, byte {timing.offset}: this eight-byte Type X timing uses "
+                f"{' and '.join(fields)}. Other readers may ignore the corresponding bits in byte 6.",
+                ("eight-byte Type X", raw),
+            )
 
 
 def _type_x_preference(document: EdidData, t: DisplayIdEnumeratedTiming) -> bytes | None:
@@ -594,7 +622,7 @@ def _type_x_preference(document: EdidData, t: DisplayIdEnumeratedTiming) -> byte
     if pair and len(base.standard_timings) < 8:
         # Only suggest a base pair if Linux also interprets it as this signal.
         declared = standard_signal(pair, base.edid_revision, base)
-        if declared != signal or _drm_standard(document, signal) != signal:
+        if declared != signal or drm_standard_signal(document, signal) != signal:
             return None
     return pair
 
@@ -687,6 +715,9 @@ def _hdmi_profile_notes(document: EdidData) -> Iterator[str | _Observation]:
     """Check HDMI declarations in the physical extensions."""
     if not hdmi_sink_profile(document):
         return
+    for ext in document.extensions:
+        if isinstance(ext.decoded, CtaBlock) and (advice := hdmi_tmds_advice(ext.decoded)):
+            yield advice
     video, legacy, cta_tags = _hdmi_cta_codes(document)
     # Neither the base interface nor the VSDB establishes an HDMI edition.
     for hdmi, vic in HDMI_VICS.items():
@@ -737,7 +768,55 @@ def _hdmi_profile_notes(document: EdidData) -> Iterator[str | _Observation]:
         )
 
 
+# Linux 7.4-rc3 hdmi-codec.c, lines 193–280 and 326–380. Keep the lookup
+# order. Each row gives the allocation code, required ELD mask and number
+# of speaker positions. The requested PCM channel count can be larger.
+_ASOC_ALLOCATIONS: dict[int, tuple[tuple[int, int, int], ...]] = {
+    2: (
+        (0x00, 0x01, 2),
+    ),
+    4: (
+        (0x03, 0x07, 4), (0x02, 0x05, 3), (0x01, 0x03, 3),
+    ),
+    6: (
+        (0x0B, 0x0F, 6), (0x0A, 0x0D, 5), (0x09, 0x0B, 5), (0x08, 0x09, 4), (0x07, 0x17, 5),
+        (0x06, 0x15, 4), (0x05, 0x13, 4), (0x04, 0x11, 3),
+    ),
+    8: (
+        (0x13, 0x4F, 8), (0x1F, 0x2F, 8), (0x12, 0x4D, 7), (0x1E, 0x2D, 7), (0x11, 0x4B, 7),
+        (0x1D, 0x2B, 7), (0x10, 0x49, 6), (0x1C, 0x29, 6), (0x0F, 0x1F, 7), (0x1B, 0x37, 7),
+        (0x0E, 0x1D, 6), (0x1A, 0x35, 6), (0x0D, 0x1B, 6), (0x19, 0x33, 6), (0x0C, 0x19, 5),
+        (0x18, 0x31, 5), (0x17, 0x27, 6), (0x16, 0x25, 5), (0x15, 0x23, 5), (0x14, 0x21, 4),
+        (0x0B, 0x0F, 6), (0x0A, 0x0D, 5), (0x09, 0x0B, 5), (0x08, 0x09, 4), (0x07, 0x17, 5),
+        (0x06, 0x15, 4), (0x05, 0x13, 4), (0x04, 0x11, 3), (0x03, 0x07, 4), (0x02, 0x05, 3),
+        (0x01, 0x03, 3),
+    ),
+}
+
+
+def _asoc_allocation(eld: int, channels: int) -> tuple[int, int] | None:
+    if eld == 0:
+        return 0, 2
+    for code, mask, count in _ASOC_ALLOCATIONS.get(channels, ()):
+        if eld & mask == mask:
+            return code, count
+    return None
+
+
 def _extensions(document: EdidData, modes: Inventory) -> Iterator[str | _Observation]:
+    selected, maxima = drm_eld_audio(document)
+    for channels in maxima:
+        if selected is None or channels <= 2:
+            continue
+        choice = _asoc_allocation(selected, channels)
+        if choice is None or choice[1] < channels:
+            detail = ("finds no matching allocation" if choice is None
+                      else f"selects allocation {choice[0]:02X}h with {choice[1]} speaker positions")
+            yield _Observation(
+                f"Linux ELD selects speaker mask {selected:02X}h. For {channels}-channel PCM requests, "
+                f"the Linux ASoC HDMI codec {detail}. Check the actual audio route.",
+                ("selected Linux ELD speaker allocation", bytes([selected, channels])),
+            )
     displayid: dict[int, list[DisplayIdBlock]] = defaultdict(list)
     svds: dict[int, tuple[int, int]] = {}
     maps: list[tuple[int, int, Y420CapabilityMap]] = []
@@ -746,6 +825,14 @@ def _extensions(document: EdidData, modes: Inventory) -> Iterator[str | _Observa
     has_vfpdb = has_nvrdb = False
     native = 0
     total = len(document.base.detailed_timings)
+    for (index, row), wire in modes.invalid_lists.items():
+        if not index:  # Base warnings already identify the individual reserved fields.
+            continue
+        yield _Observation(
+            f"Extension {index}, descriptor {row + 1} has an unsupported 0x{wire[3]:02X} timing list header "
+            f"({wire[:6].hex(' ')}). It cannot establish display support.",
+            ("CTA timing list header", wire),
+        )
     for section in document.extensions:
         block = section.decoded
         if digital_zero_crossover(section.raw):
@@ -754,8 +841,21 @@ def _extensions(document: EdidData, modes: Inventory) -> Iterator[str | _Observa
                 f"Extension {section.index}: {DIGITAL_ZERO_CROSSOVER}",
                 ("DI-EXT crossover", bytes((section.raw[2], section.raw[8]))),
             )
+        if isinstance(block, VtbBlock):
+            _, codes, _ = vtb_sections(section.raw)
+            for slot, (wire, timing) in enumerate(zip(codes, block.cvt_timings, strict=True)):
+                preferred = timing.unsupported_preference
+                if preferred is not None:
+                    yield _Observation(
+                        f"Extension {section.index}, VTB timing {slot + 1} ({wire.hex(' ').upper()}) "
+                        f"prefers {preferred} Hz without listing it as supported. "
+                        f"The VTB fallback is {timing.preferred_rate} Hz.",
+                        ("VTB preference", wire),
+                    )
+            continue
         if isinstance(block, DisplayIdBlock):
             displayid[block.version_major].append(block)
+            yield from _type_x_interpretations(section.index, block)
         elif isinstance(block, CtaBlock):
             total += len(block.detailed_timings)
             native = max(native, block.raw[3] & 15 if block.revision >= 2 else 0)
@@ -789,6 +889,32 @@ def _extensions(document: EdidData, modes: Inventory) -> Iterator[str | _Observa
                             f"Standard Timing ID {pair.hex(' ').upper()}. CTA-861.7 prefers that code in {target}.",
                             ("Type X standard", pair),
                         )
+            # CTA-861.7 Table 122 sends the most significant octet last.
+            # Both IEEE OUI and CID have M=0, even for historical X=1 assignments.
+            if isinstance(r.decoded, ProductInformation) and r.decoded.version == 0 and len(r.payload) == 5:
+                yield _Observation(
+                    f"Extension {section.index}, byte {r.offset} declares CTA product name version 0 "
+                    "without a name.",
+                    ("empty CTA product name", r.payload[1:4]),
+                )
+            if isinstance(r.decoded, ProductInformation) and r.decoded.identifier and r.payload[3] & 1:
+                identifier = r.decoded.identifier
+                yield _Observation(
+                    f"Extension {section.index}, byte {r.offset} has CTA manufacturer ID {identifier}. "
+                    "Its first octet has the group bit set. Check the company ID and byte order. "
+                    "The product block stores the three bytes least significant first.",
+                    ("CTA manufacturer group bit", identifier),
+                )
+            if isinstance(r.decoded, HfVsdb) and r.decoded.version == 1:
+                hf = r.decoded
+                if 7 <= hf.max_frl_rate <= 9 or (hf.dsc_1p2 and 7 <= hf.dsc_frl_rate <= 9):
+                    yield _Observation(
+                        f"Extension {section.index}, byte {r.offset} advertises an FRL rate above 48 Gbit/s. "
+                        "Linux DRM 7.4-rc3 decodes this in the EDID, but its SCDC status reader rejects "
+                        "live rate codes 7–9. EDID Wizard checks complete lines through 48 Gbit/s. "
+                        "Check the negotiated rate and lane lock separately.",
+                        ("HDMI SCDC status reader", 7),
+                    )
             if isinstance(r.decoded, HfVsdb) and r.decoded.dsc_1p2 and r.decoded.dsc_max_chunk_code == 0:
                 yield _Observation(
                     f"Extension {section.index}, byte {r.offset} uses HDMI DSC chunk code 0. "
@@ -811,12 +937,36 @@ def _extensions(document: EdidData, modes: Inventory) -> Iterator[str | _Observa
             if isinstance(r.decoded, HdmiAudio) and r.decoded.descriptors:
                 yield _Observation(
                     f"Extension {section.index}, byte {r.offset} uses deprecated HDMI 3D audio descriptors. "
-                    "Multistream support alone does not require them.", ("legacy HDMI 3D audio", r.payload[2:]),
+                    "This follows edid-decode. Multistream support alone does not require them.",
+                    ("legacy HDMI 3D audio", r.payload[2:]),
                 )
+            if isinstance(block, CtaBlock) and isinstance(r.decoded, VideoCapability):
+                scan = r.decoded.it_overunderscan
+                if scan in (1, 2) and (scan == 2) != block.underscan:
+                    fixed, default = ("underscan", "overscan") if scan == 2 else ("overscan", "underscan")
+                    yield _Observation(
+                        f"Extension {section.index}, byte {r.offset} specifies fixed IT {fixed}, "
+                        f"but the CTA header defaults to {default}. Check both scan settings.",
+                        ("IT scan conflict", scan),
+                    )
             if isinstance(r.decoded, Y420CapabilityMap):
                 maps.append((section.index, r.offset, r.decoded))
             if r.tag == 4:
                 mask = int.from_bytes(r.payload, "little")
+                # DRM passes only the low seven bits of the selected speaker byte.
+                # Zero takes the stereo fallback. The Raspberry Pi codec also has
+                # a two-channel bypass, so this is advice specific to the route.
+                if mask & 0x7E and not mask & 1:
+                    low = mask & 0x7F
+                    effective = selected == low
+                    selection = (f"Linux ELD selects speaker mask {low:02X}h. Some" if effective
+                                 else "If this block supplies the ELD speaker byte, some")
+                    yield _Observation(
+                        f"Extension {section.index}, byte {r.offset} omits front left and right. "
+                        f"{selection} Linux ASoC HDMI drivers can reject even stereo PCM. "
+                        "Check the audio route before editing.",
+                        ("ELD without front speakers", low), above=int(effective),
+                    )
                 if mask & 0x40:
                     yield _Observation(
                         f"Extension {section.index}, byte {r.offset} sets speaker bit 6. "
@@ -824,11 +974,28 @@ def _extensions(document: EdidData, modes: Inventory) -> Iterator[str | _Observa
                         "CTA-861-J map uses bit 3 for LS/RS and bit 6 for BL/BR.",
                         ("speaker bit 6", 6),
                     )
-                if deprecated := mask & ~0x7F:
+                # The decoder checks all bits above 6. Only 7–18 have
+                # matching positions in the Room Configuration mask.
+                if mask & 0x7FF80:
+                    detail = ""
+                    eld = mask & 0x7F
+                    if eld == 0x07:
+                        detail = (" Linux ASoC sees 07h if this block supplies the ELD speaker byte. "
+                                  "Its HDMI codec has no six-channel PCM match for that byte.")
+                    elif eld == 0x0F:
+                        detail = (" Linux ASoC sees 0Fh if this block supplies the ELD speaker byte. "
+                                  "Its HDMI codec maps eight-channel PCM to six positions (allocation 0Bh).")
                     yield _Observation(
                         f"Extension {section.index}, byte {r.offset} uses deprecated speaker assignments "
-                        "in the edid-decode CTA-861-J check. Use Room Configuration for extended speaker positions.",
-                        ("speaker assignments", deprecated),
+                        "in the edid-decode CTA-861-J check. Use Room Configuration for extended speaker positions."
+                        + detail,
+                        ("speaker assignments", mask & 0x7FFFF),
+                    )
+                if mask & 0x80000:
+                    yield _Observation(
+                        f"Extension {section.index}, byte {r.offset} uses deprecated speaker bit 19 (TPLS/TPRS). "
+                        "Room Configuration reserves this bit.",
+                        ("legacy speaker bit", 19),
                     )
             if r.tag == 7 and len(r.payload) >= 3 and r.payload[0] == 5 and r.payload[2] & 0x0E:
                 yield _Observation(
@@ -953,4 +1120,20 @@ def compare_observations(before: EdidData, after: EdidData) -> tuple[list[str], 
         prior = remaining[item.issue].pop()
         if item.below <= prior.below and item.above <= prior.above:
             existing.add(item.text)
-    return [item.text for item in current], existing
+    # These effects are visible on a parsed draft even if another field
+    # prevents a checked export. Keep them separate from link validation.
+    warnings = [item.text for item in current]
+    if any(ext.tag == 0x70 and ext.error for doc in (before, after) for ext in doc.extensions):
+        # An unreadable section does not establish that a declaration disappeared.
+        return warnings, existing
+    prior_streams, next_streams = drm_mso(before)[0], drm_mso(after)[0]
+    if prior_streams != next_streams:
+        warnings.append(
+            f"Linux DRM sees the DisplayID multi-SST stream count change from {prior_streams} to {next_streams}. "
+            "Zero means no active stream declaration. Check the panel’s separate eDP link configuration."
+        )
+    if drm_tile(before) is not None and drm_tile(after) is None:
+        warnings.append(
+            "Linux DRM will lose the tile topology. The desktop may show separate regions of one display."
+        )
+    return warnings, existing

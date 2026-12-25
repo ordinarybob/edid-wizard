@@ -37,3 +37,7 @@ See [the source index](sources.csv) and [the field checks](rules.csv) for editio
 - [Language codes and compressed bytes](languages.csv) cover the 506 distinct three-letter spellings in the [Library of Congress export](https://www.loc.gov/standards/iso639-2/ascii_8bits.html). [Twenty pairs](aliases.csv) have bibliographic and terminology forms. The private range QAA through QTZ is allowed separately.
 - [Numeric country codes](countries.csv) include every row with ISO codes in the [UN M49 overview](https://unstats.un.org/unsd/methodology/m49/overview/) plus code 158 from the [UN methodology notes](https://unstats.un.org/unsd/methodology/m49/), confirmed alongside TW and TWN by [Statistics Canada](https://www.statcan.gc.ca/en/media/3216#page=7). The reference includes leading zeros.
 - The checks combine an odd-numbered country with every language and an English label with every listed country. The low country bit shares an octet with the high language bits. These tests catch overlap and misplaced bits.
+
+## Inspecting a product identifier
+
+[JetKVM's default record](https://github.com/jetkvm/kvm/blob/d5afd0ac2a15/internal/native/video.go#L21) puts 30 52 53 on the wire. CTA-861.7 Table 122 places the most significant octet last, giving 53-52-30. Its first octet sets the group bit. The reverse ordering has the same checksum. EDID Wizard reports the issue and keeps the bytes. Verify an assignment with the manufacturer before changing it. A display name cannot establish ownership.

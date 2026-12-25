@@ -12,6 +12,8 @@ import pytest
 
 from edid_wizard import system
 from edid_wizard.backup import create_backup, list_backups
+from edid_wizard.editor import review_document
+from tests.test_displayport import _port
 
 DP = "card0-DP-1"
 HDMI = "card0-HDMI-A-1"
@@ -66,6 +68,22 @@ def device(tmp_path, monkeypatch, lg_g4_raw):
         monkeypatch.setattr(system, "_lock", lambda fd: None)
     monkeypatch.setattr(system, "_write_once", target.program)
     return target
+
+
+@pytest.mark.parametrize("activate", [False, True])
+def test_dsc_only_timing_can_be_exported_but_not_staged_or_applied(device, activate):
+    port = "3a0292 81 00 0a 0f"
+    device.original = _port(port, flags=9, split=True)
+    device.candidate = _port(port, flags=1, split=True)
+    (device.drm / DP / "edid").write_bytes(device.original)
+
+    issue = "only with DSC pass-through"
+    review = review_document(device.original, device.candidate)
+    assert review["valid_export"] and not review["can_activate"]
+    assert any(issue in error for error in review["activation_errors"])
+    with pytest.raises(ValueError, match=issue):
+        device.apply(activate=activate)
+    assert not device.commands and not device.backup.exists()
 
 
 @pytest.mark.parametrize("initial", ["absent", "same", "different"])

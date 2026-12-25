@@ -56,7 +56,7 @@ The Linux release index uses keys such as `displayport/DP05`. The `check` column
 | `installed_probes` | The family checker called the named function, such as `check.py#wire`, while checking the installed wheel. Several rules can share one probe. |
 | `notes` | A `partial` or `unavailable` row has a note or `none` in place of an executable check. |
 
-For ED-082 and DP11 the release also runs the pinned Linux readers in user space against in-memory transports. It compares every transfer for 256 EDID block addresses and the logical reads and returned data for [eight DPCD cases](displayport/receiver.csv). The offline probes independently check the assembled EDID and expected receiver selections. Physical bus activity and negotiated link settings remain outside those checks.
+For ED-082 and DP11 the release also runs the pinned Linux readers in user space against in-memory transports. It compares every transfer for 256 EDID block addresses and the logical reads and returned data for [eleven DPCD cases](displayport/receiver.csv). The offline probes independently check the assembled EDID and expected receiver selections. Physical bus activity and negotiated link settings remain outside those checks.
 
 The `status` column describes the basis for each rule. Read it separately from the test evidence.
 

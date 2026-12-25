@@ -2,7 +2,7 @@
 (() => {
     "use strict";
     const {workspace: ws, editorFields: fields, baseDescriptorConflict, isForumRecord, unsupportedVendor,
-        limitRestrictions, opaqueAudioLabel, dcmValues} = window.EDIDWIZ;
+        limitRestrictions, audioProfile, dcmValues} = window.EDIDWIZ;
     const {node, button, choices, hint, title, labelOf, labelled} = fields;
     const root = document.getElementById("organizer");
     const center = document.getElementById("center-panel");
@@ -604,6 +604,10 @@
                 "Restore a first timing before checked export or use on a display.",
         });
     }
+    function timingListIssue(group,document=doc) {
+        const issues=document?.timing_list_issues || {};
+        return group==="combined" ? issues.additional || issues.standard : issues[group];
+    }
     function listMenu(group,label,ext=null) {
         const entries=[];
         if (group==="established") {
@@ -638,6 +642,25 @@
         if (!ext || saved) entries.push([draftVtbReset(group,ext,saved) ? "Reset as offline draft" : "Reset list",
             ()=>resetList(group,label,ext)]);
         const menu=listActions(label,entries);
+        if (!ext && menu) {
+            const original=ws.originalDocument();
+            const reset=menu.options[menu.options.length-1];
+            if (timingListIssue(group)?.blocked) menu.disabled=true;
+            if (timingListIssue(group,original)?.blocked) {
+                reset.disabled=true;
+                reset.textContent+=" · Invalid original descriptor header";
+            }
+            if ((group==="standard" || group==="combined") &&
+                    doc.extensions.some(e=>e.tag===16 && parseInt(e.raw.slice(8,10),16)>0)) {
+                const clear=menu.options[1];
+                clear.disabled=true;
+                clear.textContent+=" · Clear VTB standard timings first";
+                if (!reset.disabled && original?.base.standard_timings.length<8) {
+                    reset.disabled=true;
+                    reset.textContent+=" · Clear VTB standard timings first";
+                }
+            }
+        }
         if (ext?.tag===16 && saved && menu) {
             const [offset,size]={detailed:[2,18],cvt:[3,3],standard:[4,2]}[group];
             const count=e=>parseInt(e.raw.slice(2*offset,2*offset+2),16);
@@ -717,8 +740,7 @@
             const one=record && prior.length===1 && current.length===1 && saved.index===record.index;
             const names=items.slice(0,3).map(item=>{
                 if (kind!=="Audio") return "VIC "+item.vic+(item.native?" native":"");
-                return opaqueAudioLabel(item) || fields.audioName(catalog,item.format_code,item.format_code_extension)+
-                    (item.max_channels?" "+item.max_channels+" ch":"");
+                return audioProfile(item).description;
             });
             if (items.length>3) names.push("+"+(items.length-3));
             const source="block "+parent.index+", record "+(saved.index+1)+" · "+kind+" · "+names.join(", ");
@@ -898,7 +920,10 @@
             else if (partialVtbBase(group,ext)) reason="Fill all eight base standard timing slots first.";
             if (reason) edit.disabled=true;
         }
-        return row(label+" ("+values.length+")",summary || reason || "Empty",inline(edit,listMenu(group,label,ext)));
+        const issue=!ext && timingListIssue(group);
+        if (issue) edit.disabled=true;
+        const detail=issue ? [summary,issue.message].filter(Boolean).join(" · ") : summary || reason || "Empty";
+        return row(label+" ("+values.length+")",detail,inline(edit,listMenu(group,label,ext)));
     }
 
     function identifiers(e) {
@@ -917,8 +942,10 @@
                 reviewNote:"Reordering keeps each occupied slot. Changing the number of rows fills the eight base slots "+
                     "first, then the additional descriptors in groups of six.",
             });
+            const issue=timingListIssue("combined");
+            if (issue) together.disabled=true;
             panel.append(row("Combined standard ("+timings.length+")",
-                "Move resolutions between the base and additional lists.",
+                issue?.message || "Move resolutions between the base and additional lists.",
                 inline(together,listMenu("combined","Combined standard"))));
         }
         if (!e && b.edid_revision >= 4) {
@@ -1409,23 +1436,15 @@
             const fixed={...context.fixed,index};
             const ctx={...context,fixed};
             const t=video ? catalog.cta_modes[item.vic] : item;
-            let label,caption,other;
+            let label,caption,other,description;
             const controls=inline();
             if (video) {
                 label="VIC "+item.vic+(t?" · "+t.width+" × "+t.height+(t.interlaced?"i":"p")+" · "+t.refresh_hz+" Hz":"");
                 caption=[t?.aspect,item.native?"Native":null,restricted?"4:2:0 only":item.y420_capable?"4:2:0":null,
                     restricted?null:"Position "+item.svd_index,t?.transmission].filter(Boolean).join(" · ");
             } else if (audio) {
-                const extension=item.format_code_extension;
-                label=fields.audioName(catalog,item.format_code,extension);
-                if (label) {
-                    caption=[item.max_channels ? item.max_channels+" channels" : null,item.sample_rates_khz.join(", ")+" kHz",
-                        item.bit_depths?.length ? item.bit_depths.join("/")+" bit":null].filter(Boolean).join(" · ");
-                } else {
-                    label=opaqueAudioLabel(item);
-                    caption="Hex bytes "+r.payload.slice(index*6,index*6+6).match(/../g).join(" ");
-                    other=otherAudioButton(r,context,index);
-                }
+                ({label,caption,description}=audioProfile(item));
+                if (item.cru_channels!=null) other=otherAudioButton(r,context,index);
             } else {
                 label=item.description || labelOfTiming(item);
                 caption=[item.code ? "DMT "+item.code : null,item.method?.toUpperCase(),mhz(item),
@@ -1442,10 +1461,10 @@
                 }
             } else if (video) controls.append(actionButton("Edit","set_video_mode",ctaOptions("set_video_mode",ctx,item)));
             else if (wireTag(r)===42) controls.append(actionButton("Edit","set_cta_type10",ctaOptions("set_cta_type10",ctx,item)));
-            controls.append(...reorder(index,items.length,label,destination=>direct("move_"+type,
+            controls.append(...reorder(index,items.length,description || label,destination=>direct("move_"+type,
                 {...fixed,[video||audio?"new_index":"destination"]:destination},context)));
             controls.append(actionButton("Remove","remove_"+type,{...context,direct:true,
-                fixed:video?{...fixed,vic:item.vic}:fixed,heading:"Remove "+label}));
+                fixed:video?{...fixed,vic:item.vic}:fixed,heading:"Remove "+(description || label)}));
             pane.append(row(label,caption,controls));
         });
         return pane;

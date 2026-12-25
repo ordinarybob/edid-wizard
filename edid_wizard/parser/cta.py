@@ -685,6 +685,10 @@ def _decode_record(cta: CtaBlock, record: CtaRecord, index: int) -> object | Non
         return mapping
     if code == 18:
         audio = parse_hdmi_audio(data)
+        if audio.non_mixed and audio.max_streams == 1:
+            # The stream flag does not shift or truncate the legacy descriptor rows.
+            record.error = "HDMI non-mixed audio needs multiple streams"
+            warnings.append(f"CTA audio block at offset {record.offset}: {record.error}")
         cta.hdmi_audio = cta.hdmi_audio or audio
         return audio
     if code == 19:
