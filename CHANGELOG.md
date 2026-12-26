@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.3
+
+### Display failsafes and automatic recovery
+
+- **Reversible live tests by default.** Testing an EDID on a connected display now starts a 15-second timed trial that reverts automatically if you don't confirm the picture. Unsupervised changes on your only connected local monitor are blocked unless remote access (such as SSH) is active or explicitly overridden.
+- **Crash-proof trial watchdog.** Live trials are supervised by an independent background watchdog so rollback still restores your display if the terminal, browser, or desktop session crashes or is force-closed.
+- **Instant bad-signal rollback and desktop recovery.** If the display link fails to train after a change, EDID Wizard rolls back immediately, quarantines the bad candidate, restores desktop monitor layouts (GNOME, KDE, XFCE), and re-enables the output if the compositor turned it off.
+- **Timing protection and unplug/swap guard.** Newly added custom timings with dangerously short vertical blanking are rejected before live activation, and temporary live overrides automatically clear if the display is unplugged or swapped for another monitor.
+- **Safe-by-default startup overrides.** Saving an override for future boots now uses automatic next-boot recovery by default: unconfirmed test boots automatically reboot and restore your previous setup, and permanent installs without trial recovery require a verified live test on the current boot.
+- **Visible recovery boot menu.** Active boot-time firmware overrides keep a 5-second boot menu visible in GRUB and `systemd-boot` whenever the menu was hidden or set to zero, and restore the original settings on removal.
+- **Fallback for blank resets and interrupted trials.** If resetting an override on a virtual or bridge driver leaves an empty EDID, EDID Wizard replays the saved baseline EDID automatically. Corrupted or interrupted boot trials fall back cleanly to the monitor's native EDID.
+
 ## 0.3.2
 
 ### Display inspection and delivery

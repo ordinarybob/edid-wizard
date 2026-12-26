@@ -1202,10 +1202,15 @@ def test_review_defers_inaccessible_default_to_mandatory_backup_check(single, li
     assert not live.device.commands and not live.notices and not live.device.backup.exists()
 
 
-def test_write_rejects_valid_input_and_option_changes_before_backup(single, live, tmp_path, capsys):
+def test_write_rejects_valid_input_and_option_changes_before_backup(single, live, tmp_path, capsys, monkeypatch):
     key = approval(single, capsys)
     assert approval(single, capsys) == key
-    for extra in (["--stage"], ["--grace", "30"], ["--backup-dir", str(tmp_path / "other")]):
+    for extra in (
+        ["--stage"],
+        ["--grace", "30"],
+        ["--no-trial", "--allow-single-display-unsupervised"],
+        ["--backup-dir", str(tmp_path / "other")],
+    ):
         assert main([*single, *extra, *key]) == 64
     assert main(["write", HDMI, single[2], *key]) == 64
     live.active.write_bytes(live.device.previous)
@@ -1216,6 +1221,8 @@ def test_write_rejects_valid_input_and_option_changes_before_backup(single, live
     assert not live.device.backup.exists() and not (tmp_path / "other").exists()
     assert not live.device.commands and not live.notices
     # Direct confirmation keeps its existing semantics when the pin is omitted.
+    monkeypatch.setattr(sys, "stdin", Mock(isatty=Mock(return_value=True)))
+    monkeypatch.setattr(system, "await_confirmation", lambda *_: True)
     assert main([*single, "--confirm"]) == 0
     assert live.active.read_bytes() == live.device.previous
 
@@ -1296,7 +1303,8 @@ def test_group_binds_order_and_every_edid_before_the_first_write(command, live, 
 
 
 @pytest.mark.parametrize(("fixture", "extra", "writer"), [
-    ("single", [], "write_edid_to_drm"),
+    ("single", ["--no-trial", "--allow-single-display-unsupervised"], "write_edid_to_drm"),
+    ("single", [], "write_trial"),
     ("single", ["--stage"], "write_edid_to_drm"),
     ("single", ["--grace", "30"], "write_trial"),
     ("command", [], "write_group_trial"),
@@ -1400,7 +1408,11 @@ def test_persist_binds_resolved_method_paths_flags_and_edids(lab, capsys, monkey
     args = ["persist", PORT, str(lab.file)]
     key = approval(args, capsys)
     assert approval([*args, "--method", "udev"], capsys) == key
-    for extra in (["--grace"], ["--oneshot"], ["--previous-installation-id", "a" * 32]):
+    for extra in (
+        ["--no-grace", "--allow-untested", "--allow-single-display-unsupervised"],
+        ["--oneshot"],
+        ["--previous-installation-id", "a" * 32],
+    ):
         assert main([*args, *extra, *key]) == 64
     with monkeypatch.context() as changed:
         changed.setattr(persist, "auto_select_method", lambda connector: ("systemd", None, None, False))

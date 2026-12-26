@@ -10,7 +10,7 @@ from collections.abc import Collection
 from dataclasses import replace
 from typing import Any
 
-from . import system
+from . import _quarantine, persist, system
 from ._cli_common import (
     EX_GENERIC,
     EX_OK,
@@ -28,8 +28,12 @@ from ._cli_common import (
 from ._cli_files import backup_location, save_copy
 from ._invariants import validate_complete_edid
 from ._naming import validate_connector
+from .diagnostics import assess_signal_stress
 from .interchange import load_edid
+from .parser import parse_edid
 from .persist._state import admin_cli, digest
+
+_DEFAULT_WRITE_GRACE = 15
 
 
 def _review_override(connector: str, original: bytes, *, dry_run: bool) -> bytes:
@@ -87,23 +91,42 @@ def cmd_write(args: argparse.Namespace) -> int:
     connector = args.connector
     validate_connector(connector)
     dry_run, key = review_request(args)
-    stage = getattr(args, "stage", False)
+    stage = bool(getattr(args, "stage", False))
+    no_trial = bool(getattr(args, "no_trial", False))
+    allow_single = bool(getattr(args, "allow_single_display_unsupervised", False))
+    clear_q = bool(getattr(args, "clear_quarantine", False))
     seconds = getattr(args, "grace", None)
     word = getattr(args, "confirm_word", None)
-    trial = seconds is not None or word is not None
+    explicit_trial = seconds is not None or word is not None
+    if no_trial and explicit_trial:
+        raise UsageError("--no-trial cannot be combined with --grace or --confirm-word")
+    if no_trial and stage:
+        raise UsageError("--no-trial cannot be combined with --stage")
+    if stage and explicit_trial:
+        raise UsageError("--stage cannot be combined with an interactive trial")
+    if allow_single and not no_trial:
+        raise UsageError("--allow-single-display-unsupervised requires --no-trial")
+    trial = not stage and not no_trial
     if trial:
-        seconds = 30 if seconds is None else seconds
+        if seconds is None:
+            seconds = 30 if word is not None else _DEFAULT_WRITE_GRACE
         word = "KEEP" if word is None else word
         system.validate_confirmation(seconds, word)
-        if stage:
-            raise UsageError("--stage cannot be combined with an interactive trial")
-        if not dry_run and (sys.stdin is None or not sys.stdin.isatty()):
-            raise UsageError("An interactive terminal is required for a display trial")
+    elif no_trial:
+        system.check_unsupervised_single_display(
+            connector, allow_override=allow_single, action="unsupervised live write",
+        )
     if not dry_run:
         system.require_root("write")
+        if trial and (sys.stdin is None or not sys.stdin.isatty()):
+            raise UsageError("An interactive terminal is required for a display trial")
     candidate = load_edid(args.input, getattr(args, "input_format", "auto"))
     actual = system.read_edid_from_drm(connector)
     system.validate_connector_candidate(connector, actual, candidate)
+    if not dry_run:
+        _quarantine.check_not_quarantined(connector, candidate, clear=clear_q)
+    elif not clear_q:
+        _quarantine.check_not_quarantined(connector, candidate, clear=False)
     directory = getattr(args, "backup_dir", None)
     backup = backup_location(directory, default=system._DEFAULT_BACKUP_DIR)
     expected = None
@@ -113,11 +136,18 @@ def cmd_write(args: argparse.Namespace) -> int:
             print(f"Dry run for {connector}. The current EDID and override will be backed up before writing.")
             print(f"Active SHA-256:   {active}")
             print(f"Proposed SHA-256: {proposed}")
+            driver_info = system.inspect_connector_driver(connector)
+            if driver_info.note:
+                print(f"Warning: {driver_info.note}")
+            for finding in assess_signal_stress(parse_edid(actual), parse_edid(candidate)):
+                print(f"Warning: {finding.message}")
         expected = _review_override(connector, actual, dry_run=dry_run)
-        review = check_review(
-            key, "write", [(connector, active, proposed)], override=digest(expected),
-            stage=stage, grace=seconds, confirm_word=word, backup_dir=backup,
-        )
+        review_extras: dict[str, Any] = {
+            "override": digest(expected), "stage": stage, "grace": seconds, "confirm_word": word, "backup_dir": backup,
+        }
+        if no_trial:
+            review_extras["no_trial"] = True
+        review = check_review(key, "write", [(connector, active, proposed)], **review_extras)
     if stage:
         print("Staging skips the mode scan. Linux may report the new EDID immediately.", flush=True)
     if dry_run:
@@ -133,9 +163,12 @@ def cmd_write(args: argparse.Namespace) -> int:
 
     if trial:
         assert seconds is not None and word is not None
+        trial_extra: dict[str, Any] = {"trial_timeout": float(seconds) + 45.0}
+        if clear_q:
+            trial_extra["clear_quarantine"] = True
         with system.write_trial(
             connector, candidate, confirm=True, activate=True, backup_dir=directory, expected_original=actual,
-            expected_override=expected,
+            expected_override=expected, **trial_extra,
         ) as (snapshot, keep):
             _recovery(snapshot)
             print(f"Check the picture. Type {word!r} and press Enter within {seconds}s to keep it.", flush=True)
@@ -145,10 +178,12 @@ def cmd_write(args: argparse.Namespace) -> int:
         if not confirmed:
             logger.error("Trial not confirmed. Restored the previous override state.")
             return EX_GENERIC
+        persist.record_live_trial_witness(connector, actual, candidate)
     else:
+        write_extra: dict[str, Any] = {"clear_quarantine": True} if clear_q else {}
         snapshot = system.write_edid_to_drm(
             connector, candidate, confirm=True, activate=not stage, backup_dir=directory, expected_original=actual,
-            expected_override=expected,
+            expected_override=expected, **write_extra,
         )
         _recovery(snapshot)
     if stage:
@@ -220,7 +255,9 @@ def cmd_write_group(args: argparse.Namespace) -> int:
         print(f"Confirmation word: {word!r}")
         print(review_hint(review))
         return preview_exit(args)
-    with system.write_group_trial(edits, confirm=True, backup_dir=args.backup_dir) as (snapshots, keep):
+    with system.write_group_trial(
+        edits, confirm=True, backup_dir=args.backup_dir, trial_timeout=float(seconds) + 45.0,
+    ) as (snapshots, keep):
         for snapshot in snapshots:
             print(snapshot.connector)
             _recovery(snapshot)
@@ -231,6 +268,9 @@ def cmd_write_group(args: argparse.Namespace) -> int:
     if not confirmed:
         logger.error("Trial not confirmed. Restored the previous override state on all displays.")
         return EX_GENERIC
+    for edit in edits:
+        assert edit.original is not None
+        persist.record_live_trial_witness(edit.connector, edit.original, edit.candidate)
     print(f"Verified the active EDIDs on {len(edits)} displays. These overrides are temporary.")
     return EX_OK
 
@@ -239,6 +279,9 @@ def _print_status(connector: str, current: system.OverrideStatus, result: dict[s
     connected = "unknown" if current.connection_unknown else current.connected
     active = "unknown" if current.connection_unknown else current.active
     print(f"{connector}  connected={connected}  override active={active}")
+    driver_info = system.inspect_connector_driver(connector)
+    if driver_info.note:
+        print(f"Note: {driver_info.note}")
     if current.activation_issue:
         print(current.activation_issue)
     elif current.active:

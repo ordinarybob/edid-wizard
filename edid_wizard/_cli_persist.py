@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shlex
 import subprocess
@@ -69,10 +70,19 @@ def cmd_persist(args: argparse.Namespace) -> int:
     validate_connector(connector)
     dry, key = review_request(args)
     method = args.method
-    grace = bool(getattr(args, "grace", False))
+    explicit_grace = getattr(args, "grace", None) is True
     oneshot = bool(getattr(args, "oneshot", False))
+    no_grace = bool(getattr(args, "no_grace", False))
+    allow_untested = bool(getattr(args, "allow_untested", False))
+    allow_single = bool(getattr(args, "allow_single_display_unsupervised", False))
     rehearse = bool(getattr(args, "rehearse", False))
-    _flags(method, grace, oneshot, rehearse, getattr(args, "dry_run", False))
+    if no_grace and (explicit_grace or oneshot):
+        raise UsageError("--no-grace cannot be combined with --grace or --oneshot")
+    if no_grace and rehearse:
+        raise UsageError("--no-grace cannot be combined with --rehearse")
+    if (allow_untested or allow_single) and not no_grace:
+        raise UsageError("--allow-untested and --allow-single-display-unsupervised require --no-grace")
+    _flags(method, explicit_grace, oneshot, rehearse, getattr(args, "dry_run", False))
     if rehearse and key is not None:
         raise UsageError("--review-sha256 cannot be combined with --rehearse")
     previous_id = getattr(args, "previous_installation_id", None)
@@ -83,6 +93,7 @@ def cmd_persist(args: argparse.Namespace) -> int:
             raise UsageError("Supply the 32-digit hexadecimal --previous-installation-id shown by the dry run")
     if not dry:
         system.require_root("persist")
+    grace = explicit_grace
     if rehearse:
         if dry:
             return preview_exit(args)
@@ -97,7 +108,21 @@ def cmd_persist(args: argparse.Namespace) -> int:
         actual = system.read_edid_from_drm(connector)
         owner = validate_delivery(connector, actual, candidate)
         method, loader, image, recovery = persist.preflight_install(connector, method)
+        if not explicit_grace and not oneshot and not no_grace:
+            if method == "udev" and not persist._paths.uses_systemd_udev():
+                oneshot, grace = True, False
+            else:
+                grace, oneshot = True, False
         _flags(method, grace, oneshot, rehearse, dry)
+        if not grace and not oneshot:
+            persist.require_permanent_persist_safety(
+                connector,
+                actual,
+                candidate,
+                allow_untested=allow_untested,
+                allow_single_display_unsupervised=allow_single,
+                state_dir=Paths().state,
+            )
         previous = previous_id
         if dry:
             previous = persist.preflight_candidate(
@@ -479,6 +504,7 @@ def cmd_unpersist(args: argparse.Namespace) -> int:
 def cmd_grace_revert(args: argparse.Namespace) -> int:
     validate_connector(args.connector)
     identifier = _installation_id(args)
+    emergency = bool(getattr(args, "emergency_fallback", False) or os.environ.get("INVOCATION_ID"))
     result = persist.run_grace_revert(
         args.connector, installation_id=identifier, rehearse=getattr(args, "rehearse", False),
         state_dir=getattr(args, "state_dir", None) or persist.GRACE_STATE_DIR,
@@ -487,6 +513,20 @@ def cmd_grace_revert(args: argparse.Namespace) -> int:
         firmware_dir=getattr(args, "firmware_dir", None),
         edid_dir=getattr(args, "edid_dir", None),
         rules_dir=getattr(args, "rules_dir", None),
+        emergency_fallback=emergency,
+    )
+    print(f"{args.connector}: {result}")
+    return EX_OK
+
+
+@command
+def cmd_grace_deadline(args: argparse.Namespace) -> int:
+    validate_connector(args.connector)
+    identifier = _installation_id(args)
+    result = persist.run_grace_deadline(
+        args.connector,
+        installation_id=identifier,
+        state_dir=getattr(args, "state_dir", None) or persist.GRACE_STATE_DIR,
     )
     print(f"{args.connector}: {result}")
     return EX_OK

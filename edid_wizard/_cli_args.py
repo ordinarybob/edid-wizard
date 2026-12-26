@@ -470,8 +470,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--stage", action="store_true",
         help="Write the override without requesting a mode scan. Linux may report the new EDID immediately.",
     )
-    write.add_argument("--grace", type=int, metavar="SECONDS", help="Try to undo the trial unless confirmed in time")
-    write.add_argument("--confirm-word", help="Trial confirmation word (default KEEP). Implies a 30s trial")
+    write.add_argument(
+        "--grace", type=int, default=None, metavar="SECONDS",
+        help="Seconds to confirm the live display trial before undo (default 15s unless --no-trial or --stage)",
+    )
+    write.add_argument(
+        "--confirm-word", default=None, help="Trial confirmation word (default KEEP). Implies a 30s trial",
+    )
+    write.add_argument(
+        "--no-trial", action="store_true",
+        help="Apply immediately without an interactive confirmation countdown "
+             "(refused on a sole active local display without SSH or serial recovery)",
+    )
+    write.add_argument(
+        "--allow-single-display-unsupervised", action="store_true",
+        help="Permit --no-trial on a sole active local display without an SSH or serial recovery session",
+    )
+    write.add_argument(
+        "--clear-quarantine", action="store_true",
+        help="Clear a recorded link-failure quarantine marker for this connector and candidate before testing",
+    )
 
     group = sub.add_parser("write-group", help="Test distinct EDIDs together, with one timed confirmation")
     boot_group = sub.add_parser("persist-group", help="Stage reviewed systemd boot trials for multiple displays")
@@ -588,11 +606,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--previous-installation-id", metavar="ID",
         help="Required with --confirm to replace the installation identified by the dry run",
     )
-    install.add_argument("--grace", action="store_true", help="Arm a trial for the next boot")
+    install.add_argument(
+        "--grace", action="store_true", default=None,
+        help="Arm automatic trial recovery for the next boot (default when systemd is available)",
+    )
     install.add_argument("--rehearse", action="store_true", help="Exercise recovery without installing EDID bytes")
     install.add_argument(
         "--oneshot", action="store_true",
-        help="Start a udev trial now. Use the separate confirm command on this boot to keep the rule for later boots",
+        help="Start a udev trial now (default for udev when systemd is unavailable). "
+             "Use the separate confirm command on this boot to keep the rule for later boots",
+    )
+    install.add_argument(
+        "--no-grace", "--permanent", dest="no_grace", action="store_true",
+        help="Install permanently without next-boot trial recovery "
+             "(requires a confirmed live trial on this boot or --allow-untested)",
+    )
+    install.add_argument(
+        "--allow-untested", action="store_true",
+        help="Allow --no-grace without a confirmed live display trial on this boot",
+    )
+    install.add_argument(
+        "--allow-single-display-unsupervised", action="store_true",
+        help="Permit --no-grace --allow-untested on a sole active local display without SSH or serial recovery",
     )
     _input(install)
     _confirm(install, preview=True)
@@ -684,7 +719,24 @@ def build_parser() -> argparse.ArgumentParser:
     revert = sub.add_parser("grace-revert", help="Run boot-time recovery for a specific installation")
     revert.add_argument("connector")
     revert.add_argument("--rehearse", action="store_true")
+    revert.add_argument(
+        "--emergency-fallback", action="store_true",
+        help="Quarantine a broken trial to native display EDID if normal predecessor restoration fails",
+    )
     _identifier(revert)
     for directory in ("state", "service", "rehearsal-marker", "firmware", "edid", "rules"):
         revert.add_argument(f"--{directory}-dir")
+
+    watchdog = sub.add_parser("_trial-watchdog")
+    watchdog.add_argument("state_file")
+
+    live_guard = sub.add_parser("_live-udev-guard")
+    live_guard.add_argument("connector")
+    live_guard.add_argument("--runtime-dir")
+    live_guard.add_argument("--volatile-rules-dir")
+
+    deadline = sub.add_parser("_grace-deadline")
+    deadline.add_argument("connector")
+    _identifier(deadline)
+    deadline.add_argument("--state-dir")
     return p

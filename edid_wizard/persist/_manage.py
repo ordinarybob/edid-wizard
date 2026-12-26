@@ -43,6 +43,7 @@ from ._state import (
     reject_conflicts,
     validate_baseline,
 )
+from ._trial_witness import record_live_trial_witness
 from .firmware import FirmwareTarget, check_firmware_selector
 from .oneshot import witness
 from .systemd import render_service
@@ -280,6 +281,7 @@ def _publish_install(
         record.publish(tx)
         paths.extend(roots.trial_files(connector)[1:3])
         record.verify_active()
+        record_live_trial_witness(connector, original, data, state_dir=roots.state, current_boot=record.boot)
     else:
         record.check_writer()
     return InstallResult(
@@ -749,6 +751,8 @@ def remove_record(
                 tx.consume(record.record)
                 if any(regular_file(path) for path in record.files):
                     raise PersistError("Removal left owned files. Restoring the prior installation.")
+        if record.grace:
+            grace_driver._cancel_grace_deadline_timer(connector, state_dir=roots.state)
 
 
 def remove(

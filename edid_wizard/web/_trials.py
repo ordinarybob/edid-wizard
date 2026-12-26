@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import secrets
 import shlex
@@ -13,7 +14,7 @@ from typing import Any, TypedDict
 
 from flask import abort
 
-from .. import system
+from .. import persist, system
 from ..persist._state import admin_cli
 from ._http import Reviews, digest, failure, privilege
 
@@ -65,16 +66,25 @@ def _observe(target: _Target) -> dict[str, Any]:
 @contextmanager
 def _write(
     edits: list[system.DisplayEdit],
+    *,
+    timeout: int = 30,
 ) -> Iterator[tuple[list[system.OverrideSnapshot], Callable[[], None]]]:
+    watchdog_timeout = max(float(timeout) + 45.0, 90.0)
     if len(edits) == 1:
         edit = edits[0]
+        extra: dict[str, Any] = {}
+        if "trial_timeout" in inspect.signature(system.write_trial).parameters:
+            extra["trial_timeout"] = watchdog_timeout
         with system.write_trial(
             edit.connector, edit.candidate, confirm=True, activate=True, expected_original=edit.original,
-            expected_override=edit.expected_override,
+            expected_override=edit.expected_override, **extra,
         ) as (snapshot, keep):
             yield [snapshot], keep
     else:
-        with system.write_group_trial(edits, confirm=True) as result:
+        extra = {}
+        if "trial_timeout" in inspect.signature(system.write_group_trial).parameters:
+            extra["trial_timeout"] = watchdog_timeout
+        with system.write_group_trial(edits, confirm=True, **extra) as result:
             yield result
 
 
@@ -152,7 +162,7 @@ class Trial:
     def run(self, edits: list[system.DisplayEdit]) -> None:
         """Keep the same kernel lock for apply, decision, final readback and rollback."""
         try:
-            with _write(edits) as (snapshots, keep):
+            with _write(edits, timeout=self.timeout) as (snapshots, keep):
                 with self._lock:
                     if not self._recovery(edits, snapshots):
                         raise ValueError("The verified display does not match the reviewed target")
@@ -169,6 +179,10 @@ class Trial:
                     retain = self._state == "keeping"
                 if retain:
                     keep()
+            if retain:
+                for edit in edits:
+                    if edit.original is not None:
+                        persist.record_live_trial_witness(edit.connector, edit.original, edit.candidate)
             with self._lock:
                 self._state = "kept" if retain else "reverted"
                 self._lock.notify_all()

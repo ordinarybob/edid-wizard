@@ -552,6 +552,8 @@ def test_persist_check_identity_verify_all_bytes_and_remove(lab, method, monkeyp
     assert verify == ["verify", PORT, str(lab.file), "--installation-id", identifier]
     assert main([*verify, "--json"]) == 1
     assert not json.loads(capsys.readouterr().out)["ok"]
+    lab.boot = str(uuid.uuid4())
+    assert persist.run_grace_revert(PORT, state_dir=lab.roots.state, installation_id=identifier) == "record-test-boot"
     lab.active = display_variant()
     if method != "firmware":
         lab.override = lab.active

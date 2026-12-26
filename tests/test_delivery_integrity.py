@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from functools import partial
@@ -372,6 +373,10 @@ def test_cli_reviews_replacement_against_the_owned_original_without_resetting(de
     assert lab.device.commands == [reduced] and first.path.read_bytes() == reduced
     assert main([*request, "--previous-installation-id", first.installation_id, "--confirm"]) == 0
     assert first.path.read_bytes() == DISPLAY and lab.device.commands == [reduced]
+    lab.boot = str(uuid.uuid4())
+    assert persist.run_grace_revert(
+        PORT, state_dir=lab.roots.state, installation_id=lab.status()["installation_id"],
+    ) == "record-test-boot"
     assert apply_installed(PORT, lab.status()["installation_id"], state_dir=lab.roots.state)
     assert lab.node.read_bytes() == DISPLAY
 

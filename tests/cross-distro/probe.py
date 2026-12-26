@@ -55,7 +55,10 @@ def installed(fixture: Path) -> bytes:
 def preview(fixture: Path) -> tuple[int, str, str]:
     stdout, stderr = io.StringIO(), io.StringIO()
     with redirect_stdout(stdout), redirect_stderr(stderr):
-        status = cli.main(["persist", PORT, str(fixture), "--method", "firmware", "--dry-run"])
+        status = cli.main([
+            "persist", PORT, str(fixture), "--method", "firmware",
+            "--no-grace", "--allow-untested", "--allow-single-display-unsupervised", "--dry-run",
+        ])
     return status, stdout.getvalue(), stderr.getvalue()
 
 

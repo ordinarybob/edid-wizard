@@ -39,6 +39,8 @@ def _make_write_args(tmp_path, connector="card1-HDMI-A-1"):
         input=str(edid_file),
         confirm=True,
         backup=False,
+        no_trial=True,
+        allow_single_display_unsupervised=True,
     )
 
 

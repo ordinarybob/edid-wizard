@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from . import editor, validation
+from . import _live_guard, _watchdog, editor, validation
 from ._atomic import atomic_write
 from ._cli_args import build_parser
 from ._cli_common import EX_DATAERR as EX_DATAERR
@@ -46,6 +46,7 @@ from ._cli_linux import (
 from ._cli_model import cmd_export_model, cmd_model
 from ._cli_persist import (
     cmd_confirm,
+    cmd_grace_deadline,
     cmd_grace_revert,
     cmd_persist,
     cmd_persist_group,
@@ -587,6 +588,23 @@ def main(argv: list[str] | None = None) -> int:
     return _run_cli(argv)
 
 
+@command
+def _cmd_trial_watchdog(args: argparse.Namespace) -> int:
+    return _watchdog.run_watchdog_daemon(args.state_file)
+
+
+@command
+def _cmd_live_udev_guard(args: argparse.Namespace) -> int:
+    kwargs: dict[str, Any] = {}
+    if getattr(args, "runtime_dir", None):
+        kwargs["runtime_dir"] = args.runtime_dir
+    if getattr(args, "volatile_rules_dir", None):
+        kwargs["volatile_rules_dir"] = args.volatile_rules_dir
+    result = _live_guard.run_live_udev_guard(args.connector, **kwargs)
+    print(f"{args.connector}: {result}")
+    return EX_OK
+
+
 def _run_cli(argv: list[str] | None) -> int:
     args = build_parser().parse_args(argv)
     apply_log_format(args.log_format)
@@ -622,6 +640,9 @@ def _run_cli(argv: list[str] | None) -> int:
         "confirm": cmd_confirm,
         "verify": cmd_verify,
         "grace-revert": cmd_grace_revert,
+        "_trial-watchdog": _cmd_trial_watchdog,
+        "_live-udev-guard": _cmd_live_udev_guard,
+        "_grace-deadline": cmd_grace_deadline,
     }
     try:
         with _interruptible():

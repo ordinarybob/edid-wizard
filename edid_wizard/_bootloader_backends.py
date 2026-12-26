@@ -35,6 +35,12 @@ _EFIVAR_ATTR_PREFIX_LEN = 4
 # as a shell script during grub config regeneration.
 _GRUB_DEFAULT_BEGIN = "# BEGIN edid-wizard managed args"
 _GRUB_DEFAULT_END = "# END edid-wizard managed args"
+_GRUB_MENU_BEGIN = "# BEGIN edid-wizard managed recovery menu"
+_GRUB_MENU_END = "# END edid-wizard managed recovery menu"
+_GRUB_MENU_BODY = "GRUB_TIMEOUT=5\nGRUB_TIMEOUT_STYLE=menu"
+_LOADER_MENU_BEGIN = "# BEGIN edid-wizard managed recovery menu"
+_LOADER_MENU_END = "# END edid-wizard managed recovery menu"
+_LOADER_MENU_BODY = "timeout 5"
 
 # Recovery-entry filename suffix for BLS backends. Sibling of the
 # regular entry, e.g. <machine-id>-<kver>.conf gets a paired
@@ -1364,6 +1370,111 @@ class SystemdBootBackend(_BLSRecoveryMixin):
     def probe(cls) -> bool:
         return _active_loader_is_systemd_boot() is True
 
+    def supports_oneshot_entry(self) -> bool:
+        return shutil.which("bootctl") is not None
+
+    def arm_oneshot_recovery(self, entry_id: str) -> bool:
+        if not entry_id or not self.supports_oneshot_entry():
+            return False
+        res = _run(["bootctl", "set-oneshot", entry_id])
+        return res.returncode == 0
+
+    def _loader_conf_path(self) -> Path:
+        return self._resolve_entries_dir().parent / "loader.conf"
+
+    def _sync_loader_timeout(self, files: BootFiles, *, active: bool) -> None:
+        loader_conf = self._loader_conf_path()
+        if loader_conf.is_symlink() or not loader_conf.is_file():
+            return
+        text = _text(loader_conf)
+        _marker_block.assert_paired_markers(
+            text,
+            begin=_LOADER_MENU_BEGIN,
+            end=_LOADER_MENU_END,
+            context=str(loader_conf),
+            exc_factory=BootloaderInvocationError,
+        )
+        bare = _marker_block.rewrite_block(text, begin=_LOADER_MENU_BEGIN, end=_LOADER_MENU_END, body="")
+        body = _LOADER_MENU_BODY if (active and _loader_needs_visible_menu(bare)) else ""
+        updated = _marker_block.rewrite_block(text, begin=_LOADER_MENU_BEGIN, end=_LOADER_MENU_END, body=body)
+        if updated != text:
+            files.write(loader_conf, updated)
+
+    def install_recovery_entry(self, kernel_arg_to_strip: str) -> None:
+        with self._changes() as files:
+            super().install_recovery_entry(kernel_arg_to_strip)
+            self._sync_loader_timeout(files, active=True)
+
+    def remove_recovery_entry(self) -> None:
+        entries = self._entries(required=False)
+        managed = bool(entries and self._managed(entries))
+        with self._changes() as files:
+            super().remove_recovery_entry()
+            self._sync_loader_timeout(files, active=managed)
+
+
+def _loader_needs_visible_menu(bare_text: str) -> bool:
+    """Return True when systemd-boot loader.conf hides or skips the boot menu."""
+    effective: str | None = None
+    for line in bare_text.splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "timeout":
+            effective = parts[1].strip().lower()
+    if effective is None or effective in {"0", "menu-hidden", "menu-disabled"}:
+        return True
+    if effective == "menu-force":
+        return False
+    try:
+        return int(effective) <= 0
+    except ValueError:
+        return True
+
+
+def _grub_needs_visible_menu(bare_text: str) -> bool:
+    """Return True when /etc/default/grub hides the menu or sets a zero timeout."""
+    timeout: str | None = None
+    style: str | None = None
+    hidden: str | None = None
+    for m in re.finditer(
+        r"(?m)^[ \t]*(?:export[ \t]+)?(GRUB_TIMEOUT|GRUB_TIMEOUT_STYLE|GRUB_HIDDEN_TIMEOUT)=(.*)$",
+        bare_text,
+    ):
+        name, val = m[1], _grub_literal(m[1], m[2]).strip()
+        if name == "GRUB_TIMEOUT":
+            timeout = val
+        elif name == "GRUB_TIMEOUT_STYLE":
+            style = val.lower()
+        elif name == "GRUB_HIDDEN_TIMEOUT":
+            hidden = val
+    if hidden:
+        return True
+    if style in {"hidden", "countdown"}:
+        return True
+    if timeout is not None:
+        try:
+            if int(timeout) == 0:
+                return True
+        except ValueError:
+            return True
+    return False
+
+
+def _rewrite_grub_menu_block(text: str, *, active: bool) -> str:
+    _marker_block.assert_paired_markers(
+        text,
+        begin=_GRUB_MENU_BEGIN,
+        end=_GRUB_MENU_END,
+        context="/etc/default/grub",
+        exc_factory=BootloaderInvocationError,
+    )
+    bare = _marker_block.rewrite_block(text, begin=_GRUB_MENU_BEGIN, end=_GRUB_MENU_END, body="")
+    bare_no_args = _marker_block.rewrite_block(bare, begin=_GRUB_DEFAULT_BEGIN, end=_GRUB_DEFAULT_END, body="")
+    body = _GRUB_MENU_BODY if (active and _grub_needs_visible_menu(bare_no_args)) else ""
+    return _marker_block.rewrite_block(text, begin=_GRUB_MENU_BEGIN, end=_GRUB_MENU_END, body=body)
+
 
 def _grub_default_block_body(args: list[str]) -> str:
     """Prepend managed arguments so an existing -- still starts init's arguments."""
@@ -1655,6 +1766,21 @@ class _DefaultGrubMixin(_BootAdapter):
             if check_options:
                 _check_firmware_options([linux], grub=True)
 
+    def supports_oneshot_entry(self) -> bool:
+        if shutil.which("grub-reboot") is None:
+            return False
+        try:
+            defaults = re.findall(r"(?m)^[ \t]*(?:export[ \t]+)?GRUB_DEFAULT=(.*)$", self._read_default())
+            return bool(defaults and _grub_literal("GRUB_DEFAULT", defaults[-1]) == "saved")
+        except (OSError, BootloaderInvocationError):
+            return False
+
+    def arm_oneshot_recovery(self, entry_id: str) -> bool:
+        if not entry_id or not self.supports_oneshot_entry():
+            return False
+        res = _run(["grub-reboot", entry_id])
+        return res.returncode == 0
+
     def _render_default(self, arg: str, *, remove: bool, require_menu: bool = False) -> tuple[str, str]:
         text = self._read_default()
         current = _extract_managed_args(text)
@@ -1684,7 +1810,9 @@ class _DefaultGrubMixin(_BootAdapter):
             raise BootloaderInvocationError("Conflicting existing EDID mapping in managed GRUB options")
         if remove and result == original:
             return text, text
-        return text, _rewrite_managed_block(text, result.split())
+        updated = _rewrite_managed_block(text, result.split())
+        updated = _rewrite_grub_menu_block(updated, active=bool(_effective_mappings([result])))
+        return text, updated
 
     def _edit(self, arg: str, *, remove: bool) -> None:
         before, after = self._render_default(arg, remove=remove)

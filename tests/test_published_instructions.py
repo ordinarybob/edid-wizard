@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import sys
+import uuid
 from functools import partial
 from pathlib import Path
 
@@ -111,6 +112,10 @@ def test_verification_after_reboot_in_another_directory(delivery, tmp_path, monk
     monkeypatch.chdir(tmp_path)
     (tmp_path / source.name).write_bytes(export_edid(DISPLAY, "dat"))
     assert main(verify) != 0
+    delivery.boot = str(uuid.uuid4())
+    assert persist.run_grace_revert(
+        PORT, state_dir=delivery.roots.state, installation_id=record.installation_id,
+    ) == "record-test-boot"
     assert delivery.apply(record)
     assert main(verify) == 0
     monkeypatch.setattr(persist, "installed_method", lambda connector: _state.read_installation(connector).method)
@@ -131,7 +136,10 @@ def test_blocked_write_suggests_same_file_and_format_for_firmware_preview(delive
 
     monkeypatch.setattr(system, "write_edid_to_drm", blocked)
     monkeypatch.setattr(_lockdown, "detect_lockdown_mode", lambda: "integrity")
-    assert main(["write", PORT, source.name, "--input-format", "dat", "--confirm"]) != 0
+    assert main([
+        "write", PORT, source.name, "--input-format", "dat",
+        "--no-trial", "--allow-single-display-unsupervised", "--confirm",
+    ]) != 0
     advice = _advice("\n".join(item.getMessage() for item in caplog.records), "  ")
     assert advice == [
         "persist", PORT, str(source), "--input-format", "dat", "--method", "firmware", "--dry-run",

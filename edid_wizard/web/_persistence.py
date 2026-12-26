@@ -113,8 +113,13 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
     def api_persist() -> tuple[Response, int]:
         data = body(*DELIVERY, "connector", optional=(
             "dry_run", "method", "grace", "oneshot", "confirm", "previous_installation_id", "review_sha256",
+            "allow_untested", "allow_single_display_unsupervised",
         ))
-        dry, grace, once = (flag(data, name) for name in ("dry_run", "grace", "oneshot"))
+        dry = flag(data, "dry_run")
+        allow_untested = flag(data, "allow_untested")
+        allow_single = flag(data, "allow_single_display_unsupervised")
+        explicit_mode = "grace" in data or "oneshot" in data
+        grace, once = (flag(data, name) for name in ("grace", "oneshot"))
         if dry and flag(data, "confirm"):
             raise ValueError("Choose dry_run or confirmation, not both")
         if not dry:
@@ -147,6 +152,19 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
             if system.read_edid_from_drm(connector) != original:
                 abort(409, "The display changed since preview. Read the connector again.")
             resolved, loader, image, recovery = persist.preflight_install(connector, method)
+            if not explicit_mode:
+                if resolved == "udev" and not persist._paths.uses_systemd_udev():
+                    once, grace = True, False
+                else:
+                    grace, once = True, False
+            if not grace and not once:
+                persist.require_permanent_persist_safety(
+                    connector,
+                    original,
+                    candidate,
+                    allow_untested=allow_untested,
+                    allow_single_display_unsupervised=allow_single,
+                )
             if dry:
                 try:
                     previous = persist.preflight_candidate(

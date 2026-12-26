@@ -84,6 +84,12 @@ from ._safety import (
     _validate_edid_data,
 )
 from ._state import installed_method, list_installations
+from ._trial_witness import (
+    has_live_trial_witness,
+    record_live_trial_witness,
+    require_permanent_persist_safety,
+    witness_path,
+)
 from .cascade import (
     _BOOTLOADER_BACKEND_CASCADE,
     _INITRAMFS_BACKEND_CASCADE,
@@ -107,15 +113,19 @@ from .firmware import (
 )
 from .grace import (
     _GRACE_UNIT_TEMPLATE,
+    GRACE_CONFIRM_DEADLINE_SECONDS,
     _check_no_other_grace_pending,
     _current_boot_id,
     _parse_grace_marker_method,
     _write_rehearsal_log,
     confirm_grace,
+    emergency_quarantine_to_native,
     install_grace_rehearsal_unit,
     remove_grace_unit,
     render_grace_unit,
+    run_grace_deadline,
     run_grace_revert,
+    unwind_interrupted_journal,
 )
 from .oneshot import confirm_oneshot, is_oneshot_install_pending
 from .reset import preflight_reset_all, reset_all
@@ -198,15 +208,24 @@ __all__ = [
     "remove_firmware_edid",
     # grace
     "_GRACE_UNIT_TEMPLATE",
+    "GRACE_CONFIRM_DEADLINE_SECONDS",
     "_check_no_other_grace_pending",
     "_current_boot_id",
     "_parse_grace_marker_method",
     "_write_rehearsal_log",
     "confirm_grace",
+    "emergency_quarantine_to_native",
     "install_grace_rehearsal_unit",
     "remove_grace_unit",
     "render_grace_unit",
+    "run_grace_deadline",
     "run_grace_revert",
+    "unwind_interrupted_journal",
+    # trial witness
+    "has_live_trial_witness",
+    "record_live_trial_witness",
+    "require_permanent_persist_safety",
+    "witness_path",
     # oneshot
     "confirm_oneshot",
     "is_oneshot_install_pending",

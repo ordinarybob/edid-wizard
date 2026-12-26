@@ -2752,7 +2752,7 @@ class TestPersistGraceFlag:
         args = parser.parse_args([
             "persist", "card0-HDMI-A-1", "edid.bin", "--confirm",
         ])
-        assert args.grace is False
+        assert args.grace is None and args.no_grace is False
 
     def test_persist_grace_flag_parsed(self):
         from edid_wizard.cli import build_parser

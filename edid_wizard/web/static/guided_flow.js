@@ -283,9 +283,19 @@
         recovery.id = "persist-recovery-description";
         mode.setAttribute("aria-describedby", recovery.id);
         form.append(recovery);
+        const untestedRow = element("label");
+        const untestedBox = element("input");
+        untestedBox.type = "checkbox";
+        untestedBox.id = "persist-allow-untested";
+        untestedRow.append(untestedBox, element("span", "Install permanently without a live display test on this boot"));
+        untestedRow.hidden = true;
+        form.append(untestedRow);
         function explain() {
             details.textContent = descriptions[method.value];
             recovery.textContent = trialHints[mode.value];
+            const permanent = mode.value === "permanent";
+            untestedRow.hidden = !permanent;
+            if (!permanent) untestedBox.checked = false;
         }
         mode.addEventListener("change", () => {
             if (mode.value === "oneshot") method.value = "udev";
@@ -302,7 +312,9 @@
             actions: [cancel, {label: "Check installation", value: "check", id: "persist-check"}],
         });
         if (choice !== "check") return null;
-        return {method: method.value, grace: mode.value === "grace", oneshot: mode.value === "oneshot"};
+        const selected = {method: method.value, grace: mode.value === "grace", oneshot: mode.value === "oneshot"};
+        if (mode.value === "permanent" && untestedBox.checked) selected.allow_untested = true;
+        return selected;
     }
 
     const validDigest = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
@@ -341,7 +353,8 @@
             details.append(element("p", "Export Binary (.bin) with Save an offline draft unchecked. " +
                 "Run this check in the download folder, using the actual filename if it changed."));
             command("persist " + connector + " edid-modified.bin --method " + options.method +
-                (options.grace ? " --grace" : options.oneshot ? " --oneshot" : "") + " --dry-run");
+                (options.grace ? " --grace" : options.oneshot ? " --oneshot" :
+                    " --no-grace" + (options.allow_untested ? " --allow-untested" : "")) + " --dry-run");
             details.append(element("p", "Stop unless the dry run’s Proposed SHA-256 matches this EDID."),
                 element("p", review.sha256, "workspace-digest"),
                 element("p", previousId ? "Stop unless the dry run replaces installation " + previousId + "." :

@@ -1137,3 +1137,105 @@ def compare_observations(before: EdidData, after: EdidData) -> tuple[list[str], 
             "Linux DRM will lose the tile topology. The desktop may show separate regions of one display."
         )
     return warnings, existing
+
+
+_VBLANK_HARD_FLOOR_US = 150.0
+_VBLANK_WARN_FLOOR_US = 300.0
+
+
+@dataclass(frozen=True, slots=True)
+class SignalStressFinding:
+    """Physical signal-stress hazard that can trigger GPU PHY or monitor TCON lockup."""
+
+    severity: str
+    code: str
+    message: str
+
+
+def _vblank_microseconds(signal: Signal) -> float | None:
+    if signal.pixel_clock_khz <= 0 or signal.h_total <= 0 or signal.v_blanking <= 0:
+        return None
+    # Horizontal lines in vertical blanking * total pixels per line / pixel clock (kHz) -> ms * 1000 = us.
+    return (signal.v_blanking * signal.h_total * 1000.0) / float(signal.pixel_clock_khz)
+
+
+def assess_signal_stress(original: EdidData, candidate: EdidData) -> list[SignalStressFinding]:
+    """Identify newly added extreme-blanking or multi-axis link+timing stress hazards."""
+    from .validation import link_limits
+
+    old_modes = inventory(original)
+    new_modes = inventory(candidate)
+    old_signals = [s for m in old_modes.supported() for s in m.signals()]
+    new_signals = [s for m in new_modes.supported() for s in m.signals()]
+    old_vblanks = [v for s in old_signals if (v := _vblank_microseconds(s)) is not None]
+    min_old_vblank = min(old_vblanks) if old_vblanks else None
+    max_old_clock = max((s.pixel_clock_khz for s in old_signals), default=0)
+    old_keys = {
+        (s.width, s.height, s.h_total, s.v_total, s.pixel_clock_khz, s.interlaced)
+        for s in old_signals
+    }
+
+    findings: list[SignalStressFinding] = []
+    tighter_added = False
+    higher_clock_added = False
+    for signal in new_signals:
+        key = (signal.width, signal.height, signal.h_total, signal.v_total, signal.pixel_clock_khz, signal.interlaced)
+        if key in old_keys:
+            continue
+        if signal.pixel_clock_khz > max_old_clock:
+            higher_clock_added = True
+        vblank_us = _vblank_microseconds(signal)
+        if vblank_us is None:
+            continue
+        if min_old_vblank is not None and vblank_us < min_old_vblank:
+            tighter_added = True
+        if vblank_us < _VBLANK_HARD_FLOOR_US and (min_old_vblank is None or vblank_us < min_old_vblank):
+            findings.append(SignalStressFinding(
+                severity="error",
+                code="vblank_below_physical_floor",
+                message=(
+                    f"New timing {signal.label} has a {vblank_us:.1f} us vertical blanking interval "
+                    f"(below the {_VBLANK_HARD_FLOOR_US:.0f} us physical sync floor and tighter than the original). "
+                    "Use standard CVT-RB2 or wider blanking to avoid panel TCON/scaler lockup."
+                ),
+            ))
+        elif vblank_us < _VBLANK_WARN_FLOOR_US and (min_old_vblank is None or vblank_us < min_old_vblank):
+            findings.append(SignalStressFinding(
+                severity="warning",
+                code="vblank_tight_stress",
+                message=(
+                    f"New timing {signal.label} uses a tight {vblank_us:.1f} us vertical blanking interval "
+                    f"(below {_VBLANK_WARN_FLOOR_US:.0f} us). Test with timed recovery before persisting."
+                ),
+            ))
+
+    old_link = link_limits(original)
+    new_link = link_limits(candidate)
+    link_changed = (
+        new_link.frl != old_link.frl
+        or new_link.forum_mhz != old_link.forum_mhz
+        or new_link.tmds_mhz != old_link.tmds_mhz
+        or new_link.dsc_flags != old_link.dsc_flags
+    )
+    if link_changed and (tighter_added or higher_clock_added):
+        findings.append(SignalStressFinding(
+            severity="warning",
+            code="multi_axis_link_timing_jump",
+            message=(
+                "Candidate changes HDMI link/compression parameters together with tighter blanking or a higher "
+                "pixel clock. Test link changes and timing changes separately to reduce link-training lockup risk."
+            ),
+        ))
+    return findings
+
+
+def check_signal_stress_activation(original: bytes, candidate: bytes) -> None:
+    """Reject newly introduced extreme sub-floor blanking intervals before live hardware activation."""
+    from .parser import parse_edid
+
+    before = parse_edid(original)
+    after = parse_edid(candidate)
+    for finding in assess_signal_stress(before, after):
+        if finding.severity == "error":
+            raise ValueError(finding.message)
+
