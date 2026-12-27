@@ -16,9 +16,10 @@ from typing import Literal
 
 from . import _bootloader_backends as _bb
 from . import _initramfs_backends as _ib
+from . import _marker_block
 from . import _subprocess as _subproc
 from ._atomic import atomic_write
-from ._boot_files import Reversible
+from ._boot_files import BootFiles, Reversible
 from ._bootloader_backends import BootTarget
 from ._errors import (
     BootloaderInvocationError,
@@ -330,6 +331,7 @@ class UkiBootBackend(_bb._BootAdapter):
         sbctl_key_dirs: tuple[str, ...] = _DEFAULT_SBCTL_KEY_DIRS,
         mkinitcpio_preset_dir: str = "/etc/mkinitcpio.d",
         kernel_cmdline_file: str = "/etc/kernel/cmdline",
+        loader_conf_path: str | None = None,
     ) -> None:
         self._uki_path_override = uki_path
         self._cmdline_dir = Path(cmdline_dir)
@@ -339,6 +341,7 @@ class UkiBootBackend(_bb._BootAdapter):
         self._sbctl_key_dirs = sbctl_key_dirs
         self._mkinitcpio_preset_dir = Path(mkinitcpio_preset_dir)
         self._kernel_cmdline_file = Path(kernel_cmdline_file)
+        self._loader_conf_override = loader_conf_path
 
     def _resolve_sbctl_bin(self) -> str:
         if self._sbctl_bin is not None:
@@ -370,6 +373,60 @@ class UkiBootBackend(_bb._BootAdapter):
 
     def _cmdline_dropin_path(self) -> Path:
         return self._cmdline_dir / UKI_CMDLINE_DROPIN_NAME
+
+    def _resolve_loader_conf_path(self) -> Path | None:
+        if self._loader_conf_override is not None:
+            return Path(self._loader_conf_override)
+        efi = self._resolve_uki_path()
+        for anc in dict.fromkeys((efi.parent, efi.parent.parent, efi.parent.parent.parent)):
+            candidate = anc / "loader" / "loader.conf"
+            if candidate.exists() or candidate.is_symlink():
+                return candidate
+        return None
+
+    def _read_loader_conf(self, loader_conf: Path) -> str | None:
+        if loader_conf.is_symlink():
+            raise BootloaderInvocationError(f"Refusing to operate on symlink loader config: {loader_conf}")
+        if not loader_conf.is_file():
+            return None
+        try:
+            text = loader_conf.read_bytes().decode("utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise BootloaderInvocationError(f"Cannot read loader config {loader_conf}: {exc}") from exc
+        _marker_block.assert_paired_markers(
+            text,
+            begin=_bb._LOADER_MENU_BEGIN,
+            end=_bb._LOADER_MENU_END,
+            context=str(loader_conf),
+            exc_factory=BootloaderInvocationError,
+        )
+        return text
+
+    def _sync_loader_timeout(self, files: BootFiles, *, active: bool) -> None:
+        loader_conf = self._resolve_loader_conf_path()
+        if loader_conf is None:
+            return
+        text = self._read_loader_conf(loader_conf)
+        if text is None:
+            return
+        bare = _marker_block.rewrite_block(
+            text,
+            begin=_bb._LOADER_MENU_BEGIN,
+            end=_bb._LOADER_MENU_END,
+            body="",
+        )
+        body = _bb._LOADER_MENU_BODY if (active and _bb._loader_needs_visible_menu(bare)) else ""
+        updated = _marker_block.rewrite_block(
+            text,
+            begin=_bb._LOADER_MENU_BEGIN,
+            end=_bb._LOADER_MENU_END,
+            body=body,
+        )
+        if updated != text:
+            try:
+                files.write(loader_conf, updated)
+            except OSError as exc:
+                raise BootloaderInvocationError(f"Cannot write loader config {loader_conf}: {exc}") from exc
 
     def recovery_uki_path(self) -> Path:
         efi = self._resolve_uki_path()
@@ -486,6 +543,9 @@ class UkiBootBackend(_bb._BootAdapter):
         recovery = self.recovery_uki_path()
         if recovery.is_symlink():
             raise BootloaderInvocationError(f"Refusing to overwrite symlink recovery UKI: {recovery}")
+        loader_conf = self._resolve_loader_conf_path()
+        if loader_conf is not None:
+            self._read_loader_conf(loader_conf)
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -493,12 +553,15 @@ class UkiBootBackend(_bb._BootAdapter):
         _, target_ukis = self._resolve_builder_cmd(efi)
         recovery = self.recovery_uki_path()
         dropin = self._cmdline_dropin_path()
+        loader_conf = self._resolve_loader_conf_path()
         with self._changes() as files:
             try:
                 for target_uki in dict.fromkeys((efi, *target_ukis)):
                     files.remember(target_uki)
                 files.remember(recovery)
                 files.remember(dropin)
+                if loader_conf is not None and not loader_conf.is_symlink() and loader_conf.is_file():
+                    files.remember(loader_conf)
             except OSError as exc:
                 raise BootloaderInvocationError(f"Cannot snapshot UKI boot files: {exc}") from exc
             yield
@@ -516,6 +579,8 @@ class UkiBootBackend(_bb._BootAdapter):
 
         if _cmdline_has_edid(cmdline, kernel_arg_to_strip) or _cmdline_has_edid(cmdline, _bb._EDID):
             if self.has_recovery_entry():
+                with self._changes() as files:
+                    self._sync_loader_timeout(files, active=True)
                 return
             raise BootloaderInvocationError(
                 f"Refusing to copy {efi} as a recovery UKI because its .cmdline already contains drm.edid_firmware="
@@ -528,26 +593,32 @@ class UkiBootBackend(_bb._BootAdapter):
                 files.remember(recovery)
                 recovery.parent.mkdir(parents=True, exist_ok=True)
                 atomic_write(recovery, raw_bytes, mode=0o644)
+                self._sync_loader_timeout(files, active=True)
         except OSError as exc:
             raise BootloaderInvocationError(f"Cannot write recovery UKI {recovery}: {exc}") from exc
 
     def remove_recovery_entry(self) -> None:
         recovery = self.recovery_uki_path()
+        remove_file = False
         try:
             st = recovery.lstat()
         except FileNotFoundError:
-            return
+            st = None
         except OSError as exc:
             raise BootloaderInvocationError(f"Cannot inspect recovery UKI {recovery}: {exc}") from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise BootloaderInvocationError(f"Refusing to remove symlink recovery UKI: {recovery}")
-        if not stat.S_ISREG(st.st_mode):
-            raise BootloaderInvocationError(f"Refusing to remove non-regular recovery UKI: {recovery}")
-        try:
-            with self._changes() as files:
-                files.remove(recovery)
-        except OSError as exc:
-            raise BootloaderInvocationError(f"Cannot remove recovery UKI {recovery}: {exc}") from exc
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode):
+                raise BootloaderInvocationError(f"Refusing to remove symlink recovery UKI: {recovery}")
+            if not stat.S_ISREG(st.st_mode):
+                raise BootloaderInvocationError(f"Refusing to remove non-regular recovery UKI: {recovery}")
+            remove_file = True
+        with self._changes() as files:
+            if remove_file:
+                try:
+                    files.remove(recovery)
+                except OSError as exc:
+                    raise BootloaderInvocationError(f"Cannot remove recovery UKI {recovery}: {exc}") from exc
+            self._sync_loader_timeout(files, active=False)
 
     def has_recovery_entry(self) -> bool:
         try:

@@ -106,10 +106,22 @@ def test_grace_unit_passes_systemd_analyze(tmp_path):
         "Cannot add dependency",
         "Failed to add dependency",
     )
+    host_unit_prefixes = (
+        "/usr/lib/systemd/",
+        "/lib/systemd/",
+        "/etc/systemd/",
+        "/run/systemd/",
+    )
+    tmp_dir = str(tmp_path)
     stderr_lines = [
         line for line in result.stderr.splitlines()
         if line.strip()
         and not any(b in line for b in benign_substrings)
+        and not (
+            line.lstrip().startswith(host_unit_prefixes)
+            and unit_path.name not in line
+            and tmp_dir not in line
+        )
     ]
     assert result.returncode == 0, (
         f"systemd-analyze verify failed (rc={result.returncode}):\n"

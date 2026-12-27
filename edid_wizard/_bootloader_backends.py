@@ -37,10 +37,12 @@ _GRUB_DEFAULT_BEGIN = "# BEGIN edid-wizard managed args"
 _GRUB_DEFAULT_END = "# END edid-wizard managed args"
 _GRUB_MENU_BEGIN = "# BEGIN edid-wizard managed recovery menu"
 _GRUB_MENU_END = "# END edid-wizard managed recovery menu"
-_GRUB_MENU_BODY = "GRUB_TIMEOUT=5\nGRUB_TIMEOUT_STYLE=menu"
+_GRUB_MENU_BODY = "GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=menu"
 _LOADER_MENU_BEGIN = "# BEGIN edid-wizard managed recovery menu"
 _LOADER_MENU_END = "# END edid-wizard managed recovery menu"
-_LOADER_MENU_BODY = "timeout 5"
+_LOADER_MENU_BODY = "timeout 10"
+_GRUBENV_PATH = "/boot/grub2/grubenv"
+_GRUBENV_SAVED_KEY = "edid_wizard_saved_menu_auto_hide"
 
 # Recovery-entry filename suffix for BLS backends. Sibling of the
 # regular entry, e.g. <machine-id>-<kver>.conf gets a paired
@@ -1331,9 +1333,100 @@ class _BLSRecoveryMixin(_BootAdapter):
 class GrubbyBackend(_BLSRecoveryMixin):
     """Use grubby for discovery and verification, never update unrelated kernels."""
 
+    def __init__(
+        self,
+        *,
+        entries_dir: str | None = None,
+        kernel_install_dir: str | None = None,
+        selected_entry: str | None = None,
+        efivars_root: str = "/sys/firmware/efi/efivars",
+        grub_default_path: str | None = None,
+        grub_cfg_path: str | None = None,
+        grubenv_path: str | None = None,
+        editenv_bin: str | None = None,
+        mkconfig_bin: str | None = None,
+    ) -> None:
+        super().__init__(
+            entries_dir=entries_dir,
+            kernel_install_dir=kernel_install_dir,
+            selected_entry=selected_entry,
+            efivars_root=efivars_root,
+        )
+        self._grub_default_override = grub_default_path
+        self._grub_cfg_override = grub_cfg_path
+        self._grubenv_override = grubenv_path
+        self._editenv_bin = editenv_bin
+        self._mkconfig_bin = mkconfig_bin
+
     @classmethod
     def probe(cls) -> bool:
         return shutil.which("grubby") is not None and _active_loader_is_systemd_boot() is False
+
+    def _resolved_grubenv_path(self) -> Path | None:
+        if self._grubenv_override is not None:
+            return Path(self._grubenv_override)
+        return Path(_GRUBENV_PATH) if self._entries_dir_override is None else None
+
+    def _resolved_grub_default_path(self) -> Path | None:
+        if self._grub_default_override is not None:
+            return Path(self._grub_default_override)
+        return Path("/etc/default/grub") if self._entries_dir_override is None else None
+
+    def _resolved_grub_cfg_path(self) -> Path | None:
+        if self._grub_cfg_override is not None:
+            return Path(self._grub_cfg_override)
+        if self._entries_dir_override is not None:
+            return None
+        for candidate in ("/boot/grub2/grub.cfg", "/boot/grub/grub.cfg"):
+            path = Path(candidate)
+            if path.is_symlink() or path.is_file():
+                return path
+        return None
+
+    def _sync_grub_menu(self, files: BootFiles, *, active: bool) -> None:
+        hidden_by_env = False
+        if (grubenv := self._resolved_grubenv_path()) is not None:
+            hidden_by_env = _sync_grubenv_menu(
+                files,
+                active=active,
+                grubenv_path=grubenv,
+                editenv_bin=self._editenv_bin,
+            )
+        grub_default = self._resolved_grub_default_path()
+        if grub_default is None:
+            return
+        if grub_default.is_symlink():
+            raise BootloaderInvocationError(f"Refusing to operate on symlink GRUB defaults: {grub_default}")
+        if not grub_default.is_file():
+            return
+        text = _text(grub_default)
+        updated = _rewrite_grub_menu_block(text, active=active, force_visible=hidden_by_env)
+        if updated == text:
+            return
+        mkconfig = self._mkconfig_bin if self._mkconfig_bin is not None else shutil.which("grub2-mkconfig")
+        grub_cfg = self._resolved_grub_cfg_path()
+        if not mkconfig or grub_cfg is None:
+            return
+        if grub_cfg.is_symlink():
+            raise BootloaderInvocationError(f"Refusing to operate on symlink GRUB config: {grub_cfg}")
+        files.write(grub_default, updated)
+        files.remember(grub_cfg)
+        _check_call(
+            [mkconfig, "-o", str(grub_cfg)],
+            "Regenerate GRUB config for visible recovery menu",
+        )
+
+    def install_recovery_entry(self, kernel_arg_to_strip: str) -> None:
+        with self._changes() as files:
+            super().install_recovery_entry(kernel_arg_to_strip)
+            self._sync_grub_menu(files, active=True)
+
+    def remove_recovery_entry(self) -> None:
+        entries = self._entries(required=False)
+        managed = bool(entries and self._managed(entries))
+        with self._changes() as files:
+            super().remove_recovery_entry()
+            self._sync_grub_menu(files, active=managed)
 
     @staticmethod
     def _grubby_default() -> dict[str, str]:
@@ -1433,8 +1526,8 @@ def _loader_needs_visible_menu(bare_text: str) -> bool:
         return True
 
 
-def _grub_needs_visible_menu(bare_text: str) -> bool:
-    """Return True when /etc/default/grub hides the menu or sets a zero timeout."""
+def _grub_needs_visible_menu(bare_text: str, *, min_timeout: int = 1) -> bool:
+    """Return True when /etc/default/grub hides the menu or sets too short a timeout."""
     timeout: str | None = None
     style: str | None = None
     hidden: str | None = None
@@ -1453,16 +1546,72 @@ def _grub_needs_visible_menu(bare_text: str) -> bool:
         return True
     if style in {"hidden", "countdown"}:
         return True
-    if timeout is not None:
-        try:
-            if int(timeout) == 0:
-                return True
-        except ValueError:
+    if timeout is None:
+        return min_timeout > 1
+    try:
+        parsed = int(timeout)
+    except ValueError:
+        return True
+    return 0 <= parsed < min_timeout
+
+
+def _parse_grubenv_output(text: str) -> dict[str, str]:
+    """Parse `key=value` lines returned by `grub2-editenv <path> list`."""
+    env: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key:
+            env[key] = value
+    return env
+
+
+def _sync_grubenv_menu(
+    files: BootFiles,
+    *,
+    active: bool,
+    grubenv_path: Path,
+    editenv_bin: str | None = None,
+) -> bool:
+    """Unhide or restore Fedora/RHEL GRUB `menu_auto_hide` in `grubenv`."""
+    tool = editenv_bin if editenv_bin is not None else shutil.which("grub2-editenv")
+    if not tool:
+        return False
+    if grubenv_path.is_symlink():
+        raise BootloaderInvocationError(f"Refusing to operate on symlink GRUB environment block: {grubenv_path}")
+    if not grubenv_path.is_file():
+        return False
+    raw = _check_call([tool, str(grubenv_path), "list"], "Read GRUB environment block")
+    env = _parse_grubenv_output(raw.decode("utf-8", errors="replace"))
+    saved = env.get(_GRUBENV_SAVED_KEY)
+    if active:
+        current = env.get("menu_auto_hide", "").strip()
+        if current in {"1", "2"}:
+            files.remember(grubenv_path)
+            cmd = [tool, str(grubenv_path), "set", "menu_auto_hide=0"]
+            if saved is None:
+                cmd.append(f"{_GRUBENV_SAVED_KEY}={current}")
+            _check_call(cmd, "Unhide GRUB recovery menu in grubenv")
             return True
+        return saved in {"1", "2"}
+    if saved is None:
+        return False
+    files.remember(grubenv_path)
+    if saved in {"1", "2"}:
+        _check_call(
+            [tool, str(grubenv_path), "set", f"menu_auto_hide={saved}"],
+            "Restore GRUB menu_auto_hide in grubenv",
+        )
+    _check_call(
+        [tool, str(grubenv_path), "unset", _GRUBENV_SAVED_KEY],
+        "Clear saved GRUB menu marker in grubenv",
+    )
     return False
 
 
-def _rewrite_grub_menu_block(text: str, *, active: bool) -> str:
+def _rewrite_grub_menu_block(text: str, *, active: bool, force_visible: bool = False) -> str:
     _marker_block.assert_paired_markers(
         text,
         begin=_GRUB_MENU_BEGIN,
@@ -1472,7 +1621,8 @@ def _rewrite_grub_menu_block(text: str, *, active: bool) -> str:
     )
     bare = _marker_block.rewrite_block(text, begin=_GRUB_MENU_BEGIN, end=_GRUB_MENU_END, body="")
     bare_no_args = _marker_block.rewrite_block(bare, begin=_GRUB_DEFAULT_BEGIN, end=_GRUB_DEFAULT_END, body="")
-    body = _GRUB_MENU_BODY if (active and _grub_needs_visible_menu(bare_no_args)) else ""
+    min_timeout = 10 if force_visible else 1
+    body = _GRUB_MENU_BODY if (active and _grub_needs_visible_menu(bare_no_args, min_timeout=min_timeout)) else ""
     return _marker_block.rewrite_block(text, begin=_GRUB_MENU_BEGIN, end=_GRUB_MENU_END, body=body)
 
 
@@ -1948,6 +2098,14 @@ def expected_firmware_mappings(
                 loader._files.remember(path)
                 loader._files.remember(loader._sibling(path))
             loader._files.remember(loader._plugin)
+            if isinstance(loader, GrubbyBackend):
+                for path in (
+                    loader._resolved_grubenv_path(),
+                    loader._resolved_grub_default_path(),
+                    loader._resolved_grub_cfg_path(),
+                ):
+                    if path is not None and not path.is_symlink() and path.is_file():
+                        loader._files.remember(path)
     elif isinstance(loader, _DefaultGrubMixin):
         _, planned = loader._render_default(arg, remove=remove, require_menu=True)
         defaults = Path(loader.grub_default_path)
@@ -2000,6 +2158,9 @@ def expected_firmware_mappings(
         if loader._files is not None:
             for path in (efi, loader.recovery_uki_path(), loader._cmdline_dropin_path()):
                 loader._files.remember(path)
+            loader_conf = loader._resolve_loader_conf_path()
+            if loader_conf is not None and not loader_conf.is_symlink() and loader_conf.is_file():
+                loader._files.remember(loader_conf)
     else:
         return None
 

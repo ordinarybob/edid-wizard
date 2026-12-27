@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -18,15 +19,19 @@ import pytest
 from edid_wizard import (
     _bootloader_backends,
     _live_guard,
+    _ostree_backends,
     _quarantine,
     _relight,
+    _uki_backends,
     _watchdog,
     cli,
     diagnostics,
     persist,
     system,
 )
-from edid_wizard._errors import PersistError
+from edid_wizard._boot_files import BootFiles
+from edid_wizard._errors import BootloaderInvocationError, PersistError
+from edid_wizard._platform_contract import OSTREE_MARKER_PATH, SECURE_BOOT_GUID
 from edid_wizard.modifier import set_detailed_timing, set_max_frl_rate
 from edid_wizard.parser import parse_edid
 from edid_wizard.persist import grace
@@ -839,7 +844,7 @@ class TestPart7BootloaderVisibleMenuTimeout:
         backend.add_kernel_arg(arg)
         after_add = defaults.read_text(encoding="utf-8")
         assert _bootloader_backends._GRUB_MENU_BEGIN in after_add
-        assert "GRUB_TIMEOUT=5\nGRUB_TIMEOUT_STYLE=menu" in after_add
+        assert "GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=menu" in after_add
 
         # One-shot GRUB helper checks GRUB_DEFAULT=saved + grub-reboot.
         monkeypatch.setattr(
@@ -895,7 +900,7 @@ class TestPart7BootloaderVisibleMenuTimeout:
         backend.add_kernel_arg(arg)
         backend.install_recovery_entry("drm.edid_firmware=")
         assert _bootloader_backends._LOADER_MENU_BEGIN in loader_conf.read_text(encoding="utf-8")
-        assert "timeout 5" in loader_conf.read_text(encoding="utf-8")
+        assert "timeout 10" in loader_conf.read_text(encoding="utf-8")
 
         # One-shot bootctl helper.
         monkeypatch.setattr(
@@ -916,6 +921,693 @@ class TestPart7BootloaderVisibleMenuTimeout:
         assert not _bootloader_backends._loader_needs_visible_menu("timeout menu-force\n")
         assert _bootloader_backends._loader_needs_visible_menu("timeout menu-hidden\n")
         assert _bootloader_backends._loader_needs_visible_menu("")
+
+    def test_grub_needs_visible_menu_and_rewrite_block(self):
+        fn = _bootloader_backends._grub_needs_visible_menu
+        assert fn("GRUB_HIDDEN_TIMEOUT=3\n")
+        assert fn("GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=hidden\n")
+        assert fn("GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=countdown\n")
+        assert fn("GRUB_TIMEOUT=invalid\n")
+        assert not fn('GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n', min_timeout=1)
+        assert fn('GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n', min_timeout=10)
+        assert not fn("GRUB_TIMEOUT=-1\n", min_timeout=10)
+        assert not fn("GRUB_TIMEOUT=5\n", min_timeout=1)
+        assert fn("GRUB_TIMEOUT=5\n", min_timeout=10)
+        assert not fn("GRUB_TIMEOUT=10\n", min_timeout=10)
+        assert not fn("GRUB_TIMEOUT=15\n", min_timeout=10)
+
+        base = 'GRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\n'
+        assert _bootloader_backends._rewrite_grub_menu_block(base, active=True, force_visible=False) == base
+        forced = _bootloader_backends._rewrite_grub_menu_block(base, active=True, force_visible=True)
+        assert _bootloader_backends._GRUB_MENU_BEGIN in forced
+        assert "GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=menu" in forced
+        assert _bootloader_backends._rewrite_grub_menu_block(forced, active=False, force_visible=True) == base
+
+    def test_parse_grubenv_output_and_sync_grubenv_menu(self, tmp_path, monkeypatch):
+        parsed = _bootloader_backends._parse_grubenv_output(
+            "# GRUB Environment Block\n"
+            "\n"
+            "no_equals_here\n"
+            "=empty_key\n"
+            "   =spaces_key\n"
+            "  menu_auto_hide =1\n"
+            "kernelopts=root=UUID=1234 ro quiet\n"
+        )
+        assert parsed == {
+            "menu_auto_hide": "1",
+            "kernelopts": "root=UUID=1234 ro quiet",
+        }
+
+        tools = _FakeGrubTools()
+        monkeypatch.setattr(_bootloader_backends, "_run", tools)
+        saved_key = _bootloader_backends._GRUBENV_SAVED_KEY
+        grubenv = tmp_path / "grubenv"
+
+        def run_sync(*, active: bool, path: Path, editenv_bin: str | None) -> tuple[bool, set[Path]]:
+            files = BootFiles()
+            try:
+                result = _bootloader_backends._sync_grubenv_menu(
+                    files, active=active, grubenv_path=path, editenv_bin=editenv_bin,
+                )
+                return result, set(files.saved)
+            finally:
+                files.finish(restore=False)
+
+        # Missing tool (explicit empty string or shutil.which returning None) is a clean no-op.
+        grubenv.write_text("# GRUB Environment Block\nmenu_auto_hide=1\n", encoding="utf-8")
+        assert run_sync(active=True, path=grubenv, editenv_bin="") == (False, set())
+        monkeypatch.setattr(_bootloader_backends.shutil, "which", lambda _n: None)
+        assert run_sync(active=True, path=grubenv, editenv_bin=None) == (False, set())
+        assert tools.calls == []
+
+        # Missing grubenv file is a clean no-op.
+        missing = tmp_path / "missing-grubenv"
+        assert run_sync(active=True, path=missing, editenv_bin="/usr/bin/grub2-editenv") == (False, set())
+
+        # Symlink grubenv is refused.
+        link = tmp_path / "link-grubenv"
+        link.symlink_to(grubenv)
+        with pytest.raises(BootloaderInvocationError, match="symlink"):
+            run_sync(active=True, path=link, editenv_bin="/usr/bin/grub2-editenv")
+
+        # active=True unhides both menu_auto_hide=1 and menu_auto_hide=2, records saved marker, and restores cleanly.
+        for initial_val in ("1", "2"):
+            grubenv.write_text(f"# GRUB Environment Block\nmenu_auto_hide={initial_val}\n", encoding="utf-8")
+            tools.calls.clear()
+            hidden, remembered = run_sync(active=True, path=grubenv, editenv_bin="/usr/bin/grub2-editenv")
+            assert hidden is True and grubenv in remembered
+            env_after = _bootloader_backends._parse_grubenv_output(grubenv.read_text(encoding="utf-8"))
+            assert env_after["menu_auto_hide"] == "0"
+            assert env_after[saved_key] == initial_val
+
+            # Repeat active=True returns True without issuing any mutating `set` command.
+            tools.calls.clear()
+            assert run_sync(active=True, path=grubenv, editenv_bin="/usr/bin/grub2-editenv") == (True, set())
+            assert [c[2] for c in tools.calls] == ["list"]
+
+            # active=False restores original value and unsets marker.
+            tools.calls.clear()
+            hidden_after, remembered_after = run_sync(
+                active=False, path=grubenv, editenv_bin="/usr/bin/grub2-editenv",
+            )
+            assert hidden_after is False and grubenv in remembered_after
+            env_restored = _bootloader_backends._parse_grubenv_output(grubenv.read_text(encoding="utf-8"))
+            assert env_restored["menu_auto_hide"] == initial_val
+            assert saved_key not in env_restored
+
+        # active=True when menu_auto_hide=1 and saved marker already exists preserves prior saved value.
+        grubenv.write_text(
+            f"# GRUB Environment Block\nmenu_auto_hide=1\n{saved_key}=2\n",
+            encoding="utf-8",
+        )
+        assert run_sync(active=True, path=grubenv, editenv_bin="/usr/bin/grub2-editenv")[0] is True
+        env_kept = _bootloader_backends._parse_grubenv_output(grubenv.read_text(encoding="utf-8"))
+        assert env_kept["menu_auto_hide"] == "0" and env_kept[saved_key] == "2"
+
+        # active=True when menu_auto_hide=0 or absent and no saved marker leaves grubenv untouched.
+        for content in ("# GRUB Environment Block\nmenu_auto_hide=0\n", "# GRUB Environment Block\n"):
+            grubenv.write_text(content, encoding="utf-8")
+            tools.calls.clear()
+            assert run_sync(active=True, path=grubenv, editenv_bin="/usr/bin/grub2-editenv") == (False, set())
+            assert [c[2] for c in tools.calls] == ["list"]
+            assert grubenv.read_text(encoding="utf-8") == content
+
+            # active=False with absent saved marker is a no-op.
+            tools.calls.clear()
+            assert run_sync(active=False, path=grubenv, editenv_bin="/usr/bin/grub2-editenv") == (False, set())
+            assert [c[2] for c in tools.calls] == ["list"]
+
+        # active=False with corrupt saved marker unsets marker without writing bogus menu_auto_hide.
+        grubenv.write_text(
+            f"# GRUB Environment Block\nmenu_auto_hide=0\n{saved_key}=bogus\n",
+            encoding="utf-8",
+        )
+        tools.calls.clear()
+        assert run_sync(active=False, path=grubenv, editenv_bin="/usr/bin/grub2-editenv")[0] is False
+        assert [c[2] for c in tools.calls] == ["list", "unset"]
+        env_cleaned = _bootloader_backends._parse_grubenv_output(grubenv.read_text(encoding="utf-8"))
+        assert env_cleaned["menu_auto_hide"] == "0" and saved_key not in env_cleaned
+
+    def test_grubby_path_resolution_and_fedora_visible_menu_lifecycle(self, tmp_path, monkeypatch):
+        # Verify _resolved_*_path for explicit overrides, isolated entries_dir, and default host paths.
+        override_be = _bootloader_backends.GrubbyBackend(
+            entries_dir=str(tmp_path / "entries"),
+            kernel_install_dir=str(tmp_path / "plugins"),
+            grubenv_path=str(tmp_path / "grubenv"),
+            grub_default_path=str(tmp_path / "grub"),
+            grub_cfg_path=str(tmp_path / "grub.cfg"),
+        )
+        assert override_be._resolved_grubenv_path() == tmp_path / "grubenv"
+        assert override_be._resolved_grub_default_path() == tmp_path / "grub"
+        assert override_be._resolved_grub_cfg_path() == tmp_path / "grub.cfg"
+
+        isolated_be = _bootloader_backends.GrubbyBackend(
+            entries_dir=str(tmp_path / "entries"),
+            kernel_install_dir=str(tmp_path / "plugins"),
+        )
+        assert isolated_be._resolved_grubenv_path() is None
+        assert isolated_be._resolved_grub_default_path() is None
+        assert isolated_be._resolved_grub_cfg_path() is None
+
+        default_be = _bootloader_backends.GrubbyBackend()
+        assert default_be._resolved_grubenv_path() == Path(_bootloader_backends._GRUBENV_PATH)
+        assert default_be._resolved_grub_default_path() == Path("/etc/default/grub")
+        orig_is_file = Path.is_file
+        orig_is_symlink = Path.is_symlink
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                Path,
+                "is_symlink",
+                lambda p: False if str(p).startswith("/boot/grub") else orig_is_symlink(p),
+            )
+            mp.setattr(
+                Path,
+                "is_file",
+                lambda p: str(p) == "/boot/grub2/grub.cfg" if str(p).startswith("/boot/grub") else orig_is_file(p),
+            )
+            assert default_be._resolved_grub_cfg_path() == Path("/boot/grub2/grub.cfg")
+            mp.setattr(
+                Path,
+                "is_file",
+                lambda p: False if str(p).startswith("/boot/grub") else orig_is_file(p),
+            )
+            assert default_be._resolved_grub_cfg_path() is None
+
+        # Fedora Workstation default: menu_auto_hide=1 + GRUB_TIMEOUT=5 -> unhides + 10s menu + grub2-mkconfig.
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        entry = entries / "fedora.conf"
+        entry.write_text(
+            "title Fedora Linux\nlinux /vmlinuz-6.12\ninitrd /initramfs-6.12.img\noptions root=/dev/sda1 quiet\n",
+            encoding="utf-8",
+        )
+        plugin_dir = tmp_path / "install.d"
+        plugin_dir.mkdir()
+        grubenv = tmp_path / "grubenv"
+        grub_default = tmp_path / "grub"
+        grub_cfg = tmp_path / "grub.cfg"
+        grubenv.write_text("# GRUB Environment Block\nmenu_auto_hide=1\n", encoding="utf-8")
+        grub_default.write_text('GRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\n', encoding="utf-8")
+        grub_cfg.write_text("# original grub.cfg\n", encoding="utf-8")
+
+        tools = _FakeGrubTools()
+        monkeypatch.setattr(_bootloader_backends, "_run", tools)
+        backend = _bootloader_backends.GrubbyBackend(
+            entries_dir=str(entries),
+            kernel_install_dir=str(plugin_dir),
+            selected_entry="fedora.conf",
+            grubenv_path=str(grubenv),
+            grub_default_path=str(grub_default),
+            grub_cfg_path=str(grub_cfg),
+            editenv_bin="/usr/bin/grub2-editenv",
+            mkconfig_bin="/usr/sbin/grub2-mkconfig",
+        )
+        arg_hdmi = "drm.edid_firmware=HDMI-A-1:edid/card0-HDMI-A-1.bin"
+        backend.add_kernel_arg(arg_hdmi)
+        backend.install_recovery_entry("drm.edid_firmware=")
+
+        env_now = _bootloader_backends._parse_grubenv_output(grubenv.read_text(encoding="utf-8"))
+        assert env_now["menu_auto_hide"] == "0"
+        assert env_now[_bootloader_backends._GRUBENV_SAVED_KEY] == "1"
+        default_text = grub_default.read_text(encoding="utf-8")
+        assert _bootloader_backends._GRUB_MENU_BEGIN in default_text
+        assert "GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=menu" in default_text
+        assert tools.mkconfig_calls == [["/usr/sbin/grub2-mkconfig", "-o", str(grub_cfg)]]
+
+        backend.remove_kernel_arg(arg_hdmi)
+        backend.remove_recovery_entry()
+        env_done = _bootloader_backends._parse_grubenv_output(grubenv.read_text(encoding="utf-8"))
+        assert env_done["menu_auto_hide"] == "1"
+        assert _bootloader_backends._GRUBENV_SAVED_KEY not in env_done
+        assert _bootloader_backends._GRUB_MENU_BEGIN not in grub_default.read_text(encoding="utf-8")
+        assert len(tools.mkconfig_calls) == 2
+
+        # User-configured longer (15s) or infinite (-1) timeout: unhide grubenv, preserve grub, skip mkconfig!
+        for custom_timeout in ("GRUB_TIMEOUT=15\n", "GRUB_TIMEOUT=-1\n"):
+            tools.calls.clear()
+            tools.mkconfig_calls.clear()
+            grubenv.write_text("# GRUB Environment Block\nmenu_auto_hide=1\n", encoding="utf-8")
+            original_default = f'{custom_timeout}GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n'
+            grub_default.write_text(original_default, encoding="utf-8")
+
+            backend.add_kernel_arg(arg_hdmi)
+            backend.install_recovery_entry("drm.edid_firmware=")
+            assert _bootloader_backends._parse_grubenv_output(grubenv.read_text("utf-8"))["menu_auto_hide"] == "0"
+            assert grub_default.read_text(encoding="utf-8") == original_default
+            assert tools.mkconfig_calls == []
+
+            backend.remove_kernel_arg(arg_hdmi)
+            backend.remove_recovery_entry()
+            assert _bootloader_backends._parse_grubenv_output(grubenv.read_text("utf-8"))["menu_auto_hide"] == "1"
+            assert grub_default.read_text(encoding="utf-8") == original_default
+            assert tools.mkconfig_calls == []
+
+        # Omitted GRUB_TIMEOUT + menu_auto_hide=1 upgrades to 10s visible menu and calls mkconfig.
+        tools.mkconfig_calls.clear()
+        grubenv.write_text("# GRUB Environment Block\nmenu_auto_hide=1\n", encoding="utf-8")
+        grub_default.write_text('GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n', encoding="utf-8")
+        backend.add_kernel_arg(arg_hdmi)
+        backend.install_recovery_entry("drm.edid_firmware=")
+        assert "GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=menu" in grub_default.read_text(encoding="utf-8")
+        assert len(tools.mkconfig_calls) == 1
+        backend.remove_kernel_arg(arg_hdmi)
+        backend.remove_recovery_entry()
+
+    def test_grubby_multi_override_symlinks_rollback_and_expected_mappings(self, tmp_path, monkeypatch):
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        entry = entries / "fedora.conf"
+        entry.write_text(
+            "title Fedora Linux\nlinux /vmlinuz-6.12\ninitrd /initramfs-6.12.img\noptions root=/dev/sda1 quiet\n",
+            encoding="utf-8",
+        )
+        plugin_dir = tmp_path / "install.d"
+        plugin_dir.mkdir()
+        grubenv = tmp_path / "grubenv"
+        grub_default = tmp_path / "grub"
+        grub_cfg = tmp_path / "grub.cfg"
+        grubenv.write_text("# GRUB Environment Block\nmenu_auto_hide=1\n", encoding="utf-8")
+        grub_default.write_text('GRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\n', encoding="utf-8")
+        grub_cfg.write_text("# original grub.cfg\n", encoding="utf-8")
+
+        tools = _FakeGrubTools()
+        monkeypatch.setattr(_bootloader_backends, "_run", tools)
+        backend = _bootloader_backends.GrubbyBackend(
+            entries_dir=str(entries),
+            kernel_install_dir=str(plugin_dir),
+            selected_entry="fedora.conf",
+            grubenv_path=str(grubenv),
+            grub_default_path=str(grub_default),
+            grub_cfg_path=str(grub_cfg),
+            editenv_bin="/usr/bin/grub2-editenv",
+            mkconfig_bin="/usr/sbin/grub2-mkconfig",
+        )
+        arg_hdmi = "drm.edid_firmware=HDMI-A-1:edid/card0-HDMI-A-1.bin"
+        arg_dp = "drm.edid_firmware=DP-1:edid/card0-DP-1.bin"
+
+        # 2-display multi-override lifecycle: removing 1 of 2 keeps menu_auto_hide=0 and 10s menu block.
+        backend.add_kernel_arg(arg_hdmi)
+        backend.add_kernel_arg(arg_dp)
+        backend.install_recovery_entry("drm.edid_firmware=")
+        assert _bootloader_backends._parse_grubenv_output(grubenv.read_text("utf-8"))["menu_auto_hide"] == "0"
+        assert "GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=menu" in grub_default.read_text(encoding="utf-8")
+
+        backend.remove_kernel_arg(arg_hdmi)
+        backend.remove_recovery_entry()
+        assert _bootloader_backends._parse_grubenv_output(grubenv.read_text("utf-8"))["menu_auto_hide"] == "0"
+        assert "GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=menu" in grub_default.read_text(encoding="utf-8")
+
+        backend.remove_kernel_arg(arg_dp)
+        backend.remove_recovery_entry()
+        assert _bootloader_backends._parse_grubenv_output(grubenv.read_text("utf-8"))["menu_auto_hide"] == "1"
+        assert _bootloader_backends._GRUB_MENU_BEGIN not in grub_default.read_text(encoding="utf-8")
+
+        # Symlink refusal on grub_default_path and grub_cfg_path.
+        sym_default = tmp_path / "sym-grub"
+        sym_default.symlink_to(grub_default)
+        sym_cfg = tmp_path / "sym-grub.cfg"
+        sym_cfg.symlink_to(grub_cfg)
+        backend.add_kernel_arg(arg_hdmi)
+        sym_default_be = _bootloader_backends.GrubbyBackend(
+            entries_dir=str(entries),
+            kernel_install_dir=str(plugin_dir),
+            selected_entry="fedora.conf",
+            grubenv_path=str(grubenv),
+            grub_default_path=str(sym_default),
+            grub_cfg_path=str(grub_cfg),
+            editenv_bin="/usr/bin/grub2-editenv",
+            mkconfig_bin="/usr/sbin/grub2-mkconfig",
+        )
+        with pytest.raises(BootloaderInvocationError, match="symlink GRUB defaults"):
+            sym_default_be.install_recovery_entry("drm.edid_firmware=")
+
+        sym_cfg_be = _bootloader_backends.GrubbyBackend(
+            entries_dir=str(entries),
+            kernel_install_dir=str(plugin_dir),
+            selected_entry="fedora.conf",
+            grubenv_path=str(grubenv),
+            grub_default_path=str(grub_default),
+            grub_cfg_path=str(sym_cfg),
+            editenv_bin="/usr/bin/grub2-editenv",
+            mkconfig_bin="/usr/sbin/grub2-mkconfig",
+        )
+        with pytest.raises(BootloaderInvocationError, match="symlink GRUB config"):
+            sym_cfg_be.install_recovery_entry("drm.edid_firmware=")
+
+        # Missing grub_default file or empty mkconfig_bin skips /etc/default/grub rewrite cleanly.
+        no_default_be = _bootloader_backends.GrubbyBackend(
+            entries_dir=str(entries),
+            kernel_install_dir=str(plugin_dir),
+            selected_entry="fedora.conf",
+            grubenv_path=str(grubenv),
+            grub_default_path=str(tmp_path / "absent-grub"),
+            grub_cfg_path=str(grub_cfg),
+            editenv_bin="/usr/bin/grub2-editenv",
+            mkconfig_bin="/usr/sbin/grub2-mkconfig",
+        )
+        no_default_be.install_recovery_entry("drm.edid_firmware=")
+        no_default_be.remove_kernel_arg(arg_hdmi)
+        no_default_be.remove_recovery_entry()
+        no_mkconfig_be = _bootloader_backends.GrubbyBackend(
+            entries_dir=str(entries),
+            kernel_install_dir=str(plugin_dir),
+            selected_entry="fedora.conf",
+            grubenv_path=str(grubenv),
+            grub_default_path=str(grub_default),
+            grub_cfg_path=str(grub_cfg),
+            editenv_bin="/usr/bin/grub2-editenv",
+            mkconfig_bin="",
+        )
+        no_mkconfig_be.add_kernel_arg(arg_hdmi)
+        no_mkconfig_be.install_recovery_entry("drm.edid_firmware=")
+        assert _bootloader_backends._GRUB_MENU_BEGIN not in grub_default.read_text(encoding="utf-8")
+        no_mkconfig_be.remove_kernel_arg(arg_hdmi)
+        no_mkconfig_be.remove_recovery_entry()
+
+        # Atomic rollback when grub2-mkconfig fails during install_recovery_entry() and inside transaction().
+        orig_env = grubenv.read_bytes()
+        orig_default = grub_default.read_bytes()
+        orig_cfg = grub_cfg.read_bytes()
+        orig_entry = entry.read_bytes()
+        tools.fail_mkconfig = True
+        with pytest.raises(BootloaderInvocationError, match="mkconfig failed"), backend.transaction():
+            backend.add_kernel_arg(arg_hdmi)
+            backend.install_recovery_entry("drm.edid_firmware=")
+        assert grubenv.read_bytes() == orig_env
+        assert grub_default.read_bytes() == orig_default
+        assert grub_cfg.read_bytes() == orig_cfg
+        assert entry.read_bytes() == orig_entry
+
+        backend.add_kernel_arg(arg_hdmi)
+        with pytest.raises(BootloaderInvocationError, match="mkconfig failed"):
+            backend.install_recovery_entry("drm.edid_firmware=")
+        assert grubenv.read_bytes() == orig_env
+        assert grub_default.read_bytes() == orig_default
+        assert grub_cfg.read_bytes() == orig_cfg
+        backend.remove_kernel_arg(arg_hdmi)
+        tools.fail_mkconfig = False
+
+        # expected_firmware_mappings() inside transaction() remembers grubenv, grub_default, and grub_cfg.
+        with pytest.raises(RuntimeError, match="abort"), backend.transaction():
+            planned = _bootloader_backends.expected_firmware_mappings(backend, arg_hdmi, remove=False)
+            assert planned is not None
+            grubenv.write_bytes(b"mutated-env")
+            grub_default.write_bytes(b"mutated-default")
+            grub_cfg.write_bytes(b"mutated-cfg")
+            raise RuntimeError("abort")
+        assert grubenv.read_bytes() == orig_env
+        assert grub_default.read_bytes() == orig_default
+        assert grub_cfg.read_bytes() == orig_cfg
+
+    def test_uki_visible_recovery_menu_preflight_sync_and_rollback(self, tmp_path, monkeypatch):
+        esp = tmp_path / "esp"
+        efi = esp / "EFI" / "Linux" / "arch-linux.efi"
+        loader_conf = esp / "loader" / "loader.conf"
+        loader_conf.parent.mkdir(parents=True)
+        cmdline_dir = tmp_path / "cmdline.d"
+        cmdline_dir.mkdir()
+        efivars = tmp_path / "efivars"
+        efivars.mkdir()
+        (efivars / f"SecureBoot-{SECURE_BOOT_GUID}").write_bytes(b"\x07\x00\x00\x00\x00")
+        _write_minimal_uki(efi, cmdline="root=UUID=1234 rw quiet")
+        arg = "drm.edid_firmware=HDMI-A-1:edid/card0-HDMI-A-1.bin"
+
+        # Absent loader.conf returns None from _resolve_loader_conf_path and is a clean no-op.
+        auto_be = _uki_backends.UkiBootBackend(
+            uki_path=str(efi),
+            cmdline_dir=str(cmdline_dir),
+            builder_cmd=["/bin/true"],
+            efivars_root=str(efivars),
+        )
+        assert auto_be._resolve_loader_conf_path() is None
+        auto_be.preflight(arg)
+        auto_be.install_recovery_entry("drm.edid_firmware=")
+        auto_be.remove_recovery_entry()
+
+        # Ancestor ESP discovery resolves <esp>/EFI/Linux/arch-linux.efi -> <esp>/loader/loader.conf.
+        loader_conf.write_text("default arch-linux.efi\ntimeout 0\n", encoding="utf-8")
+        assert auto_be._resolve_loader_conf_path() == loader_conf
+
+        # Explicit override takes precedence and missing explicit file returns None from _read_loader_conf.
+        override_path = tmp_path / "custom-loader.conf"
+        override_be = _uki_backends.UkiBootBackend(
+            uki_path=str(efi),
+            cmdline_dir=str(cmdline_dir),
+            builder_cmd=["/bin/true"],
+            efivars_root=str(efivars),
+            loader_conf_path=str(override_path),
+        )
+        assert override_be._resolve_loader_conf_path() == override_path
+        assert override_be._read_loader_conf(override_path) is None
+        override_be.preflight(arg)
+
+        # Preflight rejects symlink, unpaired marker, and invalid UTF-8 in loader.conf.
+        sym_loader = tmp_path / "sym-loader.conf"
+        sym_loader.symlink_to(loader_conf)
+        sym_be = _uki_backends.UkiBootBackend(
+            uki_path=str(efi),
+            cmdline_dir=str(cmdline_dir),
+            builder_cmd=["/bin/true"],
+            efivars_root=str(efivars),
+            loader_conf_path=str(sym_loader),
+        )
+        with pytest.raises(BootloaderInvocationError, match="symlink loader config"):
+            sym_be.preflight(arg)
+
+        loader_conf.write_text(f"{_bootloader_backends._LOADER_MENU_BEGIN}\ntimeout 10\n", encoding="utf-8")
+        with pytest.raises(BootloaderInvocationError, match="malformed managed block"):
+            auto_be.preflight(arg)
+
+        loader_conf.write_bytes(b"\xff\xfe\x00invalid-utf8")
+        with pytest.raises(BootloaderInvocationError, match="Cannot read loader config"):
+            auto_be.preflight(arg)
+
+        # Omitted timeout, timeout 0, and timeout menu-hidden all insert managed `timeout 10` and strip on removal.
+        for initial in (
+            "default arch-linux.efi\n",
+            "default arch-linux.efi\ntimeout 0\n",
+            "default arch-linux.efi\ntimeout menu-hidden\n",
+        ):
+            loader_conf.write_text(initial, encoding="utf-8")
+            auto_be.preflight(arg)
+            auto_be.install_recovery_entry("drm.edid_firmware=")
+            installed_text = loader_conf.read_text(encoding="utf-8")
+            assert _bootloader_backends._LOADER_MENU_BEGIN in installed_text
+            assert "timeout 10" in installed_text
+
+            # Even if the recovery UKI file was already deleted, remove_recovery_entry() still cleans loader.conf.
+            if initial == "default arch-linux.efi\ntimeout 0\n":
+                auto_be.recovery_uki_path().unlink()
+            auto_be.remove_recovery_entry()
+            assert loader_conf.read_text(encoding="utf-8") == initial
+
+        # Repeat install_recovery_entry() when active UKI has EDID and recovery UKI exists still syncs loader.conf.
+        loader_conf.write_text("default arch-linux.efi\ntimeout 0\n", encoding="utf-8")
+        auto_be.install_recovery_entry("drm.edid_firmware=")
+        _write_minimal_uki(efi, cmdline=f"root=UUID=1234 rw quiet {arg}")
+        loader_conf.write_text("default arch-linux.efi\ntimeout 0\n", encoding="utf-8")
+        auto_be.install_recovery_entry("drm.edid_firmware=")
+        assert "timeout 10" in loader_conf.read_text(encoding="utf-8")
+        auto_be.remove_recovery_entry()
+        _write_minimal_uki(efi, cmdline="root=UUID=1234 rw quiet")
+
+        # Existing positive timeout (12) or menu-force is untouched.
+        for preserved in ("default arch-linux.efi\ntimeout 12\n", "default arch-linux.efi\ntimeout menu-force\n"):
+            loader_conf.write_text(preserved, encoding="utf-8")
+            auto_be.install_recovery_entry("drm.edid_firmware=")
+            assert loader_conf.read_text(encoding="utf-8") == preserved
+            auto_be.remove_recovery_entry()
+            assert loader_conf.read_text(encoding="utf-8") == preserved
+
+        # transaction() and expected_firmware_mappings() remember and roll back loader.conf on failure.
+        orig_loader = "default arch-linux.efi\ntimeout 0\n"
+        loader_conf.write_text(orig_loader, encoding="utf-8")
+        with pytest.raises(RuntimeError, match="tx-fail"), auto_be.transaction():
+            auto_be.install_recovery_entry("drm.edid_firmware=")
+            assert "timeout 10" in loader_conf.read_text(encoding="utf-8")
+            raise RuntimeError("tx-fail")
+        assert loader_conf.read_text(encoding="utf-8") == orig_loader
+        assert not auto_be.recovery_uki_path().exists()
+
+        with pytest.raises(RuntimeError, match="map-fail"), auto_be._changes():
+            planned = _bootloader_backends.expected_firmware_mappings(auto_be, arg, remove=False)
+            assert planned is not None
+            loader_conf.write_text("corrupted\n", encoding="utf-8")
+            raise RuntimeError("map-fail")
+        assert loader_conf.read_text(encoding="utf-8") == orig_loader
+
+        # OSError while writing loader.conf in _sync_loader_timeout raises BootloaderInvocationError.
+        monkeypatch.setattr(BootFiles, "write", Mock(side_effect=OSError("disk full")))
+        files = BootFiles()
+        try:
+            with pytest.raises(BootloaderInvocationError, match="Cannot write loader config"):
+                auto_be._sync_loader_timeout(files, active=True)
+        finally:
+            files.finish(restore=False)
+
+    def test_rpm_ostree_visible_recovery_menu_lifecycle_and_combined_rollback(self, tmp_path, monkeypatch):
+        grubenv = tmp_path / "grubenv"
+        grubenv.write_text("# GRUB Environment Block\nmenu_auto_hide=1\n", encoding="utf-8")
+        marker = tmp_path / "ostree-booted"
+        marker.write_text("", encoding="utf-8")
+
+        # Verify _resolved_grubenv_path for override, custom ostree_marker, and default OSTREE_MARKER_PATH.
+        be_override = _ostree_backends.RpmOstreeBootBackend(
+            ostree_marker=str(marker),
+            grubenv_path=str(grubenv),
+            editenv_bin="/usr/bin/grub2-editenv",
+        )
+        assert be_override._resolved_grubenv_path() == grubenv
+        be_custom = _ostree_backends.RpmOstreeBootBackend(ostree_marker=str(marker))
+        assert be_custom._resolved_grubenv_path() is None
+        be_default = _ostree_backends.RpmOstreeBootBackend(ostree_marker=OSTREE_MARKER_PATH)
+        assert be_default._resolved_grubenv_path() == Path(_bootloader_backends._GRUBENV_PATH)
+
+        fake_ostree = _FakeOstreeRunner()
+        fake_grub = _FakeGrubTools()
+        monkeypatch.setattr(_ostree_backends, "_run", fake_ostree)
+        monkeypatch.setattr(_bootloader_backends, "_run", fake_grub)
+
+        # Custom marker without grubenv_path succeeds as a clean no-op for grubenv sync.
+        be_custom.install_recovery_entry("drm.edid_firmware=")
+        be_custom.remove_recovery_entry()
+        assert fake_grub.calls == []
+
+        # Multi-override lifecycle: unhide -> keep unhidden while peer mapping remains -> restore on last removal.
+        arg_hdmi = "drm.edid_firmware=HDMI-A-1:edid/card0-HDMI-A-1.bin"
+        arg_dp = "drm.edid_firmware=DP-1:edid/card0-DP-1.bin"
+        be_override.add_kernel_arg(arg_hdmi)
+        be_override.add_kernel_arg(arg_dp)
+        be_override.install_recovery_entry("drm.edid_firmware=")
+        env_active = _bootloader_backends._parse_grubenv_output(grubenv.read_text(encoding="utf-8"))
+        assert env_active["menu_auto_hide"] == "0"
+        assert env_active[_bootloader_backends._GRUBENV_SAVED_KEY] == "1"
+
+        be_override.remove_kernel_arg(arg_hdmi)
+        be_override.remove_recovery_entry()
+        env_partial = _bootloader_backends._parse_grubenv_output(grubenv.read_text(encoding="utf-8"))
+        assert env_partial["menu_auto_hide"] == "0"
+        assert env_partial[_bootloader_backends._GRUBENV_SAVED_KEY] == "1"
+
+        be_override.remove_kernel_arg(arg_dp)
+        be_override.remove_recovery_entry()
+        env_restored = _bootloader_backends._parse_grubenv_output(grubenv.read_text(encoding="utf-8"))
+        assert env_restored["menu_auto_hide"] == "1"
+        assert _bootloader_backends._GRUBENV_SAVED_KEY not in env_restored
+
+        # Combined transactional rollback restores BOTH grubenv (via BootFiles) AND rpm-ostree kargs.
+        orig_grubenv = grubenv.read_bytes()
+        orig_kargs = list(fake_ostree.kargs)
+        with pytest.raises(RuntimeError, match="rollback-both"), be_override.transaction():
+            be_override.add_kernel_arg(arg_hdmi)
+            be_override.install_recovery_entry("drm.edid_firmware=")
+            assert _bootloader_backends._parse_grubenv_output(grubenv.read_text("utf-8"))["menu_auto_hide"] == "0"
+            assert arg_hdmi in fake_ostree.kargs
+            raise RuntimeError("rollback-both")
+        assert grubenv.read_bytes() == orig_grubenv
+        assert fake_ostree.kargs == orig_kargs
+
+
+class _FakeGrubTools:
+    """Stateful fake runner for grub2-editenv and grub2-mkconfig operating on tmp_path files."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.mkconfig_calls: list[list[str]] = []
+        self.fail_mkconfig: bool = False
+
+    def __call__(self, cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
+        self.calls.append(list(cmd))
+        tool = Path(cmd[0]).name
+        if tool == "grub2-editenv":
+            path = Path(cmd[1])
+            action = cmd[2]
+            if action == "list":
+                return subprocess.CompletedProcess(cmd, 0, path.read_bytes(), b"")
+            env = _bootloader_backends._parse_grubenv_output(path.read_text(encoding="utf-8"))
+            if action == "set":
+                for assignment in cmd[3:]:
+                    key, _, val = assignment.partition("=")
+                    env[key] = val
+            elif action == "unset":
+                for key in cmd[3:]:
+                    env.pop(key, None)
+            lines = ["# GRUB Environment Block", *(f"{k}={v}" for k, v in env.items())]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        if tool == "grub2-mkconfig":
+            self.mkconfig_calls.append(list(cmd))
+            out_path = Path(cmd[2])
+            if self.fail_mkconfig:
+                out_path.write_text("# partial broken grub.cfg\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 1, b"", b"mkconfig failed")
+            out_path.write_text("# regenerated grub.cfg\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return subprocess.CompletedProcess(cmd, 1, b"", f"unexpected tool {cmd}".encode())
+
+
+def _write_minimal_uki(efi_path: Path, *, cmdline: str) -> bytes:
+    """Write a minimal valid PE32+ UKI with .cmdline and .initrd sections."""
+    sections = [
+        (b".cmdline", cmdline.encode("utf-8") + b"\x00"),
+        (b".initrd\x00", b"dummy-initrd"),
+    ]
+    e_lfanew = 0x80
+    size_of_opt = 240
+    cur_offset = e_lfanew + 4 + 20 + size_of_opt + len(sections) * 40
+    headers: list[bytes] = []
+    payloads: list[bytes] = []
+    for raw_name, payload in sections:
+        headers.append(
+            struct.pack("<8sIIIIIIHHI", raw_name, len(payload), 0, len(payload), cur_offset, 0, 0, 0, 0, 0),
+        )
+        payloads.append(payload)
+        cur_offset += len(payload)
+    dos_hdr = b"MZ" + b"\x00" * (0x3C - 2) + struct.pack("<I", e_lfanew) + b"\x00" * (e_lfanew - 0x40)
+    coff_hdr = struct.pack("<HHIIIHH", 0x8664, len(sections), 0, 0, 0, size_of_opt, 0x0022)
+    opt_hdr = struct.pack("<H", 0x20B) + b"\x00" * (size_of_opt - 2)
+    blob = dos_hdr + b"PE\x00\x00" + coff_hdr + opt_hdr + b"".join(headers) + b"".join(payloads)
+    efi_path.parent.mkdir(parents=True, exist_ok=True)
+    efi_path.write_bytes(blob)
+    return blob
+
+
+class _FakeOstreeRunner:
+    """Stateful fake runner for rpm-ostree kargs and status --json."""
+
+    def __init__(self) -> None:
+        self.kargs: list[str] = ["quiet", "rhgb"]
+        self.deployments: list[dict[str, object]] = [
+            {"booted": True, "kernel-version": "6.12.4-200.fc41.x86_64"},
+        ]
+
+    def __call__(self, cmd: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[bytes]:
+        del timeout
+        if cmd[1:] == ["kargs"]:
+            return subprocess.CompletedProcess(cmd, 0, (" ".join(self.kargs) + "\n").encode("utf-8"), b"")
+        if len(cmd) == 3 and cmd[1] == "kargs":
+            opt = cmd[2]
+            if opt.startswith("--append-if-missing="):
+                tok = opt.removeprefix("--append-if-missing=")
+                if tok not in self.kargs:
+                    self.kargs.append(tok)
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if opt.startswith("--delete-if-present="):
+                tok = opt.removeprefix("--delete-if-present=")
+                self.kargs = [item for item in self.kargs if item != tok]
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if opt.startswith("--replace="):
+                spec = opt.removeprefix("--replace=")
+                key, _, rest = spec.partition("=")
+                old_val, _, new_val = rest.partition("=")
+                old_tok = f"{key}={old_val}"
+                new_tok = f"{key}={new_val}"
+                self.kargs = [new_tok if item == old_tok else item for item in self.kargs]
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        if cmd[1:] == ["status", "--json"]:
+            payload = json.dumps({"deployments": self.deployments}).encode("utf-8")
+            return subprocess.CompletedProcess(cmd, 0, payload, b"")
+        return subprocess.CompletedProcess(cmd, 1, b"", f"unexpected rpm-ostree cmd {cmd}".encode())
 
 
 # ===========================================================================

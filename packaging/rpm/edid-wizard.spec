@@ -1,5 +1,5 @@
 Name:           edid-wizard
-Version:        0.5.0
+Version:        0.5.1
 Release:        1%{?dist}
 Summary:        Inspect and edit EDIDs and manage display overrides on Linux
 
@@ -335,5 +335,8 @@ chmod 0644 %{buildroot}%{_datadir}/applications/edid-wizard.desktop
 %attr(0644,root,root) %{_datadir}/applications/edid-wizard.desktop
 
 %changelog
+* Sun Dec 27 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.5.1-1
+- Consistent 10-second visible recovery boot menu across all supported bootloaders
+
 * Sun Dec 27 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.5.0-1
 - Initial distro-native RPM package for EDID Wizard 0.5.0 with scoped Polkit helpers and desktop launcher

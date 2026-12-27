@@ -37,8 +37,8 @@ _MENU_END = "# END edid-wizard managed recovery menu"
 _RECOVERY_BEGIN = "# BEGIN edid-wizard recovery"
 _RECOVERY_END = "# END edid-wizard recovery"
 
-_LIMINE_MENU_BODY = "timeout: 5"
-_REFIND_MENU_BODY = "timeout 5"
+_LIMINE_MENU_BODY = "timeout: 10"
+_REFIND_MENU_BODY = "timeout 10"
 
 _LIMINE_KV_RE = re.compile(r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)([ \t]*:[ \t]*)([^\r\n]*)(\r?\n)?$")
 _LIMINE_LOCAL_URI_RE = re.compile(r"^(?:boot\(\):)?(/.*)$", re.IGNORECASE)

@@ -5,7 +5,7 @@
   CLI + local web editor · CRU-compatible · reversible live tests &amp; boot recovery · never touches monitor EEPROM</p>
 
   <p>
-    <a href="https://github.com/ordinarybob/edid-wizard/releases/latest"><img src="https://img.shields.io/badge/release-v0.5.0-6cb6ff" alt="Release v0.5.0"></a>
+    <a href="https://github.com/ordinarybob/edid-wizard/releases/latest"><img src="https://img.shields.io/badge/release-v0.5.1-6cb6ff" alt="Release v0.5.1"></a>
     <img src="https://img.shields.io/badge/platform-Linux-3b82f6" alt="Platform Linux">
     <img src="https://img.shields.io/badge/python-3.10%2B-3776ab" alt="Python 3.10+">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="MIT License"></a>
@@ -34,7 +34,7 @@ Editing display settings on Linux shouldn't risk a black screen you can't get ba
 - **Reversible live tests by default.** Testing an edit on a live display runs a 15-second timed trial that automatically reverts if you don't confirm the picture — watched by an independent background process so it still recovers even if the app or desktop crashes.
 - **Live active-signal check.** See the resolution, refresh rate, bit depth, color format, HDR, VRR, and link status your display actually negotiated — including a live **Before vs. Active now** comparison during trials that flags silent downgrades before you click Keep.
 - **Automatic desktop & signal recovery.** If the display link fails to train, EDID Wizard rolls back immediately, quarantines the bad edit, restores your desktop monitor layout if GNOME/KDE/XFCE turns the output off, and clears temporary overrides automatically if you unplug or swap the monitor.
-- **Safe-by-default startup overrides.** Persistent overrides default to automatic next-boot recovery: if you don't confirm the picture after rebooting, Linux automatically restores your previous setup, and keeps a 5-second boot menu visible when firmware overrides are installed.
+- **Safe-by-default startup overrides.** Persistent overrides default to automatic next-boot recovery: if you don't confirm the picture after rebooting, Linux automatically restores your previous setup, and keeps a 10-second boot menu visible when firmware overrides are installed (including automatic unhiding on Fedora Workstation, UKI, and `rpm-ostree` systems).
 - **Offline-first & least-privilege.** Reading, inspecting, editing, diffing, validating, and converting files never require root privileges. On desktop installs with Polkit enabled, the web editor stays unprivileged and prompts only when you test or install a display change.
 
 See [Safety principles](PRINCIPLES.md) and [Troubleshooting](TROUBLESHOOTING.md) for details.
@@ -63,21 +63,21 @@ Prebuilt native packages (with CLI, desktop icon, and one-click Polkit authentic
 
 - **Debian / Ubuntu:**
   ```bash
-  sudo apt install ./edid-wizard_0.5.0-1_all.deb
+  sudo apt install ./edid-wizard_0.5.1-1_all.deb
   ```
 - **Fedora / RHEL / openSUSE:**
   ```bash
-  sudo dnf install ./edid-wizard-0.5.0-1.fc42.noarch.rpm
+  sudo dnf install ./edid-wizard-0.5.1-1.fc42.noarch.rpm
   ```
 - **Fedora Silverblue / Kinoite / Bazzite (`rpm-ostree`):**
   ```bash
-  rpm-ostree install ./edid-wizard-0.5.0-1.fc42.noarch.rpm
+  rpm-ostree install ./edid-wizard-0.5.1-1.fc42.noarch.rpm
   ```
 - **Arch Linux:** build with the included [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) (`makepkg -si`).
 - **SteamOS / Steam Deck:** install into `/var/opt/edid-wizard` using `--method systemd` or `--method udev` so overrides survive OS updates without disabling `steamos-readonly` — see [SteamOS safe mode](INSTALL.md#steamos-and-steam-deck-safe-mode).
 - **From source or Python wheel:**
   ```bash
-  python -m pip install "./edid_wizard-0.5.0-py3-none-any.whl[gui]"
+  python -m pip install "./edid_wizard-0.5.1-py3-none-any.whl[gui]"
   ```
 
 Omit `[gui]` if you only want the command-line tool. For manual root-owned `/opt/edid-wizard` installation or Polkit setup from a wheel, see [Installation](INSTALL.md).

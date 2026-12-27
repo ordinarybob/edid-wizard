@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1
+
+### Consistent visible recovery boot menus across all bootloaders
+
+- **Consistent 10-second visible recovery boot menu across all bootloaders.** Increased the managed boot menu pause from 5 seconds to 10 seconds (giving slower monitors and TVs plenty of time to show the menu after reboot) while keeping any longer user-configured timeout untouched.
+- **Extended visible boot menu support to Fedora Workstation, UKI systems, and `rpm-ostree` (Silverblue, Kinoite, Bazzite).** Automatically unhides Fedora's hidden boot menu (`menu_auto_hide`) and sets a 10-second menu timeout on `systemd-boot` UKI configurations while a managed firmware override is active, restoring your original boot menu settings cleanly upon removal.
+- **CI compatibility fix.** Isolated the systemd unit verification test from unrelated host unit deprecation warnings on newer Ubuntu runners.
+
 ## 0.5.0
 
 ### Native Linux packages, immutable systems and expanded bootloader support

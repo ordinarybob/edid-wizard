@@ -21,6 +21,8 @@ from ._bootloader_backends import (
     _ARG,
     _EDID,
     _EDID_ALIAS,
+    _GRUBENV_PATH,
+    _WIZARD_MAPPING,
     BootTarget,
     _check_firmware_options,
     _check_init_edid,
@@ -28,6 +30,7 @@ from ._bootloader_backends import (
     _effective_mappings,
     _firmware_peer_paths,
     _mappings,
+    _sync_grubenv_menu,
     kernel_arg_present,
 )
 from ._errors import BootloaderInvocationError, InitramfsRegenerateError
@@ -180,7 +183,7 @@ def _validate_edid_arg(arg: str) -> list[str]:
     return requested
 
 
-class RpmOstreeBootBackend:
+class RpmOstreeBootBackend(Reversible):
     """Atomic bootloader adapter using ``rpm-ostree kargs`` on OSTree deployments."""
 
     supports_recovery_entry: bool = True
@@ -189,10 +192,19 @@ class RpmOstreeBootBackend:
         self,
         ostree_marker: str = OSTREE_MARKER_PATH,
         rpm_ostree_bin: str = "rpm-ostree",
+        grubenv_path: str | None = None,
+        editenv_bin: str | None = None,
     ) -> None:
         self.ostree_marker = ostree_marker
         self.rpm_ostree_bin = rpm_ostree_bin
+        self._grubenv_override = grubenv_path
+        self._editenv_bin = editenv_bin
         self._in_transaction = False
+
+    def _resolved_grubenv_path(self) -> Path | None:
+        if self._grubenv_override is not None:
+            return Path(self._grubenv_override)
+        return Path(_GRUBENV_PATH) if self.ostree_marker == OSTREE_MARKER_PATH else None
 
     @classmethod
     def probe(cls) -> bool:
@@ -297,7 +309,8 @@ class RpmOstreeBootBackend:
         pre_edid = [tok for tok in self._kargs_tokens() if tok.startswith(_EDID)]
         self._in_transaction = True
         try:
-            yield
+            with self._changes():
+                yield
         except BaseException as exc:
             try:
                 self._revert_edid_tokens(pre_edid)
@@ -397,9 +410,28 @@ class RpmOstreeBootBackend:
     def install_recovery_entry(self, kernel_arg_to_strip: str) -> None:
         del kernel_arg_to_strip
         self._require_booted_deployment()
+        grubenv = self._resolved_grubenv_path()
+        if grubenv is not None:
+            with self._changes() as files:
+                _sync_grubenv_menu(
+                    files,
+                    active=True,
+                    grubenv_path=grubenv,
+                    editenv_bin=self._editenv_bin,
+                )
 
     def remove_recovery_entry(self) -> None:
         self._require_booted_deployment()
+        grubenv = self._resolved_grubenv_path()
+        if grubenv is not None:
+            still_managed = any(_WIZARD_MAPPING.fullmatch(m) for m in self.current_mappings())
+            with self._changes() as files:
+                _sync_grubenv_menu(
+                    files,
+                    active=still_managed,
+                    grubenv_path=grubenv,
+                    editenv_bin=self._editenv_bin,
+                )
 
     def has_recovery_entry(self) -> bool:
         try:

@@ -309,7 +309,7 @@ class TestLimineBackend:
             dir_backend.preflight(ARG_HDMI)
 
     def test_add_merge_timeout_remove_and_cmdline_insertion(self, tmp_path: Path) -> None:
-        # Entry without cmdline: line gets one inserted, plus managed timeout: 5 when timeout omitted.
+        # Entry without cmdline: line gets one inserted, plus managed timeout: 10 when timeout omitted.
         no_cmdline = (
             "/+Submenu\n"
             "    //Linux Entry\n"
@@ -325,7 +325,7 @@ class TestLimineBackend:
         text = conf_no_cmd.read_text(encoding="utf-8")
         assert f"cmdline: {ARG_HDMI}" in text
         assert "# BEGIN edid-wizard managed recovery menu" in text
-        assert "timeout: 5" in text
+        assert "timeout: 10" in text
 
         # Standard config with timeout: 0 -> add HDMI, merge DP, remove HDMI, remove DP.
         conf = tmp_path / "limine.conf"
@@ -336,7 +336,7 @@ class TestLimineBackend:
         backend.add_kernel_arg(ARG_HDMI)
         assert backend.has_kernel_arg(ARG_HDMI) is True
         text1 = conf.read_text(encoding="utf-8")
-        assert "timeout: 5" in text1
+        assert "timeout: 10" in text1
         assert ARG_HDMI in text1
 
         # Idempotent re-add leaves file identical.
@@ -358,7 +358,7 @@ class TestLimineBackend:
         backend.remove_kernel_arg(ARG_HDMI)
         assert backend.has_kernel_arg(ARG_HDMI) is False
         assert backend.has_kernel_arg(ARG_DP) is True
-        assert "timeout: 5" in conf.read_text(encoding="utf-8")
+        assert "timeout: 10" in conf.read_text(encoding="utf-8")
 
         # Remove last connector -> managed timeout block removed.
         backend.remove_kernel_arg(ARG_DP)
@@ -644,7 +644,7 @@ class TestLimineBackend:
                 proc_cmdline_path=str(proc_cmd),
             ).preflight(ARG_HDMI)
 
-        # Managed recovery menu (timeout: 5) is removed when last wizard mapping is removed, even with a manual mapping.
+        # Managed recovery menu (timeout: 10) is removed with the last wizard mapping, even with a manual mapping.
         manual_conf = tmp_path / "manual-limine.conf"
         manual_conf.write_text(
             _SAMPLE_LIMINE.replace(
@@ -656,7 +656,7 @@ class TestLimineBackend:
         manual_be = extra.LimineBackend(config_path=str(manual_conf), boot_root=str(tmp_path))
         manual_be.add_kernel_arg(ARG_HDMI)
         assert "# BEGIN edid-wizard managed recovery menu" in manual_conf.read_text(encoding="utf-8")
-        assert "timeout: 5" in manual_conf.read_text(encoding="utf-8")
+        assert "timeout: 10" in manual_conf.read_text(encoding="utf-8")
 
         expected_manual_only = bb.expected_firmware_mappings(manual_be, ARG_HDMI, remove=True)
         assert persist_firmware._should_remove_recovery_entry(manual_be, expected_manual_only) is True
@@ -671,7 +671,7 @@ class TestLimineBackend:
         after_text = manual_conf.read_text(encoding="utf-8")
         assert "drm.edid_firmware=VGA-1:edid/manual.bin" in after_text
         assert "# BEGIN edid-wizard managed recovery menu" not in after_text
-        assert "timeout: 5" not in after_text
+        assert "timeout: 10" not in after_text
 
 
 # ---------------------------------------------------------------------------
@@ -732,7 +732,7 @@ class TestRefindBackend:
         assert r"initrd=\intel-ucode.img" in linux_text
         assert r"initrd=\initramfs-linux.img" in linux_text
         assert ARG_HDMI in linux_text
-        assert "timeout 5" in refind_conf.read_text(encoding="utf-8")
+        assert "timeout 10" in refind_conf.read_text(encoding="utf-8")
 
         # Add peer connector -> merged in all normal stanzas.
         backend.add_kernel_arg(ARG_DP)
@@ -748,7 +748,7 @@ class TestRefindBackend:
         backend.remove_kernel_arg(ARG_HDMI)
         assert backend.has_kernel_arg(ARG_HDMI) is False
         assert backend.has_kernel_arg(ARG_DP) is True
-        assert "timeout 5" in refind_conf.read_text(encoding="utf-8")
+        assert "timeout 10" in refind_conf.read_text(encoding="utf-8")
 
         # Remove last connector -> managed timeout removed from refind.conf.
         backend.remove_kernel_arg(ARG_DP)
@@ -940,7 +940,7 @@ class TestRefindBackend:
         )
         be.add_kernel_arg(ARG_HDMI)
         assert "# BEGIN edid-wizard managed recovery menu" in refind_conf.read_text(encoding="utf-8")
-        assert "timeout 5" in refind_conf.read_text(encoding="utf-8")
+        assert "timeout 10" in refind_conf.read_text(encoding="utf-8")
 
         expected_manual_only = bb.expected_firmware_mappings(be, ARG_HDMI, remove=True)
         assert persist_firmware._should_remove_recovery_entry(be, expected_manual_only) is True
@@ -954,4 +954,4 @@ class TestRefindBackend:
         be.remove_kernel_arg(ARG_HDMI)
         assert "drm.edid_firmware=VGA-1:edid/manual.bin" in linux_conf.read_text(encoding="utf-8")
         assert "# BEGIN edid-wizard managed recovery menu" not in refind_conf.read_text(encoding="utf-8")
-        assert "timeout 5" not in refind_conf.read_text(encoding="utf-8")
+        assert "timeout 10" not in refind_conf.read_text(encoding="utf-8")
