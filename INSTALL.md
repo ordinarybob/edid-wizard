@@ -17,7 +17,7 @@ edid-wizard --help
 For a **local wheel**, create and activate the environment as above. Replace the install line with the following, adjusting the path to your copy.
 
 ```bash
-python -m pip install "./dist/edid_wizard-0.3.3-py3-none-any.whl[gui]"
+python -m pip install "./dist/edid_wizard-0.4.0-py3-none-any.whl[gui]"
 ```
 
 Omit `[gui]` for the CLI alone. Extract the source archive for the documentation, example plans, desktop launcher and offline sample. In later sessions, activate the same environment or run `.venv/bin/edid-wizard` directly. Run `python -I -m edid_wizard --version` to check the installed package even from a directory containing another source copy.
@@ -26,11 +26,11 @@ Omit `[gui]` for the CLI alone. Extract the source archive for the documentation
 
 Run `edid-wizard gui` in a terminal. It listens on `127.0.0.1` and opens the browser with a private, per-launch sign-in link. Use `edid-wizard gui --no-browser` to print the full link in an interactive terminal and open it yourself. This also works if the usual browser launcher fails. Keep it private. Opening the plain address alone shows a sign-in page in a fresh session. Use `edid-wizard gui --port 0` to choose an available port.
 
-Keep the terminal open during a display trial. Closing the tab leaves the server running. Press Ctrl+C in the terminal to stop it after the trial ends. A standard user can edit, inspect and export. For a device change that needs administrator access, export the reviewed binary and follow the [terminal trial](QUICKSTART.md#test-on-a-display) or [installation handoff](QUICKSTART.md#continue-an-installation-in-the-terminal) with the root-owned CLI below.
+Keep the terminal open during a display trial unless using the desktop launcher below. Closing the tab leaves the server running. Use **Stop server** in the web editor (or press Ctrl+C in the terminal) to stop it after a trial ends. A standard user can edit, inspect and export. When [one-click desktop authentication](INSTALL.md#one-click-desktop-authentication-polkit) is configured, the standard web editor can also run live trials and startup changes; otherwise, export the reviewed binary and follow the [terminal trial](QUICKSTART.md#test-on-a-display) or [installation handoff](QUICKSTART.md#continue-an-installation-in-the-terminal) with the root-owned CLI below.
 
 ### Optional desktop entry
 
-The [launcher](examples/edid-wizard.desktop) opens a terminal for sign-in and Ctrl+C. Your desktop may find an older system copy even after you activate a virtual environment in the terminal. With your personal environment active, check the exact executable you want the desktop to use.
+The [launcher](examples/edid-wizard.desktop) sets `Terminal=false` and `Exec=edid-wizard gui --port 0`, so clicking the desktop icon opens the web editor directly in your browser on an available port with no leftover terminal window. Use the **Stop server** button in the web editor to shut it down when finished (running `edid-wizard gui` from a terminal still supports Ctrl+C). Your desktop may find an older system copy even after you activate a virtual environment in the terminal. With your personal environment active, check the exact executable you want the desktop to use.
 
 ```bash
 launcher="${VIRTUAL_ENV:?Activate your personal environment first}/bin/edid-wizard"
@@ -38,7 +38,7 @@ printf '%s\n' "$launcher"
 "$launcher" --version
 ```
 
-Check that the version is `0.3.3`. From the extracted source directory, copy the template only if you have no personal entry yet.
+Check that the version is `0.4.0`. From the extracted source directory, copy the template only if you have no personal entry yet.
 
 ```bash
 entry="$HOME/.local/share/applications/edid-wizard.desktop"
@@ -48,13 +48,13 @@ if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
 fi
 ```
 
-For both new installations and upgrades, edit `~/.local/share/applications/edid-wizard.desktop` in place. Set [`TryExec`](https://specifications.freedesktop.org/desktop-entry/latest/recognized-keys.html) to the absolute path printed above. In [`Exec`](https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html), use that same path followed by ` gui`. Double-quote the executable path on the `Exec` line if it contains spaces. Keep `gui` and any existing options outside the quotes. Use the literal path without `~` or shell variables. Leave other customizations intact.
+For both new installations and upgrades, edit `~/.local/share/applications/edid-wizard.desktop` in place. Set [`TryExec`](https://specifications.freedesktop.org/desktop-entry/latest/recognized-keys.html) to the absolute path printed above. In [`Exec`](https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html), use that same path followed by ` gui --port 0`, and keep `Terminal=false`. Double-quote the executable path on the `Exec` line if it contains spaces. Keep `gui --port 0` and any existing options outside the quotes. Use the literal path without `~` or shell variables. Leave other customizations intact.
 
 ## Administrator installation
 
 Prepare a trusted, non-editable wheel for privileged operations. Systemd, udev and next-boot trials require an interpreter and package available at boot. The installer checks ownership, permissions, path and an isolated import. A working personal virtual environment can fail these checks.
 
-Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.3.3 wheel.
+Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.4.0 wheel.
 
 ```bash
 python -m pip install build
@@ -65,7 +65,7 @@ For a new installation under `/opt`, run the following from the directory contai
 
 ```bash
 sudo /usr/bin/python3 -I -m venv /opt/edid-wizard
-sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.3.3-py3-none-any.whl
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.4.0-py3-none-any.whl
 sudo /opt/edid-wizard/bin/python -I -m edid_wizard --version
 sudo /opt/edid-wizard/bin/edid-wizard grace-revert --help
 ```
@@ -73,6 +73,18 @@ sudo /opt/edid-wizard/bin/edid-wizard grace-revert --help
 For recovery, the app shows the absolute path to a root-owned launcher when available. Otherwise it uses `/opt/edid-wizard/bin/edid-wizard`. If you installed elsewhere, substitute your trusted administrator path in the printed commands.
 
 Keep the interpreter and installed package root-owned and free from group or other write access. Choose a local path available early in boot, outside home directories, temporary storage and removable media. Never add a user-writable checkout to root’s `PYTHONPATH`. Keep the installation in place while its boot services, overrides or recovery entries are in use. Before moving or removing it, remove those configurations with the same version that installed them and verify the result.
+
+### One-click desktop authentication (Polkit)
+
+To run live display trials and startup installations from the unprivileged web editor without starting a root web session, install the Polkit policy using the root-owned CLI:
+
+```bash
+ew=/opt/edid-wizard/bin/edid-wizard
+sudo "$ew" install-polkit --dry-run
+sudo "$ew" install-polkit --confirm
+```
+
+With Polkit configured, live trials prompt once and cache desktop authorization for roughly 5 minutes in your session, while startup or boot changes always ask for your password. If Polkit is not configured or unavailable, the web editor falls back to terminal `sudo` commands.
 
 ### Updating an existing udev rule
 
@@ -193,13 +205,13 @@ Review all recipients and follow [the same confirmation procedure](#apply-an-ove
 The installation above provides the CLI. To use **Test on display** or **Review installation** directly from the browser, also install the web dependencies. As a normal user with the same Python version, [download the wheels](https://pip.pypa.io/en/stable/cli/pip_download/) into a new directory.
 
 ```bash
-python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.3.3-py3-none-any.whl[gui]"
+python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.4.0-py3-none-any.whl[gui]"
 ```
 
 Review the files, then [install from the local directory](https://pip.pypa.io/en/stable/cli/pip_install/) and start the server in a private, interactive terminal.
 
 ```bash
-sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.3.3"
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.4.0"
 sudo /opt/edid-wizard/bin/edid-wizard gui --port 0 --no-browser
 ```
 
@@ -230,9 +242,17 @@ Use the [quick start](QUICKSTART.md) to preview and test before installation. Se
 
 ## Uninstall
 
-1. Undo any temporary [single](TROUBLESHOOTING.md#undo-a-temporary-override) or [group](TROUBLESHOOTING.md#undo-a-group-trial) trials and stop the web server with Ctrl+C after recovery finishes.
+1. Undo any temporary [single](TROUBLESHOOTING.md#undo-a-temporary-override) or [group](TROUBLESHOOTING.md#undo-a-group-trial) trials and stop the web server with **Stop server** in the web editor (or Ctrl+C in a terminal) after recovery finishes.
 2. If you used startup overrides, keep the administrator CLI installed. Run `sudo /opt/edid-wizard/bin/edid-wizard persist-status --json` and check every installation, including unplugged displays. Remove [one installation](QUICKSTART.md#remove-an-installation), [selected systemd installations](QUICKSTART.md#remove-several-systemd-installations) or [all reviewed installations](QUICKSTART.md#remove-all-saved-installations). Reboot, check the picture and repeat the status check. Resolve any discovery error, remaining installation, [interrupted operation](TROUBLESHOOTING.md#undo-a-group-trial) or [pending service reload](TROUBLESHOOTING.md#a-service-reload-failed-during-rollback) before removing the CLI.
-3. If you installed the optional launcher, remove your copy of `~/.local/share/applications/edid-wizard.desktop`. Run the applicable commands below. Check the package path at each prompt. Substitute your own virtual environment paths if needed.
+3. If you installed the Polkit policy, remove it before uninstalling the administrator CLI:
+
+```bash
+ew=/opt/edid-wizard/bin/edid-wizard
+sudo "$ew" uninstall-polkit --dry-run
+sudo "$ew" uninstall-polkit --confirm
+```
+
+4. If you installed the optional launcher, remove your copy of `~/.local/share/applications/edid-wizard.desktop`. Run the applicable commands below. Check the package path at each prompt. Substitute your own virtual environment paths if needed.
 
 ```bash
 .venv/bin/python -I -m pip uninstall edid-wizard

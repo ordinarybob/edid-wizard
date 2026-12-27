@@ -4,15 +4,29 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 from flask import Flask, Response, abort, g, jsonify, request
+from werkzeug.exceptions import HTTPException
 
-from .. import persist, system
+from .. import _polkit, persist, system
 from .._errors import PersistError
 from .._naming import validate_connector
 from ..persist._state import validate_delivery
-from ._http import DELIVERY, Reviews, body, confirmed, fields, flag, group_entries, hex_data, matches, privilege
+from ._http import (
+    DELIVERY,
+    Reviews,
+    body,
+    confirmed,
+    fields,
+    flag,
+    group_entries,
+    hex_data,
+    matches,
+    privilege_or_polkit,
+    use_polkit,
+)
 from ._trials import Trials
 
 
@@ -61,7 +75,14 @@ def _removal_entries(rows: Any, *, minimum: int = 2) -> list[tuple[str, str]]:
 
 def _change_installation(data: dict[str, Any], *, remove: bool) -> Response:
     connector, identifier = data["connector"], _installation_id(data["installation_id"])
-    privilege("unpersist" if remove else "confirm")
+    via_polkit = privilege_or_polkit("unpersist" if remove else "confirm")
+    if via_polkit:
+        op = "unpersist" if remove else "confirm"
+        result = _polkit.invoke_persist_helper(
+            op,
+            {"connector": connector, "installation_id": identifier},
+        )
+        return jsonify(**result)
     current = persist.get_persistence_status(connector)
     method = current.get("installed_method")
     if identifier != current.get("installation_id") or method not in ("systemd", "udev", "firmware"):
@@ -84,6 +105,49 @@ def _change_installation(data: dict[str, Any], *, remove: bool) -> Response:
         success=True, connector=connector, method=method, installation_id=identifier,
         action="removed" if remove else "confirmed",
     )
+
+
+def _polkit_preflight_group(
+    edits: list[system.DisplayEdit],
+    previous_ids: dict[str, str],
+    removals: list[tuple[str, str]],
+) -> tuple[str, list[dict[str, Any]]]:
+    preflight_payload: dict[str, Any] = {
+        "edits": [
+            {
+                "connector": edit.connector,
+                "original_hex": edit.original.hex() if edit.original is not None else "",
+                "candidate_hex": edit.candidate.hex(),
+            }
+            for edit in edits
+        ],
+        "previous_ids": previous_ids,
+        "removals": [[c, i] for c, i in removals],
+    }
+    helper_data = _polkit.invoke_live_recovery_helper("preflight_group", preflight_payload)
+    raw_plan = helper_data.get("plan_sha256") or helper_data.get("plan") or helper_data.get("review_sha256")
+    if not isinstance(raw_plan, str) or not re.fullmatch("[0-9a-f]{64}", raw_plan):
+        raise _polkit.PolkitHelperError(
+            "Polkit helper returned an invalid group preflight plan.",
+            status_code=502,
+            code="polkit_protocol_error",
+        )
+    raw_planned = helper_data.get("displays")
+    if not isinstance(raw_planned, list):
+        raw_planned = helper_data.get("planned")
+    if isinstance(raw_planned, list):
+        planned: list[dict[str, Any]] = raw_planned
+    else:
+        planned = [
+            {
+                "connector": edit.connector,
+                "paths": [str(p) for p in persist.planned_paths(edit.connector, "systemd", grace=True)],
+                **({"previous_installation_id": previous_ids[edit.connector]}
+                   if edit.connector in previous_ids else {}),
+            }
+            for edit in edits
+        ]
+    return raw_plan, planned
 
 
 def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
@@ -146,11 +210,94 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
         owner = validate_delivery(connector, original, candidate)
         if owner and not dry and expected != owner:
             abort(409, "Review the active installation again before replacing it.")
+        via_polkit = False
         if not dry:
-            privilege("persist")
+            via_polkit = privilege_or_polkit("persist")
         with trials.reserve(connector):
             if system.read_edid_from_drm(connector) != original:
                 abort(409, "The display changed since preview. Read the connector again.")
+            if via_polkit:
+                reviews.check(data, device=True, consume=False)
+                helper_payload: dict[str, Any] = {
+                    "connector": connector,
+                    "original_hex": original.hex(),
+                    "candidate_hex": candidate.hex(),
+                    "method": method,
+                    "allow_untested": allow_untested,
+                    "allow_single_display_unsupervised": allow_single,
+                }
+                if explicit_mode:
+                    helper_payload["grace"] = grace
+                    helper_payload["oneshot"] = once
+                if expected:
+                    helper_payload["previous_installation_id"] = expected
+                if supplied is not None:
+                    helper_payload["review_sha256"] = supplied
+                try:
+                    persist_result = _polkit.invoke_persist_helper("persist", helper_payload)
+                except _polkit.PolkitCancelledError:
+                    raise
+                except BaseException:
+                    with suppress(HTTPException):
+                        reviews.check(data, device=True, consume=True)
+                    raise
+                with suppress(HTTPException):
+                    reviews.check(data, device=True, consume=True)
+                return jsonify(**persist_result), 200
+            req_grace, req_once = grace, once
+            if dry:
+                try:
+                    resolved, loader, image, recovery = persist.preflight_install(connector, method)
+                    if not explicit_mode:
+                        if resolved == "udev" and not persist._paths.uses_systemd_udev():
+                            once, grace = True, False
+                        else:
+                            grace, once = True, False
+                    if not grace and not once:
+                        persist.require_permanent_persist_safety(
+                            connector,
+                            original,
+                            candidate,
+                            allow_untested=allow_untested,
+                            allow_single_display_unsupervised=allow_single,
+                        )
+                    try:
+                        previous = persist.preflight_candidate(
+                            connector, candidate, resolved, grace=grace, oneshot=once, expected_original=original,
+                            bootloader=loader, initramfs=image,
+                        )
+                    except PermissionError:
+                        if use_polkit():
+                            raise
+                        abort(403, "Cannot verify the installation or its backup. Run the check as an administrator.")
+                    if owner and previous != owner:
+                        abort(409, "The active installation changed. Read the connector again.")
+                    plan = persist.installation_review(
+                        connector, original, candidate, previous=previous, method=resolved, grace=grace, oneshot=once,
+                        loader=loader, image=image, recovery=recovery,
+                    )
+                except PermissionError:
+                    if not use_polkit():
+                        raise
+                    preview_payload: dict[str, Any] = {
+                        "connector": connector,
+                        "original_hex": original.hex(),
+                        "candidate_hex": candidate.hex(),
+                        "method": method,
+                        "explicit_mode": explicit_mode,
+                        "grace": req_grace,
+                        "oneshot": req_once,
+                        "allow_untested": allow_untested,
+                        "allow_single_display_unsupervised": allow_single,
+                        "expected_owner": owner,
+                    }
+                    return jsonify(**_polkit.invoke_live_recovery_helper("preflight_persist", preview_payload)), 200
+                details: dict[str, Any] = {
+                    "connector": connector, "dry_run": True, "method": resolved, "grace": grace, "oneshot": once,
+                    "planned_paths": list(plan.paths), "recovery_entry": recovery,
+                    "boot_targets": list(plan.boot_targets), "review_sha256": plan.sha256,
+                }
+                return jsonify(**details, previous_installation_id=previous), 200
             resolved, loader, image, recovery = persist.preflight_install(connector, method)
             if not explicit_mode:
                 if resolved == "udev" and not persist._paths.uses_systemd_udev():
@@ -165,31 +312,18 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                     allow_untested=allow_untested,
                     allow_single_display_unsupervised=allow_single,
                 )
-            if dry:
-                try:
-                    previous = persist.preflight_candidate(
-                        connector, candidate, resolved, grace=grace, oneshot=once, expected_original=original,
-                        bootloader=loader, initramfs=image,
-                    )
-                    if owner and previous != owner:
-                        abort(409, "The active installation changed. Read the connector again.")
-                except PermissionError:
-                    abort(403, "Cannot verify the installation or its backup. Run the check as an administrator.")
-            else:
-                previous = expected or None
+            previous = expected or None
             plan = persist.installation_review(
                 connector, original, candidate, previous=previous, method=resolved, grace=grace, oneshot=once,
                 loader=loader, image=image, recovery=recovery,
             )
             if supplied is not None and plan.sha256 != supplied:
                 abort(409, "The installation plan changed. Check the current display and review the plan again.")
-            details: dict[str, Any] = {
+            details = {
                 "connector": connector, "dry_run": dry, "method": resolved, "grace": grace, "oneshot": once,
                 "planned_paths": list(plan.paths), "recovery_entry": recovery, "boot_targets": list(plan.boot_targets),
                 "review_sha256": plan.sha256,
             }
-            if dry:
-                return jsonify(**details, previous_installation_id=previous), 200
             # Consume under the connector reservation. The backend checks the
             # source again under its own process-wide installation lock.
             reviews.check(data, device=True, consume=True)
@@ -242,20 +376,30 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
             raise ValueError("Choose distinct connectors for installation and removal")
         if set(previous_ids.values()).intersection(identifier for _, identifier in removals):
             raise ValueError("Each replacement and removal needs a distinct installation ID")
+        via_polkit = False
         if not dry:
-            privilege("persist")
+            via_polkit = privilege_or_polkit("persist")
             if removals:
-                privilege("unpersist")
+                via_polkit = privilege_or_polkit("unpersist") or via_polkit
         options: dict[str, Any] = {"removals": removals} if removals else {}
         echo = {"removals": data["removals"]} if removals else {}
         with trials.reserve(connectors):
             for edit in edits:
                 if system.read_edid_from_drm(edit.connector) != edit.original:
                     abort(409, f"The display on {edit.connector} changed. Read it again.")
-            plan = persist.preflight_group(edits, previous_ids=previous_ids, **options)
+            polkit_planned: list[dict[str, Any]] | None = None
+            if via_polkit:
+                plan, polkit_planned = _polkit_preflight_group(edits, previous_ids, removals)
+            else:
+                try:
+                    plan = persist.preflight_group(edits, previous_ids=previous_ids, **options)
+                except PermissionError:
+                    if not use_polkit():
+                        raise
+                    plan, polkit_planned = _polkit_preflight_group(edits, previous_ids, removals)
             review = reviews.group_review(entries, plan, removals=removals)
             if dry:
-                planned = [
+                planned = polkit_planned if polkit_planned is not None else [
                     {
                         "connector": edit.connector,
                         "paths": [str(p) for p in persist.planned_paths(edit.connector, "systemd", grace=True)],
@@ -267,6 +411,36 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 return jsonify(review_sha256=review, displays=planned, **echo)
             if not matches(supplied, review):
                 abort(409, "The reviewed group changed. Check all displays again.")
+            if via_polkit:
+                reviews.check_many(entries, consume=False)
+                group_payload: dict[str, Any] = {
+                    "edits": [
+                        {
+                            "connector": edit.connector,
+                            "original_hex": edit.original.hex() if edit.original is not None else "",
+                            "candidate_hex": edit.candidate.hex(),
+                        }
+                        for edit in edits
+                    ],
+                    "review_sha256": plan,
+                }
+                if previous_ids:
+                    group_payload["previous_ids"] = previous_ids
+                if removals:
+                    group_payload["removals"] = [
+                        {"connector": name, "installation_id": ident} for name, ident in removals
+                    ]
+                try:
+                    group_result = _polkit.invoke_persist_helper("persist_group", group_payload)
+                except _polkit.PolkitCancelledError:
+                    raise
+                except BaseException:
+                    with suppress(HTTPException):
+                        reviews.check_many(entries, consume=True)
+                    raise
+                with suppress(HTTPException):
+                    reviews.check_many(entries, consume=True)
+                return jsonify(**group_result)
             reviews.check_many(entries, consume=True)
             results = persist.install_group(
                 edits, previous_ids=previous_ids, review_sha256=plan, confirm=True, **options,
@@ -287,13 +461,34 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
         rows = data["installations"]
         installations = _removal_entries(rows)
         connectors = [name for name, _ in installations]
+        via_polkit = False
         if supplied is not None:
-            privilege("unpersist")
+            via_polkit = privilege_or_polkit("unpersist")
         with trials.reserve(connectors):
             plan = persist.preflight_removal(installations)
-            review = reviews.removal_review(installations, plan, supplied)
             if supplied is None:
+                review = reviews.removal_review(installations, plan, None)
                 return jsonify(installations=rows, review_sha256=review)
+            if via_polkit:
+                reviews.removal_review(installations, plan, supplied, consume=False)
+                removal_payload: dict[str, Any] = {
+                    "installations": [
+                        {"connector": name, "installation_id": ident} for name, ident in installations
+                    ],
+                    "review_sha256": plan,
+                }
+                try:
+                    removal_result = _polkit.invoke_persist_helper("unpersist_group", removal_payload)
+                except _polkit.PolkitCancelledError:
+                    raise
+                except BaseException:
+                    with suppress(HTTPException):
+                        reviews.removal_review(installations, plan, supplied, consume=True)
+                    raise
+                with suppress(HTTPException):
+                    reviews.removal_review(installations, plan, supplied, consume=True)
+                return jsonify(**removal_result)
+            reviews.removal_review(installations, plan, supplied)
             persist.remove_group(installations, confirm=True, review_sha256=plan)
             return jsonify(installations=rows, success=True)
 
@@ -305,8 +500,14 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
         validate_connector(connector)
         if not isinstance(identifier, str) or not re.fullmatch("[0-9a-f]{64}", identifier):
             raise ValueError("Use the service reload ID from persist-status")
-        privilege("retry_service_reload")
+        via_polkit = privilege_or_polkit("retry_service_reload")
         with trials.reserve(connector):
+            if via_polkit:
+                result = _polkit.invoke_persist_helper(
+                    "retry_service_reload",
+                    {"connector": connector, "recovery_id": identifier},
+                )
+                return jsonify(**result)
             persist.retry_service_reload(connector, expected_recovery_id=identifier, confirm=True)
         return jsonify(success=True, connector=connector, action="service_reloaded")
 

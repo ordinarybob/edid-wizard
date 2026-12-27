@@ -25,3 +25,15 @@
     </div>
     <button type="button" class="mod-btn" id="status-manage-btn">Installations</button>
 </section>
+<section id="signal-strip" class="signal-strip" hidden aria-label="Active display signal">
+    <div class="signal-strip-bar">
+        <span class="signal-strip-label">Active signal</span>
+        <span id="signal-summary-text" class="signal-summary-text">Checking active signal…</span>
+        <div class="signal-strip-actions">
+            <button type="button" class="mod-btn signal-btn" id="signal-refresh-btn">Refresh signal</button>
+            <button type="button" class="mod-btn signal-btn" id="signal-details-toggle"
+                    aria-expanded="false" aria-controls="signal-details-panel">Details</button>
+        </div>
+    </div>
+    <div id="signal-details-panel" class="signal-details-panel" hidden></div>
+</section>

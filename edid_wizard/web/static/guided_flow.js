@@ -13,6 +13,9 @@
         return node;
     };
     const cancel = {label: "Cancel", value: null};
+    const polkitCancelledMessage = "Authentication was cancelled. No changes were made.";
+    const isPolkitCancelled = error => error?.data?.code === "polkit_cancelled";
+    const reportPolkitCancelled = () => w().notify(polkitCancelledMessage);
     const reviewSource = snapshot => snapshot.origin.model_profile ? "profile candidate" : "original EDID";
     const resetNotice = "Only the original blocks used for Reset have changed. The EDID bytes are unchanged.";
     const checkingInstallation = "Installation status is still being checked. Try again in a moment.";
@@ -546,6 +549,10 @@
             if (result.success !== true || !matches(result.installations))
                 throw new Error("Could not verify removal of the reviewed installations. Check their status.");
         } catch (error) {
+            if (isPolkitCancelled(error)) {
+                reportPolkitCancelled();
+                return;
+            }
             clearRemovals();
             await status().refresh();
             throw error;
@@ -800,6 +807,10 @@
             await w().dialog({title: "Installed for " + connector, content: summary});
         } catch (error) {
             if (check.signal.aborted || error.name === "AbortError") return;
+            if (isPolkitCancelled(error)) {
+                reportPolkitCancelled();
+                return;
+            }
             if (attempted) await status().refresh();
             if (w().snapshot()?.revision !== reference.revision) {
                 if (attempted) w().notify("Check the installation status for " + connector + " before trying again.", "warning");
@@ -881,6 +892,10 @@
             if (remove) status().mark(connector, id, false);
             w().notify((remove ? "Removed the saved installation for " : "Kept the installation for ") + connector + ".");
         } catch (error) {
+            if (isPolkitCancelled(error)) {
+                reportPolkitCancelled();
+                return;
+            }
             await status().refresh();
             const latest = status().status(connector);
             const available = latest?.installation_id === id &&
@@ -921,6 +936,10 @@
                 throw new Error("The server could not verify the reload. Check the current status.");
             w().notify("Service settings reloaded for " + connector + ".");
         } catch (error) {
+            if (isPolkitCancelled(error)) {
+                reportPolkitCancelled();
+                return;
+            }
             await status().refresh();
             const latest = status().status(connector);
             const options = latest?.service_reload_id === recovery ? {recovery} : null;
@@ -942,7 +961,11 @@
         try {
             await action();
         } catch (error) {
-            w().notify(error.message || "The action could not be completed.", "error");
+            if (isPolkitCancelled(error)) {
+                reportPolkitCancelled();
+            } else {
+                w().notify(error.message || "The action could not be completed.", "error");
+            }
         } finally {
             working = false;
             document.dispatchEvent(new CustomEvent("edid-guided-change"));

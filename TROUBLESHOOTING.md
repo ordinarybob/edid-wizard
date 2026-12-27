@@ -308,6 +308,11 @@ edid-wizard modify "$HOME/display-capture.bin" --repair-speakers --draft -o spea
 
 CRU 1.5.3 keeps the low 20 speaker bits. The repair repacks the affected blocks and updates their checksums. If every change is intended, use **Download offline draft** or replace `--dry-run` with `--confirm`. Keep the original capture. Neither short allocations nor damaged checksums qualify for this repair. The recovered file cannot establish what the display supports.
 
+## Desktop authentication or signal telemetry is unavailable
+
+- **Polkit authentication cancelled or policy missing.** If one-click **Test on display** or **Review installation** reports a cancelled prompt or missing policy, install or repair the Polkit policy with `sudo /opt/edid-wizard/bin/edid-wizard install-polkit --confirm` (see [One-click desktop authentication](INSTALL.md#one-click-desktop-authentication-polkit)), or fall back to the printed terminal `sudo` command or an [administrator web session](INSTALL.md#optional-administrator-web-session).
+- **Signal telemetry fields show "Not reported".** Proprietary drivers or unprivileged paths without kernel debugfs read access may omit detailed signal telemetry (such as bit depth, color format, HDR, VRR, or DSC) and show **Not reported** in the **Active signal** strip or `edid-wizard signal`. Inspect `edid-wizard signal card1-HDMI-A-1 --json` (or run with `sudo` when debugfs access is restricted) and confirm the active mode in desktop display settings or your monitor's on-screen display.
+
 ## Editing or sign-in is blocked
 
 - **No space.** Inspect **Expert → Extensions**. A base descriptor requires its own free slot. A full CTA collection cannot accommodate another timing. Use a compatible extension with space or remove an unwanted record after reviewing its references.

@@ -18,6 +18,22 @@
     let generation = 0;
     let fetching = false;
     let trialBusy = false;
+    let lastSignalConnector = null;
+
+    function notifySignal(connector, force = false) {
+        const target = connector || null;
+        if (!target && trialBusy && lastSignalConnector &&
+            workspace().snapshot()?.origin?.connector === lastSignalConnector) {
+            return;
+        }
+        if (!force && target === lastSignalConnector) return;
+        if (force && !target && lastSignalConnector === null) return;
+        lastSignalConnector = target;
+        try {
+            const pending = window.EDIDWIZ?.signal?.refresh?.(target);
+            if (pending && typeof pending.catch === "function") pending.catch(() => {});
+        } catch (_) { /* Best-effort signal strip refresh. */ }
+    }
 
     function bound(snapshot) {
         return snapshot && workspace().readyForDevice() ? snapshot.origin.connector : null;
@@ -85,6 +101,7 @@
         }).length;
         byId("status-manage-btn").textContent = waiting ? waiting + " pending · Manage" :
             (owners.length ? "Installations (" + owners.length + ")" : "Installations");
+        notifySignal(connector);
         document.dispatchEvent(new CustomEvent("edid-installations-change"));
     }
 
@@ -152,6 +169,7 @@
         const current = workspace().snapshot();
         const connector = bound(current);
         const latest = new Map();
+        const connectorChanged = connector !== lastSignalConnector;
         fetching = true;
         render();
         // A directory error must not suppress live status for a readable display.
@@ -193,6 +211,10 @@
             clearMarks();
             workspace().notify("The installations changed or could not be verified. Removal marks were cleared.", "warning");
         } else render();
+        const activeConnector = bound(workspace().snapshot());
+        if (activeConnector && (!connectorChanged || activeConnector !== connector)) {
+            notifySignal(activeConnector, true);
+        }
         return true;
     }
 

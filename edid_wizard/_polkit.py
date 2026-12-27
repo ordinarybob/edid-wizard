@@ -1,0 +1,1248 @@
+"""Scoped Polkit (pkexec) policy management and privileged helper RPC client."""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import os
+import select
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from contextlib import suppress
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Literal
+from xml.sax.saxutils import escape as _xml_escape
+
+from . import system
+from ._atomic import atomic_write, sync_directory
+from ._errors import ConfirmGateError, PersistError
+from ._naming import validate_connector
+from ._polkit_contract import (
+    ACTION_LIVE,
+    ACTION_PERSIST,
+    DEFAULT_POLICY_DIR,
+    LIVE_HELPER_NAME,
+    LIVE_OPERATIONS,
+    MAX_HELPER_REQUEST_BYTES,
+    PERSIST_HELPER_NAME,
+    PERSIST_OPERATIONS,
+    PKEXEC_CANCELLED_EXIT_CODES,
+    POLICY_FILENAME,
+    PolkitCancelledError,
+    PolkitHelperError,
+    PolkitInstallResult,
+    PolkitRequest,
+    PolkitResponse,
+    PolkitScope,
+    PolkitStatus,
+)
+from .persist._state import _trusted_paths, boot_python, checked_path
+
+__all__ = [
+    "ACTION_LIVE",
+    "ACTION_PERSIST",
+    "DEFAULT_POLICY_DIR",
+    "LIVE_HELPER_NAME",
+    "LIVE_OPERATIONS",
+    "MAX_HELPER_REQUEST_BYTES",
+    "PERSIST_HELPER_NAME",
+    "PERSIST_OPERATIONS",
+    "PKEXEC_CANCELLED_EXIT_CODES",
+    "POLICY_FILENAME",
+    "PolkitCancelledError",
+    "PolkitHelperError",
+    "PolkitInstallResult",
+    "PolkitLiveTrialSession",
+    "PolkitRequest",
+    "PolkitResponse",
+    "PolkitScope",
+    "PolkitStatus",
+    "default_libexec_dir",
+    "install_polkit",
+    "invoke_live_recovery_helper",
+    "invoke_persist_helper",
+    "invoke_signal_helper",
+    "is_polkit_available",
+    "polkit_status",
+    "render_helper_script",
+    "render_polkit_policy",
+    "uninstall_polkit",
+]
+
+_MAX_POLICY_BYTES = 64 * 1024
+_LIVE_RECOVERY_OPERATIONS: frozenset[str] = frozenset({
+    "restore_override",
+    "bypass_override",
+    "review_recovery",
+    "preflight_persist",
+    "preflight_group",
+    "signal_read",
+})
+_EXPECTED_POLICY_DEFAULTS: dict[str, tuple[str, str, str]] = {
+    ACTION_LIVE: ("no", "no", "auth_admin_keep"),
+    ACTION_PERSIST: ("no", "no", "auth_admin"),
+}
+_UNTRUSTED_PREFIXES = ("/home/", "/root/", "/run/", "/tmp/", "/var/tmp/", "/media/")
+_CANCELLED_MESSAGE = "Authentication was cancelled. No changes were made."
+_VENDOR_URL = "https://github.com/ordinarybob/edid-wizard"
+
+
+def default_libexec_dir(python_path: str | None = None) -> Path:
+    """Resolve the root-owned libexec directory for Polkit helper wrappers."""
+    raw = python_path if python_path is not None else sys.executable
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Expected a valid Python interpreter path.")
+    executable = Path(os.path.abspath(raw))
+    if executable.parent.name == "bin":
+        prefix = executable.parent.parent
+        if prefix not in (Path("/"), Path("/usr"), Path("/usr/local")):
+            return prefix / "libexec"
+    return Path("/usr/libexec/edid-wizard")
+
+
+def _resolve_helper_paths(
+    libexec_dir: str | None = None,
+    *,
+    python_path: str | None = None,
+) -> tuple[Path, Path]:
+    base = Path(os.path.abspath(libexec_dir)) if libexec_dir is not None else default_libexec_dir(python_path)
+    return base / LIVE_HELPER_NAME, base / PERSIST_HELPER_NAME
+
+
+def _validate_policy_target(path: str, label: str) -> str:
+    if not isinstance(path, str) or not os.path.isabs(path) or any(ch in path for ch in ("\x00", "\n", "\r")):
+        raise ValueError(f"Unsupported {label}: {path!r}")
+    return path
+
+
+def render_helper_script(python_path: str, scope: PolkitScope) -> str:
+    """Render a minimal POSIX wrapper that pins the interpreter and scope with zero arg forwarding."""
+    if scope not in ("live", "persist"):
+        raise ValueError(f"Unsupported Polkit helper scope: {scope!r}")
+    if not isinstance(python_path, str):
+        raise ValueError(f"Unsupported Python interpreter path: {python_path!r}")
+    interpreter = checked_path(python_path)
+    return (
+        "#!/bin/sh\n"
+        "# Managed by EDID Wizard. Do not edit by hand.\n"
+        f"exec {shlex.quote(interpreter)} -I -m edid_wizard._polkit_helper {scope}\n"
+    )
+
+
+def render_polkit_policy(live_helper_path: str, persist_helper_path: str) -> str:
+    """Render the Freedesktop PolicyKit policy XML defining live and persist actions."""
+    live = _validate_policy_target(live_helper_path, "live helper path")
+    persist = _validate_policy_target(persist_helper_path, "persist helper path")
+    if live == persist:
+        raise ValueError("Live and persist Polkit helpers must use distinct paths.")
+    live_xml = _xml_escape(live)
+    persist_xml = _xml_escape(persist)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<!DOCTYPE policyconfig PUBLIC\n"
+        ' "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"\n'
+        ' "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">\n'
+        "<policyconfig>\n"
+        "  <vendor>EDID Wizard</vendor>\n"
+        f"  <vendor_url>{_VENDOR_URL}</vendor_url>\n"
+        f'  <action id="{ACTION_LIVE}">\n'
+        "    <description>Test or recover a temporary display EDID override</description>\n"
+        "    <message>Authentication is required to test or recover a temporary display EDID override.</message>\n"
+        "    <defaults>\n"
+        "      <allow_any>no</allow_any>\n"
+        "      <allow_inactive>no</allow_inactive>\n"
+        "      <allow_active>auth_admin_keep</allow_active>\n"
+        "    </defaults>\n"
+        f'    <annotate key="org.freedesktop.policykit.exec.path">{live_xml}</annotate>\n'
+        "  </action>\n"
+        f'  <action id="{ACTION_PERSIST}">\n'
+        "    <description>Install, confirm, or remove a startup display EDID override</description>\n"
+        "    <message>Authentication is required to change startup display EDID overrides.</message>\n"
+        "    <defaults>\n"
+        "      <allow_any>no</allow_any>\n"
+        "      <allow_inactive>no</allow_inactive>\n"
+        "      <allow_active>auth_admin</allow_active>\n"
+        "    </defaults>\n"
+        f'    <annotate key="org.freedesktop.policykit.exec.path">{persist_xml}</annotate>\n'
+        "  </action>\n"
+        "</policyconfig>\n"
+    )
+
+
+def _check_policy_file(policy_path: Path, live_helper: Path, persist_helper: Path) -> tuple[bool, str]:
+    try:
+        info = policy_path.lstat()
+    except FileNotFoundError:
+        return False, "policy_missing"
+    except OSError:
+        return False, "policy_unreadable"
+    if not stat.S_ISREG(info.st_mode):
+        return False, "policy_untrusted"
+    if os.name == "posix" and (info.st_mode & 0o6022):
+        return False, "policy_untrusted"
+    if info.st_size > _MAX_POLICY_BYTES:
+        return False, "policy_mismatch"
+    try:
+        raw = policy_path.read_bytes()
+    except OSError:
+        return False, "policy_unreadable"
+    if len(raw) > _MAX_POLICY_BYTES:
+        return False, "policy_mismatch"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False, "policy_mismatch"
+    if "<!ENTITY" in text.upper():
+        return False, "policy_mismatch"
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return False, "policy_mismatch"
+    if root.tag != "policyconfig":
+        return False, "policy_mismatch"
+
+    found: dict[str, str] = {}
+    for action in root.findall("action"):
+        action_id = action.attrib.get("id")
+        if action_id not in _EXPECTED_POLICY_DEFAULTS or action_id in found:
+            return False, "policy_mismatch"
+        defaults_elems = action.findall("defaults")
+        if len(defaults_elems) != 1:
+            return False, "policy_mismatch"
+        defaults_el = defaults_elems[0]
+        allow_any = defaults_el.findall("allow_any")
+        allow_inactive = defaults_el.findall("allow_inactive")
+        allow_active = defaults_el.findall("allow_active")
+        if len(allow_any) != 1 or len(allow_inactive) != 1 or len(allow_active) != 1:
+            return False, "policy_mismatch"
+        actual_defaults = (
+            (allow_any[0].text or "").strip(),
+            (allow_inactive[0].text or "").strip(),
+            (allow_active[0].text or "").strip(),
+        )
+        if actual_defaults != _EXPECTED_POLICY_DEFAULTS[action_id]:
+            return False, "policy_mismatch"
+        annotations = action.findall("annotate")
+        if len(annotations) != 1 or annotations[0].attrib.get("key") != "org.freedesktop.policykit.exec.path":
+            return False, "policy_mismatch"
+        found[action_id] = (annotations[0].text or "").strip()
+    if found.get(ACTION_LIVE) != str(live_helper) or found.get(ACTION_PERSIST) != str(persist_helper):
+        return False, "policy_mismatch"
+    return True, "ok"
+
+
+def _check_helper_file(helper_path: Path) -> tuple[bool, str]:
+    try:
+        info = helper_path.lstat()
+    except FileNotFoundError:
+        return False, "helpers_missing"
+    except OSError:
+        return False, "helpers_unreadable"
+    if not stat.S_ISREG(info.st_mode):
+        return False, "helpers_untrusted"
+    if os.name == "posix":
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o6022:
+            return False, "helpers_untrusted"
+        if (mode & 0o555) != 0o555:
+            return False, "helpers_not_executable"
+    return True, "ok"
+
+
+def _paths_root_trusted(*locations: Path) -> bool:
+    try:
+        expanded: list[Path] = []
+        for location in locations:
+            expanded.append(location)
+            expanded.append(location.resolve())
+        _trusted_paths(*expanded)
+    except (OSError, PersistError, RuntimeError):
+        return False
+    return True
+
+
+def polkit_status(
+    *,
+    policy_dir: str = DEFAULT_POLICY_DIR,
+    libexec_dir: str | None = None,
+    pkexec_path: str | None = None,
+    check_root_trust: bool = True,
+) -> PolkitStatus:
+    """Inspect whether narrow Polkit privilege elevation is installed and trustworthy."""
+    try:
+        policy_path = Path(os.path.abspath(policy_dir)) / POLICY_FILENAME
+        live_helper, persist_helper = _resolve_helper_paths(libexec_dir)
+    except (OSError, ValueError):
+        return PolkitStatus(available=False, reason="invalid_paths")
+
+    resolved_pkexec = pkexec_path if pkexec_path is not None else shutil.which("pkexec")
+    pkexec_ok = False
+    if resolved_pkexec:
+        try:
+            pk_path = Path(resolved_pkexec)
+            pkexec_ok = pk_path.is_file() and os.access(pk_path, os.X_OK)
+        except OSError:
+            pkexec_ok = False
+    verified_pkexec = resolved_pkexec if pkexec_ok else None
+
+    policy_installed, policy_reason = _check_policy_file(policy_path, live_helper, persist_helper)
+    live_ok, live_reason = _check_helper_file(live_helper)
+    persist_ok, persist_reason = _check_helper_file(persist_helper)
+    helpers_ok = live_ok and persist_ok
+    helper_reason = live_reason if not live_ok else persist_reason
+
+    policy_trust_ok = True
+    helpers_trusted = helpers_ok
+    if check_root_trust:
+        if helpers_ok and not _paths_root_trusted(live_helper, persist_helper):
+            helpers_trusted = False
+            helper_reason = "helpers_untrusted"
+        if policy_installed and not _paths_root_trusted(policy_path):
+            policy_trust_ok = False
+
+    if not hasattr(os, "geteuid"):
+        return PolkitStatus(
+            available=False,
+            reason="unsupported_platform",
+            pkexec_path=verified_pkexec,
+            policy_path=str(policy_path),
+            policy_installed=policy_installed,
+            live_helper_path=str(live_helper),
+            persist_helper_path=str(persist_helper),
+            helpers_trusted=helpers_trusted,
+        )
+
+    if os.geteuid() == 0:
+        return PolkitStatus(
+            available=False,
+            reason="already_root",
+            pkexec_path=verified_pkexec,
+            policy_path=str(policy_path),
+            policy_installed=policy_installed,
+            live_helper_path=str(live_helper),
+            persist_helper_path=str(persist_helper),
+            helpers_trusted=helpers_trusted,
+        )
+
+    if not pkexec_ok:
+        reason = "pkexec_missing"
+    elif not policy_installed:
+        reason = policy_reason
+    elif not helpers_trusted:
+        reason = helper_reason
+    elif check_root_trust and not policy_trust_ok:
+        reason = "policy_untrusted"
+    else:
+        reason = "ready"
+
+    return PolkitStatus(
+        available=reason == "ready",
+        reason=reason,
+        pkexec_path=verified_pkexec,
+        policy_path=str(policy_path),
+        policy_installed=policy_installed,
+        live_helper_path=str(live_helper),
+        persist_helper_path=str(persist_helper),
+        helpers_trusted=helpers_trusted,
+    )
+
+
+def is_polkit_available(
+    *,
+    policy_dir: str = DEFAULT_POLICY_DIR,
+    libexec_dir: str | None = None,
+    pkexec_path: str | None = None,
+    check_root_trust: bool = True,
+) -> bool:
+    """Return True when narrow Polkit elevation is ready for this unprivileged user."""
+    return polkit_status(
+        policy_dir=policy_dir,
+        libexec_dir=libexec_dir,
+        pkexec_path=pkexec_path,
+        check_root_trust=check_root_trust,
+    ).available
+
+
+def _check_gate(*, confirm: bool, dry_run: bool, operation: str) -> None:
+    if not isinstance(confirm, bool) or not isinstance(dry_run, bool):
+        raise ConfirmGateError(f"{operation} requires boolean confirm and dry_run flags.")
+    if confirm and dry_run:
+        raise ConfirmGateError(f"Choose either dry_run=True or confirm=True for {operation}, not both.")
+    if not confirm and not dry_run:
+        raise ConfirmGateError(f"Pass dry_run=True to preview or confirm=True to run {operation}.")
+
+
+def _check_target_directory(directory: Path, *, check_root_trust: bool) -> None:
+    text = str(directory)
+    if check_root_trust and text.startswith(_UNTRUSTED_PREFIXES):
+        raise PersistError(f"Polkit target directory must be root-owned and boot-available: {directory}")
+    # Inspect the target and every existing ancestor without following symlinks on the target.
+    existing: Path | None = None
+    for candidate in (directory, *directory.parents):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if candidate == directory and stat.S_ISLNK(info.st_mode):
+            raise PersistError(f"Refusing symlinked Polkit target directory: {directory}")
+        if not stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            raise PersistError(f"Expected a directory for Polkit target: {candidate}")
+        if existing is None:
+            existing = candidate
+    if check_root_trust and existing is not None:
+        try:
+            resolved = existing.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise PersistError(f"Cannot resolve Polkit target directory: {existing}") from exc
+        _trusted_paths(existing, resolved)
+
+
+def _check_existing_regular(path: Path, *, check_root_trust: bool) -> os.stat_result | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise PersistError(f"Refusing non-regular file or symlink at {path}")
+    if check_root_trust:
+        _trusted_paths(path)
+    return info
+
+
+def _matches_existing(path: Path, expected_data: bytes, expected_mode: int, *, check_root_trust: bool) -> bool:
+    info = _check_existing_regular(path, check_root_trust=check_root_trust)
+    if info is None:
+        return False
+    if os.name == "posix" and stat.S_IMODE(info.st_mode) != expected_mode:
+        return False
+    try:
+        return path.read_bytes() == expected_data
+    except OSError:
+        return False
+
+
+def _write_managed_file(path: Path, data: bytes, *, mode: int) -> None:
+    atomic_write(path, data, mode=mode)
+    if os.name == "posix":
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise PersistError(f"Managed file is not regular after write: {path}")
+            if stat.S_IMODE(info.st_mode) != mode:
+                os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+        sync_directory(path.parent)
+
+
+def _ensure_directory(directory: Path) -> None:
+    missing: list[Path] = []
+    cursor = directory
+    while not cursor.exists():
+        missing.append(cursor)
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        for created in reversed(missing):
+            with suppress(OSError):
+                os.chmod(created, 0o755)
+
+
+def install_polkit(
+    *,
+    confirm: bool = False,
+    dry_run: bool = False,
+    policy_dir: str = DEFAULT_POLICY_DIR,
+    libexec_dir: str | None = None,
+    python_path: str | None = None,
+    check_root_trust: bool = True,
+) -> PolkitInstallResult:
+    """Install the root-owned Polkit helper wrappers and Freedesktop policy XML."""
+    _check_gate(confirm=confirm, dry_run=dry_run, operation="install_polkit")
+
+    if python_path is None:
+        resolved_python = boot_python() if check_root_trust else checked_path(os.path.abspath(sys.executable))
+    else:
+        if not isinstance(python_path, str):
+            raise ValueError(f"Unsupported Python interpreter path: {python_path!r}")
+        resolved_python = checked_path(os.path.abspath(python_path))
+        if check_root_trust:
+            _trusted_paths(Path(resolved_python), Path(resolved_python).resolve())
+
+    policy_root = Path(os.path.abspath(policy_dir))
+    live_helper, persist_helper = _resolve_helper_paths(libexec_dir, python_path=resolved_python)
+    libexec_root = live_helper.parent
+    policy_path = policy_root / POLICY_FILENAME
+
+    _check_target_directory(libexec_root, check_root_trust=check_root_trust)
+    _check_target_directory(policy_root, check_root_trust=check_root_trust)
+
+    live_bytes = render_helper_script(resolved_python, "live").encode("utf-8")
+    persist_bytes = render_helper_script(resolved_python, "persist").encode("utf-8")
+    policy_bytes = render_polkit_policy(str(live_helper), str(persist_helper)).encode("utf-8")
+
+    targets: tuple[tuple[Path, bytes, int], ...] = (
+        (live_helper, live_bytes, 0o755),
+        (persist_helper, persist_bytes, 0o755),
+        (policy_path, policy_bytes, 0o644),
+    )
+    changed = any(
+        not _matches_existing(path, content, mode, check_root_trust=check_root_trust)
+        for path, content, mode in targets
+    )
+    managed_paths = (str(live_helper), str(persist_helper), str(policy_path))
+
+    if dry_run:
+        return PolkitInstallResult(
+            action="install",
+            dry_run=True,
+            policy_path=str(policy_path),
+            live_helper_path=str(live_helper),
+            persist_helper_path=str(persist_helper),
+            python_path=resolved_python,
+            changed=changed,
+            paths=managed_paths,
+        )
+
+    system.require_root("install_polkit")
+    _check_target_directory(libexec_root, check_root_trust=check_root_trust)
+    _check_target_directory(policy_root, check_root_trust=check_root_trust)
+    _ensure_directory(libexec_root)
+    _ensure_directory(policy_root)
+
+    newly_created: list[Path] = []
+    try:
+        for path, content, mode in targets:
+            existed = _check_existing_regular(path, check_root_trust=check_root_trust) is not None
+            _write_managed_file(path, content, mode=mode)
+            if not existed:
+                newly_created.append(path)
+        if check_root_trust:
+            _trusted_paths(policy_path, live_helper, persist_helper)
+    except BaseException:
+        for created in reversed(newly_created):
+            with suppress(OSError):
+                info = created.lstat()
+                if stat.S_ISREG(info.st_mode):
+                    created.unlink()
+                    sync_directory(created.parent)
+        raise
+
+    return PolkitInstallResult(
+        action="install",
+        dry_run=False,
+        policy_path=str(policy_path),
+        live_helper_path=str(live_helper),
+        persist_helper_path=str(persist_helper),
+        python_path=resolved_python,
+        changed=changed,
+        paths=managed_paths,
+    )
+
+
+def _open_dir_nofollow(directory: Path) -> int | None:
+    flags = (
+        os.O_RDONLY
+        | int(getattr(os, "O_DIRECTORY", 0))
+        | int(getattr(os, "O_NOFOLLOW", 0))
+    )
+    try:
+        return os.open(str(directory), flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PersistError(f"Refusing non-directory or symlinked Polkit directory: {directory}") from exc
+
+
+def _check_existing_directories(directories: tuple[Path, ...], *, check_root_trust: bool) -> None:
+    for directory in dict.fromkeys(directories):
+        try:
+            directory.lstat()
+        except FileNotFoundError:
+            continue
+        _check_target_directory(directory, check_root_trust=check_root_trust)
+
+
+def uninstall_polkit(
+    *,
+    confirm: bool = False,
+    dry_run: bool = False,
+    policy_dir: str = DEFAULT_POLICY_DIR,
+    libexec_dir: str | None = None,
+    check_root_trust: bool = True,
+) -> PolkitInstallResult:
+    """Remove only the managed Polkit policy XML and helper wrappers if present."""
+    _check_gate(confirm=confirm, dry_run=dry_run, operation="uninstall_polkit")
+
+    policy_root = Path(os.path.abspath(policy_dir))
+    policy_path = policy_root / POLICY_FILENAME
+    live_helper, persist_helper = _resolve_helper_paths(libexec_dir)
+    libexec_root = live_helper.parent
+
+    _check_existing_directories((policy_root, libexec_root), check_root_trust=check_root_trust)
+
+    # Remove policy first so polkitd stops authorizing before helpers disappear.
+    ordered = (policy_path, live_helper, persist_helper)
+    present: list[Path] = []
+    if os.name == "posix":
+        for path in ordered:
+            dfd = _open_dir_nofollow(path.parent)
+            if dfd is None:
+                continue
+            try:
+                try:
+                    info = os.lstat(path.name, dir_fd=dfd)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise PersistError(f"Refusing to remove non-regular file or symlink: {path}")
+                present.append(path)
+            finally:
+                os.close(dfd)
+    else:
+        for path in ordered:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise PersistError(f"Refusing to remove non-regular file or symlink: {path}")
+            present.append(path)
+
+    if dry_run:
+        return PolkitInstallResult(
+            action="uninstall",
+            dry_run=True,
+            policy_path=str(policy_path),
+            live_helper_path=str(live_helper),
+            persist_helper_path=str(persist_helper),
+            python_path=None,
+            changed=bool(present),
+            paths=tuple(str(p) for p in present),
+        )
+
+    system.require_root("uninstall_polkit")
+    _check_existing_directories((policy_root, libexec_root), check_root_trust=check_root_trust)
+    removed: list[str] = []
+    if os.name == "posix":
+        for path in ordered:
+            dfd = _open_dir_nofollow(path.parent)
+            if dfd is None:
+                continue
+            try:
+                try:
+                    info = os.lstat(path.name, dir_fd=dfd)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise PersistError(f"Refusing to remove non-regular file or symlink: {path}")
+                try:
+                    os.unlink(path.name, dir_fd=dfd)
+                except FileNotFoundError:
+                    continue
+                os.fsync(dfd)
+                removed.append(str(path))
+            finally:
+                os.close(dfd)
+    else:
+        for path in ordered:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise PersistError(f"Refusing to remove non-regular file or symlink: {path}")
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            sync_directory(path.parent)
+            removed.append(str(path))
+
+    return PolkitInstallResult(
+        action="uninstall",
+        dry_run=False,
+        policy_path=str(policy_path),
+        live_helper_path=str(live_helper),
+        persist_helper_path=str(persist_helper),
+        python_path=None,
+        changed=bool(removed),
+        paths=tuple(removed),
+    )
+
+
+def _validate_timeout(timeout: float) -> float:
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Polkit helper timeout must be a positive finite number.")
+    return float(timeout)
+
+
+def _encode_request(op: str, payload: dict[str, Any]) -> bytes:
+    if not isinstance(payload, dict):
+        raise ValueError("Polkit helper payload must be a JSON object.")
+    body = json.dumps({"op": op, "payload": payload}, separators=(",", ":"), allow_nan=False) + "\n"
+    encoded = body.encode("utf-8")
+    if len(encoded) > MAX_HELPER_REQUEST_BYTES:
+        raise ValueError(f"Polkit helper request exceeds the {MAX_HELPER_REQUEST_BYTES}-byte limit.")
+    return encoded
+
+
+def _resolve_pkexec(pkexec_path: str | None) -> str:
+    resolved = pkexec_path if pkexec_path is not None else shutil.which("pkexec")
+    if not resolved:
+        raise PolkitHelperError(
+            "pkexec is not available on this host.",
+            status_code=503,
+            code="polkit_unavailable",
+        )
+    return resolved
+
+
+def _parse_response_line(line: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(line)
+    except ValueError as exc:
+        raise PolkitHelperError(
+            "Polkit helper returned malformed JSON.",
+            status_code=502,
+            code="polkit_protocol_error",
+        ) from exc
+    if not isinstance(parsed, dict) or not all(isinstance(key, str) for key in parsed):
+        raise PolkitHelperError(
+            "Polkit helper returned a non-object response.",
+            status_code=502,
+            code="polkit_protocol_error",
+        )
+    return parsed
+
+
+def _raise_for_helper_error(response: dict[str, Any]) -> None:
+    message = str(response.get("error") or "The privileged helper reported an error.")
+    raw_status = response.get("status_code", 500)
+    status_code = raw_status if type(raw_status) is int and 400 <= raw_status <= 599 else 500
+    code = str(response.get("code") or "polkit_helper_error")
+    data = response.get("data")
+    extra: dict[str, Any] = dict(data) if isinstance(data, dict) else {}
+    raise PolkitHelperError(message, status_code=status_code, code=code, payload=extra)
+
+
+def _invoke_oneshot_helper(
+    op: str,
+    payload: dict[str, Any],
+    *,
+    allowed_ops: frozenset[str],
+    default_helper_name: str,
+    timeout: float,
+    helper_path: str | None = None,
+    pkexec_path: str | None = None,
+) -> dict[str, Any]:
+    if op not in allowed_ops:
+        raise ValueError(f"Unsupported Polkit helper operation: {op!r}")
+    limit = _validate_timeout(timeout)
+    encoded = _encode_request(op, payload)
+    pkexec = _resolve_pkexec(pkexec_path)
+    helper = helper_path if helper_path is not None else str(default_libexec_dir() / default_helper_name)
+
+    try:
+        proc = subprocess.Popen(
+            [pkexec, helper],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise PolkitHelperError(
+            "Could not launch the privileged Polkit helper.",
+            status_code=503,
+            code="polkit_unavailable",
+        ) from exc
+
+    try:
+        stdout_raw: bytes | str
+        stdout_raw, _ = proc.communicate(encoded, timeout=limit)
+    except subprocess.TimeoutExpired as exc:
+        with suppress(OSError):
+            proc.kill()
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=5.0)
+        raise PolkitHelperError(
+            "Privileged helper timed out.",
+            status_code=504,
+            code="polkit_timeout",
+        ) from exc
+    except OSError as exc:
+        with suppress(OSError):
+            proc.kill()
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=5.0)
+        raise PolkitHelperError(
+            "Could not communicate with the privileged Polkit helper.",
+            status_code=503,
+            code="polkit_unavailable",
+        ) from exc
+    finally:
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None and not pipe.closed:
+                with suppress(OSError):
+                    pipe.close()
+
+    returncode = proc.returncode
+    if returncode in PKEXEC_CANCELLED_EXIT_CODES:
+        raise PolkitCancelledError(_CANCELLED_MESSAGE)
+
+    stdout_text = stdout_raw.decode("utf-8", errors="replace") if isinstance(stdout_raw, bytes) else str(stdout_raw)
+    lines = [line.strip() for line in stdout_text.splitlines() if line.strip()]
+    if not lines:
+        if returncode != 0:
+            raise PolkitHelperError(
+                f"Polkit helper exited with status {returncode}.",
+                status_code=500,
+                code="polkit_helper_failed",
+                payload={"exit_code": returncode},
+            )
+        raise PolkitHelperError(
+            "Polkit helper exited without returning a response.",
+            status_code=502,
+            code="polkit_protocol_error",
+        )
+
+    response = _parse_response_line(lines[-1])
+    if response.get("ok") is False:
+        _raise_for_helper_error(response)
+    if response.get("ok") is not True:
+        raise PolkitHelperError(
+            "Polkit helper returned an unexpected status.",
+            status_code=502,
+            code="polkit_protocol_error",
+        )
+    if returncode != 0:
+        raise PolkitHelperError(
+            f"Polkit helper exited with status {returncode}.",
+            status_code=500,
+            code="polkit_helper_failed",
+            payload={"exit_code": returncode},
+        )
+    data = response.get("data")
+    if not isinstance(data, dict):
+        raise PolkitHelperError(
+            "Polkit helper response is missing its data payload.",
+            status_code=502,
+            code="polkit_protocol_error",
+        )
+    return data
+
+
+def invoke_persist_helper(
+    op: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float = 180.0,
+    helper_path: str | None = None,
+    pkexec_path: str | None = None,
+) -> dict[str, Any]:
+    """Invoke the persistent-installation Polkit helper for a single allowlisted operation."""
+    return _invoke_oneshot_helper(
+        op,
+        payload,
+        allowed_ops=PERSIST_OPERATIONS,
+        default_helper_name=PERSIST_HELPER_NAME,
+        timeout=timeout,
+        helper_path=helper_path,
+        pkexec_path=pkexec_path,
+    )
+
+
+def invoke_live_recovery_helper(
+    op: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float = 90.0,
+    helper_path: str | None = None,
+    pkexec_path: str | None = None,
+) -> dict[str, Any]:
+    """Invoke the live Polkit helper for recovery or debugfs signal inspection."""
+    return _invoke_oneshot_helper(
+        op,
+        payload,
+        allowed_ops=_LIVE_RECOVERY_OPERATIONS,
+        default_helper_name=LIVE_HELPER_NAME,
+        timeout=timeout,
+        helper_path=helper_path,
+        pkexec_path=pkexec_path,
+    )
+
+
+def invoke_signal_helper(
+    connector: str,
+    *,
+    timeout: float = 15.0,
+    helper_path: str | None = None,
+    pkexec_path: str | None = None,
+) -> dict[str, Any]:
+    """Read debugfs-enriched live signal telemetry via the live Polkit helper."""
+    validate_connector(connector)
+    return invoke_live_recovery_helper(
+        "signal_read",
+        {"connector": connector},
+        timeout=timeout,
+        helper_path=helper_path,
+        pkexec_path=pkexec_path,
+    )
+
+
+class PolkitLiveTrialSession:
+    """Interactive pkexec session keeping a single root helper alive across a timed display trial."""
+
+    def __init__(
+        self,
+        *,
+        helper_path: str | None = None,
+        pkexec_path: str | None = None,
+        start_timeout: float = 120.0,
+        decide_timeout: float = 60.0,
+        close_timeout: float = 15.0,
+    ) -> None:
+        self._helper_path = helper_path
+        self._pkexec_path = pkexec_path
+        self._start_timeout = _validate_timeout(start_timeout)
+        self._decide_timeout = _validate_timeout(decide_timeout)
+        self._close_timeout = _validate_timeout(close_timeout)
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stdout_buf = bytearray()
+        self._pending = False
+        self._started = False
+
+    def __enter__(self) -> PolkitLiveTrialSession:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def _fd_or_none(self, stream: Any) -> int | None:
+        if stream is None or os.name != "posix":
+            return None
+        try:
+            fd = stream.fileno()
+        except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+            return None
+        return fd if isinstance(fd, int) else None
+
+    def _pump_line(
+        self,
+        write_buf: bytearray,
+        *,
+        deadline: float,
+        close_stdin_after_write: bool,
+        timeout_message: str,
+    ) -> str | None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return None
+        stdout_stream = proc.stdout
+        stdin_stream = proc.stdin
+        stdout_fd = self._fd_or_none(stdout_stream)
+        stdin_fd = self._fd_or_none(stdin_stream)
+
+        if stdout_fd is None:
+            if write_buf and stdin_stream is not None and not stdin_stream.closed:
+                with suppress(BrokenPipeError, OSError):
+                    stdin_stream.write(bytes(write_buf))
+                    stdin_stream.flush()
+                write_buf.clear()
+                if close_stdin_after_write:
+                    with suppress(OSError):
+                        stdin_stream.close()
+            raw_line: bytes | str = stdout_stream.readline(MAX_HELPER_REQUEST_BYTES + 1)
+            if not raw_line:
+                return None
+            if isinstance(raw_line, bytes):
+                if len(raw_line) > MAX_HELPER_REQUEST_BYTES:
+                    raise PolkitHelperError(
+                        "Polkit helper response line exceeded size limit.",
+                        status_code=502,
+                        code="polkit_protocol_error",
+                    )
+                return raw_line.decode("utf-8", errors="replace").strip()
+            if len(raw_line.encode("utf-8")) > MAX_HELPER_REQUEST_BYTES:
+                raise PolkitHelperError(
+                    "Polkit helper response line exceeded size limit.",
+                    status_code=502,
+                    code="polkit_protocol_error",
+                )
+            return raw_line.strip()
+
+        orig_stdin_fd = stdin_fd
+        stdin_was_blocking = False
+        if stdin_fd is not None and write_buf:
+            with suppress(OSError):
+                stdin_was_blocking = os.get_blocking(stdin_fd)
+                if stdin_was_blocking:
+                    os.set_blocking(stdin_fd, False)
+        try:
+            while True:
+                newline_idx = self._stdout_buf.find(b"\n")
+                if newline_idx != -1:
+                    line_bytes = bytes(self._stdout_buf[:newline_idx])
+                    del self._stdout_buf[: newline_idx + 1]
+                    return line_bytes.decode("utf-8", errors="replace").strip()
+                if len(self._stdout_buf) > MAX_HELPER_REQUEST_BYTES:
+                    raise PolkitHelperError(
+                        "Polkit helper response line exceeded size limit.",
+                        status_code=502,
+                        code="polkit_protocol_error",
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise PolkitHelperError(timeout_message, status_code=504, code="polkit_timeout")
+                wlist = [stdin_fd] if (stdin_fd is not None and write_buf) else []
+                rlist, ready_w, _ = select.select([stdout_fd], wlist, [], remaining)
+                if not rlist and not ready_w:
+                    raise PolkitHelperError(timeout_message, status_code=504, code="polkit_timeout")
+                if ready_w and stdin_fd is not None and write_buf:
+                    try:
+                        written = os.write(stdin_fd, write_buf)
+                    except BlockingIOError:
+                        written = 0
+                    except OSError:
+                        write_buf.clear()
+                        stdin_fd = None
+                        written = 0
+                    if written > 0:
+                        del write_buf[:written]
+                    if not write_buf and close_stdin_after_write:
+                        if stdin_stream is not None and not stdin_stream.closed:
+                            with suppress(OSError):
+                                stdin_stream.close()
+                        stdin_fd = None
+                if rlist:
+                    try:
+                        chunk = os.read(stdout_fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        raise PolkitHelperError(
+                            "Lost communication with the live Polkit helper.",
+                            status_code=502,
+                            code="polkit_protocol_error",
+                        ) from exc
+                    if not chunk:
+                        write_buf.clear()
+                        if self._stdout_buf:
+                            tail = bytes(self._stdout_buf)
+                            self._stdout_buf.clear()
+                            return tail.decode("utf-8", errors="replace").strip()
+                        return None
+                    self._stdout_buf.extend(chunk)
+        finally:
+            if (
+                stdin_was_blocking
+                and orig_stdin_fd is not None
+                and stdin_stream is not None
+                and not stdin_stream.closed
+            ):
+                with suppress(OSError):
+                    os.set_blocking(orig_stdin_fd, True)
+
+    def _finish_and_check_exit(self, *, expect_zero: bool) -> int | None:
+        proc = self._proc
+        if proc is None:
+            return None
+        try:
+            returncode = proc.wait(timeout=min(5.0, self._close_timeout))
+        except subprocess.TimeoutExpired:
+            self.close()
+            raise PolkitHelperError(
+                "Live Polkit helper did not exit cleanly.",
+                status_code=504,
+                code="polkit_timeout",
+            ) from None
+        self.close()
+        if returncode in PKEXEC_CANCELLED_EXIT_CODES:
+            raise PolkitCancelledError(_CANCELLED_MESSAGE)
+        if expect_zero and returncode != 0:
+            raise PolkitHelperError(
+                f"Live Polkit helper exited with status {returncode}.",
+                status_code=500,
+                code="polkit_helper_failed",
+                payload={"exit_code": returncode},
+            )
+        return returncode
+
+    def start(self, edits: list[dict[str, Any]], timeout_seconds: int) -> dict[str, Any]:
+        """Start a live trial in the root helper and wait until the display change is pending."""
+        if self._started:
+            raise PolkitHelperError(
+                "This Polkit live trial session has already been started.",
+                status_code=409,
+                code="session_already_started",
+            )
+        if not isinstance(edits, list) or not edits:
+            raise ValueError("At least one display edit is required to start a trial.")
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 120:
+            raise ValueError("timeout_seconds must be an integer from 1 through 120.")
+
+        op = "write_trial" if len(edits) == 1 else "write_group_trial"
+        encoded = _encode_request(op, {"edits": edits, "timeout_seconds": timeout_seconds})
+        pkexec = _resolve_pkexec(self._pkexec_path)
+        helper = self._helper_path if self._helper_path is not None else str(default_libexec_dir() / LIVE_HELPER_NAME)
+
+        self._started = True
+        try:
+            self._proc = subprocess.Popen(
+                [pkexec, helper],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+        except OSError as exc:
+            self._proc = None
+            raise PolkitHelperError(
+                "Could not launch the live Polkit helper.",
+                status_code=503,
+                code="polkit_unavailable",
+            ) from exc
+
+        try:
+            write_buf = bytearray(encoded)
+            deadline = time.monotonic() + self._start_timeout
+            while True:
+                line = self._pump_line(
+                    write_buf,
+                    deadline=deadline,
+                    close_stdin_after_write=False,
+                    timeout_message="Timed out waiting for the live trial to apply.",
+                )
+                if line is None:
+                    returncode = self._finish_and_check_exit(expect_zero=False)
+                    raise PolkitHelperError(
+                        f"Live Polkit helper exited before entering trial state (exit {returncode}).",
+                        status_code=500,
+                        code="polkit_helper_failed",
+                        payload={"exit_code": returncode},
+                    )
+                if not line:
+                    continue
+                event = _parse_response_line(line)
+                if event.get("ok") is False:
+                    self.close()
+                    _raise_for_helper_error(event)
+                if event.get("ok") is True and event.get("event") == "pending":
+                    data = event.get("data")
+                    if not isinstance(data, dict):
+                        raise PolkitHelperError(
+                            "Live Polkit helper pending event is missing data.",
+                            status_code=502,
+                            code="polkit_protocol_error",
+                        )
+                    self._pending = True
+                    return data
+                if event.get("event") == "finished":
+                    self._finish_and_check_exit(expect_zero=False)
+                    raise PolkitHelperError(
+                        "Live Polkit helper finished before entering confirmation state.",
+                        status_code=502,
+                        code="polkit_protocol_error",
+                    )
+        except BaseException:
+            self.close()
+            raise
+
+    def decide(self, decision: Literal["keep", "undo"]) -> dict[str, Any]:
+        """Send 'keep' or 'undo' to the pending helper and wait for final verification."""
+        if decision not in ("keep", "undo"):
+            raise ValueError(f"Decision must be 'keep' or 'undo', got {decision!r}")
+        if self._proc is None or not self._pending:
+            raise PolkitHelperError(
+                "No pending Polkit trial is awaiting a decision.",
+                status_code=409,
+                code="trial_not_pending",
+            )
+
+        command_bytes = (json.dumps({"command": decision}, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            write_buf = bytearray(command_bytes)
+            deadline = time.monotonic() + self._decide_timeout
+            while True:
+                line = self._pump_line(
+                    write_buf,
+                    deadline=deadline,
+                    close_stdin_after_write=True,
+                    timeout_message="Timed out waiting for the live trial decision to complete.",
+                )
+                if line is None:
+                    returncode = self._finish_and_check_exit(expect_zero=False)
+                    raise PolkitHelperError(
+                        f"Live Polkit helper exited without confirming outcome (exit {returncode}).",
+                        status_code=500,
+                        code="polkit_helper_failed",
+                        payload={"exit_code": returncode},
+                    )
+                if not line:
+                    continue
+                event = _parse_response_line(line)
+                if event.get("ok") is False:
+                    self.close()
+                    _raise_for_helper_error(event)
+                if event.get("ok") is True and event.get("event") == "finished":
+                    data = event.get("data")
+                    if not isinstance(data, dict):
+                        raise PolkitHelperError(
+                            "Live Polkit helper finished event is missing data.",
+                            status_code=502,
+                            code="polkit_protocol_error",
+                        )
+                    self._finish_and_check_exit(expect_zero=True)
+                    return data
+        finally:
+            self._pending = False
+            self.close()
+
+    def close(self) -> None:
+        """Close stdin (triggering rollback if still pending) and reap the subprocess cleanly."""
+        proc = self._proc
+        self._proc = None
+        was_pending = self._pending
+        self._pending = False
+        self._stdout_buf.clear()
+        if proc is None:
+            return
+        if proc.stdin is not None and not proc.stdin.closed:
+            with suppress(OSError):
+                proc.stdin.close()
+        try:
+            if proc.poll() is None:
+                wait_limit = self._close_timeout if was_pending else min(5.0, self._close_timeout)
+                try:
+                    proc.wait(timeout=wait_limit)
+                except subprocess.TimeoutExpired:
+                    with suppress(OSError):
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        with suppress(OSError):
+                            proc.kill()
+                        with suppress(subprocess.TimeoutExpired, OSError):
+                            proc.wait(timeout=5.0)
+        finally:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None and not pipe.closed:
+                    with suppress(OSError):
+                        pipe.close()

@@ -19,6 +19,8 @@ DOCUMENT = {
     "/api/timing-preview",
     "/api/import/recovery",
     "/api/export", "/api/vic-table", "/api/hw-limits", "/api/read/" + PORT, "/api/read/" + ALT,
+    "/api/signal", "/api/signal/" + PORT, "/api/signal/" + ALT,
+    "/api/capabilities", "/api/shutdown",
 }
 
 
@@ -63,6 +65,10 @@ class DisplayPage:
     """A fresh authenticated tab, two display records and no access to any real service."""
 
     def __init__(self, page, monkeypatch):
+        from edid_wizard import _polkit, _signal
+        from edid_wizard._polkit_contract import PolkitStatus
+        from edid_wizard._signal_contract import SignalReading
+        from edid_wizard.web import _persistence, _trials
         from edid_wizard.web import app as web
         from tests.web_helpers import authenticated_client
 
@@ -84,8 +90,51 @@ class DisplayPage:
                 raise OSError("Simulated disconnection")
             return self.devices[name]
 
+        def read_signal(name, **kwargs):
+            if not self.devices.get(name):
+                return SignalReading(
+                    connector=name,
+                    connected=False,
+                    enabled=False,
+                    sources=("sysfs",),
+                    summary="Disconnected",
+                )
+            return SignalReading(
+                connector=name,
+                connected=True,
+                enabled=True,
+                dpms="On",
+                width=3840,
+                height=2160,
+                refresh_hz=120.0,
+                bpc=10,
+                pixel_format="RGB",
+                link_status="Good",
+                sources=("sysfs",),
+                summary="3840×2160 @ 120.00 Hz · 10-bit RGB · Link Good",
+            )
+
+        def read_all_signals(**kwargs):
+            return [read_signal(name) for name in self.devices]
+
+        def unavailable_polkit(**kwargs):
+            return PolkitStatus(available=False, reason="policy_missing")
+
         monkeypatch.setattr(web, "list_drm_connectors", lambda: list(self.devices))
         monkeypatch.setattr(web, "read_edid_from_drm", read)
+        monkeypatch.setattr(_signal, "read_live_signal", read_signal)
+        monkeypatch.setattr(_signal, "read_all_live_signals", read_all_signals)
+        monkeypatch.setattr(_polkit, "is_polkit_available", lambda **kwargs: False)
+        monkeypatch.setattr(_polkit, "polkit_status", unavailable_polkit)
+        for module in (web, _persistence, _trials):
+            if hasattr(module, "read_live_signal"):
+                monkeypatch.setattr(module, "read_live_signal", read_signal)
+            if hasattr(module, "read_all_live_signals"):
+                monkeypatch.setattr(module, "read_all_live_signals", read_all_signals)
+            if hasattr(module, "is_polkit_available"):
+                monkeypatch.setattr(module, "is_polkit_available", lambda **kwargs: False)
+            if hasattr(module, "polkit_status"):
+                monkeypatch.setattr(module, "polkit_status", unavailable_polkit)
         self.client = authenticated_client(web.create_app(), csrf=False)
         page.on("pageerror", lambda error: self.errors.append(error.message))
         page.route("**/*", self._route)
@@ -178,7 +227,7 @@ class DisplayPage:
             state = {"keep": "kept", "undo": "reverted"}[body["decision"]]
             trial.update(state=state, apply_verified=state == "kept", pending_confirmation=False, seconds_remaining=0)
             route.fulfill(json=trial)
-        elif path in DOCUMENT or path in ("/", "/favicon.ico") or path.startswith("/static/"):
+        elif path in DOCUMENT or path in ("/", "/favicon.ico") or path.startswith(("/static/", "/api/signal/")):
             self._dispatch(path, route)
         else:
             self.errors.append("Unexpected request " + path)

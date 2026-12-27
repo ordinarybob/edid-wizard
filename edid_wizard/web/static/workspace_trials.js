@@ -9,6 +9,10 @@
         const byId = id => document.getElementById(id);
         const statusButton = byId("trial-status-btn");
         const running = new Set(["starting", "pending", "keeping", "reverting"]);
+        const signalStates = new Set(["pending", "kept", "reverted"]);
+        const finishedSignalStates = new Set(["kept", "reverted", "failed"]);
+        const polkitCancelledTitle = "Authentication cancelled";
+        const polkitCancelledMessage = "Authentication was cancelled. No changes were made.";
         const messages = {
             starting: "Waiting for Linux to report the new EDID.",
             keeping: "Rechecking the reported EDID without another mode scan.",
@@ -37,6 +41,63 @@
         let generation = 0;
         let recent = [];
         const cards = new Map();
+        const trialStates = new Map();
+        const finishedSignalConnectors = new Set();
+        let signalRefreshPending = false;
+
+        function isPolkitCancelled(error) {
+            return error?.data?.code === "polkit_cancelled";
+        }
+
+        async function showPolkitCancelled() {
+            notify(polkitCancelledMessage);
+            await ui.dialog({title: polkitCancelledTitle, message: polkitCancelledMessage});
+        }
+
+        function hasSignalData(item) {
+            return Boolean(item && (item.signal_before || item.signal_after || item.signal_diff));
+        }
+
+        function recordTrialStates(list, fromMutation = false) {
+            const liveIds = new Set();
+            for (const trial of list) {
+                liveIds.add(trial.trial_id);
+                const previous = trialStates.get(trial.trial_id);
+                if (finishedSignalStates.has(trial.state) &&
+                    (running.has(previous) || (fromMutation && previous === undefined))) {
+                    signalRefreshPending = true;
+                    for (const item of targets(trial)) {
+                        if (item?.connector) finishedSignalConnectors.add(item.connector);
+                    }
+                }
+                trialStates.set(trial.trial_id, trial.state);
+            }
+            for (const id of trialStates.keys()) {
+                if (!liveIds.has(id)) trialStates.delete(id);
+            }
+        }
+
+        function boundSignalConnector() {
+            const current = snapshot();
+            const connector = current?.origin?.connector || null;
+            if (!connector) return null;
+            if (readyForDevice()) return connector;
+            const selected = byId("connector-select")?.value || null;
+            return selected === connector && finishedSignalConnectors.has(connector) ? connector : null;
+        }
+
+        function flushSignalRefresh() {
+            if (!signalRefreshPending || busy()) return;
+            signalRefreshPending = false;
+            const connector = boundSignalConnector();
+            finishedSignalConnectors.clear();
+            const refreshSignal = window.EDIDWIZ?.signal?.refresh;
+            if (!connector || typeof refreshSignal !== "function") return;
+            try {
+                const pending = refreshSignal(connector);
+                if (pending && typeof pending.catch === "function") pending.catch(() => {});
+            } catch (_) { /* Best-effort signal refresh must never interfere with trial state. */ }
+        }
 
         function busy() {
             return action || unknown || recent.some(trial => running.has(trial.state));
@@ -93,6 +154,7 @@
             action = true;
             render();
             let submitted = false;
+            let cancelled = false;
             try {
                 const plan = await post(route, {...request, dry_run: true});
                 if (!panel.open) return;
@@ -146,13 +208,18 @@
                     throw new Error("The server did not verify the requested recovery.");
                 }
             } catch (error) {
+                if (isPolkitCancelled(error)) {
+                    cancelled = true;
+                    await showPolkitCancelled();
+                    return;
+                }
                 if (submitted) error.message += " Check the picture and current state before making another change.";
                 if (error.data?.backup_path || error.data?.needs_sudo) throw error;
                 await ui.dialog({title: submitted ? "Recovery unverified" : "Review unavailable",
                     message: error.message, error: true});
             } finally {
                 action = false;
-                if (submitted) {
+                if (submitted && !cancelled) {
                     invalidate();
                     unknown = true;
                     await synchronize(false);
@@ -164,12 +231,26 @@
         function describe(trial) {
             const content = document.createDocumentFragment();
             const recover = ["kept", "rollback_failed"].includes(trial.state);
+            const showSignal = signalStates.has(trial.state);
             if (recover && targets(trial).some(t => !t.recovery && t.recovery_preview_command)) {
                 content.append(ui.node("p", "Review a recovery here or use the administrator command below. " +
                     "The preview checks the backup and current override without changing the display."));
             }
             for (const item of targets(trial)) {
                 if (trial.targets) content.append(ui.node("h4", item.connector));
+                if (showSignal && hasSignalData(item)) {
+                    const slot = ui.node("div", null, "trial-signal-slot");
+                    if (item.connector) slot.dataset.connector = item.connector;
+                    try {
+                        window.EDIDWIZ?.signal?.renderTrialDiff?.(
+                            slot,
+                            item.signal_before || null,
+                            item.signal_after || null,
+                            item.signal_diff || null,
+                        );
+                    } catch (_) { /* Never break trial card rendering on signal diff errors. */ }
+                    content.append(slot);
+                }
                 if (item.sha256) content.append(ui.node("p", "EDID SHA-256 " + item.sha256, "workspace-digest"));
                 if (item.backup_path) content.append(ui.node("p", "Recorded backup " + item.backup_path, "workspace-message"));
                 if (item.recovery) {
@@ -301,8 +382,10 @@
                     [messages[trial.state] || "Checking the outcome…", trial.error].filter(Boolean).join(" ");
                 card.state.classList.toggle("workspace-warning", !recovered && ["failed", "rollback_failed"].includes(trial.state));
                 card.observe.hidden = checkingDisabled;
-                const key = JSON.stringify([trial.state, trial.targets ??
-                    [trial.sha256, trial.backup_path, trial.recovery_preview_command, trial.recovery]]);
+                const hasSignalRenderer = typeof window.EDIDWIZ?.signal?.renderTrialDiff === "function";
+                const key = JSON.stringify([trial.state, hasSignalRenderer, trial.targets ??
+                    [trial.sha256, trial.backup_path, trial.recovery_preview_command, trial.recovery,
+                        trial.signal_before ?? null, trial.signal_after ?? null, trial.signal_diff ?? null]]);
                 if (card.key !== key) {
                     card.key = key;
                     card.details.replaceChildren(describe(trial));
@@ -346,7 +429,9 @@
                 }
                 recent = result.trials;
                 unknown = false;
+                recordTrialStates(recent, false);
                 render();
+                flushSignalRefresh();
                 if (show && recent.length) open();
             } catch (error) {
                 if (order === generation) {
@@ -364,6 +449,7 @@
             if (!valid(trial)) throw new Error("Missing trial identity. Check the last trial on the server.");
             recent = [trial, ...recent.filter(t => t.trial_id !== trial.trial_id)];
             unknown = false;
+            recordTrialStates(recent, true);
             render();
         }
 
@@ -388,6 +474,7 @@
             clearTimeout(timer);
             render();
             let lost = false;
+            let cancelled = false;
             try {
                 const result = await post(route, payload);
                 if (!matches(result, payload, source)) {
@@ -396,7 +483,9 @@
                 accept(result);
                 if (!payload.trial_id) open();
             } catch (error) {
-                if (matches(error.data, payload, source)) {
+                if (isPolkitCancelled(error)) {
+                    cancelled = true;
+                } else if (matches(error.data, payload, source)) {
                     accept(error.data);
                     open();
                 } else {
@@ -406,8 +495,9 @@
                 throw error;
             } finally {
                 action = false;
-                if (payload.displays || (source && snapshot()?.origin === source.origin)) invalidate();
+                if (!cancelled && (payload.displays || (source && snapshot()?.origin === source.origin))) invalidate();
                 render();
+                flushSignalRefresh();
                 if (lost) await synchronize(true);
                 else schedule();
             }
@@ -416,7 +506,15 @@
         async function decide(id, decision, shortcut) {
             const trial = recent.find(item => item.trial_id === id);
             if (action || unknown || !awaitingDecision(trial) || (decision === "keep" && !trial.apply_verified)) return;
-            await mutation("/api/trial", {trial_id: id, decision, shortcut});
+            try {
+                await mutation("/api/trial", {trial_id: id, decision, shortcut});
+            } catch (error) {
+                if (isPolkitCancelled(error)) {
+                    await showPolkitCancelled();
+                    return;
+                }
+                throw error;
+            }
         }
 
         function duration(content, initial) {
@@ -581,18 +679,24 @@
             const latest = await bootOwners(sources, removals);
             if (displays.some(({connector}) => latest[connector] !== previous_ids[connector])) throw new Error(changedOwners);
             let installed, refreshed;
+            let cancelled = false;
             action = true;
             updateControls();
             try {
                 installed = targetsFor(await post(route, {...payload, confirm: true, review_sha256}), true);
                 if (mixed && removals.every(r => api.statusBar.isMarked(r.connector))) api.statusBar.clearMarks();
             } catch (error) {
+                if (isPolkitCancelled(error)) {
+                    cancelled = true;
+                    await showPolkitCancelled();
+                    return;
+                }
                 error.message += " Check every connector in Installations before trying again.";
                 throw error;
             } finally {
                 action = false;
                 updateControls();
-                refreshed = await api.statusBar.refresh();
+                if (!cancelled) refreshed = await api.statusBar.refresh();
             }
 
             const checked = refreshed && !api.statusBar.problem() && !api.statusBar.loading();
@@ -676,7 +780,15 @@
             if (choice === "boot") return reviewBootGroup(sources, displays, comparisons);
             if (choice !== "write" || !direct) return;
             checkGroup(sources);
-            await mutation("/api/write-group", {displays, confirm: true, timeout_seconds: durationSeconds()}, sources);
+            try {
+                await mutation("/api/write-group", {displays, confirm: true, timeout_seconds: durationSeconds()}, sources);
+            } catch (error) {
+                if (isPolkitCancelled(error)) {
+                    await showPolkitCancelled();
+                    return;
+                }
+                throw error;
+            }
         }
 
         async function start() {
@@ -700,7 +812,15 @@
             if (choice !== "write" || blocked) return;
             fresh(source);
             if (!readyForDevice() || hasPending()) throw new Error("The display changed. Read it again.");
-            await mutation("/api/write", {...payload, connector, confirm: true, timeout_seconds: durationSeconds()}, source);
+            try {
+                await mutation("/api/write", {...payload, connector, confirm: true, timeout_seconds: durationSeconds()}, source);
+            } catch (error) {
+                if (isPolkitCancelled(error)) {
+                    await showPolkitCancelled();
+                    return;
+                }
+                throw error;
+            }
         }
 
         function init() {

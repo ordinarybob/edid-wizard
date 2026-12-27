@@ -393,12 +393,13 @@ class TestCliSubcommandContract:
 
         expected = {
             "inspect", "modify", "read", "write", "write-group", "restore", "list",
-            "read-all", "status", "diff", "validate", "gui", "catalog",
+            "read-all", "status", "signal", "diff", "validate", "gui", "catalog",
             "override-status", "clear-override", "restore-override", "reprobe",
             "persist", "persist-group", "unpersist", "unpersist-group", "reset-all", "persist-status",
             "export-model", "persist-model", "unpersist-model", "retry-service-reload", "verify",
             "confirm",  # W8.F: confirm a pending --grace persist
             "grace-revert",  # R-S25-1: backend-routed grace revert (replaces POSIX script)
+            "install-polkit", "uninstall-polkit",
         }
         assert expected == public
 

@@ -5,7 +5,7 @@
   CLI + local web editor · CRU-compatible · reversible live tests &amp; boot recovery · never touches monitor EEPROM</p>
 
   <p>
-    <a href="https://github.com/ordinarybob/edid-wizard/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.3-6cb6ff" alt="Release v0.3.3"></a>
+    <a href="https://github.com/ordinarybob/edid-wizard/releases/latest"><img src="https://img.shields.io/badge/release-v0.4.0-6cb6ff" alt="Release v0.4.0"></a>
     <img src="https://img.shields.io/badge/platform-Linux-3b82f6" alt="Platform Linux">
     <img src="https://img.shields.io/badge/python-3.10%2B-3776ab" alt="Python 3.10+">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="MIT License"></a>
@@ -14,7 +14,7 @@
 
 ---
 
-EDID Wizard reads, edits, validates, and tests the EDID data Linux uses to discover a display’s resolutions, refresh rates, VRR, HDR, audio, and link capabilities. Save edited EDID files offline, try a temporary override on a live screen, or configure Linux to load an override automatically on startup — while keeping your monitor’s hardware EEPROM completely untouched.
+EDID Wizard reads, edits, validates, and tests the EDID data Linux uses to discover a display’s resolutions, refresh rates, VRR, HDR, audio, and link capabilities. Save edited EDID files offline, try a temporary override on a live screen, inspect what your GPU and TV actually negotiated, or configure Linux to load an override automatically on startup — while keeping your monitor’s hardware EEPROM completely untouched.
 
 ### Quick Fix — guided changes for common display problems
 
@@ -32,9 +32,10 @@ Editing display settings on Linux shouldn't risk a black screen you can't get ba
 
 - **Your monitor hardware is never modified.** Overrides live only in Linux software configuration and can be cleared cleanly at any time.
 - **Reversible live tests by default.** Testing an edit on a live display runs a 15-second timed trial that automatically reverts if you don't confirm the picture — watched by an independent background process so it still recovers even if the app or desktop crashes.
+- **Live active-signal check.** See the resolution, refresh rate, bit depth, color format, HDR, VRR, and link status your display actually negotiated — including a live **Before vs. Active now** comparison during trials that flags silent downgrades before you click Keep.
 - **Automatic desktop & signal recovery.** If the display link fails to train, EDID Wizard rolls back immediately, quarantines the bad edit, restores your desktop monitor layout if GNOME/KDE/XFCE turns the output off, and clears temporary overrides automatically if you unplug or swap the monitor.
 - **Safe-by-default startup overrides.** Persistent overrides default to automatic next-boot recovery: if you don't confirm the picture after rebooting, Linux automatically restores your previous setup, and keeps a 5-second boot menu visible when firmware overrides are installed.
-- **Offline-first.** Reading, inspecting, editing, diffing, validating, and converting files never require root privileges and never touch display hardware.
+- **Offline-first & least-privilege.** Reading, inspecting, editing, diffing, validating, and converting files never require root privileges. On desktop installs with Polkit enabled, the web editor stays unprivileged and prompts only when you test or install a display change.
 
 See [Safety principles](PRINCIPLES.md) and [Troubleshooting](TROUBLESHOOTING.md) for details.
 
@@ -43,6 +44,8 @@ See [Safety principles](PRINCIPLES.md) and [Troubleshooting](TROUBLESHOOTING.md)
 ## What it does
 
 - **Two modes, one engine:** **Quick fix** guides five common adjustments (refresh rate cap, VRR range, custom resolution, color depth, HDR). **Expert** exposes resolution lists, extensions, data blocks, individual fields, and byte-level diffs. The CLI and local web editor share the same parser, editor, and validator.
+- **Live negotiated signal readout:** Inspect active resolution, refresh rate, bit depth, color format, HDR, VRR, DSC, and link status in the web editor or with `edid-wizard signal`.
+- **One-click desktop workflow:** Launches straight into your browser from the desktop icon with a **Stop server** button and optional Polkit authentication (falling back cleanly to terminal `sudo` commands when unconfigured).
 - **Broad display support:** EDID 1.3/1.4, CTA-861, HDMI 2.1 (FRL, VRR, QMS, DSC), HDR10 / HDR10+ / Dolby Vision / HDR Vivid, DisplayID 1.3 & 2.x (including tiled displays), VTB-EXT, and CVT / CVT-RB / CVT-RB2 / GTF timing calculators.
 - **CRU compatibility:** Import, inspect, repair, and export `.bin`, `.dat`, `.inf`, and CRU 1.5.3 clipboard/extension formats while preserving unknown blocks where safe.
 - **Flexible Linux overrides:** Test live on one or several displays at once, or install startup overrides through `udev`, `systemd`, or early-boot firmware across GRUB, `systemd-boot`, `update-initramfs`, `dracut`, `mkinitcpio`, and `booster`.
@@ -67,22 +70,23 @@ python -m pip install ".[gui]"
 Omit `[gui]` if you only want the command-line tool. Prebuilt packages are also available on [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest):
 
 ```bash
-python -m pip install "./edid_wizard-0.3.3-py3-none-any.whl[gui]"
+python -m pip install "./edid_wizard-0.4.0-py3-none-any.whl[gui]"
 ```
 
-For privileged live tests or boot-time overrides, see the root-owned `/opt/edid-wizard` setup in [Installation](INSTALL.md#administrator-installation).
+For privileged live tests, one-click Polkit authentication, or boot-time overrides, see the root-owned `/opt/edid-wizard` setup in [Installation](INSTALL.md#administrator-installation).
 
 ### Launch the local web editor
 
 ```bash
 edid-wizard --version
 edid-wizard list
+edid-wizard signal
 edid-wizard gui
 ```
 
 1. Choose **Identify displays** to match monitor names to Linux connector names (such as `card1-HDMI-A-1`).
 2. Choose **Read display**, then click [**Save original**](QUICKSTART.md#save-the-original) → **Download original** to keep a private backup before editing.
-3. Make a change, choose **Review changes** → **Apply changes**, then export or test on the display. Press `Ctrl+C` in the terminal to stop the server.
+3. Make a change, choose **Review changes** → **Apply changes**, then export or test on the display. Use **Stop server** in the editor (or `Ctrl+C` in the terminal) when finished.
 
 ### Try offline with the included sample
 
@@ -111,7 +115,7 @@ edid-wizard validate limited.bin --original fixtures/lg-g4-oled.bin
 | Goal | Guide |
 | --- | --- |
 | Edit a connected display, preview changes, and save a copy | [Quick start](QUICKSTART.md) |
-| Set up the CLI, web editor, desktop launcher, or root-owned boot installation | [Installation](INSTALL.md) |
+| Set up the CLI, web editor, desktop launcher, Polkit, or boot installation | [Installation](INSTALL.md) |
 | Add detailed timings, edit CTA or DisplayID, or exchange files with CRU | [Editing and standards](STANDARDS.md) |
 | Test a live override, persist it, verify after reboot, or remove it | [Linux trials and recovery](QUICKSTART.md#test-on-a-display) |
 | Stage a temporary override and request a mode scan separately | [Staging and reprobe](QUICKSTART.md#stage-a-temporary-override) |

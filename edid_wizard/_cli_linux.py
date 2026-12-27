@@ -10,7 +10,7 @@ from collections.abc import Collection
 from dataclasses import replace
 from typing import Any
 
-from . import _quarantine, persist, system
+from . import _polkit, _quarantine, _signal, persist, system
 from ._cli_common import (
     EX_GENERIC,
     EX_OK,
@@ -767,4 +767,199 @@ def cmd_restore_override(args: argparse.Namespace) -> int:
         print("Linux reports the previous EDID. Check the picture separately.")
     else:
         print("Check the picture and reconnect if the EDID needs refreshing.")
+    return EX_OK
+
+
+_NOT_REPORTED = "Not reported"
+
+
+def _format_signal_status(reading: _signal.SignalReading) -> str:
+    parts: list[str] = []
+    if reading.connected is True:
+        parts.append("connected")
+    elif reading.connected is False:
+        parts.append("disconnected")
+    if reading.enabled is True:
+        parts.append("enabled")
+    elif reading.enabled is False:
+        parts.append("disabled")
+    if reading.dpms:
+        parts.append(f"DPMS {reading.dpms}")
+    return ", ".join(parts) if parts else _NOT_REPORTED
+
+
+def _format_signal_mode(reading: _signal.SignalReading) -> str:
+    if reading.width is not None and reading.height is not None:
+        if reading.refresh_hz is not None:
+            return f"{reading.width}×{reading.height} @ {reading.refresh_hz:.2f} Hz"
+        return f"{reading.width}×{reading.height}"
+    if reading.refresh_hz is not None:
+        return f"{reading.refresh_hz:.2f} Hz"
+    return _NOT_REPORTED
+
+
+def _format_signal_color(reading: _signal.SignalReading) -> str:
+    if reading.bpc is not None and reading.pixel_format:
+        return f"{reading.bpc}-bit {reading.pixel_format}"
+    if reading.bpc is not None:
+        return f"{reading.bpc}-bit"
+    return reading.pixel_format or _NOT_REPORTED
+
+
+def _format_signal_link(reading: _signal.SignalReading) -> str:
+    parts: list[str] = []
+    if reading.link_rate:
+        parts.append(reading.link_rate)
+    if reading.link_status:
+        parts.append(reading.link_status)
+    return ", ".join(parts) if parts else _NOT_REPORTED
+
+
+def _format_signal_hdr(reading: _signal.SignalReading) -> str:
+    if reading.hdr_active is True:
+        return f"Active ({reading.hdr_format})" if reading.hdr_format else "Active"
+    if reading.hdr_active is False:
+        return "Inactive (SDR)"
+    return reading.hdr_format or _NOT_REPORTED
+
+
+def _format_signal_vrr(reading: _signal.SignalReading) -> str:
+    if reading.vrr_active is True:
+        return "Active"
+    if reading.vrr_active is False:
+        if reading.vrr_capable is True:
+            return "Inactive (capable)"
+        if reading.vrr_capable is False:
+            return "Unsupported"
+        return "Inactive"
+    if reading.vrr_capable is True:
+        return "Capable (state not reported)"
+    if reading.vrr_capable is False:
+        return "Unsupported"
+    return _NOT_REPORTED
+
+
+def _format_signal_dsc(reading: _signal.SignalReading) -> str:
+    if reading.dsc_active is True:
+        return "Active"
+    if reading.dsc_active is False:
+        return "Inactive"
+    return _NOT_REPORTED
+
+
+def _format_signal_sources(reading: _signal.SignalReading) -> str:
+    if not reading.sources:
+        return _NOT_REPORTED
+    joined = ", ".join(reading.sources)
+    return f"{joined} ({reading.compositor})" if reading.compositor else joined
+
+
+def _print_signal_detail(reading: _signal.SignalReading) -> None:
+    scale = f"{reading.scale:g}x" if reading.scale is not None else _NOT_REPORTED
+    summary = reading.summary or _signal.format_signal_summary(reading)
+    rows = (
+        ("Connector", reading.connector),
+        ("Status", _format_signal_status(reading)),
+        ("Mode", _format_signal_mode(reading)),
+        ("Bit depth & format", _format_signal_color(reading)),
+        ("Link", _format_signal_link(reading)),
+        ("HDR", _format_signal_hdr(reading)),
+        ("VRR", _format_signal_vrr(reading)),
+        ("DSC", _format_signal_dsc(reading)),
+        ("Scale", scale),
+        ("Driver", reading.driver or _NOT_REPORTED),
+        ("Sources", _format_signal_sources(reading)),
+        ("Summary", summary),
+    )
+    width = max(len(label) for label, _ in rows)
+    for label, value in rows:
+        print(f"{label + ':':<{width + 2}}{value}")
+
+
+@command
+def cmd_signal(args: argparse.Namespace) -> int:
+    """Show live negotiated display signal telemetry for one or all DRM connectors."""
+    signal_kwargs: dict[str, Any] = {}
+    if getattr(args, "drm_base", None) is not None:
+        signal_kwargs["drm_base"] = args.drm_base
+    if getattr(args, "debug_base", None) is not None:
+        signal_kwargs["debug_base"] = args.debug_base
+
+    connector = getattr(args, "connector", None)
+    if connector is not None:
+        validate_connector(connector)
+        reading = _signal.read_live_signal(connector, **signal_kwargs)
+        if json_requested(args):
+            emit(reading.to_dict())
+        else:
+            _print_signal_detail(reading)
+        return EX_OK
+
+    readings = _signal.read_all_live_signals(**signal_kwargs)
+    if json_requested(args):
+        emit({"signals": [reading.to_dict() for reading in readings]})
+    else:
+        print(_signal.format_signal_table(readings))
+    return EX_OK
+
+
+def _polkit_options(args: argparse.Namespace) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    policy_dir = getattr(args, "policy_dir", None)
+    if policy_dir is not None:
+        options["policy_dir"] = policy_dir
+    libexec_dir = getattr(args, "libexec_dir", None)
+    if libexec_dir is not None:
+        options["libexec_dir"] = libexec_dir
+    return options
+
+
+def _print_polkit_result(result: _polkit.PolkitInstallResult) -> None:
+    if result.action == "install":
+        if result.dry_run:
+            action_label = "Preview (would install)" if result.changed else "Preview (already up to date)"
+        else:
+            action_label = "Installed" if result.changed else "Installed (already up to date)"
+    elif result.dry_run:
+        action_label = "Preview (would uninstall)" if result.changed else "Preview (nothing to remove)"
+    else:
+        action_label = "Uninstalled" if result.changed else "Uninstalled (nothing to remove)"
+
+    print(f"Action:         {action_label}")
+    print(f"Policy path:    {result.policy_path}")
+    print(f"Live helper:    {result.live_helper_path}")
+    print(f"Persist helper: {result.persist_helper_path}")
+    if result.python_path:
+        print(f"Python:         {result.python_path}")
+    if result.dry_run:
+        print("No files were modified. Re-run with --confirm to apply.")
+
+
+@command
+def cmd_install_polkit(args: argparse.Namespace) -> int:
+    """Preview or install scoped Polkit policy and helper wrappers."""
+    dry_run = bool(getattr(args, "dry_run", False))
+    confirm = bool(getattr(args, "confirm", False))
+    if dry_run == confirm:
+        raise UsageError("Specify either --dry-run to preview or --confirm to install Polkit integration.")
+    result = _polkit.install_polkit(confirm=confirm, dry_run=dry_run, **_polkit_options(args))
+    if json_requested(args):
+        emit(result.to_dict())
+    else:
+        _print_polkit_result(result)
+    return EX_OK
+
+
+@command
+def cmd_uninstall_polkit(args: argparse.Namespace) -> int:
+    """Preview or remove managed Polkit policy and helper wrappers."""
+    dry_run = bool(getattr(args, "dry_run", False))
+    confirm = bool(getattr(args, "confirm", False))
+    if dry_run == confirm:
+        raise UsageError("Specify either --dry-run to preview or --confirm to uninstall Polkit integration.")
+    result = _polkit.uninstall_polkit(confirm=confirm, dry_run=dry_run, **_polkit_options(args))
+    if json_requested(args):
+        emit(result.to_dict())
+    else:
+        _print_polkit_result(result)
     return EX_OK

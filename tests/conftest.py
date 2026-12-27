@@ -39,6 +39,26 @@ def isolate_debugfs(tmp_path_factory):
         yield
 
 
+@pytest.fixture(scope="session", autouse=True)
+def isolate_polkit(tmp_path_factory):
+    """Prevent host-installed Polkit policies from leaking into isolated unit tests."""
+    from edid_wizard import _polkit, _polkit_contract
+
+    empty = str(tmp_path_factory.mktemp("polkit-actions"))
+    host_dir = _polkit_contract.DEFAULT_POLICY_DIR
+    orig_status = _polkit.polkit_status
+
+    def isolated_status(*, policy_dir=None, **kwargs):
+        resolved = empty if policy_dir is None or policy_dir == host_dir else policy_dir
+        return orig_status(policy_dir=resolved, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_polkit_contract, "DEFAULT_POLICY_DIR", empty)
+        patch.setattr(_polkit, "DEFAULT_POLICY_DIR", empty)
+        patch.setattr(_polkit, "polkit_status", isolated_status)
+        yield
+
+
 @pytest.fixture
 def lg_g4_raw():
     """Load the LG G4 OLED fixture as raw bytes."""

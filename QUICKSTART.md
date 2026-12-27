@@ -13,9 +13,10 @@ For a terminal read, start with the following commands in Bash.
 ```bash
 edid-wizard list
 edid-wizard status
+edid-wizard signal
 ```
 
-`list` includes DRM connectors that lack a readable EDID. `status` skips unreadable or structurally damaged data. For a missing row, check the connection or [save a diagnostic copy](TROUBLESHOOTING.md#save-a-display-that-fails-validation).
+`list` includes DRM connectors that lack a readable EDID. `status` skips unreadable or structurally damaged data. For a missing row, check the connection or [save a diagnostic copy](TROUBLESHOOTING.md#save-a-display-that-fails-validation). `edid-wizard signal` (or `edid-wizard signal card1-HDMI-A-1` / `--json`) reports the live negotiated display signal (resolution, refresh rate, bit depth, color format, HDR, VRR, DSC and link status); in the web editor, check the **Active signal** strip in the status bar.
 
 In `status`, the HDMI column identifies the declared vendor block (VSDB) and any HDMI Forum block (HF-VSDB or HF-SCDB). These labels do not establish the negotiated HDMI version. FRL and DSC describe the HDMI Forum data. The VRR column labels the source of each reported interval. **DP range** is the range Linux can use for DisplayPort refresh control when the driver and display support it. A question mark means the data could not be resolved. Use `inspect` to see the details.
 
@@ -108,11 +109,11 @@ Have a second working output, console or remote session available. A valid timin
 
 **Check the active mode.** Linux can report the edited EDID while the desktop still uses the old mode. Open display settings before starting and allow enough time to test the change. During the trial, select the intended resolution and refresh rate on the correct output. Check that both stay active and the picture stays stable. For a refresh cap, check that the modes you meant to remove are gone.
 
-In an [administrator web session](INSTALL.md#optional-administrator-web-session), read the connector, review your edit again and apply it to the browser copy.
+When [Polkit desktop authentication](INSTALL.md#one-click-desktop-authentication-polkit) is configured, you can run **Test on display** directly from your standard user web session (live trials prompt once and fall back to terminal `sudo` commands if unconfigured or unavailable). Otherwise, use an [administrator web session](INSTALL.md#optional-administrator-web-session), read the connector, review your edit again and apply it to the browser copy.
 
 1. Choose **Test on display**. Check the connector, proposed EDID hash and existing override. If the browser cannot read the override, the trial requires an empty slot. Set the timer to 1–120 seconds. It defaults to 15.
 2. Choose **Start trial** to apply the temporary override. Record the backup path. Closing the dialog leaves the timer running.
-3. Choose **Keep** only after testing the change. If the mode is missing or you cannot finish the check, choose **Undo now**. If the screen goes blank, press **F8** while this tab has focus or let the timer expire. During a countdown, F8 requests undo even after you close the dialog. The shortcut requires a single active trial and has no effect on a trial you kept. Keep the server running until it reports the outcome.
+3. Review the live trial **Before vs. Now** signal comparison and your desktop display settings, and choose **Keep** only after confirming the negotiated mode, bit depth, color format, HDR, VRR, DSC and link status stay as expected. If the mode is missing or you cannot finish the check, choose **Undo now**. If the screen goes blank, press **F8** while this tab has focus or let the timer expire. During a countdown, F8 requests undo even after you close the dialog. The shortcut requires a single active trial and has no effect on a trial you kept. Keep the server running until it reports the outcome.
 
 After **Keep**, choose **Trial history → Check current state** to compare the trial with the EDID Linux reports now and the override waiting in the slot. These can differ after a reconnect or another change.
 
@@ -288,7 +289,7 @@ On the trial boot, [verify every display](#verify-and-keep) and check the pictur
 
 To try a udev override immediately, follow [Try udev on this boot](#try-udev-on-this-boot). For a trial on the next boot, use the steps below.
 
-In an [administrator web session](INSTALL.md#optional-administrator-web-session), choose **Review installation**. Select a method and set **Recovery** to **Trial on the next boot**. Choose **Check installation**. Check the connector, resolved method, EDID SHA-256, **Planned files** and recovery plan. Match any **Replaces installation** ID to your saved record.
+When [Polkit desktop authentication](INSTALL.md#one-click-desktop-authentication-polkit) is configured, you can run **Review installation** directly from your standard user web session (startup changes always prompt for your password, falling back to terminal `sudo` instructions otherwise). Otherwise, use an [administrator web session](INSTALL.md#optional-administrator-web-session) and choose **Review installation**. Select a method and set **Recovery** to **Trial on the next boot**. Choose **Check installation**. Check the connector, resolved method, EDID SHA-256, **Planned files** and recovery plan. Match any **Replaces installation** ID to your saved record.
 
 For firmware, inspect **Boot targets**. Match each kernel to its main initrd (initramfs) and any early microcode images in load order. Check every **Rebuild** output path and its Linux release, including additional images for the same kernel. Stop if the selection differs from the entries you intend to boot.
 

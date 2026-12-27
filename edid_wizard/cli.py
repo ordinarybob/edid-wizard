@@ -36,10 +36,13 @@ from ._cli_files import (
 )
 from ._cli_linux import (
     cmd_clear_override,
+    cmd_install_polkit,
     cmd_override_status,
     cmd_read,
     cmd_reprobe,
     cmd_restore_override,
+    cmd_signal,
+    cmd_uninstall_polkit,
     cmd_write,
     cmd_write_group,
 )
@@ -511,6 +514,21 @@ def cmd_gui(args: argparse.Namespace) -> int:
         raise OSError("Unable to bind the loopback server. Use --port 0 to choose a free port.") from exc
     try:
         app.config.update(listener_config(server.server_port))
+        shutdown_lock = threading.Lock()
+        shutdown_event = threading.Event()
+
+        def request_shutdown() -> None:
+            with shutdown_lock:
+                if shutdown_event.is_set():
+                    return
+                shutdown_event.set()
+            stop = getattr(server, "shutdown", None)
+            if callable(stop):
+                threading.Thread(
+                    target=stop, name="EDID Wizard shutdown", daemon=True,
+                ).start()
+
+        app.config["EDID_WIZARD_SHUTDOWN"] = request_shutdown
         base = f"http://127.0.0.1:{server.server_port}/"
         launch = f"{base}#token={quote(token, safe='')}"
         print(f"EDID Wizard listening on {base}  Press Ctrl+C to stop.", file=sys.stderr)
@@ -620,12 +638,15 @@ def _run_cli(argv: list[str] | None) -> int:
         "read": cmd_read,
         "read-all": cmd_read_all,
         "status": cmd_status,
+        "signal": cmd_signal,
         "write": cmd_write,
         "write-group": cmd_write_group,
         "clear-override": cmd_clear_override,
         "reprobe": cmd_reprobe,
         "restore-override": cmd_restore_override,
         "override-status": cmd_override_status,
+        "install-polkit": cmd_install_polkit,
+        "uninstall-polkit": cmd_uninstall_polkit,
         "gui": cmd_gui,
         "persist": cmd_persist,
         "persist-group": cmd_persist_group,

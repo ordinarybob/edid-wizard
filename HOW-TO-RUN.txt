@@ -1,4 +1,4 @@
-EDID Wizard 0.3.3 on Linux
+EDID Wizard 0.4.0 on Linux
 ==========================
 
 From this source directory, use Python 3.10 or newer.
@@ -16,13 +16,17 @@ edid-original.bin privately. Linux may already be applying an override.
 To compare a saved edit with the connected display, choose Review file
 for display and then Compare file. Review the changes before applying
 them to the browser copy.
-Keep the launch link private. Stop the server with Ctrl+C in its terminal.
-For a wheel installation or administrator access, see INSTALL.md.
+Keep the launch link private. Stop the server with the Stop server button
+in the web editor (or Ctrl+C in its terminal). For a wheel installation,
+administrator access, or one-click desktop authentication (install-polkit),
+see INSTALL.md.
 
 Use your own full connector name in place of card1-HDMI-A-1.
 
     edid-wizard list
     edid-wizard status
+    edid-wizard signal
+    edid-wizard signal card1-HDMI-A-1
     edid-wizard persist-status card1-HDMI-A-1
     edid-wizard read card1-HDMI-A-1 -o original.bin --confirm
     edid-wizard inspect original.bin

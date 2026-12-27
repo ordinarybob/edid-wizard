@@ -47,7 +47,10 @@ def _number(value: str) -> int:
 
 
 def _json(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--json", action="store_true", help="Write a single JSON document to stdout")
+    parser.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS,
+        help="Write a single JSON document to stdout",
+    )
 
 
 def _input(parser: argparse.ArgumentParser) -> None:
@@ -325,6 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--verbose", "-v", action="store_true", help="Show informational logs")
     p.add_argument("--quiet", "-q", action="store_true", help="Suppress warnings in the log")
     p.add_argument("--log-format", choices=("text", "json"), help="Override EDID_WIZARD_LOG_FORMAT")
+    p.add_argument("--json", action="store_true", help="Write a single JSON document to stdout")
     sub = p.add_subparsers(dest="command", required=True)
 
     _json(sub.add_parser("catalog", help="List available edit operations and timing methods"))
@@ -446,6 +450,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     _json(sub.add_parser("list", help="List DRM connectors"))
     _json(sub.add_parser("status", help="Summarize connected displays"))
+    live_signal = sub.add_parser("signal", help="Show live negotiated display signal telemetry")
+    live_signal.add_argument("connector", nargs="?", default=None, help="Optional DRM connector name")
+    _json(live_signal)
     read = sub.add_parser("read", help="Save one connected display's EDID to a new file")
     read.add_argument("connector")
     read.add_argument("--raw", action="store_true", help="Save exact binary bytes for inspection, even on EDID errors")
@@ -587,6 +594,29 @@ def build_parser() -> argparse.ArgumentParser:
     current = sub.add_parser("override-status", help="Check whether a staged override matches the active DRM property")
     current.add_argument("connector")
     _json(current)
+
+    for action_name, help_text in (
+        ("install-polkit", "Install or preview scoped Polkit helpers and policy"),
+        ("uninstall-polkit", "Remove or preview removing managed Polkit helpers and policy"),
+    ):
+        polkit_cmd = sub.add_parser(action_name, help=help_text)
+        polkit_cmd.add_argument(
+            "--dry-run", action="store_true",
+            help="Preview Polkit paths and changes without modifying files",
+        )
+        polkit_cmd.add_argument(
+            "--confirm", action="store_true",
+            help="Authorize modifying the Polkit helper and policy files",
+        )
+        polkit_cmd.add_argument(
+            "--libexec-dir", default=None, metavar="DIR",
+            help="Directory for root-owned Polkit helper wrappers",
+        )
+        polkit_cmd.add_argument(
+            "--policy-dir", default=None, metavar="DIR",
+            help="Directory for the Polkit policy XML file",
+        )
+        _json(polkit_cmd)
 
     gui = sub.add_parser("gui", help="Launch the authenticated web editor on loopback")
     gui.add_argument("--port", type=int, default=5000, help="Local port. Use 0 for a free port")

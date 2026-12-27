@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
+import os
 import re
 import secrets
 import subprocess
@@ -18,7 +19,7 @@ from flask import Flask, Response, abort, g, jsonify, request, session
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import WSGIRequestHandler
 
-from .. import system
+from .. import _polkit, system
 from .._errors import (
     BootloaderInvocationError,
     ConfirmGateError,
@@ -53,6 +54,34 @@ _HEADERS = {
     "Cross-Origin-Resource-Policy": "same-origin",
 }
 DELIVERY = ("original_hex", "edid_hex", "origin", "review_token")
+_SAFE_POLKIT_ERROR_KEYS: frozenset[str] = frozenset({
+    "action",
+    "activation",
+    "apply_verified",
+    "backup_path",
+    "boot_targets",
+    "cleared",
+    "connector",
+    "dry_run",
+    "errors",
+    "exit_code",
+    "grace",
+    "installation_id",
+    "method",
+    "oneshot",
+    "path",
+    "paths",
+    "pending_confirmation",
+    "planned_paths",
+    "recovery_command",
+    "recovery_entry",
+    "recovery_preview_command",
+    "recovery_verified",
+    "review_sha256",
+    "rollback_failed",
+    "rolled_back",
+    "trigger_fired",
+})
 
 
 class LocalRequestHandler(WSGIRequestHandler):
@@ -120,6 +149,23 @@ def privilege(action: str) -> None:
     g.privilege_check = True
     system.require_root(action)
     g.privilege_check = False
+
+
+def use_polkit() -> bool:
+    """Return True when running unprivileged with narrow Polkit elevation available."""
+    return bool(hasattr(os, "geteuid") and os.geteuid() != 0 and _polkit.is_polkit_available())
+
+
+def privilege_or_polkit(action: str) -> bool:
+    """Verify direct root privileges first, falling back to Polkit elevation if available."""
+    try:
+        privilege(action)
+    except PermissionError:
+        if use_polkit():
+            g.privilege_check = False
+            return True
+        raise
+    return False
 
 
 def matches(value: Any, expected: Any) -> bool:
@@ -190,7 +236,7 @@ class Reviews:
         return token
 
     def removal_review(
-        self, installations: list[tuple[str, str]], plan: str, supplied: str | None,
+        self, installations: list[tuple[str, str]], plan: str, supplied: str | None, *, consume: bool = True,
     ) -> str:
         """Issue or consume a single review without requiring a connected display."""
         targets = [f"{connector}:{identifier}" for connector, identifier in installations]
@@ -198,17 +244,21 @@ class Reviews:
         return self._single_use(
             "unpersist-group", message, supplied,
             "The removal review is stale, different or already used. Check all installations again.",
+            consume=consume,
         )
 
-    def recovery_review(self, plan: dict[str, Any], supplied: str | None) -> str:
+    def recovery_review(self, plan: dict[str, Any], supplied: str | None, *, consume: bool = True) -> str:
         """Only the owning session may confirm this exact retained snapshot and live state."""
         message = encode_json(["trial-recovery", owner(), plan])
         return self._single_use(
             "trial-recovery", message, supplied,
             "The recovery review changed or was already used. Review the display again.",
+            consume=consume,
         )
 
-    def _single_use(self, scope: str, message: bytes, supplied: str | None, stale: str) -> str:
+    def _single_use(
+        self, scope: str, message: bytes, supplied: str | None, stale: str, *, consume: bool = True,
+    ) -> str:
         binding = (scope, digest(message), None)
         if supplied is None:
             token = hmac.digest(self._key, secrets.token_bytes(32) + message, "sha256").hex()
@@ -216,7 +266,8 @@ class Reviews:
         with self._lock:
             if self._tickets.get(supplied) != binding:
                 abort(409, stale)
-            del self._tickets[supplied]
+            if consume:
+                del self._tickets[supplied]
         return supplied
 
     def check(self, data: dict[str, Any], *, device: bool = False, consume: bool = False) -> Delivery:
@@ -317,6 +368,17 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
         status, code, message = exc.code or 500, exc.name.lower().replace(" ", "_"), exc.description or exc.name
     elif isinstance(exc, system.RecoveryUnverified):
         return 500, exc.details()
+    elif isinstance(exc, _polkit.PolkitCancelledError):
+        status, code = 403, "polkit_cancelled"
+        message = "Authentication was cancelled. No changes were made."
+    elif isinstance(exc, _polkit.PolkitHelperError):
+        status = exc.status_code if 400 <= exc.status_code <= 599 else 500
+        code = exc.code or "polkit_helper_error"
+        message = str(exc) or "The privileged helper reported an error."
+        if isinstance(exc.payload, dict):
+            for key in _SAFE_POLKIT_ERROR_KEYS:
+                if key in exc.payload:
+                    extra[key] = exc.payload[key]
     elif isinstance(exc, (OverrideRollbackError, PersistenceRollbackError)):
         code, message = "rollback_failed", str(exc)
         extra["rollback_failed"] = True
@@ -429,7 +491,11 @@ def protect(app: Flask) -> None:
             details["error"] = details["error"].rstrip(".") + ". No changes were committed."
         if status == 413:
             details.update(code="payload_too_large", error="Use an EDID file up to 4 MiB or JSON up to 1 MiB.")
-        if isinstance(exc, PermissionError) and getattr(g, "privilege_check", False):
+        if (
+            isinstance(exc, PermissionError)
+            and not isinstance(exc, _polkit.PolkitCancelledError)
+            and getattr(g, "privilege_check", False)
+        ):
             details["needs_sudo"] = True
             details["error"] = "This operation requires administrator access. Nothing was applied."
         return jsonify(**details, status=status, success=False, request_id=getattr(g, "request_id", None)), status

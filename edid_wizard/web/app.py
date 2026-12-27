@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
 
 from flask import Flask, Response, abort, g, jsonify, render_template, request, session
 
-from .. import editor, interchange, persist, system
+from .. import _polkit, _signal, editor, interchange, persist, system
 from .._errors import PersistError
 from .._naming import validate_connector
 from ..diff import compare_documents
@@ -21,8 +22,21 @@ from ..parser.cta import iter_vic_table, resolve_vic
 from ..persist._state import admin_cli, digest, validate_delivery
 from ..system import list_drm_connectors, read_edid_from_drm
 from ..validation import FRL_GBPS, validate_draft, validate_export
-from ._http import DELIVERY, Reviews, body, confirmed, fields, flag, group_entries, hex_data, owner, privilege, protect
+from ._http import (
+    DELIVERY,
+    Reviews,
+    body,
+    confirmed,
+    fields,
+    flag,
+    group_entries,
+    hex_data,
+    owner,
+    privilege_or_polkit,
+    protect,
+)
 from ._http import LocalRequestHandler as LocalRequestHandler
+from ._http import privilege as privilege
 from ._persistence import _installation_id, register_persistence
 from ._trials import Trial, Trials
 
@@ -522,6 +536,37 @@ def create_app() -> Flask:
     def api_connectors() -> Response:
         return jsonify(connectors=list_drm_connectors())
 
+    @app.get("/api/signal")
+    def api_signal_all() -> Response:
+        return jsonify(signals=[r.to_dict() for r in _signal.read_all_live_signals()])
+
+    @app.get("/api/signal/<connector>")
+    def api_signal(connector: str) -> Response:
+        validate_connector(connector)
+        return jsonify(_signal.read_live_signal(connector).to_dict())
+
+    @app.get("/api/capabilities")
+    def api_capabilities() -> Response:
+        return jsonify(
+            polkit_available=_polkit.is_polkit_available(),
+            is_root=bool(hasattr(os, "geteuid") and os.geteuid() == 0),
+            can_shutdown=callable(app.config.get("EDID_WIZARD_SHUTDOWN")),
+        )
+
+    @app.post("/api/shutdown")
+    def api_shutdown() -> Response:
+        if request.content_length or request.get_data():
+            body()
+        if not trials.try_begin_shutdown():
+            abort(
+                409,
+                "A display trial or installation is still active. Finish or cancel it before stopping the server.",
+            )
+        shutdown_fn = app.config.get("EDID_WIZARD_SHUTDOWN")
+        if callable(shutdown_fn):
+            shutdown_fn()
+        return jsonify(shutting_down=True)
+
     @app.get("/api/status")
     def api_status() -> Response:
         connectors = list_drm_connectors()
@@ -802,8 +847,14 @@ def create_app() -> Flask:
         if type(timeout) is not int or not 1 <= timeout <= 120:
             raise ValueError("timeout_seconds must be an integer from 1 through 120")
         edits = reviews.device_edits(entries)
-        privilege("write_trial" if len(edits) == 1 else "write_group_trial")
-        trial = trials.start(owner(), edits, timeout, authorize=lambda: reviews.check_many(entries, consume=True))
+        via_polkit = privilege_or_polkit("write_trial" if len(edits) == 1 else "write_group_trial")
+        trial = trials.start(
+            owner(),
+            edits,
+            timeout,
+            authorize=lambda: reviews.check_many(entries, consume=True),
+            via_polkit=via_polkit,
+        )
         return _trial_response(trial, wait=True)
 
     @app.post("/api/write")

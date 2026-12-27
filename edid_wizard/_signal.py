@@ -1,0 +1,2046 @@
+"""Live negotiated display signal telemetry, parsers, diffing, and formatting."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from . import system
+from ._logging import get_logger
+from ._naming import extract_card_number, extract_connector_suffix, validate_connector
+from ._signal_contract import SignalChange, SignalDiff, SignalReading, SignalSeverity
+
+__all__ = [
+    "SignalChange",
+    "SignalDiff",
+    "SignalReading",
+    "SignalSeverity",
+    "diff_signals",
+    "format_signal_summary",
+    "format_signal_table",
+    "parse_amdgpu_debugfs",
+    "parse_drm_atomic_state",
+    "parse_gdctl_output",
+    "parse_hyprctl_monitors",
+    "parse_i915_display_info",
+    "parse_kscreen_output",
+    "parse_sway_outputs",
+    "parse_xrandr_output",
+    "read_all_live_signals",
+    "read_live_signal",
+]
+
+logger = get_logger(__name__)
+
+CompositorRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+_CompositorProbe = tuple[str, tuple[str, ...], Callable[[str, str], dict[str, Any]]]
+
+_DEFAULT_DRM_BASE = "/sys/class/drm"
+_DEFAULT_DEBUG_BASE = "/sys/kernel/debug/dri"
+_COMPOSITOR_TIMEOUT = 3.0
+_MAX_SYSFS_BYTES = 64 * 1024
+_MAX_DEBUGFS_BYTES = 2 * 1024 * 1024
+_REFRESH_TOLERANCE_HZ = 0.15
+_REFRESH_DOWNGRADE_HZ = 0.5
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_TREE_PREFIX_RE = re.compile(r"^(?:[\s│├└─|]|\\--|\+--|--)+")
+_CARD_PREFIX_RE = re.compile(r"\Acard\d+-", re.ASCII | re.IGNORECASE)
+_CONNECTOR_PARTS_RE = re.compile(r"\A([A-Za-z]+(?:-[A-Za-z]+)*)-?(\d+)\Z", re.ASCII)
+_SYSFS_MODE_RE = re.compile(r"\A(\d{2,5})[xX](\d{2,5})[ip]?\Z", re.ASCII)
+
+_MODE_AT_HZ_RE = re.compile(r"(\d{2,5})[x×](\d{2,5})@(\d+(?:\.\d+)?)(\+vrr)?", re.IGNORECASE)
+_KSCREEN_CURRENT_MODE_RE = re.compile(r"(?:\d+:)?(\d{2,5})[x×](\d{2,5})@(\d+(?:\.\d+)?)(?:!\*|\*!?)")
+_XRANDR_HEADER_RE = re.compile(r"^(\S+)\s+(connected|disconnected|unknown connection)\b(.*)$")
+_XRANDR_COMPACT_MODE_RE = re.compile(r"^\s+(\d{2,5})x(\d{2,5})i?\s+(.*)$")
+_XRANDR_HEX_LINE_RE = re.compile(r"^\s+([0-9a-fA-F]{2}(?:\s*[0-9a-fA-F]{2})*)\s*$")
+_DRM_STATE_MODE_RE = re.compile(
+    r'mode\s*[:=]\s*(?:\d+:)?\s*"([^"]*)"\s*:?\s*'
+    r"(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+"
+    r"(\d+)\s+(\d+)\s+(\d+)\s+(\d+)"
+    r"(?:\s+(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+))?"
+)
+_DRM_INTERLACE_FLAG = 0x10
+
+_DP_HEX_RATE_NAMES: dict[int, str] = {
+    0x06: "RBR",
+    0x0A: "HBR",
+    0x14: "HBR2",
+    0x1E: "HBR3",
+    0x3E8: "UHBR10",
+    0x546: "UHBR13.5",
+    0x7D0: "UHBR20",
+}
+
+_DP_KHZ_RATE_NAMES: dict[int, str] = {
+    162000: "RBR",
+    270000: "HBR",
+    540000: "HBR2",
+    810000: "HBR3",
+    1000000: "UHBR10",
+    1350000: "UHBR13.5",
+    2000000: "UHBR20",
+}
+
+_FULL_CHROMA_FORMATS = frozenset({"rgb", "ycbcr 4:4:4", "ycbcr444"})
+_SUBSAMPLED_FORMATS = frozenset({"ycbcr 4:2:2", "ycbcr422", "ycbcr 4:2:0", "ycbcr420"})
+_TRUTHY_TOKENS = frozenset({"1", "y", "yes", "true", "on", "enabled", "active", "always", "auto", "automatic"})
+_FALSY_TOKENS = frozenset({"0", "n", "no", "false", "off", "disabled", "inactive", "never"})
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def _connector_aliases(name: str) -> set[str]:
+    if len(name) > 128:
+        return set()
+    cleaned = _CARD_PREFIX_RE.sub("", name.strip()).lower()
+    if not cleaned:
+        return set()
+    aliases = {cleaned}
+    match = _CONNECTOR_PARTS_RE.match(cleaned)
+    if not match:
+        return aliases
+    kind, index = match.group(1), match.group(2)
+    aliases.add(f"{kind}-{index}")
+    aliases.add(f"{kind}{index}")
+    if kind in {"hdmi-a", "hdmi"}:
+        aliases.update({f"hdmi-a-{index}", f"hdmi-{index}", f"hdmi{index}", f"hdmi-a{index}"})
+    elif kind in {"dp", "displayport"}:
+        aliases.update({f"dp-{index}", f"dp{index}", f"displayport-{index}", f"displayport{index}"})
+    return aliases
+
+
+def _connector_match_rank(candidate: str, target: str) -> int | None:
+    cand_clean = _CARD_PREFIX_RE.sub("", candidate.strip()).lower()
+    targ_clean = _CARD_PREFIX_RE.sub("", target.strip()).lower()
+    if not cand_clean or not targ_clean:
+        return None
+    if cand_clean == targ_clean:
+        return 0
+    if cand_clean in _connector_aliases(targ_clean):
+        return 1
+    return None
+
+
+def _valid_bpc(value: int) -> int | None:
+    return value if 6 <= value <= 16 else None
+
+
+def _valid_dim(width: int, height: int) -> bool:
+    return 64 <= width <= 32768 and 64 <= height <= 32768
+
+
+def _parse_bool_token(value: str) -> bool | None:
+    token = value.strip().lower().rstrip(",;.")
+    if token in _TRUTHY_TOKENS:
+        return True
+    if token in _FALSY_TOKENS:
+        return False
+    return None
+
+
+def _normalize_pixel_format(raw: str) -> str | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if low in {"default", "unknown", "none"}:
+        return None
+    if "420" in low or "4:2:0" in low:
+        return "YCbCr 4:2:0"
+    if "422" in low or "4:2:2" in low:
+        return "YCbCr 4:2:2"
+    if "444" in low or "4:4:4" in low:
+        return "YCbCr 4:4:4"
+    if "rgb" in low:
+        return "RGB"
+    if "ycc" in low or "ycbcr" in low or "yuv" in low:
+        return "YCbCr"
+    return None
+
+
+def _parse_hdr_blob_hex(hex_text: str) -> dict[str, Any]:
+    compact = re.sub(r"\s+", "", hex_text)
+    if len(compact) < 10 or len(compact) % 2 != 0:
+        return {}
+    try:
+        raw = bytes.fromhex(compact)
+    except ValueError:
+        return {}
+    if len(raw) < 5:
+        return {}
+    metadata_type = int.from_bytes(raw[0:4], "little")
+    if metadata_type != 0:
+        return {}
+    eotf = raw[4]
+    if eotf == 2:
+        return {"hdr_active": True, "hdr_format": "HDR10"}
+    if eotf == 3:
+        return {"hdr_active": True, "hdr_format": "HLG"}
+    if eotf == 1:
+        return {"hdr_active": True, "hdr_format": "HDR"}
+    if eotf == 0:
+        return {"hdr_active": False}
+    return {}
+
+
+def _parse_hdr_eotf_text(text: str) -> dict[str, Any]:
+    low = text.strip().lower()
+    if not low:
+        return {}
+    if low in {"(null)", "null", "none", "0", "disabled", "inactive", "off", "false", "no", "sdr"}:
+        return {"hdr_active": False}
+    if low in {"active", "enabled", "on", "true", "yes"}:
+        return {"hdr_active": True}
+    eotf_match = re.search(r"\beotf\s*[:=]\s*([^\s,;]+(?:\s+[^\s,;]+){0,3})", low)
+    if eotf_match:
+        val = eotf_match.group(1).strip()
+        if val.startswith("2") or "st2084" in val or "2084" in val or "pq" in val or "hdr10" in val:
+            return {"hdr_active": True, "hdr_format": "HDR10"}
+        if val.startswith("3") or "hlg" in val:
+            return {"hdr_active": True, "hdr_format": "HLG"}
+        if val.startswith("1") or ("traditional" in val and "hdr" in val):
+            return {"hdr_active": True, "hdr_format": "HDR"}
+        if val.startswith("0") or "sdr" in val:
+            return {"hdr_active": False}
+    if "hlg" in low:
+        return {"hdr_active": True, "hdr_format": "HLG"}
+    if "hdr10" in low or "st2084" in low or "st 2084" in low or "bt2100" in low or "bt.2100" in low or "pq" in low:
+        return {"hdr_active": True, "hdr_format": "HDR10"}
+    if re.fullmatch(r"[0-9a-f\s]+", low) and len(re.sub(r"\s+", "", low)) >= 10:
+        return _parse_hdr_blob_hex(low)
+    if re.search(r"\bblob\b|\bid\s*[:=]\s*[1-9]\d*", low) or re.fullmatch(r"[1-9]\d*", low):
+        return {"hdr_active": True}
+    if "hdr" in low:
+        return {"hdr_active": True}
+    return {}
+
+
+def _parse_drm_mode_line(line: str) -> dict[str, Any]:
+    match = _DRM_STATE_MODE_RE.search(line)
+    if not match:
+        return {}
+    vrefresh = int(match.group(2))
+    clock_khz = int(match.group(3))
+    hdisplay = int(match.group(4))
+    htotal = int(match.group(7))
+    vdisplay = int(match.group(8))
+    vtotal = int(match.group(11))
+    flags = int(match.group(13), 16) if match.group(13) else 0
+    if not _valid_dim(hdisplay, vdisplay):
+        return {}
+    result: dict[str, Any] = {"width": hdisplay, "height": vdisplay}
+    if clock_khz > 0 and htotal > 0 and vtotal > 0:
+        hz = (clock_khz * 1000.0) / (htotal * vtotal)
+        if flags & _DRM_INTERLACE_FLAG:
+            hz *= 2.0
+        result["refresh_hz"] = round(hz, 3)
+    elif vrefresh > 0:
+        result["refresh_hz"] = float(vrefresh)
+    return result
+
+
+def _read_bounded_text(path: Path, max_bytes: int) -> str | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        return raw.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _read_connector_driver(connector: str, drm_base: str) -> str | None:
+    card = extract_card_number(connector)
+    candidates = (
+        Path(drm_base) / f"card{card}" / "device" / "driver",
+        Path(drm_base) / connector / "device" / "driver",
+    )
+    for link in candidates:
+        try:
+            name = link.readlink().name
+        except OSError:
+            continue
+        if name:
+            return name
+    return None
+
+
+def _parse_sysfs_first_mode(modes_text: str | None) -> tuple[int, int] | None:
+    if not modes_text:
+        return None
+    for line in modes_text.splitlines():
+        token = line.strip()
+        if not token:
+            continue
+        match = _SYSFS_MODE_RE.match(token)
+        if not match:
+            return None
+        width, height = int(match.group(1)), int(match.group(2))
+        return (width, height) if _valid_dim(width, height) else None
+    return None
+
+
+def parse_gdctl_output(text: str, connector_suffix: str) -> dict[str, Any]:
+    """Parse GNOME `gdctl show` output for a single connector."""
+    if not text or not connector_suffix:
+        return {}
+    cleaned_lines = [_TREE_PREFIX_RE.sub("", line).strip() for line in _strip_ansi(text).splitlines()]
+
+    monitor_blocks: list[tuple[int, list[str]]] = []
+    logical_blocks: list[list[str]] = []
+    current_mon_rank: int | None = None
+    current_mon_lines: list[str] = []
+    current_log_lines: list[str] | None = None
+
+    def _flush_monitor() -> None:
+        nonlocal current_mon_rank, current_mon_lines
+        if current_mon_rank is not None:
+            monitor_blocks.append((current_mon_rank, current_mon_lines))
+        current_mon_rank = None
+        current_mon_lines = []
+
+    def _flush_logical() -> None:
+        nonlocal current_log_lines
+        if current_log_lines is not None:
+            logical_blocks.append(current_log_lines)
+        current_log_lines = None
+
+    for line in cleaned_lines:
+        if not line:
+            continue
+        if line.lower().startswith("logical monitors:"):
+            _flush_monitor()
+            _flush_logical()
+            continue
+        if line.lower().startswith("logical monitor"):
+            _flush_monitor()
+            _flush_logical()
+            current_log_lines = [line]
+            continue
+        mon_match = re.match(r"^Monitor\s+(\S+)(?:\s|$)", line)
+        if mon_match and current_log_lines is None:
+            _flush_monitor()
+            current_mon_rank = _connector_match_rank(mon_match.group(1).rstrip(":,"), connector_suffix)
+            current_mon_lines = [line]
+            continue
+        if current_log_lines is not None:
+            current_log_lines.append(line)
+        elif current_mon_rank is not None:
+            current_mon_lines.append(line)
+
+    _flush_monitor()
+    _flush_logical()
+
+    result: dict[str, Any] = {}
+    if monitor_blocks:
+        monitor_blocks.sort(key=lambda item: item[0])
+        block = monitor_blocks[0][1]
+        expect_current_mode = False
+        last_mode: tuple[int, int, float, bool] | None = None
+
+        for line in block[1:]:
+            low = line.lower()
+            if low.startswith("current mode"):
+                mode_match = _MODE_AT_HZ_RE.search(line)
+                if mode_match:
+                    w, h, hz = int(mode_match.group(1)), int(mode_match.group(2)), float(mode_match.group(3))
+                    if _valid_dim(w, h) and hz > 0:
+                        result["width"] = w
+                        result["height"] = h
+                        result["refresh_hz"] = round(hz, 3)
+                        if mode_match.group(4):
+                            result["vrr_active"] = True
+                            result["vrr_capable"] = True
+                    expect_current_mode = False
+                else:
+                    expect_current_mode = True
+                continue
+
+            if expect_current_mode:
+                mode_match = _MODE_AT_HZ_RE.search(line)
+                expect_current_mode = False
+                if mode_match:
+                    w, h, hz = int(mode_match.group(1)), int(mode_match.group(2)), float(mode_match.group(3))
+                    if _valid_dim(w, h) and hz > 0:
+                        result["width"] = w
+                        result["height"] = h
+                        result["refresh_hz"] = round(hz, 3)
+                        if mode_match.group(4):
+                            result["vrr_active"] = True
+                            result["vrr_capable"] = True
+                    continue
+
+            mode_line = _MODE_AT_HZ_RE.match(line)
+            if mode_line:
+                w, h, hz = int(mode_line.group(1)), int(mode_line.group(2)), float(mode_line.group(3))
+                has_vrr = bool(mode_line.group(4))
+                if _valid_dim(w, h) and hz > 0:
+                    last_mode = (w, h, round(hz, 3), has_vrr)
+                    tail = line[mode_line.end():].lower()
+                    if ("current" in tail or "*" in tail) and "width" not in result:
+                        result["width"] = w
+                        result["height"] = h
+                        result["refresh_hz"] = round(hz, 3)
+                        if has_vrr or "vrr" in tail:
+                            result["vrr_active"] = True
+                            result["vrr_capable"] = True
+                continue
+
+            if (
+                re.match(r"^is-current\s*(?:=>|[:=])\s*true\b", low)
+                and last_mode is not None
+                and "width" not in result
+            ):
+                result["width"], result["height"], result["refresh_hz"] = last_mode[0], last_mode[1], last_mode[2]
+                if last_mode[3]:
+                    result["vrr_active"] = True
+                    result["vrr_capable"] = True
+                continue
+
+            scale_match = re.match(r"^scale\s*[:=]\s*(\d+(?:\.\d+)?)\b", low)
+            if scale_match:
+                scale_val = float(scale_match.group(1))
+                if scale_val > 0:
+                    result["scale"] = scale_val
+                continue
+
+            vrr_match = re.match(r"^(?:variable refresh rate|vrr)(?:\s+(capable|supported))?\s*[:=]\s*(.+)$", low)
+            if vrr_match:
+                is_cap = vrr_match.group(1) is not None
+                parsed_bool = _parse_bool_token(vrr_match.group(2).split()[0])
+                if parsed_bool is not None:
+                    if is_cap:
+                        result["vrr_capable"] = parsed_bool
+                    else:
+                        result["vrr_active"] = parsed_bool
+                        if parsed_bool:
+                            result["vrr_capable"] = True
+                continue
+
+            color_match = re.match(r"^color mode\s*[:=]\s*(.+)$", low)
+            if color_match:
+                val = color_match.group(1).strip()
+                if "hlg" in val:
+                    result["hdr_active"] = True
+                    result["hdr_format"] = "HLG"
+                elif "bt2100" in val or "bt.2100" in val or "pq" in val or "hdr10" in val:
+                    result["hdr_active"] = True
+                    result["hdr_format"] = "HDR10"
+                elif "hdr" in val:
+                    result["hdr_active"] = True
+                elif "default" in val or "sdr" in val:
+                    result["hdr_active"] = False
+                continue
+
+            hdr_match = re.match(r"^hdr\s*[:=]\s*(.+)$", low)
+            if hdr_match:
+                val = hdr_match.group(1).strip()
+                parsed_bool = _parse_bool_token(val.split()[0])
+                if parsed_bool is not None:
+                    result["hdr_active"] = parsed_bool
+                if "hlg" in val:
+                    result["hdr_active"] = True
+                    result["hdr_format"] = "HLG"
+                elif "hdr10" in val or "bt2100" in val or "pq" in val:
+                    result["hdr_active"] = True
+                    result["hdr_format"] = "HDR10"
+                continue
+
+            bpc_match = re.match(r"^(?:max\s+)?(?:bpc|bit depth|color depth)\s*[:=]\s*(\d+)", low)
+            if bpc_match and (bpc := _valid_bpc(int(bpc_match.group(1)))) is not None:
+                result["bpc"] = bpc
+
+    best_logical: tuple[int, float] | None = None
+    for block in logical_blocks:
+        block_scale: float | None = None
+        block_rank: int | None = None
+        for line in block:
+            scale_m = re.search(r"\bscale\s*[:=]\s*(\d+(?:\.\d+)?)\b", line, re.IGNORECASE)
+            if scale_m:
+                s_val = float(scale_m.group(1))
+                if s_val > 0:
+                    block_scale = s_val
+            tokens = line.split()
+            mon_tok = tokens[0] if tokens else ""
+            if mon_tok.lower() == "monitor" and len(tokens) >= 2:
+                mon_tok = tokens[1]
+            rank = _connector_match_rank(mon_tok.rstrip(":,"), connector_suffix)
+            if rank is not None and (block_rank is None or rank < block_rank):
+                block_rank = rank
+        if (
+            block_rank is not None
+            and block_scale is not None
+            and (best_logical is None or block_rank < best_logical[0])
+        ):
+            best_logical = (block_rank, block_scale)
+
+    if best_logical is not None and "scale" not in result:
+        result["scale"] = best_logical[1]
+    return result
+
+
+def parse_kscreen_output(text: str, connector_suffix: str) -> dict[str, Any]:
+    """Parse KDE `kscreen-doctor -o` output for a single connector."""
+    if not text or not connector_suffix:
+        return {}
+    plain = _strip_ansi(text)
+    sections: list[tuple[int, list[str]]] = []
+    current_rank: int | None = None
+    current_lines: list[str] = []
+
+    for raw_line in plain.splitlines():
+        header = re.match(r"^\s*Output:\s*\d+\s+(\S+)", raw_line)
+        if header:
+            if current_rank is not None:
+                sections.append((current_rank, current_lines))
+            current_rank = _connector_match_rank(header.group(1).rstrip(":,"), connector_suffix)
+            current_lines = [raw_line]
+        elif current_rank is not None:
+            current_lines.append(raw_line)
+    if current_rank is not None:
+        sections.append((current_rank, current_lines))
+
+    if not sections:
+        return {}
+    sections.sort(key=lambda item: item[0])
+    lines = sections[0][1]
+
+    result: dict[str, Any] = {}
+    in_modes = False
+    for raw_line in lines[1:]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+
+        if low == "connected":
+            result["connected"] = True
+            in_modes = False
+            continue
+        if low == "disconnected":
+            result["connected"] = False
+            in_modes = False
+            continue
+        if low == "enabled":
+            result["enabled"] = True
+            in_modes = False
+            continue
+        if low == "disabled":
+            result["enabled"] = False
+            in_modes = False
+            continue
+
+        if low.startswith("modes:"):
+            in_modes = True
+            mode_match = _KSCREEN_CURRENT_MODE_RE.search(line[6:])
+            if mode_match:
+                w, h, hz = int(mode_match.group(1)), int(mode_match.group(2)), float(mode_match.group(3))
+                if _valid_dim(w, h) and hz > 0:
+                    result["width"] = w
+                    result["height"] = h
+                    result["refresh_hz"] = round(hz, 3)
+            continue
+
+        if in_modes:
+            mode_match = _KSCREEN_CURRENT_MODE_RE.search(line)
+            if mode_match and "width" not in result:
+                w, h, hz = int(mode_match.group(1)), int(mode_match.group(2)), float(mode_match.group(3))
+                if _valid_dim(w, h) and hz > 0:
+                    result["width"] = w
+                    result["height"] = h
+                    result["refresh_hz"] = round(hz, 3)
+                continue
+            if ":" in line and not re.match(r"^\d+:\d+x\d+@", line):
+                in_modes = False
+
+        scale_m = re.match(r"^scale\s*:\s*(\d+(?:\.\d+)?)\b", low)
+        if scale_m:
+            scale_val = float(scale_m.group(1))
+            if scale_val > 0:
+                result["scale"] = scale_val
+            continue
+
+        hdr_m = re.match(r"^hdr\s*:\s*(\S+)", low)
+        if hdr_m:
+            val = hdr_m.group(1)
+            if val in {"enabled", "on", "yes", "true"}:
+                result["hdr_active"] = True
+            elif val in {"disabled", "off", "no", "false", "incapable", "unsupported"}:
+                result["hdr_active"] = False
+            continue
+
+        vrr_m = re.match(r"^vrr\s*:\s*(\S+)", low)
+        if vrr_m:
+            val = vrr_m.group(1)
+            if val in {"incapable", "unsupported"}:
+                result["vrr_capable"] = False
+                result["vrr_active"] = False
+            elif val in {"never", "disabled", "off", "no", "false"}:
+                result["vrr_capable"] = True
+                result["vrr_active"] = False
+            elif val in {"always", "automatic", "auto", "enabled", "on", "yes", "true"}:
+                result["vrr_capable"] = True
+                result["vrr_active"] = True
+            continue
+
+        bpc_m = re.match(r"^color resolution\s*:\s*(?:automatic\s*\((\d+)\)|(\d+))", low)
+        if bpc_m:
+            raw_bpc = int(bpc_m.group(1) or bpc_m.group(2))
+            if (bpc := _valid_bpc(raw_bpc)) is not None:
+                result["bpc"] = bpc
+            continue
+
+        bpc_alt = re.match(r"^(?:max\s+)?bpc\s*:\s*(\d+)", low)
+        if bpc_alt and (bpc := _valid_bpc(int(bpc_alt.group(1)))) is not None:
+            result["bpc"] = bpc
+            continue
+
+        rgb_m = re.match(r"^rgb\s*range\s*:\s*(\S+)", line, re.IGNORECASE)
+        if rgb_m:
+            result["rgb_range"] = rgb_m.group(1)
+            continue
+
+    return result
+
+
+def parse_sway_outputs(text: str, connector_suffix: str) -> dict[str, Any]:
+    """Parse `swaymsg -t get_outputs` JSON for a single connector."""
+    if not text or not connector_suffix:
+        return {}
+    try:
+        payload = json.loads(text)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(payload, list):
+        return {}
+
+    matched: tuple[int, dict[str, Any]] | None = None
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str):
+            continue
+        rank = _connector_match_rank(name, connector_suffix)
+        if rank is not None and (matched is None or rank < matched[0]):
+            matched = (rank, entry)
+
+    if matched is None:
+        return {}
+    entry = matched[1]
+    result: dict[str, Any] = {}
+
+    active = entry.get("active")
+    if isinstance(active, bool):
+        result["enabled"] = active
+
+    dpms = entry.get("dpms")
+    if not isinstance(dpms, bool):
+        dpms = entry.get("power")
+    if isinstance(dpms, bool):
+        result["dpms"] = "On" if dpms else "Off"
+
+    mode = entry.get("current_mode")
+    if isinstance(mode, dict):
+        w = mode.get("width")
+        h = mode.get("height")
+        refresh = mode.get("refresh")
+        if isinstance(w, int) and isinstance(h, int) and _valid_dim(w, h):
+            result["width"] = w
+            result["height"] = h
+        if isinstance(refresh, (int, float)) and not isinstance(refresh, bool) and refresh > 0:
+            hz = float(refresh) / 1000.0 if refresh >= 1000 else float(refresh)
+            result["refresh_hz"] = round(hz, 3)
+
+    scale = entry.get("scale")
+    if isinstance(scale, (int, float)) and not isinstance(scale, bool) and scale > 0:
+        result["scale"] = float(scale)
+
+    vrr = entry.get("adaptive_sync_status")
+    if isinstance(vrr, str):
+        parsed_vrr = _parse_bool_token(vrr)
+        if parsed_vrr is not None:
+            result["vrr_active"] = parsed_vrr
+            if parsed_vrr:
+                result["vrr_capable"] = True
+    elif isinstance(vrr, bool):
+        result["vrr_active"] = vrr
+        if vrr:
+            result["vrr_capable"] = True
+
+    hdr = entry.get("hdr")
+    if isinstance(hdr, bool):
+        result["hdr_active"] = hdr
+
+    return result
+
+
+def parse_hyprctl_monitors(text: str, connector_suffix: str) -> dict[str, Any]:
+    """Parse `hyprctl monitors -j` JSON for a single connector."""
+    if not text or not connector_suffix:
+        return {}
+    try:
+        payload = json.loads(text)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(payload, list):
+        return {}
+
+    matched: tuple[int, dict[str, Any]] | None = None
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str):
+            continue
+        rank = _connector_match_rank(name, connector_suffix)
+        if rank is not None and (matched is None or rank < matched[0]):
+            matched = (rank, entry)
+
+    if matched is None:
+        return {}
+    entry = matched[1]
+    result: dict[str, Any] = {}
+
+    disabled = entry.get("disabled")
+    if isinstance(disabled, bool):
+        result["enabled"] = not disabled
+
+    dpms = entry.get("dpmsStatus")
+    if isinstance(dpms, bool):
+        result["dpms"] = "On" if dpms else "Off"
+
+    w = entry.get("width")
+    h = entry.get("height")
+    if isinstance(w, int) and isinstance(h, int) and _valid_dim(w, h):
+        result["width"] = w
+        result["height"] = h
+
+    refresh = entry.get("refreshRate")
+    if isinstance(refresh, (int, float)) and not isinstance(refresh, bool) and refresh > 0:
+        result["refresh_hz"] = round(float(refresh), 3)
+
+    scale = entry.get("scale")
+    if isinstance(scale, (int, float)) and not isinstance(scale, bool) and scale > 0:
+        result["scale"] = float(scale)
+
+    vrr = entry.get("vrr")
+    if isinstance(vrr, bool):
+        result["vrr_active"] = vrr
+        if vrr:
+            result["vrr_capable"] = True
+
+    cm_preset = entry.get("colorManagementPreset")
+    if isinstance(cm_preset, str):
+        preset_low = cm_preset.strip().lower()
+        if "hdr" in preset_low:
+            result["hdr_active"] = True
+            result["hdr_format"] = "HDR10"
+        elif preset_low in {"srgb", "default", "sdr", "wide"}:
+            result["hdr_active"] = False
+
+    fmt = entry.get("currentFormat")
+    if isinstance(fmt, str):
+        fmt_up = fmt.strip().upper()
+        if "2101010" in fmt_up:
+            result["bpc"] = 10
+        elif "16161616F" in fmt_up:
+            result["bpc"] = 10
+            if "hdr_active" not in result:
+                result["hdr_active"] = True
+        elif "16161616" in fmt_up:
+            result["bpc"] = 16
+        elif "8888" in fmt_up or "RGB888" in fmt_up or "BGR888" in fmt_up:
+            result["bpc"] = 8
+
+    return result
+
+
+def parse_xrandr_output(text: str, connector_suffix: str) -> dict[str, Any]:
+    """Parse X11 `xrandr --verbose` (or compact `xrandr`) output for a single connector."""
+    if not text or not connector_suffix:
+        return {}
+    sections: list[tuple[int, str, list[str]]] = []
+    current_rank: int | None = None
+    current_status = ""
+    current_lines: list[str] = []
+
+    for line in text.splitlines():
+        if line and not line[0].isspace():
+            if current_rank is not None:
+                sections.append((current_rank, current_status, current_lines))
+            current_rank = None
+            current_status = ""
+            current_lines = []
+            if line.startswith("Screen "):
+                continue
+            header = _XRANDR_HEADER_RE.match(line)
+            if header:
+                rank = _connector_match_rank(header.group(1), connector_suffix)
+                if rank is not None:
+                    current_rank = rank
+                    current_status = header.group(2)
+                    current_lines = [line]
+        elif current_rank is not None:
+            current_lines.append(line)
+
+    if current_rank is not None:
+        sections.append((current_rank, current_status, current_lines))
+
+    if not sections:
+        return {}
+    sections.sort(key=lambda item: item[0])
+    _, status_str, lines = sections[0]
+
+    result: dict[str, Any] = {}
+    if status_str == "connected":
+        result["connected"] = True
+    elif status_str == "disconnected":
+        result["connected"] = False
+
+    in_current_mode = False
+    in_hdr_metadata = False
+    hdr_hex_parts: list[str] = []
+
+    for line in lines[1:]:
+        if in_hdr_metadata:
+            hex_match = _XRANDR_HEX_LINE_RE.match(line)
+            if hex_match:
+                hdr_hex_parts.append(hex_match.group(1))
+                continue
+            in_hdr_metadata = False
+            if hdr_hex_parts:
+                result.update(_parse_hdr_blob_hex("".join(hdr_hex_parts)))
+                hdr_hex_parts = []
+
+        if in_current_mode:
+            h_match = re.match(r"^\s+h:\s*width\s+(\d+)\b", line)
+            if h_match:
+                w = int(h_match.group(1))
+                if 64 <= w <= 32768:
+                    result["width"] = w
+                continue
+            v_match = re.match(
+                r"^\s+v:\s*height\s+(\d+)\b(?:.*?\bclock\s+(\d+(?:\.\d+)?)\s*Hz)?",
+                line,
+                re.IGNORECASE,
+            )
+            if v_match:
+                h = int(v_match.group(1))
+                if 64 <= h <= 32768:
+                    result["height"] = h
+                if v_match.group(2):
+                    result["refresh_hz"] = round(float(v_match.group(2)), 3)
+                in_current_mode = False
+                continue
+            in_current_mode = False
+
+        if "*current" in line:
+            in_current_mode = True
+            result["enabled"] = True
+            dim_m = re.search(r"\b(\d{2,5})x(\d{2,5})\b", line)
+            if dim_m:
+                w, h = int(dim_m.group(1)), int(dim_m.group(2))
+                if _valid_dim(w, h):
+                    result["width"] = w
+                    result["height"] = h
+            continue
+
+        if "refresh_hz" not in result:
+            compact_m = _XRANDR_COMPACT_MODE_RE.match(line)
+            if compact_m:
+                rate_m = re.search(r"(\d+(?:\.\d+)?)\*", compact_m.group(3))
+                if rate_m:
+                    w, h, hz = int(compact_m.group(1)), int(compact_m.group(2)), float(rate_m.group(1))
+                    if _valid_dim(w, h) and hz > 0:
+                        result["width"] = w
+                        result["height"] = h
+                        result["refresh_hz"] = round(hz, 3)
+                        result["enabled"] = True
+                continue
+
+        stripped = line.strip()
+        crtc_m = re.match(r"^CRTC:\s*(\d+)\s*$", stripped)
+        if crtc_m:
+            result["enabled"] = True
+            continue
+
+        bpc_m = re.match(r"^max bpc:\s*(\d+)\b", stripped, re.IGNORECASE)
+        if bpc_m and (bpc := _valid_bpc(int(bpc_m.group(1)))) is not None:
+            result["bpc"] = bpc
+            continue
+
+        vrr_m = re.match(r"^vrr_capable:\s*(\S+)", stripped, re.IGNORECASE)
+        if vrr_m and (vrr_cap := _parse_bool_token(vrr_m.group(1))) is not None:
+            result["vrr_capable"] = vrr_cap
+            continue
+
+        link_m = re.match(r"^link[-_]status:\s*(\S+)", stripped, re.IGNORECASE)
+        if link_m:
+            result["link_status"] = link_m.group(1)
+            continue
+
+        cs_m = re.match(r"^Colorspace:\s*(.+)$", stripped, re.IGNORECASE)
+        if cs_m:
+            cs_val = cs_m.group(1).strip()
+            result["colorspace"] = cs_val
+            if (pf := _normalize_pixel_format(cs_val)) is not None:
+                result["pixel_format"] = pf
+            continue
+
+        hdr_m = re.match(r"^HDR_OUTPUT_METADATA:\s*(.*)$", stripped, re.IGNORECASE)
+        if hdr_m:
+            inline_val = hdr_m.group(1).strip()
+            if inline_val:
+                result.update(_parse_hdr_eotf_text(inline_val))
+            else:
+                in_hdr_metadata = True
+                hdr_hex_parts = []
+            continue
+
+    if in_hdr_metadata and hdr_hex_parts:
+        result.update(_parse_hdr_blob_hex("".join(hdr_hex_parts)))
+
+    return result
+
+
+def parse_drm_atomic_state(text: str, connector_suffix: str) -> dict[str, Any]:
+    """Parse `/sys/kernel/debug/dri/<card>/state` for a single connector."""
+    if not text or not connector_suffix:
+        return {}
+
+    crtcs: dict[str, dict[str, Any]] = {}
+    connectors: list[tuple[int, list[str]]] = []
+
+    kind: str | None = None
+    crtc_keys: tuple[str, ...] = ()
+    current_lines: list[str] = []
+    conn_rank: int | None = None
+
+    def _flush() -> None:
+        nonlocal kind, crtc_keys, current_lines, conn_rank
+        if kind == "crtc" and crtc_keys:
+            parsed_crtc = _parse_drm_crtc_block(current_lines)
+            for key in crtc_keys:
+                crtcs[key] = parsed_crtc
+        elif kind == "connector" and conn_rank is not None:
+            connectors.append((conn_rank, current_lines))
+        kind = None
+        crtc_keys = ()
+        current_lines = []
+        conn_rank = None
+
+    for line in text.splitlines():
+        if line and not line[0].isspace():
+            _flush()
+            crtc_m = re.match(r"^crtc\[(\d+)\]:\s*(.+?)\s*$", line)
+            if crtc_m:
+                kind = "crtc"
+                cid, cname = crtc_m.group(1), crtc_m.group(2)
+                crtc_keys = (cname, cid, f"crtc[{cid}]")
+                current_lines = [line]
+                continue
+            conn_m = re.match(r"^connector\[(\d+)\]:\s*(\S+)", line)
+            if conn_m:
+                kind = "connector"
+                conn_rank = _connector_match_rank(conn_m.group(2).rstrip(":,"), connector_suffix)
+                current_lines = [line]
+                continue
+        elif kind is not None:
+            current_lines.append(line)
+    _flush()
+
+    if not connectors:
+        return {}
+    connectors.sort(key=lambda item: item[0])
+    conn_lines = connectors[0][1]
+
+    result: dict[str, Any] = {}
+    attached_crtc: str | None = None
+    in_hdr_block = False
+    hdr_header_indent = 0
+    hdr_block_lines: list[str] = []
+
+    def _flush_hdr() -> None:
+        nonlocal in_hdr_block, hdr_block_lines
+        if in_hdr_block and hdr_block_lines:
+            result.update(_parse_hdr_eotf_text(" ".join(hdr_block_lines)))
+        in_hdr_block = False
+        hdr_block_lines = []
+
+    for raw_line in conn_lines[1:]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" \t"))
+        if in_hdr_block:
+            if (
+                indent > hdr_header_indent
+                or re.match(r"^(?:eotf|metadata_type)\s*[:=]", line, re.IGNORECASE)
+                or _XRANDR_HEX_LINE_RE.match(raw_line)
+            ):
+                hdr_block_lines.append(line)
+                continue
+            _flush_hdr()
+
+        crtc_ref = re.match(r"^crtc\s*=\s*(.+?)\s*$", line)
+        if crtc_ref:
+            ref = crtc_ref.group(1).strip()
+            if ref.lower() in {"(null)", "null", "none", "0"}:
+                result["enabled"] = False
+            else:
+                attached_crtc = ref
+            continue
+
+        bpc_m = re.match(r"^(?:max_requested_bpc|max[_\s]+bpc)\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
+        if bpc_m and (bpc := _valid_bpc(int(bpc_m.group(1)))) is not None:
+            result["bpc"] = bpc
+            continue
+
+        cs_m = re.match(r"^colorspace\s*[:=]\s*(.+)$", line, re.IGNORECASE)
+        if cs_m:
+            cs_val = cs_m.group(1).strip()
+            result["colorspace"] = cs_val
+            if (pf := _normalize_pixel_format(cs_val)) is not None:
+                result["pixel_format"] = pf
+            continue
+
+        vrr_cap_m = re.match(r"^vrr_capable\s*[:=]\s*(\S+)", line, re.IGNORECASE)
+        if vrr_cap_m and (cap := _parse_bool_token(vrr_cap_m.group(1))) is not None:
+            result["vrr_capable"] = cap
+            continue
+
+        hdr_m = re.match(r"^hdr_output_metadata(?:\s*[:=]\s*|\s+|$)(.*)$", line, re.IGNORECASE)
+        if hdr_m:
+            inline_val = hdr_m.group(1).strip()
+            if inline_val:
+                result.update(_parse_hdr_eotf_text(inline_val))
+            else:
+                in_hdr_block = True
+                hdr_header_indent = indent
+                hdr_block_lines = []
+            continue
+
+    _flush_hdr()
+
+    if attached_crtc is not None and attached_crtc in crtcs:
+        crtc_data = crtcs[attached_crtc]
+        if "enabled" in crtc_data:
+            result["enabled"] = crtc_data["enabled"]
+        if crtc_data.get("enabled") is not False and crtc_data.get("active") is not False:
+            for key in ("width", "height", "refresh_hz"):
+                if key in crtc_data:
+                    result[key] = crtc_data[key]
+        if "vrr_active" in crtc_data:
+            result["vrr_active"] = crtc_data["vrr_active"]
+            if crtc_data["vrr_active"] is True:
+                result.setdefault("vrr_capable", True)
+
+    return result
+
+
+def _parse_drm_crtc_block(lines: list[str]) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    for raw_line in lines[1:]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        en_m = re.match(r"^enable\s*[:=]\s*(\S+)", line)
+        if en_m and (en := _parse_bool_token(en_m.group(1))) is not None:
+            data["enabled"] = en
+            continue
+        act_m = re.match(r"^active\s*[:=]\s*(\S+)", line)
+        if act_m and (act := _parse_bool_token(act_m.group(1))) is not None:
+            data["active"] = act
+            continue
+        vrr_m = re.match(r"^vrr_enabled\s*[:=]\s*(\S+)", line)
+        if vrr_m and (vrr := _parse_bool_token(vrr_m.group(1))) is not None:
+            data["vrr_active"] = vrr
+            continue
+        if line.startswith(("mode:", "mode=")):
+            data.update(_parse_drm_mode_line(line))
+    return data
+
+
+def _format_link_rate(rate_label: str, lanes: int | None) -> str:
+    if lanes is not None and lanes > 0 and not re.search(r"\b\d+G\d+L\b", rate_label, re.IGNORECASE):
+        return f"{rate_label} ({lanes} lanes)"
+    return rate_label
+
+
+def _parse_link_rate_segment(segment: str) -> str | None:
+    text = segment.strip()
+    if not text or text.lower() in {"0", "none", "unknown", "n/a", "off"}:
+        return None
+
+    # Raw amdgpu dp_link_settings tuple: "<lanes> 0x<rate> <spread>"
+    raw_dp = re.match(r"^(\d+)\s+0x([0-9a-fA-F]+)\b", text)
+    if raw_dp:
+        raw_lanes = int(raw_dp.group(1))
+        code = int(raw_dp.group(2), 16)
+        if raw_lanes <= 0 or code <= 0:
+            return None
+        rate_name = _DP_HEX_RATE_NAMES.get(code, f"0x{code:x}")
+        return _format_link_rate(rate_name, raw_lanes)
+
+    # HDMI FRL rate+lanes token such as 12G4L, 10G4L, 6G4L, 3G3L
+    frl_m = re.search(r"\b(\d+G\d+L)\b", text, re.IGNORECASE)
+    if frl_m:
+        return frl_m.group(1).upper()
+
+    lanes: int | None = None
+    lanes_m = re.search(r"\b(\d+)\s*lanes?\b|\bx\s*(\d+)\b|\b(\d+)\s*x\b", text, re.IGNORECASE)
+    if lanes_m:
+        lane_val = int(lanes_m.group(1) or lanes_m.group(2) or lanes_m.group(3))
+        if 1 <= lane_val <= 8:
+            lanes = lane_val
+
+    dp_named = re.search(r"\b(UHBR20|UHBR13\.5|UHBR10|HBR3|HBR2|HBR|RBR)\b", text, re.IGNORECASE)
+    if dp_named:
+        return _format_link_rate(dp_named.group(1).upper(), lanes)
+
+    gbps_m = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:Gbps|Gbit/s|GT/s)\b", text, re.IGNORECASE)
+    if gbps_m:
+        return _format_link_rate(f"{gbps_m.group(1)} Gbps", lanes)
+
+    khz_m = re.fullmatch(r"(\d+)", text)
+    if khz_m:
+        val = int(khz_m.group(1))
+        if val <= 0:
+            return None
+        if val in _DP_KHZ_RATE_NAMES:
+            return _format_link_rate(_DP_KHZ_RATE_NAMES[val], lanes)
+        if val >= 100000:
+            return _format_link_rate(f"{val / 100000:.2f} Gbps", lanes)
+        return _format_link_rate(f"{val} kHz", lanes)
+
+    return None
+
+
+def parse_amdgpu_debugfs(
+    output_bpc: str | None,
+    link_settings: str | None,
+    dsc_info: str | None,
+) -> dict[str, Any]:
+    """Parse amdgpu per-connector debugfs files (`output_bpc`, `dp_link_settings`, `dsc_fec_support`)."""
+    result: dict[str, Any] = {}
+
+    if output_bpc:
+        bpc_m = re.search(r"(?im)^\s*Current:\s*(\d+)\b", output_bpc)
+        if bpc_m and (bpc := _valid_bpc(int(bpc_m.group(1)))) is not None:
+            result["bpc"] = bpc
+
+    if link_settings:
+        curr_m = re.search(
+            r"(?i)\bCurrent:\s*(.+?)(?=\s+(?:Verified|Reported|Preferred|Max(?:imum)?):|\r?\n|\Z)",
+            link_settings,
+        )
+        segment = curr_m.group(1) if curr_m else link_settings
+        parsed_rate = _parse_link_rate_segment(segment)
+        if parsed_rate is not None:
+            result["link_rate"] = parsed_rate
+
+    if dsc_info:
+        stripped = dsc_info.strip()
+        dsc_en_m = re.search(
+            r"(?im)^\s*(?:DSC_Enabled|DSC(?:\s+enabled|\s+status)?|Enabled)\s*[:=]\s*(\S+)",
+            dsc_info,
+        )
+        dsc_phrase_m = re.search(r"(?im)^\s*DSC\s+(enabled|disabled|on|off)\b", dsc_info)
+        dsc_candidates: list[str] = []
+        if dsc_en_m:
+            dsc_candidates.append(dsc_en_m.group(1))
+        if dsc_phrase_m:
+            dsc_candidates.append(dsc_phrase_m.group(1))
+        if stripped and "\n" not in stripped:
+            dsc_candidates.append(stripped)
+        for token in dsc_candidates:
+            if (dsc_val := _parse_bool_token(token)) is not None:
+                result["dsc_active"] = dsc_val
+                break
+
+    return result
+
+
+def _parse_i915_block_fields(lines: list[str]) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    link_rate_raw: str | None = None
+    lane_count: int | None = None
+    crtc_enabled: bool | None = None
+    crtc_active: bool | None = None
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        status_m = re.search(r"\bstatus:\s*(connected|disconnected)\b", line, re.IGNORECASE)
+        if status_m:
+            data["connected"] = status_m.group(1).lower() == "connected"
+
+        uapi_m = re.search(r"\buapi:\s*enable=(\S+?)(?:,\s*active=(\S+?))?(?:,|\s|$)", line, re.IGNORECASE)
+        if uapi_m:
+            en = _parse_bool_token(uapi_m.group(1))
+            if en is not None:
+                crtc_enabled = en
+                data["enabled"] = en
+            if uapi_m.group(2):
+                act = _parse_bool_token(uapi_m.group(2))
+                if act is not None:
+                    crtc_active = act
+
+        if "mode=" in line or "mode:" in line:
+            mode_data = _parse_drm_mode_line(line)
+            if mode_data and "width" not in data:
+                data.update(mode_data)
+
+        pipe_bpp_m = re.search(r"\bpipe\s+bpp\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
+        bpp_m = pipe_bpp_m or re.search(r"(?<!compressed_)\bbpp\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
+        if bpp_m:
+            bpp = int(bpp_m.group(1))
+            if bpp >= 18 and bpp % 3 == 0 and (bpc := _valid_bpc(bpp // 3)) is not None:
+                data["bpc"] = bpc
+
+        bpc_m = re.search(r"\b(?:output\s+)?bpc\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
+        if bpc_m and "bpc" not in data and (bpc := _valid_bpc(int(bpc_m.group(1)))) is not None:
+            data["bpc"] = bpc
+
+        fmt_m = re.search(r"\boutput[_\s]+format\s*[:=]\s*([^,\r\n]+)", line, re.IGNORECASE)
+        if fmt_m and (pf := _normalize_pixel_format(fmt_m.group(1))) is not None:
+            data["pixel_format"] = pf
+
+        rate_m = re.search(r"\blink[_\s]+rate\s*[:=]\s*([^,\r\n]+)", line, re.IGNORECASE)
+        if rate_m:
+            link_rate_raw = rate_m.group(1).strip()
+
+        lanes_m = re.search(r"\b(?:lane[_\s]+count|lanes)\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
+        if lanes_m:
+            val = int(lanes_m.group(1))
+            if 1 <= val <= 8:
+                lane_count = val
+
+        dsc_m = re.search(
+            r"\bdsc\s*:\s*(?:enabled\s*=\s*)?(yes|no|enabled|disabled|true|false|on|off|1|0)\b",
+            line,
+            re.IGNORECASE,
+        )
+        if dsc_m and (dsc_val := _parse_bool_token(dsc_m.group(1))) is not None:
+            data["dsc_active"] = dsc_val
+
+        if re.match(r"^vrr\s*:", line, re.IGNORECASE):
+            cap_m = re.search(r"\bcapable\s*[:=]\s*(\S+)", line, re.IGNORECASE)
+            if cap_m and (cap := _parse_bool_token(cap_m.group(1))) is not None:
+                data["vrr_capable"] = cap
+            en_m = re.search(r"\benable(?:d)?\s*[:=]\s*(\S+)", line, re.IGNORECASE)
+            if en_m and (en := _parse_bool_token(en_m.group(1))) is not None:
+                data["vrr_active"] = en
+
+    if crtc_enabled is False or crtc_active is False:
+        data.pop("width", None)
+        data.pop("height", None)
+        data.pop("refresh_hz", None)
+
+    if link_rate_raw is not None:
+        parsed_rate = _parse_link_rate_segment(link_rate_raw)
+        if parsed_rate is not None:
+            data["link_rate"] = (
+                _format_link_rate(parsed_rate, lane_count)
+                if lane_count is not None and "lanes" not in parsed_rate
+                else parsed_rate
+            )
+
+    return data
+
+
+def parse_i915_display_info(text: str, connector_suffix: str) -> dict[str, Any]:
+    """Parse Intel `i915_display_info` / `display_info` for a single connector."""
+    if not text or not connector_suffix:
+        return {}
+
+    conn_blocks: list[tuple[int, list[str]]] = []
+    crtc_blocks: list[tuple[int, list[str]]] = []
+
+    current_kind: str | None = None
+    current_lines: list[str] = []
+    current_conn_rank: int | None = None
+
+    def _flush() -> None:
+        nonlocal current_kind, current_lines, current_conn_rank
+        if current_kind == "connector" and current_conn_rank is not None:
+            conn_blocks.append((current_conn_rank, current_lines))
+        elif current_kind == "crtc":
+            best_rank: int | None = None
+            for line in current_lines:
+                for m in re.finditer(r"\[CONNECTOR:\d+:([^\]]+)\]", line):
+                    rank = _connector_match_rank(m.group(1), connector_suffix)
+                    if rank is not None and (best_rank is None or rank < best_rank):
+                        best_rank = rank
+            if best_rank is not None:
+                crtc_blocks.append((best_rank, current_lines))
+        current_kind = None
+        current_lines = []
+        current_conn_rank = None
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if re.match(r"^\[CRTC:[^\]]+\]:?", stripped):
+            _flush()
+            current_kind = "crtc"
+            current_lines = [line]
+            continue
+        conn_hdr = re.match(r"^connector\s+\d+:\s+type\s+([^\s,]+)", stripped, re.IGNORECASE)
+        if conn_hdr:
+            _flush()
+            current_kind = "connector"
+            current_conn_rank = _connector_match_rank(conn_hdr.group(1), connector_suffix)
+            current_lines = [line]
+            continue
+        if stripped in {"CRTC info", "Connector info"} or (stripped and set(stripped) == {"-"}):
+            _flush()
+            continue
+        if current_kind is not None:
+            current_lines.append(line)
+    _flush()
+
+    result: dict[str, Any] = {}
+    if conn_blocks:
+        conn_blocks.sort(key=lambda item: item[0])
+        result.update(_parse_i915_block_fields(conn_blocks[0][1]))
+    if crtc_blocks:
+        crtc_blocks.sort(key=lambda item: item[0])
+        result.update(_parse_i915_block_fields(crtc_blocks[0][1]))
+    return result
+
+
+def _run_cmd(cmd: list[str], timeout: float = _COMPOSITOR_TIMEOUT) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+_COMPOSITOR_PROBES: tuple[_CompositorProbe, ...] = (
+    ("gnome", ("gdctl", "show"), parse_gdctl_output),
+    ("kde", ("kscreen-doctor", "-o"), parse_kscreen_output),
+    ("sway", ("swaymsg", "-t", "get_outputs"), parse_sway_outputs),
+    ("hyprland", ("hyprctl", "monitors", "-j"), parse_hyprctl_monitors),
+    ("x11", ("xrandr", "--verbose"), parse_xrandr_output),
+)
+
+
+def _ordered_compositor_probes(*, use_env_filter: bool) -> list[_CompositorProbe]:
+    by_name: dict[str, _CompositorProbe] = {probe[0]: probe for probe in _COMPOSITOR_PROBES}
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    wayland = bool(os.environ.get("WAYLAND_DISPLAY", "").strip())
+    display = bool(os.environ.get("DISPLAY", "").strip())
+    swaysock = bool(os.environ.get("SWAYSOCK", "").strip())
+    hyprsig = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip())
+
+    priority: list[str] = []
+    if "gnome" in desktop:
+        priority.append("gnome")
+    if "kde" in desktop or "plasma" in desktop:
+        priority.append("kde")
+    if swaysock or "sway" in desktop:
+        priority.append("sway")
+    if hyprsig or "hyprland" in desktop:
+        priority.append("hyprland")
+
+    if use_env_filter:
+        if wayland or not display:
+            for name in ("gnome", "kde", "sway", "hyprland"):
+                if name not in priority:
+                    priority.append(name)
+        if display and "x11" not in priority:
+            priority.append("x11")
+    else:
+        for name in ("gnome", "kde", "sway", "hyprland", "x11"):
+            if name not in priority:
+                priority.append(name)
+
+    return [by_name[name] for name in priority if name in by_name]
+
+
+def _probe_compositor(
+    connector_suffix: str,
+    *,
+    compositor_runner: CompositorRunner | None,
+) -> tuple[str | None, dict[str, Any]]:
+    runner = _run_cmd if compositor_runner is None else compositor_runner
+    use_env_filter = compositor_runner is None
+    for name, cmd, parser in _ordered_compositor_probes(use_env_filter=use_env_filter):
+        if use_env_filter and shutil.which(cmd[0]) is None:
+            continue
+        try:
+            completed = runner(list(cmd), _COMPOSITOR_TIMEOUT)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("Compositor probe %s failed: %s", name, exc)
+            continue
+        if completed.returncode != 0 or not completed.stdout:
+            continue
+        parsed = parser(completed.stdout, connector_suffix)
+        if parsed:
+            return name, parsed
+    return None, {}
+
+
+def _read_debugfs_layers(
+    connector: str,
+    *,
+    debug_base: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    card_num = extract_card_number(connector)
+    suffix = extract_connector_suffix(connector)
+    try:
+        root = Path(debug_base).resolve(strict=True)
+        card_dir = (root / card_num).resolve(strict=True)
+    except OSError:
+        return {}, {}
+    if not card_dir.is_relative_to(root) or not card_dir.is_dir():
+        return {}, {}
+
+    atomic_data: dict[str, Any] = {}
+    state_text = _read_bounded_text(card_dir / "state", _MAX_DEBUGFS_BYTES)
+    if state_text:
+        atomic_data = parse_drm_atomic_state(state_text, suffix)
+
+    driver_data: dict[str, Any] = {}
+    conn_dir = card_dir / suffix
+    if conn_dir.is_dir() and not conn_dir.is_symlink():
+        output_bpc = _read_bounded_text(conn_dir / "output_bpc", _MAX_SYSFS_BYTES)
+        link_settings = (
+            _read_bounded_text(conn_dir / "dp_link_settings", _MAX_SYSFS_BYTES)
+            or _read_bounded_text(conn_dir / "link_settings", _MAX_SYSFS_BYTES)
+        )
+        dsc_info = (
+            _read_bounded_text(conn_dir / "dsc_fec_support", _MAX_SYSFS_BYTES)
+            or _read_bounded_text(conn_dir / "dsc_info", _MAX_SYSFS_BYTES)
+            or _read_bounded_text(conn_dir / "dsc_clock_en", _MAX_SYSFS_BYTES)
+        )
+        amdgpu_parsed = parse_amdgpu_debugfs(output_bpc, link_settings, dsc_info)
+        if amdgpu_parsed:
+            driver_data.update(amdgpu_parsed)
+
+    for info_name in ("i915_display_info", "display_info"):
+        info_text = _read_bounded_text(card_dir / info_name, _MAX_DEBUGFS_BYTES)
+        if info_text:
+            i915_parsed = parse_i915_display_info(info_text, suffix)
+            if i915_parsed:
+                driver_data.update(i915_parsed)
+                break
+
+    return atomic_data, driver_data
+
+
+def _opt_bool(data: dict[str, Any], key: str) -> bool | None:
+    value = data.get(key)
+    return value if isinstance(value, bool) else None
+
+
+def _opt_int(data: dict[str, Any], key: str) -> int | None:
+    value = data.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _opt_float(data: dict[str, Any], key: str) -> float | None:
+    value = data.get(key)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _opt_str(data: dict[str, Any], key: str) -> str | None:
+    value = data.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def read_live_signal(
+    connector: str,
+    *,
+    drm_base: str = _DEFAULT_DRM_BASE,
+    debug_base: str = _DEFAULT_DEBUG_BASE,
+    compositor_runner: CompositorRunner | None = None,
+    allow_debugfs: bool | None = None,
+    allow_compositor: bool = True,
+) -> SignalReading:
+    """Collect best-effort negotiated signal telemetry for one DRM connector."""
+    validate_connector(connector)
+    suffix = extract_connector_suffix(connector)
+
+    sources: list[str] = []
+    connected: bool | None = None
+    enabled: bool | None = None
+    dpms: str | None = None
+    driver: str | None = None
+    width: int | None = None
+    height: int | None = None
+    refresh_hz: float | None = None
+    bpc: int | None = None
+    pixel_format: str | None = None
+    hdr_active: bool | None = None
+    hdr_format: str | None = None
+    vrr_capable: bool | None = None
+    vrr_active: bool | None = None
+    link_status: str | None = None
+    link_rate: str | None = None
+    dsc_active: bool | None = None
+    scale: float | None = None
+    compositor: str | None = None
+    debugfs_enriched = False
+    sysfs_fallback_mode: tuple[int, int] | None = None
+
+    # Layer 1: Sysfs
+    conn_dir = Path(drm_base) / connector
+    if conn_dir.is_dir():
+        sources.append("sysfs")
+        status_text = _read_bounded_text(conn_dir / "status", 128)
+        if status_text is not None:
+            status_val = status_text.strip().lower()
+            if status_val == "connected":
+                connected = True
+            elif status_val == "disconnected":
+                connected = False
+
+        enabled_text = _read_bounded_text(conn_dir / "enabled", 128)
+        if enabled_text is not None:
+            en_val = enabled_text.strip().lower()
+            if en_val == "enabled":
+                enabled = True
+            elif en_val == "disabled":
+                enabled = False
+
+        dpms_text = _read_bounded_text(conn_dir / "dpms", 128)
+        if dpms_text is not None and dpms_text.strip():
+            dpms = dpms_text.strip()
+
+        link_text = _read_bounded_text(conn_dir / "link_status", 128) or _read_bounded_text(
+            conn_dir / "link-status", 128
+        )
+        if link_text is not None and link_text.strip():
+            link_status = link_text.strip()
+
+        driver = _read_connector_driver(connector, drm_base)
+        sysfs_fallback_mode = _parse_sysfs_first_mode(_read_bounded_text(conn_dir / "modes", _MAX_SYSFS_BYTES))
+
+    # Layer 2: Compositor (unprivileged; skipped when disabled, non-host drm_base,
+    # or root without a desktop display session unless a runner is injected)
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    has_session_display = bool(
+        os.environ.get("DISPLAY", "").strip() or os.environ.get("WAYLAND_DISPLAY", "").strip()
+    )
+    host_drm = os.path.abspath(drm_base) == _DEFAULT_DRM_BASE
+    should_probe_compositor = (
+        allow_compositor
+        and connected is not False
+        and (compositor_runner is not None or (host_drm and (not is_root or has_session_display)))
+    )
+    if should_probe_compositor:
+        comp_name, comp_data = _probe_compositor(suffix, compositor_runner=compositor_runner)
+        if comp_name is not None and comp_data:
+            compositor = comp_name
+            sources.append("compositor")
+            if connected is None:
+                connected = _opt_bool(comp_data, "connected")
+            if enabled is None:
+                enabled = _opt_bool(comp_data, "enabled")
+            if dpms is None:
+                dpms = _opt_str(comp_data, "dpms")
+            if link_status is None:
+                link_status = _opt_str(comp_data, "link_status")
+            width = _opt_int(comp_data, "width")
+            height = _opt_int(comp_data, "height")
+            refresh_hz = _opt_float(comp_data, "refresh_hz")
+            bpc = _opt_int(comp_data, "bpc")
+            pixel_format = _opt_str(comp_data, "pixel_format")
+            hdr_active = _opt_bool(comp_data, "hdr_active")
+            hdr_format = _opt_str(comp_data, "hdr_format")
+            vrr_capable = _opt_bool(comp_data, "vrr_capable")
+            vrr_active = _opt_bool(comp_data, "vrr_active")
+            scale = _opt_float(comp_data, "scale")
+
+    # Layer 3: DRM / Driver debugfs enrichment (privileged or explicitly enabled)
+    should_read_debugfs = allow_debugfs is True or (allow_debugfs is None and is_root)
+    if connected is not False and should_read_debugfs:
+        atomic_data, driver_data = _read_debugfs_layers(connector, debug_base=debug_base)
+        if atomic_data or driver_data:
+            debugfs_enriched = True
+            sources.append("debugfs")
+
+        mode_from_atomic = False
+        if atomic_data:
+            if enabled is None:
+                enabled = _opt_bool(atomic_data, "enabled")
+            aw = _opt_int(atomic_data, "width")
+            ah = _opt_int(atomic_data, "height")
+            if aw is not None and ah is not None:
+                width, height = aw, ah
+                mode_from_atomic = True
+            if (ahz := _opt_float(atomic_data, "refresh_hz")) is not None:
+                refresh_hz = ahz
+                mode_from_atomic = True
+            if bpc is None:
+                bpc = _opt_int(atomic_data, "bpc")
+            if pixel_format is None:
+                pixel_format = _opt_str(atomic_data, "pixel_format")
+            if (ahdr := _opt_bool(atomic_data, "hdr_active")) is not None:
+                hdr_active = ahdr
+            if (ahdr_fmt := _opt_str(atomic_data, "hdr_format")) is not None:
+                hdr_format = ahdr_fmt
+            if (avrr_cap := _opt_bool(atomic_data, "vrr_capable")) is not None:
+                vrr_capable = avrr_cap
+            if (avrr := _opt_bool(atomic_data, "vrr_active")) is not None:
+                vrr_active = avrr
+
+        if driver_data:
+            if connected is None:
+                connected = _opt_bool(driver_data, "connected")
+            if enabled is None:
+                enabled = _opt_bool(driver_data, "enabled")
+            dw = _opt_int(driver_data, "width")
+            dh = _opt_int(driver_data, "height")
+            if not mode_from_atomic and dw is not None and dh is not None:
+                width, height = dw, dh
+            if not mode_from_atomic and (dhz := _opt_float(driver_data, "refresh_hz")) is not None:
+                refresh_hz = dhz
+            if (dbpc := _opt_int(driver_data, "bpc")) is not None:
+                bpc = dbpc
+            if (dpf := _opt_str(driver_data, "pixel_format")) is not None:
+                pixel_format = dpf
+            if (drate := _opt_str(driver_data, "link_rate")) is not None:
+                link_rate = drate
+            if (ddsc := _opt_bool(driver_data, "dsc_active")) is not None:
+                dsc_active = ddsc
+            if (dvrr_cap := _opt_bool(driver_data, "vrr_capable")) is not None:
+                vrr_capable = dvrr_cap
+            if (dvrr := _opt_bool(driver_data, "vrr_active")) is not None:
+                vrr_active = dvrr
+
+    if width is None and height is None and connected is not False and enabled is not False and sysfs_fallback_mode:
+        width, height = sysfs_fallback_mode
+
+    if vrr_active is True and vrr_capable is None:
+        vrr_capable = True
+
+    reading = SignalReading(
+        connector=connector,
+        connected=connected,
+        enabled=enabled,
+        dpms=dpms,
+        driver=driver,
+        width=width,
+        height=height,
+        refresh_hz=refresh_hz,
+        bpc=bpc,
+        pixel_format=pixel_format,
+        hdr_active=hdr_active,
+        hdr_format=hdr_format,
+        vrr_capable=vrr_capable,
+        vrr_active=vrr_active,
+        link_status=link_status,
+        link_rate=link_rate,
+        dsc_active=dsc_active,
+        scale=scale,
+        compositor=compositor,
+        sources=tuple(dict.fromkeys(sources)),
+        debugfs_enriched=debugfs_enriched,
+    )
+    return replace(reading, summary=format_signal_summary(reading))
+
+
+def read_all_live_signals(
+    *,
+    drm_base: str = _DEFAULT_DRM_BASE,
+    debug_base: str = _DEFAULT_DEBUG_BASE,
+    compositor_runner: CompositorRunner | None = None,
+    allow_debugfs: bool | None = None,
+    allow_compositor: bool = True,
+    connected_only: bool = False,
+) -> list[SignalReading]:
+    """Read live negotiated signals across all DRM connectors in `drm_base`."""
+    readings: list[SignalReading] = []
+    for connector in system.list_drm_connectors(drm_base=drm_base):
+        reading = read_live_signal(
+            connector,
+            drm_base=drm_base,
+            debug_base=debug_base,
+            compositor_runner=compositor_runner,
+            allow_debugfs=allow_debugfs,
+            allow_compositor=allow_compositor,
+        )
+        if connected_only and reading.connected is not True:
+            continue
+        readings.append(reading)
+    return readings
+
+
+def diff_signals(before: SignalReading, after: SignalReading) -> SignalDiff:
+    """Compare two negotiated signal snapshots and flag regressions or downgrades."""
+    changes: list[SignalChange] = []
+    downgrades: list[str] = []
+
+    def _add(
+        field_name: str,
+        label: str,
+        old: Any,
+        new: Any,
+        severity: SignalSeverity,
+        message: str,
+        *,
+        is_downgrade: bool = False,
+    ) -> None:
+        changes.append(
+            SignalChange(
+                field=field_name,
+                label=label,
+                before=old,
+                after=new,
+                severity=severity,
+                message=message,
+            )
+        )
+        if is_downgrade:
+            downgrades.append(message)
+
+    # Connection / active status
+    if after.connected is False and before.connected is not False:
+        _add(
+            "connected",
+            "Connection",
+            before.connected,
+            after.connected,
+            "danger",
+            "Output became disconnected",
+            is_downgrade=True,
+        )
+    elif before.connected is not None and after.connected is not None and before.connected != after.connected:
+        _add("connected", "Connection", before.connected, after.connected, "info", "Output connected")
+
+    if after.enabled is False and before.enabled is not False:
+        _add(
+            "enabled",
+            "Output state",
+            before.enabled,
+            after.enabled,
+            "danger",
+            "Output became disabled",
+            is_downgrade=True,
+        )
+    elif before.enabled is not None and after.enabled is not None and before.enabled != after.enabled:
+        _add("enabled", "Output state", before.enabled, after.enabled, "info", "Output enabled")
+
+    before_dpms = before.dpms.lower() if before.dpms is not None else None
+    after_dpms = after.dpms.lower() if after.dpms is not None else None
+    if after_dpms == "off" and before_dpms != "off":
+        msg = (
+            f"DPMS changed from {before.dpms} to {after.dpms} (display off)"
+            if before.dpms is not None
+            else f"DPMS entered {after.dpms} state (display off)"
+        )
+        _add("dpms", "DPMS", before.dpms, after.dpms, "danger", msg, is_downgrade=True)
+    elif before_dpms is not None and after_dpms is not None and before_dpms != after_dpms:
+        _add("dpms", "DPMS", before.dpms, after.dpms, "info", f"DPMS changed from {before.dpms} to {after.dpms}")
+
+    # Resolution
+    if (
+        before.width is not None
+        and before.height is not None
+        and after.width is not None
+        and after.height is not None
+        and (before.width, before.height) != (after.width, after.height)
+    ):
+        old_res = f"{before.width}×{before.height}"
+        new_res = f"{after.width}×{after.height}"
+        _add(
+            "resolution",
+            "Resolution",
+            old_res,
+            new_res,
+            "info",
+            f"Resolution changed from {old_res} to {new_res}",
+        )
+
+    # Refresh rate (0.15 Hz jitter tolerance; > 0.5 Hz drop is a downgrade)
+    if before.refresh_hz is not None and after.refresh_hz is not None:
+        delta_hz = after.refresh_hz - before.refresh_hz
+        if abs(delta_hz) > _REFRESH_TOLERANCE_HZ:
+            if before.refresh_hz - after.refresh_hz > _REFRESH_DOWNGRADE_HZ:
+                _add(
+                    "refresh_hz",
+                    "Refresh rate",
+                    before.refresh_hz,
+                    after.refresh_hz,
+                    "warning",
+                    f"Refresh rate dropped from {before.refresh_hz:.2f} Hz to {after.refresh_hz:.2f} Hz",
+                    is_downgrade=True,
+                )
+            else:
+                verb = "increased" if delta_hz > 0 else "changed"
+                _add(
+                    "refresh_hz",
+                    "Refresh rate",
+                    before.refresh_hz,
+                    after.refresh_hz,
+                    "info",
+                    f"Refresh rate {verb} from {before.refresh_hz:.2f} Hz to {after.refresh_hz:.2f} Hz",
+                )
+
+    # Bit depth
+    if before.bpc is not None and after.bpc is not None and before.bpc != after.bpc:
+        if after.bpc < before.bpc:
+            _add(
+                "bpc",
+                "Bit depth",
+                before.bpc,
+                after.bpc,
+                "warning",
+                f"Color depth dropped from {before.bpc}-bit to {after.bpc}-bit",
+                is_downgrade=True,
+            )
+        else:
+            _add(
+                "bpc",
+                "Bit depth",
+                before.bpc,
+                after.bpc,
+                "info",
+                f"Color depth increased from {before.bpc}-bit to {after.bpc}-bit",
+            )
+
+    # Pixel format
+    if before.pixel_format is not None and after.pixel_format is not None:
+        old_pf = before.pixel_format.strip().lower()
+        new_pf = after.pixel_format.strip().lower()
+        if old_pf != new_pf:
+            degraded = (old_pf in _FULL_CHROMA_FORMATS and new_pf in _SUBSAMPLED_FORMATS) or (
+                old_pf in {"ycbcr 4:2:2", "ycbcr422"} and new_pf in {"ycbcr 4:2:0", "ycbcr420"}
+            )
+            if degraded:
+                _add(
+                    "pixel_format",
+                    "Pixel format",
+                    before.pixel_format,
+                    after.pixel_format,
+                    "warning",
+                    f"Pixel format degraded from {before.pixel_format} to {after.pixel_format} (chroma subsampling)",
+                    is_downgrade=True,
+                )
+            else:
+                _add(
+                    "pixel_format",
+                    "Pixel format",
+                    before.pixel_format,
+                    after.pixel_format,
+                    "info",
+                    f"Pixel format changed from {before.pixel_format} to {after.pixel_format}",
+                )
+
+    # HDR
+    if before.hdr_active is not None and after.hdr_active is not None and before.hdr_active != after.hdr_active:
+        if before.hdr_active and not after.hdr_active:
+            prior_hdr = before.hdr_format or "HDR"
+            _add(
+                "hdr_active",
+                "HDR",
+                before.hdr_active,
+                after.hdr_active,
+                "warning",
+                f"HDR turned off (was {prior_hdr})",
+                is_downgrade=True,
+            )
+        else:
+            next_hdr = after.hdr_format or "HDR"
+            _add(
+                "hdr_active",
+                "HDR",
+                before.hdr_active,
+                after.hdr_active,
+                "info",
+                f"HDR turned on ({next_hdr})",
+            )
+    elif (
+        before.hdr_active is not False
+        and after.hdr_active is not False
+        and before.hdr_format is not None
+        and after.hdr_format is not None
+        and before.hdr_format != after.hdr_format
+    ):
+        _add(
+            "hdr_format",
+            "HDR format",
+            before.hdr_format,
+            after.hdr_format,
+            "info",
+            f"HDR format changed from {before.hdr_format} to {after.hdr_format}",
+        )
+
+    # VRR
+    if before.vrr_active is not None and after.vrr_active is not None and before.vrr_active != after.vrr_active:
+        if before.vrr_active and not after.vrr_active:
+            _add(
+                "vrr_active",
+                "VRR",
+                before.vrr_active,
+                after.vrr_active,
+                "warning",
+                "VRR turned off (was on)",
+                is_downgrade=True,
+            )
+        else:
+            _add("vrr_active", "VRR", before.vrr_active, after.vrr_active, "info", "VRR turned on")
+
+    # Link status
+    before_link = before.link_status.lower() if before.link_status is not None else None
+    after_link = after.link_status.lower() if after.link_status is not None else None
+    if after_link == "bad" and before_link != "bad":
+        msg = (
+            f"Link status degraded from {before.link_status} to {after.link_status}"
+            if before.link_status is not None
+            else f"Link status is {after.link_status}"
+        )
+        _add("link_status", "Link status", before.link_status, after.link_status, "danger", msg, is_downgrade=True)
+    elif before_link is not None and after_link is not None and before_link != after_link:
+        _add(
+            "link_status",
+            "Link status",
+            before.link_status,
+            after.link_status,
+            "info",
+            f"Link status changed from {before.link_status} to {after.link_status}",
+        )
+
+    # Link rate
+    if before.link_rate is not None and after.link_rate is not None and before.link_rate != after.link_rate:
+        _add(
+            "link_rate",
+            "Link rate",
+            before.link_rate,
+            after.link_rate,
+            "info",
+            f"Link rate changed from {before.link_rate} to {after.link_rate}",
+        )
+
+    # DSC
+    if before.dsc_active is not None and after.dsc_active is not None and before.dsc_active != after.dsc_active:
+        _add(
+            "dsc_active",
+            "DSC",
+            before.dsc_active,
+            after.dsc_active,
+            "info",
+            "DSC enabled" if after.dsc_active else "DSC disabled",
+        )
+
+    return SignalDiff(
+        connector=after.connector or before.connector,
+        changed=bool(changes),
+        changes=tuple(changes),
+        downgrades=tuple(downgrades),
+    )
+
+
+def format_signal_summary(reading: SignalReading) -> str:
+    """Format a concise one-line summary of the live negotiated signal."""
+    if reading.connected is False:
+        return "Disconnected"
+    if reading.enabled is False:
+        return "No active signal"
+
+    parts: list[str] = []
+
+    if reading.width is not None and reading.height is not None:
+        if reading.refresh_hz is not None:
+            parts.append(f"{reading.width}×{reading.height} @ {reading.refresh_hz:.2f} Hz")
+        else:
+            parts.append(f"{reading.width}×{reading.height}")
+    elif reading.refresh_hz is not None:
+        parts.append(f"{reading.refresh_hz:.2f} Hz")
+
+    if reading.bpc is not None and reading.pixel_format:
+        parts.append(f"{reading.bpc}-bit {reading.pixel_format}")
+    elif reading.bpc is not None:
+        parts.append(f"{reading.bpc}-bit")
+    elif reading.pixel_format:
+        parts.append(reading.pixel_format)
+
+    if reading.vrr_active is True:
+        parts.append("VRR on")
+    elif reading.vrr_active is False:
+        parts.append("VRR off")
+
+    if reading.hdr_active is True:
+        parts.append(reading.hdr_format or "HDR")
+    elif reading.hdr_active is False:
+        parts.append("SDR")
+    elif reading.hdr_format:
+        parts.append(reading.hdr_format)
+
+    if reading.dsc_active is True:
+        parts.append("DSC")
+
+    if reading.link_rate:
+        parts.append(reading.link_rate)
+
+    if reading.link_status:
+        parts.append(f"Link {reading.link_status}")
+
+    if reading.dpms and reading.dpms.lower() != "on":
+        parts.append(f"DPMS {reading.dpms}")
+
+    return " · ".join(parts) if parts else "No active signal"
+
+
+def _status_label(reading: SignalReading) -> str:
+    if reading.connected is False:
+        return "disconnected"
+    if reading.enabled is False:
+        return "disabled"
+    if reading.dpms and reading.dpms.lower() != "on":
+        return f"dpms:{reading.dpms.lower()}"
+    if reading.connected is True:
+        return "connected"
+    return "unknown"
+
+
+def format_signal_table(readings: Sequence[SignalReading]) -> str:
+    """Format an aligned multi-column CLI table for `edid-wizard signal`."""
+    if not readings:
+        return "No DRM connectors found."
+
+    headers = ("CONNECTOR", "STATUS", "DRIVER", "SIGNAL", "SOURCES")
+    rows: list[tuple[str, str, str, str, str]] = []
+    for reading in readings:
+        summary = reading.summary or format_signal_summary(reading)
+        sources = ", ".join(reading.sources) if reading.sources else "-"
+        rows.append(
+            (
+                reading.connector,
+                _status_label(reading),
+                reading.driver or "-",
+                summary,
+                sources,
+            )
+        )
+
+    widths = [max(len(headers[col]), *(len(row[col]) for row in rows)) for col in range(len(headers))]
+
+    def _fmt_row(values: tuple[str, ...]) -> str:
+        padded = [values[i].ljust(widths[i]) for i in range(len(values) - 1)]
+        padded.append(values[-1])
+        return "  ".join(padded).rstrip()
+
+    lines = [
+        _fmt_row(headers),
+        _fmt_row(tuple("-" * w for w in widths)),
+        *(_fmt_row(row) for row in rows),
+    ]
+    return "\n".join(lines)

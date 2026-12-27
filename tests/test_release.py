@@ -282,4 +282,4 @@ def test_published_commands_and_local_links():
         ("QUICKSTART.md", "firmware", "$previous"),
     } <= installations
     launcher = (PROJECT / "examples/edid-wizard.desktop").read_text(encoding="utf-8")
-    assert "Terminal=true" in launcher and "Exec=edid-wizard gui" in launcher
+    assert "Terminal=false" in launcher and "Exec=edid-wizard gui --port 0" in launcher
