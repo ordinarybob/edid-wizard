@@ -3,7 +3,7 @@
 ## Blank screen after installation
 
 1. If one temporary browser trial is running and the editor tab has focus, press **F8** to request undo. Otherwise let the countdown expire. Leave the terminal or local server running so it can attempt recovery. Do not confirm a blank or unstable picture.
-2. Reach the installed system from a working display, text console or existing remote session. For firmware, use the boot menu’s **Recovery without EDID** or **Recovery … (no EDID override)** entry when available. The recovery entry omits the EDID mapping. The saved installation still exists.
+2. Reach the installed system from a working display, text console or existing remote session. For firmware, choose the boot menu’s recovery option when available: **Recovery without EDID** or **Recovery … (no EDID override)** on GRUB/`systemd-boot`, **EDID Wizard Recovery** on Limine or rEFInd, the paired `*-edid-recovery.efi` image on UKI systems, or the previous OSTree deployment on `rpm-ostree` systems. The recovery entry omits the EDID mapping while leaving the saved installation intact so you can inspect or remove it cleanly.
 3. For a `persist --grace` trial (the default on systemd hosts), the first boot after installation that reaches the recovery service records the test boot and arms a confirmation deadline timer (`EDID_WIZARD_GRACE_DEADLINE_SEC`, default `180 s`, `0` disables) that reboots automatically into Boot-2 recovery if the trial stays unconfirmed. On Boot 2, the recovery service first unwinds any interrupted connector journal and attempts Tier-1 predecessor restoration or trial removal; if that fails because of a corrupted archive or validation drift, Tier-2 emergency fallback (`--emergency-fallback`) quarantines the broken trial files under `/var/lib/edid-wizard/quarantined-*` and restores native hardware EDID. For firmware trials, Boot-2 recovery immediately pushes the restored baseline EDID live into `debugfs` when unlocked, or triggers one clean reboot into the rebuilt initramfs under kernel lockdown. If recovery still cannot complete, use step 4.
 4. Check the current record before removal. Run these commands from the affected installation, substituting its full connector name and root-owned executable. Verify the installation ID against the one saved at install time.
 
@@ -247,7 +247,7 @@ If a replacement reveals a different display after clearing an old override, the
 
 - **Installation backup changed or missing.** Keep the original archive for each installation ID at its recorded path. Restore the exact archive from a trusted copy before retrying. An archive from another installation can contain a different prior service or override even when both saved the same original EDID.
 - **Missing executable or import.** Use the [root-owned installation](INSTALL.md#administrator-installation) and its full path. Do not pass a user checkout through `sudo PYTHONPATH`.
-- **No supported bootloader.** Check the [loader identity and boot targets](INSTALL.md#linux-integration-requirements). An EFI or `bootctl` report naming another loader can rule out GRUB even when `update-grub` is installed. If neither source identifies the loader, the wizard can still check a GRUB configuration. Verify which menu and kernel you boot before relying on that configuration.
+- **No supported bootloader.** Check the [loader identity and boot targets](INSTALL.md#linux-integration-requirements). EDID Wizard supports GRUB, `systemd-boot`, Limine, rEFInd, UKIs (when Secure Boot is disabled or `sbctl` local signing keys are configured) and `rpm-ostree`. An EFI or `bootctl` report naming an unrecognized loader rules out GRUB even when `update-grub` is installed. If neither source identifies the loader, the wizard can still check a GRUB configuration. Verify which menu and kernel you boot before relying on that configuration.
 - **Unknown kernel support.** The firmware method checks each selected image’s kernel. Provide a matching distribution kernel configuration or headers. A running kernel’s module parameter cannot prove another installed kernel supports the feature.
 - **The installer cannot check DRM firmware settings.** A first installation needs a readable, complete kernel command line. A restricted view of /proc may hide this file. Run the check on the Linux host that drives the display. Do not substitute an empty file.
 - **A first installation reports an EDID firmware file.** Check `/proc/cmdline` and `/sys/module/drm/parameters/edid_firmware`. The first records boot settings and the second shows the current selection. Clearing the setting after boot can leave the old EDID cached. Linux can match `DP-1` to `DP-10` or use a shared fallback. Boot without the mapping for this port, read the display again and compare it with your saved original.
@@ -256,6 +256,36 @@ If a replacement reveals a different display after clearing an old override, the
 - **Wrong trial boot or ID.** A next-boot trial must be confirmed on its recorded test boot. A one-shot udev rule can be kept only on its installation boot. Check the current record and expected bytes. An obsolete ID cannot authorize a different installation.
 - **Invalid trial boot evidence.** Before the first restart the trial boot ID is absent. A damaged ID or one that repeats the installation boot leaves recovery unverified. Keep the installation record and backups. Check `persist-status` and the recovery service log from a working console before retrying. Do not invent a replacement ID.
 - **Incomplete transaction or changed files.** Preserve the error output, original backup and recovery paths. Check `/var/lib/edid-wizard` and the paths reported by `persist-status`. Do not delete journals or overwrite unmanaged files to bypass an ownership check. An administrator should reconcile the recorded state and actual files before retrying.
+
+## SteamOS and read-only root filesystems
+
+On SteamOS (Steam Deck) and other non-OSTree systems that mount `/usr` or `/lib/firmware` read-only, EDID Wizard intentionally refuses `--method firmware`. SteamOS uses an A/B read-only root filesystem that replaces `/usr`, `/lib/firmware` and GRUB files on every OS update, so firmware overrides written there would be wiped out or could interfere with updates.
+
+- **Do not run `steamos-readonly disable`.** Keep the root filesystem read-only.
+- **Install into `/var/opt/edid-wizard`.** Follow [SteamOS and Steam Deck safe mode](INSTALL.md#steamos-and-steam-deck-safe-mode) so the administrator CLI lives on persistent writable storage.
+- **Use `--method systemd` or `--method udev`.** Service units under `/etc/systemd/system`, rules under `/etc/udev/rules.d`, installation state under `/var/lib/edid-wizard` and the CLI under `/var/opt/edid-wizard` all stay intact across SteamOS updates.
+
+## Atomic `rpm-ostree` systems (Silverblue, Kinoite, Bazzite)
+
+On `rpm-ostree` systems, both package layering (`rpm-ostree install`) and boot-time firmware changes stage a new OSTree deployment instead of modifying the running root in place.
+
+- **Reboot required.** A newly staged firmware override or removal does not take effect until you reboot into the staged deployment. Run `rpm-ostree status` to verify the pending deployment and its kernel arguments before restarting.
+- **Rolling back from a blank screen.** If a firmware trial causes a blank screen or fails to start, choose the **previous OSTree deployment** from the boot menu to boot cleanly without the EDID override. From a working console you can also run `rpm-ostree rollback` to make the previous deployment the default again, then check `persist-status` before retrying or removing the installation.
+
+## Secure Boot and Unified Kernel Images (UKIs)
+
+A Unified Kernel Image bundles the kernel, initramfs and kernel command line inside a single signed `.efi` executable. Rebuilding a UKI changes that binary; if UEFI Secure Boot is enabled and the new image is not signed with an enrolled key, the firmware will refuse to boot it.
+
+- **Why UKI firmware persistence may be refused.** When Secure Boot is enabled and no local `sbctl` signing keys are found (under `/var/lib/sbctl/keys/db` or `/usr/share/secureboot/keys/db`), or when Secure Boot state cannot be verified, EDID Wizard stops rather than creating an unbootable unsigned image.
+- **Option 1 — Use `systemd` or `udev` (no UKI rebuild required).** Preview and install with `--method systemd` or `--method udev` instead. These apply the override after boot without touching your UKI or Secure Boot keys (provided kernel lockdown permits `debugfs`).
+- **Option 2 — Configure `sbctl` signing keys.** Set up and enroll local `sbctl` keys following your distribution’s Secure Boot guide, verify `sbctl status`, and repeat the firmware dry run. When `sbctl` keys are verified (or when Secure Boot is disabled), EDID Wizard saves a paired `*-edid-recovery.efi` recovery image alongside the rebuilt UKI and signs both when Secure Boot is active.
+- **Recovering from a UKI trial.** If a rebuilt UKI produces a blank screen, select the paired `*-edid-recovery.efi` entry in your boot menu to boot without the EDID override, then check `persist-status` and run `unpersist` if needed.
+
+## Limine and rEFInd recovery entries
+
+- **Limine:** During firmware installation, EDID Wizard adds a managed recovery entry named **`EDID Wizard Recovery (<entry name>)`** (with the EDID kernel argument stripped) and adds a 5-second menu timeout block if `limine.conf` would otherwise skip or hide the menu. Select that recovery entry at boot if the screen goes blank. Removing the last EDID override automatically removes the recovery entry and managed timeout block.
+- **rEFInd:** During firmware installation, EDID Wizard adds a managed **`EDID Wizard Recovery`** stanza to `/boot/refind_linux.conf` without the EDID kernel argument and sets a 5-second menu timeout in `refind.conf` if the timeout was `0` or `-1`. At the rEFInd menu, highlight your Linux kernel, press **F2** (or **Tab** / **Insert**) to open its sub-options menu, and choose **EDID Wizard Recovery**.
+- **Preserve managed marker blocks.** Do not hand-edit or delete the `# BEGIN edid-wizard ...` and `# END edid-wizard ...` comment markers in `limine.conf`, `refind.conf` or `/boot/refind_linux.conf`. EDID Wizard checks that those markers are intact before updating or removing entries. Ensure `limine.conf` and `/boot/refind_linux.conf` are regular files rather than symlinks.
 
 ## Save a display that fails validation
 

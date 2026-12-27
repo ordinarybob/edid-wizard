@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+### Native Linux packages, immutable systems and expanded bootloader support
+
+- **Native Linux packages and automated releases.** Added build recipes and release packages for Debian and Ubuntu (`.deb`), Fedora, RHEL and openSUSE (`.rpm`), and Arch Linux (AUR `PKGBUILD`), alongside PyPI package metadata and automated release workflows. Installing a native package sets up the `edid-wizard` command, desktop launcher, application icon and scoped Polkit helpers automatically so one-click desktop authentication works out of the box.
+- **Immutable and handheld Linux support.** Added atomic firmware persistence for `rpm-ostree` systems (such as Fedora Silverblue, Kinoite and Bazzite) using native OSTree kernel arguments, initramfs inclusion and built-in deployment rollback. Added SteamOS safe mode (for Steam Deck and similar read-only systems), which installs under `/var/opt/edid-wizard` and guides users to `systemd` or `udev` overrides so changes survive OS updates without disabling `steamos-readonly`.
+- **Expanded bootloader and Secure Boot UKI support.** Added native firmware persistence for Limine and rEFInd with automatic recovery entries and visible recovery menu timeouts. Added Secure-Boot-aware Unified Kernel Image (UKI) support that keeps a paired recovery `.efi` image and rebuilds and signs via `sbctl` when local signing keys are configured, or cleanly declines unsigned UKI rebuilds and steers you to `systemd` or `udev` when Secure Boot is active without local keys.
+
 ## 0.4.0
 
 ### Desktop launch, one-click authentication and live signal readout

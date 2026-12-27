@@ -9,7 +9,7 @@ from typing import Any
 
 from flask import Flask, Response, abort, g, jsonify, render_template, request, session
 
-from .. import _polkit, _signal, editor, interchange, persist, system
+from .. import _extra_bootloaders, _immutable, _polkit, _signal, editor, interchange, persist, system
 from .._errors import PersistError
 from .._naming import validate_connector
 from ..diff import compare_documents
@@ -433,6 +433,22 @@ def _trial_response(trial: Trial, decision: str = "status", *, wait: bool = Fals
 _PROFILE_BASELINE = "Open an independent original EDID to resolve or export checked default blocks."
 
 
+def _host_environment_info() -> dict[str, Any] | None:
+    """Best-effort host immutability probe for read-only capability queries."""
+    try:
+        return _immutable.detect_host_environment().to_dict()
+    except (OSError, ValueError):
+        return None
+
+
+def _secure_boot_info() -> dict[str, Any] | None:
+    """Best-effort UEFI Secure Boot probe for read-only capability queries."""
+    try:
+        return _extra_bootloaders.assess_uki_safety().to_dict()
+    except (OSError, ValueError):
+        return None
+
+
 def create_app() -> Flask:
     """Create a new authenticated editor with its own review and trial state."""
     app = Flask(__name__)
@@ -551,6 +567,8 @@ def create_app() -> Flask:
             polkit_available=_polkit.is_polkit_available(),
             is_root=bool(hasattr(os, "geteuid") and os.geteuid() == 0),
             can_shutdown=callable(app.config.get("EDID_WIZARD_SHUTDOWN")),
+            host_environment=_host_environment_info(),
+            secure_boot=_secure_boot_info(),
         )
 
     @app.post("/api/shutdown")

@@ -516,6 +516,27 @@ def select_image_backend(
     candidates: list[InitramfsBackend],
 ) -> InitramfsBackend:
     """Select by preset or target image, never executable order alone."""
+    from ._ostree_backends import RpmOstreeBootBackend, RpmOstreeInitramfsBackend
+    from ._uki_backends import UkiBootBackend, UkiInitramfsBackend
+
+    if isinstance(bootloader, RpmOstreeBootBackend):
+        ostree_matched = [backend for backend in candidates if isinstance(backend, RpmOstreeInitramfsBackend)]
+        if len(ostree_matched) != 1:
+            raise NoSupportedInitramfsError(
+                "Cannot identify one rpm-ostree initramfs backend for this installation."
+            )
+        object.__setattr__(ostree_matched[0], "_loader", bootloader)
+        return ostree_matched[0]
+
+    if isinstance(bootloader, UkiBootBackend):
+        uki_matched = [backend for backend in candidates if isinstance(backend, UkiInitramfsBackend)]
+        if len(uki_matched) != 1:
+            raise NoSupportedInitramfsError(
+                "Cannot identify one UKI initramfs backend for this installation."
+            )
+        uki_matched[0]._uki_loader = bootloader
+        return uki_matched[0]
+
     targets = bootloader.boot_targets()
     images = tuple(dict.fromkeys(target.initrd for target in targets))
     if not images or any(not p.is_file() or p.is_symlink() for p in images):
@@ -533,6 +554,27 @@ def select_image_backend(
 
 def require_matching_loader(loader: BootloaderBackend, image: InitramfsBackend) -> None:
     """An injected built-in builder needs the plan selected for this exact loader."""
+    from ._ostree_backends import RpmOstreeBootBackend, RpmOstreeInitramfsBackend
+    from ._uki_backends import UkiBootBackend, UkiInitramfsBackend
+
+    if isinstance(loader, RpmOstreeBootBackend) or isinstance(image, RpmOstreeInitramfsBackend):
+        if not (isinstance(loader, RpmOstreeBootBackend) and isinstance(image, RpmOstreeInitramfsBackend)):
+            raise NoSupportedInitramfsError(
+                "RpmOstreeBootBackend and RpmOstreeInitramfsBackend must be paired together"
+            )
+        return
+
+    if isinstance(loader, UkiBootBackend) or isinstance(image, UkiInitramfsBackend):
+        if not (
+            isinstance(loader, UkiBootBackend)
+            and isinstance(image, UkiInitramfsBackend)
+            and image._uki_loader is loader
+        ):
+            raise NoSupportedInitramfsError(
+                "UkiInitramfsBackend must be bound to the matching UkiBootBackend before changing firmware"
+            )
+        return
+
     if isinstance(image, _ImageBackend) and (image._loader is not loader or image._binding is None):
         raise NoSupportedInitramfsError("Select the image builder with this bootloader before changing firmware")
 

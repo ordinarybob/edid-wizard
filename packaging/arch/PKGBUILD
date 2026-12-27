@@ -1,0 +1,117 @@
+# Maintainer: edid-wizard contributors <edid-wizard@users.noreply.github.com>
+pkgname=edid-wizard
+pkgver=0.5.0
+pkgrel=1
+pkgdesc="Inspect and edit EDIDs and manage display overrides on Linux"
+arch=('any')
+url="https://github.com/ordinarybob/edid-wizard"
+license=('MIT')
+depends=('python' 'python-flask')
+optdepends=('polkit: one-click desktop authentication')
+makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+source=("$url/releases/download/v${pkgver}/edid_wizard-${pkgver}.tar.gz")
+# Pin the verified SHA-256 of the sealed release sdist (dist/edid_wizard-0.5.0.tar.gz)
+# before publishing v0.5.0 (e.g. via `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO`).
+sha256sums=('d39810aa8eb56c7ee90e58247356e07e30b0e85666efc103e96753bd92af03a9')
+
+build() {
+  cd "edid_wizard-${pkgver}"
+  python -B -m build --wheel --no-isolation --outdir dist
+}
+
+package() {
+  cd "edid_wizard-${pkgver}"
+  python -B -m installer --destdir="$pkgdir" "dist/edid_wizard-${pkgver}-py3-none-any.whl"
+
+  sed -i '1s|^#!.*|#!/usr/bin/python3|' "$pkgdir/usr/bin/edid-wizard"
+  chmod 0755 "$pkgdir/usr/bin/edid-wizard"
+
+  local site_packages
+  site_packages=$(python -B -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+
+  install -d -m 0755 \
+    "$pkgdir/usr/libexec/edid-wizard" \
+    "$pkgdir/usr/share/polkit-1/actions" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps" \
+    "$pkgdir/usr/share/applications"
+
+  python -I -B - \
+    "$pkgdir$site_packages" \
+    "$pkgdir/usr/libexec/edid-wizard/edid-wizard-live-helper" \
+    "$pkgdir/usr/libexec/edid-wizard/edid-wizard-persist-helper" \
+    "$pkgdir/usr/share/polkit-1/actions/io.github.ordinarybob.edid-wizard.policy" <<'PY'
+import pathlib
+import sys
+
+sitelib, live_out, persist_out, policy_out = sys.argv[1:5]
+sys.path.insert(0, sitelib)
+
+from edid_wizard._polkit import render_helper_script, render_polkit_policy
+
+live_target = "/usr/libexec/edid-wizard/edid-wizard-live-helper"
+persist_target = "/usr/libexec/edid-wizard/edid-wizard-persist-helper"
+
+pathlib.Path(live_out).write_text(
+    render_helper_script("/usr/bin/python3", "live"),
+    encoding="utf-8",
+)
+pathlib.Path(persist_out).write_text(
+    render_helper_script("/usr/bin/python3", "persist"),
+    encoding="utf-8",
+)
+pathlib.Path(policy_out).write_text(
+    render_polkit_policy(live_target, persist_target),
+    encoding="utf-8",
+)
+PY
+  chmod 0755 \
+    "$pkgdir/usr/libexec/edid-wizard/edid-wizard-live-helper" \
+    "$pkgdir/usr/libexec/edid-wizard/edid-wizard-persist-helper"
+  chmod 0644 \
+    "$pkgdir/usr/share/polkit-1/actions/io.github.ordinarybob.edid-wizard.policy"
+
+  install -Dm644 "$pkgdir$site_packages/edid_wizard/data/icon.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/edid-wizard.svg"
+
+  python -I -B - \
+    examples/edid-wizard.desktop \
+    "$pkgdir/usr/share/applications/edid-wizard.desktop" <<'PY'
+import pathlib
+import sys
+
+src = pathlib.Path(sys.argv[1])
+dst = pathlib.Path(sys.argv[2])
+
+overrides = {
+    "TryExec=": "TryExec=/usr/bin/edid-wizard",
+    "Exec=": "Exec=/usr/bin/edid-wizard gui --port 0",
+    "Icon=": "Icon=edid-wizard",
+}
+
+lines = []
+for raw_line in src.read_text(encoding="utf-8").splitlines():
+    replaced = False
+    for prefix, value in overrides.items():
+        if raw_line.startswith(prefix):
+            lines.append(value)
+            replaced = True
+            break
+    if not replaced:
+        lines.append(raw_line)
+
+for required in (
+    "TryExec=/usr/bin/edid-wizard",
+    "Exec=/usr/bin/edid-wizard gui --port 0",
+    "Icon=edid-wizard",
+    "Terminal=false",
+    "Categories=Settings;HardwareSettings;",
+):
+    if required not in lines:
+        raise SystemExit(f"Missing expected desktop entry field: {required}")
+
+dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+  chmod 0644 "$pkgdir/usr/share/applications/edid-wizard.desktop"
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

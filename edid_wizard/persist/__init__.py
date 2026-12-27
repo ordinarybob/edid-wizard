@@ -30,6 +30,7 @@ from .._errors import (
     NoSupportedBootloaderError,
     NoSupportedInitramfsError,
 )
+from .._extra_bootloaders import LimineBackend, RefindBackend
 from .._initramfs_backends import (
     BoosterBackend,
     DracutBackend,
@@ -42,7 +43,9 @@ from .._lockdown import (
     lockdown_diagnostic_text,
     probe_debugfs_writable,
 )
+from .._ostree_backends import RpmOstreeBootBackend, RpmOstreeInitramfsBackend
 from .._subprocess import run as _run
+from .._uki_backends import UkiBootBackend, UkiInitramfsBackend
 from ..system import list_drm_connectors, read_edid_from_drm, require_root
 from ._io import (
     _SUBPROCESS_TIMEOUT,
@@ -75,6 +78,7 @@ from ._paths import (
     _udev_pending_path,
     _udev_permanent_path,
     _udev_rule_name,
+    effective_firmware_dir,
     planned_paths,
 )
 from ._reload import retry_service_reload, service_reload_id
@@ -198,6 +202,7 @@ __all__ = [
     "firmware_backends",
     "firmware_kernel_support",
     "require_firmware_support",
+    "effective_firmware_dir",
     "planned_paths",
     "installed_method",
     "list_installations",
@@ -257,13 +262,19 @@ __all__ = [
     "BootloaderBackend",
     "GrubbyBackend",
     "GrubMkconfigBackend",
+    "LimineBackend",
+    "RefindBackend",
+    "RpmOstreeBootBackend",
     "SystemdBootBackend",
+    "UkiBootBackend",
     "UpdateGrubBackend",
     # initramfs backends
     "BoosterBackend",
     "DracutBackend",
     "InitramfsBackend",
     "MkinitcpioBackend",
+    "RpmOstreeInitramfsBackend",
+    "UkiInitramfsBackend",
     "UpdateInitramfsBackend",
     # errors
     "BootloaderInvocationError",

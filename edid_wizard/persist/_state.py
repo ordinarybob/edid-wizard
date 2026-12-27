@@ -121,6 +121,11 @@ def admin_cli() -> str:
             return checked_path(str(path))
     except (OSError, PersistError, RuntimeError, ValueError):
         pass
+    from .._immutable import detect_host_environment
+    from .._platform_contract import STEAMOS_INSTALL_PREFIX
+
+    if detect_host_environment().kind == "steamos":
+        return f"{STEAMOS_INSTALL_PREFIX}/bin/edid-wizard"
     return _DEFAULT_CLI
 
 

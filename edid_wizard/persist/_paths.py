@@ -12,14 +12,19 @@ grace-revert + udev-oneshot install paths.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .._naming import (
     extract_card_number,
     extract_connector_suffix,
     validate_connector,
 )
+
+if TYPE_CHECKING:
+    from .._bootloader_backends import BootloaderBackend
+    from .._initramfs_backends import InitramfsBackend
 
 GRACE_STATE_DIR = "/var/lib/edid-wizard"
 GRACE_SCRIPT_DIR = "/usr/local/sbin"
@@ -233,6 +238,26 @@ class Paths:
         return files
 
 
+def effective_firmware_dir(
+    firmware_dir: str = FIRMWARE_DIR,
+    *,
+    bootloader: BootloaderBackend | None = None,
+    initramfs: InitramfsBackend | None = None,
+) -> str:
+    """Resolve the firmware staging directory, using /etc/edid-wizard/firmware on rpm-ostree."""
+    if firmware_dir != FIRMWARE_DIR:
+        return firmware_dir
+    from .._immutable import detect_host_environment
+    from .._ostree_backends import RpmOstreeBootBackend, RpmOstreeInitramfsBackend
+    from .._platform_contract import OSTREE_FIRMWARE_DIR
+
+    if isinstance(bootloader, RpmOstreeBootBackend) or isinstance(initramfs, RpmOstreeInitramfsBackend):
+        return OSTREE_FIRMWARE_DIR
+    if bootloader is None and initramfs is None and detect_host_environment().kind == "rpm-ostree":
+        return OSTREE_FIRMWARE_DIR
+    return FIRMWARE_DIR
+
+
 def uses_systemd_udev() -> bool:
     return Path("/run/systemd/system").is_dir() and os.access("/usr/bin/systemctl", os.X_OK)
 
@@ -245,6 +270,10 @@ def planned_paths(
     if oneshot and (grace or method != "udev"):
         raise ValueError("One-shot applies to udev only and cannot be combined with grace")
     roots = Paths()
+    if method == "firmware":
+        resolved_fw = effective_firmware_dir(roots.firmware)
+        if resolved_fw != roots.firmware:
+            roots = replace(roots, firmware=resolved_fw)
     files = roots.primary(connector, method, oneshot=oneshot)
     if method == "udev" and not uses_systemd_udev():
         files.pop()

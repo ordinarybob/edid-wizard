@@ -13,6 +13,9 @@ def stage_sources(path: Path) -> None:
     ignore = shutil.ignore_patterns("__pycache__", "_screenshots", "_artifacts", "*.pyc", ".pytest_cache")
     for name in ("edid_wizard", "tests", "examples", "scripts", "fixtures", "standards"):
         shutil.copytree(PROJECT / name, path / name, ignore=ignore)
+    for optional in ("packaging", ".github"):
+        if (PROJECT / optional).is_dir():
+            shutil.copytree(PROJECT / optional, path / optional, ignore=ignore)
     for item in PROJECT.iterdir():
         if item.is_file() and (item.name == "LICENSE" or item.suffix in {".in", ".md", ".py", ".txt", ".toml"}):
             shutil.copyfile(item, path / item.name)

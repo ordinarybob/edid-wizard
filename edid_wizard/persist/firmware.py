@@ -11,11 +11,14 @@ from typing import Any
 
 from .._bootloader_backends import (
     BootloaderBackend,
+    FirmwareMappings,
+    _has_managed_mappings,
     expected_firmware_mappings,
     has_stored_kernel_arg,
     verify_firmware_mappings,
 )
 from .._errors import BootloaderInvocationError, InitramfsRegenerateError, PersistError
+from .._immutable import check_firmware_host_allowed
 from .._initramfs_backends import (
     InitramfsBackend,
     default_search_releases,
@@ -30,7 +33,14 @@ from ..layout import MAX_EDID
 from . import _kernel
 from ._io import Snapshot, Transaction, remove_file
 from ._kernel import custom_firmware_directory
-from ._paths import FIRMWARE_DIR, GRACE_SCRIPT_DIR, GRACE_STATE_DIR, SERVICE_DIR, Paths
+from ._paths import (
+    FIRMWARE_DIR,
+    GRACE_SCRIPT_DIR,
+    GRACE_STATE_DIR,
+    SERVICE_DIR,
+    Paths,
+    effective_firmware_dir,
+)
 from ._result import InstallResult
 from ._state import Installation, digest, iter_journals
 from .cascade import InstallReview, installation_review
@@ -160,6 +170,7 @@ class FirmwareTarget:
     def preflight(self, *, replacing: bool) -> None:
         from . import require_firmware_support
 
+        check_firmware_host_allowed()
         releases = require_firmware_support(self.image)
         _check_search_order(Path(self.path), releases, self.image)
         self.loader.preflight(self.arg)
@@ -209,7 +220,7 @@ class FirmwareTarget:
             raise BootloaderInvocationError("Recovery entry did not verify")
 
     @contextmanager
-    def _regenerating(self, *, present: bool) -> Iterator[None]:
+    def _regenerating(self, *, present: bool) -> Iterator[FirmwareMappings | None]:
         # Capture peers before changing either adapter. A builder can alter
         # the loader or a registration even when every image still looks right.
         expected = expected_firmware_mappings(self.loader, self.arg, remove=not present)
@@ -218,7 +229,7 @@ class FirmwareTarget:
         # A replacement may reuse its unchanged hook without writing it.
         existing = (self.path,) if present and self.image.is_firmware_file_registered(self.path) else ()
         remember_firmware_registrations(self.image, registered + existing)
-        yield
+        yield expected
         # An injected adapter can expose recovery without enumerating mappings.
         kept_recovery = (
             expected is None and not present and self.loader.supports_recovery_entry
@@ -247,9 +258,9 @@ class FirmwareTarget:
             raise BootloaderInvocationError(
                 f"Cannot verify the original boot mapping for {self.arg}. Check the default boot entry before removal."
             )
-        with self._regenerating(present=False):
+        with self._regenerating(present=False) as expected:
             self.loader.remove_kernel_arg(self.arg)
-            if self.loader.supports_recovery_entry:
+            if self.loader.supports_recovery_entry and _should_remove_recovery_entry(self.loader, expected):
                 # The adapter keeps shared recovery assets until the last managed mapping is gone.
                 self.loader.remove_recovery_entry()
             self.image.unregister_firmware_file(self.path)
@@ -257,6 +268,19 @@ class FirmwareTarget:
                 remove_file(Path(self.path))
             else:
                 transaction.consume(Path(self.path))
+
+
+def _should_remove_recovery_entry(
+    loader: BootloaderBackend, expected: FirmwareMappings | None,
+) -> bool:
+    if expected is None:
+        return True
+    from .._extra_bootloaders import LimineBackend, RefindBackend
+    from .._uki_backends import UkiBootBackend
+
+    if isinstance(loader, (LimineBackend, RefindBackend, UkiBootBackend)):
+        return not _has_managed_mappings(expected.entries)
+    return True
 
 
 def install_firmware_edid(
@@ -270,7 +294,8 @@ def install_firmware_edid(
     """Commit a verified file, kernel mapping, image registration, image and supported recovery entry."""
     from ._manage import install
 
-    roots = Paths(state=grace_state_dir, firmware=firmware_dir, services=grace_service_dir, scripts=grace_script_dir)
+    resolved_fw = effective_firmware_dir(firmware_dir, bootloader=bootloader, initramfs=initramfs)
+    roots = Paths(state=grace_state_dir, firmware=resolved_fw, services=grace_service_dir, scripts=grace_script_dir)
     return install(
         connector, edid_data, "firmware", roots, confirm=confirm, grace=install_grace,
         expected_original=expected_original, bootloader=bootloader, initramfs=initramfs,
@@ -286,15 +311,16 @@ def remove_firmware_edid(
     """Remove only the connector's recorded installation, using its original backend pair."""
     from ._manage import remove
 
+    resolved_fw = effective_firmware_dir(firmware_dir, bootloader=bootloader, initramfs=initramfs)
     return remove(
-        connector, "firmware", Paths(state=grace_state_dir, firmware=firmware_dir), confirm=confirm,
+        connector, "firmware", Paths(state=grace_state_dir, firmware=resolved_fw), confirm=confirm,
         expected_installation_id=expected_installation_id, bootloader=bootloader, initramfs=initramfs,
     )
 
 
 def list_firmware_edids(
     *,
-    firmware_dir: str = "/lib/firmware/edid",
+    firmware_dir: str = FIRMWARE_DIR,
 ) -> list[dict[str, Any]]:
     """List installed firmware EDID files.
 
@@ -303,7 +329,7 @@ def list_firmware_edids(
       - ``path``: :class:`~pathlib.Path` to the file
       - ``size``: file size in bytes
     """
-    fw_dir = Path(firmware_dir)
+    fw_dir = Path(effective_firmware_dir(firmware_dir))
     if not fw_dir.is_dir():
         return []
 

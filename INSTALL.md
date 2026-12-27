@@ -1,10 +1,74 @@
 # Installation
 
-Use Linux with Python 3.10 or newer and its `venv` support. Work from the extracted source directory unless you already have a wheel. The CLI needs only the Python standard library at runtime. The local web editor adds Flask.
+EDID Wizard 0.5.0 runs on Linux with Python 3.10 or newer. The CLI uses only the Python standard library at runtime; the local web editor adds Flask.
 
-To check the published timing and format examples before installation, run `python3 -I -B standards/check.py .` from the extracted source directory. The source archive includes the [reference data](standards/README.md). You can use the application wheel on its own.
+For most Linux systems, install a native package from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) (build recipes also live in the [packaging directory](https://github.com/ordinarybob/edid-wizard/tree/main/packaging)). Native packages install `/usr/bin/edid-wizard`, the desktop application launcher, the app icon and scoped Polkit helpers automatically so one-click desktop authentication works out of the box.
+
+To check the published timing and format examples before installing from source, run `python3 -I -B standards/check.py .` from the extracted source directory. The source archive includes the [reference data](standards/README.md). You can use a native package or wheel on its own.
+
+## Native packages
+
+### Debian and Ubuntu (`.deb`)
+
+Download `edid-wizard_0.5.0-1_all.deb` from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it with `apt`:
+
+```bash
+sudo apt install ./edid-wizard_0.5.0-1_all.deb
+edid-wizard --version
+```
+
+You can launch **EDID Wizard** from your desktop application menu or run `edid-wizard gui`. No separate `install-polkit` step is needed.
+
+### Fedora, RHEL and openSUSE (`.rpm`)
+
+Download the `0.5.0` `.rpm` package from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it with `dnf`:
+
+```bash
+sudo dnf install ./edid-wizard-0.5.0-1*.noarch.rpm
+edid-wizard --version
+```
+
+On openSUSE, install the same package with `sudo zypper install ./edid-wizard-0.5.0-1*.noarch.rpm`.
+
+### Fedora Silverblue, Kinoite and Bazzite (`rpm-ostree`)
+
+Layer the `.rpm` package onto your OSTree system and reboot into the new deployment:
+
+```bash
+rpm-ostree install ./edid-wizard-0.5.0-1*.noarch.rpm
+systemctl reboot
+```
+
+After rebooting, `/usr/bin/edid-wizard`, the desktop launcher and Polkit helpers are available in the booted deployment. Boot-time firmware overrides use `rpm-ostree` kernel arguments and initramfs layering, taking effect on the next boot with rollback to the previous OSTree deployment if needed.
+
+### Arch Linux (AUR / `PKGBUILD`)
+
+Build and install from the [Arch packaging recipe](https://github.com/ordinarybob/edid-wizard/tree/main/packaging/arch) (or install `edid-wizard` with your AUR helper once published):
+
+```bash
+makepkg -si
+edid-wizard --version
+```
+
+This installs `/usr/bin/edid-wizard`, the desktop entry, icon and Polkit policy.
+
+### SteamOS and Steam Deck safe mode
+
+Do **not** run `steamos-readonly disable`. SteamOS uses an A/B read-only root filesystem that overwrites `/usr`, `/lib/firmware` and GRUB on OS updates. Because of this, EDID Wizard blocks firmware persistence on SteamOS and uses `/var/opt/edid-wizard` as its persistent administrator installation path.
+
+Download the `0.5.0` wheel from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it into `/var/opt/edid-wizard`:
+
+```bash
+sudo /usr/bin/python3 -I -m venv /var/opt/edid-wizard
+sudo /var/opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.5.0-py3-none-any.whl
+sudo /var/opt/edid-wizard/bin/edid-wizard --version
+```
+
+To also run the web editor from that environment, install the downloaded web wheels the same way as in [Optional administrator web session](#optional-administrator-web-session). When saving a startup override on SteamOS, set `ew=/var/opt/edid-wizard/bin/edid-wizard` and choose `--method systemd` or `--method udev`. Overrides under `/var/opt/edid-wizard`, `/etc/systemd/system`, `/etc/udev/rules.d` and `/var/lib/edid-wizard` survive SteamOS updates without touching the read-only root.
 
 ## Personal installation
+
+Use a virtual environment with Python 3.10 or newer and its `venv` support if you prefer a per-user installation from PyPI, a local wheel or the source archive.
 
 ```bash
 python3 -m venv .venv
@@ -14,10 +78,10 @@ edid-wizard --version
 edid-wizard --help
 ```
 
-For a **local wheel**, create and activate the environment as above. Replace the install line with the following, adjusting the path to your copy.
+To install from **PyPI**, replace the install line with `python -m pip install "edid-wizard[gui]"`. For a **local wheel**, create and activate the environment as above and replace the install line with the following, adjusting the path to your copy.
 
 ```bash
-python -m pip install "./dist/edid_wizard-0.4.0-py3-none-any.whl[gui]"
+python -m pip install "./dist/edid_wizard-0.5.0-py3-none-any.whl[gui]"
 ```
 
 Omit `[gui]` for the CLI alone. Extract the source archive for the documentation, example plans, desktop launcher and offline sample. In later sessions, activate the same environment or run `.venv/bin/edid-wizard` directly. Run `python -I -m edid_wizard --version` to check the installed package even from a directory containing another source copy.
@@ -38,7 +102,7 @@ printf '%s\n' "$launcher"
 "$launcher" --version
 ```
 
-Check that the version is `0.4.0`. From the extracted source directory, copy the template only if you have no personal entry yet.
+Check that the version is `0.5.0`. From the extracted source directory, copy the template only if you have no personal entry yet.
 
 ```bash
 entry="$HOME/.local/share/applications/edid-wizard.desktop"
@@ -52,20 +116,22 @@ For both new installations and upgrades, edit `~/.local/share/applications/edid-
 
 ## Administrator installation
 
-Prepare a trusted, non-editable wheel for privileged operations. Systemd, udev and next-boot trials require an interpreter and package available at boot. The installer checks ownership, permissions, path and an isolated import. A working personal virtual environment can fail these checks.
+If you installed a native `.deb`, `.rpm` or Arch package above, `/usr/bin/edid-wizard` and its Polkit helpers are already installed as root-owned system files and you can skip the manual `/opt/edid-wizard` setup below.
 
-Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.4.0 wheel.
+Otherwise, prepare a trusted, non-editable wheel for privileged operations. Systemd, udev and next-boot trials require an interpreter and package available at boot. The installer checks ownership, permissions, path and an isolated import. A working personal virtual environment can fail these checks.
+
+Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.5.0 wheel.
 
 ```bash
 python -m pip install build
 python -m build
 ```
 
-For a new installation under `/opt`, run the following from the directory containing `dist/`. Inspect the wheel and destination before granting admin privileges. Use your system’s root-owned Python 3 executable if it differs from `/usr/bin/python3`.
+For a new installation under `/opt` (or `/var/opt/edid-wizard` on SteamOS), run the following from the directory containing `dist/`. Inspect the wheel and destination before granting admin privileges. Use your system’s root-owned Python 3 executable if it differs from `/usr/bin/python3`.
 
 ```bash
 sudo /usr/bin/python3 -I -m venv /opt/edid-wizard
-sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.4.0-py3-none-any.whl
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.5.0-py3-none-any.whl
 sudo /opt/edid-wizard/bin/python -I -m edid_wizard --version
 sudo /opt/edid-wizard/bin/edid-wizard grace-revert --help
 ```
@@ -205,13 +271,13 @@ Review all recipients and follow [the same confirmation procedure](#apply-an-ove
 The installation above provides the CLI. To use **Test on display** or **Review installation** directly from the browser, also install the web dependencies. As a normal user with the same Python version, [download the wheels](https://pip.pypa.io/en/stable/cli/pip_download/) into a new directory.
 
 ```bash
-python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.4.0-py3-none-any.whl[gui]"
+python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.5.0-py3-none-any.whl[gui]"
 ```
 
 Review the files, then [install from the local directory](https://pip.pypa.io/en/stable/cli/pip_install/) and start the server in a private, interactive terminal.
 
 ```bash
-sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.4.0"
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.5.0"
 sudo /opt/edid-wizard/bin/edid-wizard gui --port 0 --no-browser
 ```
 
@@ -228,9 +294,9 @@ The root server always leaves browser launch to you. Open its private link in yo
 | Firmware | A supported boot configuration, selected kernels with `CONFIG_DRM_LOAD_EDID_FIRMWARE=y`, and a supported initramfs generator with inspectable output |
 | `persist --grace` | A working systemd boot, boot IDs, persistent state and the checked recovery interpreter |
 
-Firmware support covers editable Type #1 entries for active systemd-boot and grubby, plus supported GRUB configurations using `update-grub` or `grub-mkconfig`. The image adapters use `update-initramfs`, `dracut`, `mkinitcpio` or `booster`. Depending on image compression, verification may also need `zstd`, `lz4` or `lzop`. Ambiguous boot targets, unsupported layouts such as a unified kernel image without a separate initrd, and unverified kernel support stop the firmware operation.
+Firmware support covers editable Type #1 entries for active `systemd-boot` and `grubby`, supported GRUB configurations using `update-grub` or `grub-mkconfig`, Limine (`limine.conf`), rEFInd (`/boot/refind_linux.conf`), Unified Kernel Images (UKIs) when Secure Boot is disabled or `sbctl` local signing keys are configured, and atomic `rpm-ostree` systems (Fedora Silverblue, Kinoite, Bazzite). The image adapters use `update-initramfs`, `dracut`, `mkinitcpio`, `booster` or `rpm-ostree` initramfs layering. Depending on image compression, verification may also need `zstd`, `lz4` or `lzop`. On SteamOS and other non-OSTree read-only root filesystems, firmware persistence is refused so OS updates cannot wipe boot overrides; use `--method systemd` or `--method udev` instead. Ambiguous boot targets, unsigned UKIs when Secure Boot is enabled (or cannot be verified), and unverified kernel support stop the firmware operation.
 
-The wizard checks the EFI `LoaderInfo` variable first. If it provides no usable identity, the wizard checks the current boot loader’s **Product** in `bootctl status`. The wizard selects systemd-boot only when EFI or a successful `bootctl status` identifies it. Even if `bootctl` fails or times out, a partial report naming systemd-boot rules out GRUB. If the check identifies an unsupported loader such as rEFInd or Limine, firmware installation stops even when GRUB tools are installed.
+The wizard checks the EFI `LoaderInfo` variable first. If it provides no usable identity, the wizard checks the current boot loader’s **Product** in `bootctl status`. It selects `systemd-boot`, Limine or rEFInd only when the active loader identity and configuration files agree. Even if `bootctl` fails or times out, a partial report naming another loader rules out GRUB. If the check identifies an unrecognized competing loader, firmware installation stops even when GRUB tools are installed.
 
 The wizard can check a GRUB configuration when the loader identifies itself as GRUB or when neither source identifies a loader, as on some BIOS systems. Installed tools and a valid local menu cannot prove that GRUB started this system or that the next boot will use that menu. Match the [reviewed boot targets](QUICKSTART.md#configure-a-boot-trial) to the entry you actually use before installing.
 
@@ -244,7 +310,7 @@ Use the [quick start](QUICKSTART.md) to preview and test before installation. Se
 
 1. Undo any temporary [single](TROUBLESHOOTING.md#undo-a-temporary-override) or [group](TROUBLESHOOTING.md#undo-a-group-trial) trials and stop the web server with **Stop server** in the web editor (or Ctrl+C in a terminal) after recovery finishes.
 2. If you used startup overrides, keep the administrator CLI installed. Run `sudo /opt/edid-wizard/bin/edid-wizard persist-status --json` and check every installation, including unplugged displays. Remove [one installation](QUICKSTART.md#remove-an-installation), [selected systemd installations](QUICKSTART.md#remove-several-systemd-installations) or [all reviewed installations](QUICKSTART.md#remove-all-saved-installations). Reboot, check the picture and repeat the status check. Resolve any discovery error, remaining installation, [interrupted operation](TROUBLESHOOTING.md#undo-a-group-trial) or [pending service reload](TROUBLESHOOTING.md#a-service-reload-failed-during-rollback) before removing the CLI.
-3. If you installed the Polkit policy, remove it before uninstalling the administrator CLI:
+3. If you installed EDID Wizard via a native package, remove it with your distribution’s package manager (`sudo apt remove edid-wizard`, `sudo dnf remove edid-wizard`, `rpm-ostree uninstall edid-wizard`, or `sudo pacman -R edid-wizard`), which also removes its packaged Polkit policy and desktop launcher. Otherwise, if you installed the Polkit policy manually, remove it before uninstalling the administrator CLI:
 
 ```bash
 ew=/opt/edid-wizard/bin/edid-wizard
@@ -252,7 +318,7 @@ sudo "$ew" uninstall-polkit --dry-run
 sudo "$ew" uninstall-polkit --confirm
 ```
 
-4. If you installed the optional launcher, remove your copy of `~/.local/share/applications/edid-wizard.desktop`. Run the applicable commands below. Check the package path at each prompt. Substitute your own virtual environment paths if needed.
+4. For wheel or source installations, remove your copy of `~/.local/share/applications/edid-wizard.desktop` if you created one, and run the applicable commands below. Check the package path at each prompt. Substitute `/var/opt/edid-wizard` on SteamOS or your own virtual environment paths if needed.
 
 ```bash
 .venv/bin/python -I -m pip uninstall edid-wizard

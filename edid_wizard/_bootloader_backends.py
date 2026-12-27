@@ -1928,10 +1928,18 @@ def _bls_mappings(entries: dict[Path, str]) -> tuple[tuple[Path, tuple[str, ...]
     return tuple((path, tuple(_effective_mappings(_fields(text, "options")))) for path, text in entries.items())
 
 
+def _has_managed_mappings(entries: tuple[tuple[Path, tuple[str, ...]], ...]) -> bool:
+    return any(_WIZARD_MAPPING.fullmatch(value) for _, values in entries for value in values)
+
+
 def expected_firmware_mappings(
     loader: BootloaderBackend, arg: str, *, remove: bool,
 ) -> FirmwareMappings | None:
     """Plan the edit before a generator can change its own inputs or another display's recovery."""
+    from ._extra_bootloaders import LimineBackend, RefindBackend, _read_regular_text
+    from ._ostree_backends import RpmOstreeBootBackend
+    from ._uki_backends import UkiBootBackend, _decode_uki_cmdline
+
     if isinstance(loader, _BLSRecoveryMixin):
         plan = loader._plan(arg, remove=remove)
         entries = _bls_mappings(plan)
@@ -1946,6 +1954,51 @@ def expected_firmware_mappings(
         entries = ((defaults, tuple(_effective_mappings(_extract_managed_args(planned)))),)
         if loader._files is not None:
             for path in (defaults, Path(loader.grub_cfg_path), loader._grub_d_recovery_path()):
+                loader._files.remember(path)
+    elif isinstance(loader, RpmOstreeBootBackend):
+        current = loader.current_mappings()
+        planned_rows = _edit_options([f"{_EDID}{','.join(current)}" if current else ""], arg, remove=remove)
+        entries = ((Path(loader.ostree_marker), tuple(_effective_mappings(planned_rows))),)
+    elif isinstance(loader, LimineBackend):
+        path = loader.config_path
+        text = _read_regular_text(path, "Limine config")
+        planned_text = loader._plan_edit(text, path, arg, remove=remove)
+        entries = tuple(
+            (path, tuple(_effective_mappings([val for _, _, val, _ in entry.cmdline_lines])))
+            for entry in loader._linux_entries(planned_text, path)
+        )
+        if loader._files is not None:
+            loader._files.remember(path)
+    elif isinstance(loader, RefindBackend):
+        path = loader._linux_conf_path
+        text = _read_regular_text(path, "rEFInd linux config")
+        planned_text, _ = loader._plan_edit(text, arg, remove=remove)
+        entries = tuple(
+            (path, tuple(_effective_mappings([stanza.options])))
+            for stanza in loader._normal_stanzas(planned_text)
+        )
+        if loader._files is not None:
+            loader._files.remember(path)
+            refind_conf = loader._resolve_refind_conf_path()
+            if refind_conf is not None:
+                loader._files.remember(refind_conf)
+    elif isinstance(loader, UkiBootBackend):
+        efi = loader.uki_path
+        sections = loader._inspect_efi(efi)
+        try:
+            uki_cmdline = _decode_uki_cmdline(sections[".cmdline"])
+        except (ValueError, UnicodeError) as exc:
+            raise BootloaderInvocationError(f"Unreadable .cmdline section in {efi}: {exc}") from exc
+        dropin_text = loader._read_dropin_text().strip()
+        if not remove:
+            _check_firmware_options([uki_cmdline])
+            if dropin_text:
+                _check_firmware_options([dropin_text])
+        source = dropin_text if dropin_text and _effective_mappings([dropin_text]) else uki_cmdline
+        planned_rows = _edit_options([source], arg, remove=remove)
+        entries = ((efi, tuple(_effective_mappings(planned_rows))),)
+        if loader._files is not None:
+            for path in (efi, loader.recovery_uki_path(), loader._cmdline_dropin_path()):
                 loader._files.remember(path)
     else:
         return None
@@ -1963,6 +2016,10 @@ def verify_firmware_mappings(loader: BootloaderBackend, expected: FirmwareMappin
     """Reject late generator drift and report whether a managed recovery entry must survive."""
     if expected is None:
         return False
+    from ._extra_bootloaders import LimineBackend, RefindBackend, _read_regular_text
+    from ._ostree_backends import RpmOstreeBootBackend
+    from ._uki_backends import UkiBootBackend, _decode_uki_cmdline
+
     check_options = any(values for _, values in expected.entries)
     if isinstance(loader, _BLSRecoveryMixin):
         entries = loader._entries(check_options=check_options)
@@ -1977,6 +2034,46 @@ def verify_firmware_mappings(loader: BootloaderBackend, expected: FirmwareMappin
         values = tuple(_effective_mappings(args))
         actual = ((Path(loader.grub_default_path), values),)
         managed = bool(values)
+    elif isinstance(loader, RpmOstreeBootBackend):
+        values = loader.current_mappings()
+        actual = ((Path(loader.ostree_marker), values),)
+        managed = _has_managed_mappings(actual)
+    elif isinstance(loader, LimineBackend):
+        path = loader.config_path
+        text = _read_regular_text(path, "Limine config")
+        linux_entries = loader._linux_entries(text, path)
+        if check_options:
+            for entry in linux_entries:
+                _check_firmware_options([val for _, _, val, _ in entry.cmdline_lines])
+        actual = tuple(
+            (path, tuple(_effective_mappings([val for _, _, val, _ in entry.cmdline_lines])))
+            for entry in linux_entries
+        )
+        managed = _has_managed_mappings(actual)
+    elif isinstance(loader, RefindBackend):
+        path = loader._linux_conf_path
+        text = _read_regular_text(path, "rEFInd linux config")
+        stanzas = loader._normal_stanzas(text)
+        if check_options:
+            for stanza in stanzas:
+                _check_firmware_options([stanza.options])
+        actual = tuple(
+            (path, tuple(_effective_mappings([stanza.options])))
+            for stanza in stanzas
+        )
+        managed = _has_managed_mappings(actual)
+    elif isinstance(loader, UkiBootBackend):
+        efi = loader.uki_path
+        sections = loader._inspect_efi(efi)
+        try:
+            uki_cmdline = _decode_uki_cmdline(sections[".cmdline"])
+        except (ValueError, UnicodeError) as exc:
+            raise BootloaderInvocationError(f"Unreadable .cmdline section in {efi}: {exc}") from exc
+        if check_options:
+            _check_firmware_options([uki_cmdline])
+        values = tuple(_effective_mappings([uki_cmdline]))
+        actual = ((efi, values),)
+        managed = _has_managed_mappings(actual)
     else:
         raise BootloaderInvocationError("Bootloader changed during firmware regeneration")
     if actual != expected.entries:
@@ -1986,7 +2083,13 @@ def verify_firmware_mappings(loader: BootloaderBackend, expected: FirmwareMappin
 
 def has_stored_kernel_arg(loader: BootloaderBackend, arg: str) -> bool | None:
     """Verify the exact managed option before or after removing a recorded installation."""
-    if isinstance(loader, (_BLSRecoveryMixin, _DefaultGrubMixin)):
+    from ._extra_bootloaders import LimineBackend, RefindBackend
+    from ._uki_backends import UkiBootBackend
+
+    if isinstance(
+        loader,
+        (_BLSRecoveryMixin, _DefaultGrubMixin, LimineBackend, RefindBackend, UkiBootBackend),
+    ):
         return loader.has_kernel_arg(arg, for_removal=True)
     return loader.has_kernel_arg(arg)
 

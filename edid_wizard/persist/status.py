@@ -9,10 +9,20 @@ from typing import Any
 from .. import system
 from .._bootloader_backends import kernel_arg_present
 from .._errors import PersistError
+from .._extra_bootloaders import assess_uki_safety
+from .._immutable import detect_host_environment
 from .._naming import validate_connector
 from ._io import pending_group, regular_file, service_enabled
 from ._kernel import running_firmware_mapping, running_kernel_support
-from ._paths import FIRMWARE_DIR, GRACE_STATE_DIR, OVERRIDE_DIR, RULES_DIR, SERVICE_DIR, Paths
+from ._paths import (
+    FIRMWARE_DIR,
+    GRACE_STATE_DIR,
+    OVERRIDE_DIR,
+    RULES_DIR,
+    SERVICE_DIR,
+    Paths,
+    effective_firmware_dir,
+)
 from ._reload import service_reload_id
 from ._state import Installation, boot_id, check_unmanaged_firmware, digest, read_installation, writer_conflict
 from .firmware import _check_search_order, check_firmware_selector, get_firmware_kernel_param
@@ -64,6 +74,7 @@ def get_persistence_status(
 
     validate_connector(connector)
     issues: list[str] = []
+    firmware_dir = effective_firmware_dir(firmware_dir)
     roots = Paths(state=state_dir, firmware=firmware_dir, overrides=edid_dir, rules=rules_dir, services=service_dir)
     record = None
     owner_unreadable = False
@@ -362,6 +373,16 @@ def get_persistence_status(
         label = "oneshot_consumed"
     else:
         label = _compute_state_label(persisted, effective if active else None, loaded_hex)
+    host_env_dict: dict[str, Any] | None
+    try:
+        host_env_dict = detect_host_environment().to_dict()
+    except (OSError, ValueError):
+        host_env_dict = None
+    secure_boot_dict: dict[str, Any] | None
+    try:
+        secure_boot_dict = assess_uki_safety().to_dict()
+    except (OSError, ValueError):
+        secure_boot_dict = None
     return {
         "service_reload_id": reload_id,
         "transaction_pending": transaction_pending,
@@ -398,6 +419,8 @@ def get_persistence_status(
         "udev_oneshot": one,
         "edid_override_path": str(local) if has_local else None,
         "desktop_environment": detect_desktop_environment(),
+        "host_environment": host_env_dict,
+        "secure_boot": secure_boot_dict,
         "persisted_hex": persisted,
         "persisted_hex_source": source,
         "effective_hex": effective,

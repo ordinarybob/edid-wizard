@@ -5,7 +5,7 @@
   CLI + local web editor · CRU-compatible · reversible live tests &amp; boot recovery · never touches monitor EEPROM</p>
 
   <p>
-    <a href="https://github.com/ordinarybob/edid-wizard/releases/latest"><img src="https://img.shields.io/badge/release-v0.4.0-6cb6ff" alt="Release v0.4.0"></a>
+    <a href="https://github.com/ordinarybob/edid-wizard/releases/latest"><img src="https://img.shields.io/badge/release-v0.5.0-6cb6ff" alt="Release v0.5.0"></a>
     <img src="https://img.shields.io/badge/platform-Linux-3b82f6" alt="Platform Linux">
     <img src="https://img.shields.io/badge/python-3.10%2B-3776ab" alt="Python 3.10+">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="MIT License"></a>
@@ -48,7 +48,7 @@ See [Safety principles](PRINCIPLES.md) and [Troubleshooting](TROUBLESHOOTING.md)
 - **One-click desktop workflow:** Launches straight into your browser from the desktop icon with a **Stop server** button and optional Polkit authentication (falling back cleanly to terminal `sudo` commands when unconfigured).
 - **Broad display support:** EDID 1.3/1.4, CTA-861, HDMI 2.1 (FRL, VRR, QMS, DSC), HDR10 / HDR10+ / Dolby Vision / HDR Vivid, DisplayID 1.3 & 2.x (including tiled displays), VTB-EXT, and CVT / CVT-RB / CVT-RB2 / GTF timing calculators.
 - **CRU compatibility:** Import, inspect, repair, and export `.bin`, `.dat`, `.inf`, and CRU 1.5.3 clipboard/extension formats while preserving unknown blocks where safe.
-- **Flexible Linux overrides:** Test live on one or several displays at once, or install startup overrides through `udev`, `systemd`, or early-boot firmware across GRUB, `systemd-boot`, `update-initramfs`, `dracut`, `mkinitcpio`, and `booster`.
+- **Flexible Linux overrides:** Test live on one or several displays at once, or install startup overrides through `udev`, `systemd`, or early-boot firmware across GRUB, `systemd-boot`, Unified Kernel Images (with Secure Boot awareness), Limine, rEFInd, `rpm-ostree` (Fedora Silverblue, Kinoite, Bazzite), `update-initramfs`, `dracut`, `mkinitcpio`, and `booster`, plus SteamOS safe mode without unlocking the root filesystem.
 - **Lightweight:** Pure Python standard library for the CLI; optional Flask for the local web editor (bound to `127.0.0.1` with a private per-launch link).
 
 ---
@@ -59,21 +59,28 @@ Requires **Linux** and **Python 3.10 or newer**.
 
 ### Install
 
-```bash
-git clone https://github.com/ordinarybob/edid-wizard.git
-cd edid-wizard
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install ".[gui]"
-```
+Prebuilt native packages (with CLI, desktop icon, and one-click Polkit authentication preconfigured) and Python packages are available on [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest):
 
-Omit `[gui]` if you only want the command-line tool. Prebuilt packages are also available on [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest):
+- **Debian / Ubuntu:**
+  ```bash
+  sudo apt install ./edid-wizard_0.5.0-1_all.deb
+  ```
+- **Fedora / RHEL / openSUSE:**
+  ```bash
+  sudo dnf install ./edid-wizard-0.5.0-1.fc42.noarch.rpm
+  ```
+- **Fedora Silverblue / Kinoite / Bazzite (`rpm-ostree`):**
+  ```bash
+  rpm-ostree install ./edid-wizard-0.5.0-1.fc42.noarch.rpm
+  ```
+- **Arch Linux:** build with the included [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) (`makepkg -si`).
+- **SteamOS / Steam Deck:** install into `/var/opt/edid-wizard` using `--method systemd` or `--method udev` so overrides survive OS updates without disabling `steamos-readonly` — see [SteamOS safe mode](INSTALL.md#steamos-and-steam-deck-safe-mode).
+- **From source or Python wheel:**
+  ```bash
+  python -m pip install "./edid_wizard-0.5.0-py3-none-any.whl[gui]"
+  ```
 
-```bash
-python -m pip install "./edid_wizard-0.4.0-py3-none-any.whl[gui]"
-```
-
-For privileged live tests, one-click Polkit authentication, or boot-time overrides, see the root-owned `/opt/edid-wizard` setup in [Installation](INSTALL.md#administrator-installation).
+Omit `[gui]` if you only want the command-line tool. For manual root-owned `/opt/edid-wizard` installation or Polkit setup from a wheel, see [Installation](INSTALL.md).
 
 ### Launch the local web editor
 

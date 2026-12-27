@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .._backend_cascade import first_probing_backend, probing_backends
 from .._bootloader_backends import (
@@ -19,6 +19,8 @@ from .._errors import (
     NoSupportedInitramfsError,
     PersistError,
 )
+from .._extra_bootloaders import LimineBackend, RefindBackend
+from .._immutable import check_firmware_host_allowed
 from .._initramfs_backends import (
     BoosterBackend,
     DracutBackend,
@@ -27,18 +29,26 @@ from .._initramfs_backends import (
     UpdateInitramfsBackend,
 )
 from .._logging import get_logger
-from ._paths import Paths, _debugfs_path_for_connector
+from .._ostree_backends import RpmOstreeBootBackend, RpmOstreeInitramfsBackend
+from .._uki_backends import UkiBootBackend, UkiInitramfsBackend
+from ._paths import Paths, _debugfs_path_for_connector, effective_firmware_dir
 
 logger = get_logger(__name__)
 
 
 _BOOTLOADER_BACKEND_CASCADE: tuple[type[BootloaderBackend], ...] = (
+    RpmOstreeBootBackend,
     GrubbyBackend,
+    UkiBootBackend,
     SystemdBootBackend,
+    LimineBackend,
+    RefindBackend,
     UpdateGrubBackend,
     GrubMkconfigBackend,
 )
 _INITRAMFS_BACKEND_CASCADE: tuple[type[InitramfsBackend], ...] = (
+    RpmOstreeInitramfsBackend,
+    UkiInitramfsBackend,
     DracutBackend,
     UpdateInitramfsBackend,
     MkinitcpioBackend,
@@ -100,6 +110,8 @@ def firmware_backends(
     """Resolve firmware independently of debugfs. Optional names pin existing ownership."""
     from .._initramfs_backends import select_image_backend
 
+    check_firmware_host_allowed()
+
     def _select_probe_err(cls: type, err: BaseException) -> None:
         logger.warning(
             "%s.probe() raised — treating as not-present: %s",
@@ -134,8 +146,9 @@ def firmware_backends(
     if bootloader is None:
         raise NoSupportedBootloaderError(
             "No supported bootloader manager found on this system. "
-            "The firmware install path requires one of: grubby, "
-            "systemd-boot (active), update-grub, or grub-mkconfig. "
+            "The firmware install path requires one of: rpm-ostree, grubby, "
+            "UKI (systemd-boot), systemd-boot (active), Limine, rEFInd, "
+            "update-grub, or grub-mkconfig. "
             "Manual install: add `drm.edid_firmware=<conn>:edid/<file>` "
             "to your kernel cmdline and embed the EDID file in the "
             "initramfs."
@@ -148,7 +161,8 @@ def firmware_backends(
     ))
     if not candidates:
         raise NoSupportedInitramfsError(
-            "No supported initramfs manager found. Expected dracut, update-initramfs, mkinitcpio or booster."
+            "No supported initramfs manager found. "
+            "Expected rpm-ostree, UKI, dracut, update-initramfs, mkinitcpio, or booster."
         )
     return bootloader, select_image_backend(bootloader, candidates)
 
@@ -305,7 +319,12 @@ def preflight_candidate(
         raise ValueError("Select a supported installation method before checking this EDID")
     if oneshot and (grace or method != "udev"):
         raise ValueError("One-shot requires udev and cannot be combined with grace")
-    roots = roots or Paths()
+    if roots is None:
+        roots = Paths()
+        if method == "firmware":
+            resolved_fw = effective_firmware_dir(roots.firmware, bootloader=bootloader, initramfs=initramfs)
+            if resolved_fw != roots.firmware:
+                roots = replace(roots, firmware=resolved_fw)
     try:
         check_pending(connector, roots)
         record, previous, _, _ = prepare_record(

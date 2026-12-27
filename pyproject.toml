@@ -28,6 +28,12 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.urls]
+Homepage = "https://github.com/ordinarybob/edid-wizard"
+Repository = "https://github.com/ordinarybob/edid-wizard"
+Issues = "https://github.com/ordinarybob/edid-wizard/issues"
+Changelog = "https://github.com/ordinarybob/edid-wizard/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 dev = [
     "build>=1", "setuptools>=77.0.3", "wheel", "flask>=3.1", "pytest>=8",
