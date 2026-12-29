@@ -79,7 +79,7 @@
             if (!detail?.needs_sudo && !detail?.rollback_failed && !detail?.backup_path) return;
             const backup = detail.backup_path ? `\nRecovery backup: ${detail.backup_path}` : "";
             const action = detail.needs_sudo
-                ? "The browser cannot gain privileges. Export a reviewed file first. Use a privileged local command only after checking the target and file."
+                ? "Administrator access is needed, and desktop authentication (Polkit) is not configured for this installation. Export a reviewed file first, or run the preview command with sudo in a terminal."
                 : "Check the reported display state before attempting another change.";
             const text = `${message}\n${action}${backup}`;
             ui.dialog({title: detail.rollback_failed ? "Recovery needs attention" : "Display change unavailable",
@@ -104,7 +104,7 @@
         let response;
         try {
             response = await fetch(url, {...options, method, headers, redirect: "error",
-                credentials: "same-origin", mode: "same-origin", cache: "no-store", referrerPolicy: "no-referrer"});
+                credentials: "same-origin", mode: "same-origin", cache: "no-store", referrerPolicy: "same-origin"});
         } catch (error) {
             if (error?.name === "AbortError") throw error;
             throw failure("The local server did not respond. Check the current state before trying again.", null, 0);
@@ -121,7 +121,7 @@
             try { data = await response.json(); } catch (_) { /* Handle an incomplete response below. */ }
         }
         if (!response.ok || !data || typeof data !== "object") {
-            const fallback = response.status === 401 ? "Session expired. Open the new private launch link." :
+            const fallback = response.status === 401 ? "Session expired. Re-launch EDID Wizard from your application menu or open the current launch link from your terminal." :
                 response.status === 403 ? "Access denied. Verify the local session and permissions." :
                     "Incomplete response from the local editor.";
             const message = typeof data?.error === "string" ? data.error : fallback;
@@ -378,13 +378,30 @@
         if (!Array.isArray(names) || !names.every(name => typeof name === "string")) {
             throw new Error("The connector inventory is unavailable.");
         }
+        const connectedSet = !identify && Array.isArray(result.connected)
+            ? new Set(result.connected.filter(name => typeof name === "string"))
+            : new Set();
         const previous = selector.value;
         identities = displays;
-        connectors = [...new Set(names)];
-        const options = connectors.map(name => new Option(displays.get(name)?.label || name, name));
+        const uniqueNames = [...new Set(names)];
+        connectors = !identify && connectedSet.size > 0
+            ? [...uniqueNames.filter(name => connectedSet.has(name)),
+                ...uniqueNames.filter(name => !connectedSet.has(name))]
+            : uniqueNames;
+        const options = connectors.map(name => {
+            if (identify) return new Option(displays.get(name)?.label || name, name);
+            const label = connectedSet.size > 0
+                ? `${name} · ${connectedSet.has(name) ? "connected" : "disconnected"}`
+                : name;
+            return new Option(label, name);
+        });
         if (!options.length) options.push(new Option("No connectors found", ""));
         selector.replaceChildren(...options);
-        if (connectors.includes(previous)) selector.value = previous;
+        if (identify && !original && !loading && !displays.get(previous)?.digest && result.connected_displays.length > 0) {
+            selector.value = result.connected_displays[0].connector;
+        } else if (connectors.includes(previous)) {
+            selector.value = previous;
+        }
         selector.disabled = !connectors.length;
         if (previous && previous !== selector.value && (loading || original?.origin.connector)) selected();
         else if (identify && bound && displays.get(previous)?.digest !== original.origin.original_sha256) {
@@ -1411,6 +1428,7 @@
         const expert = mode === "expert";
         if (!expert && forms.hasOpenEntry()) {
             notify(openEntryNotice, "warning");
+            document.querySelector("#mod-panels .mod-sub-form:not([hidden])")?.scrollIntoView({block: "nearest"});
             return false;
         }
         document.body.classList.toggle("expert-mode", expert);
@@ -1487,6 +1505,7 @@
     for (const button of document.querySelectorAll("#mode-toggle [data-mode]")) {
         button.addEventListener("click", () => setMode(button.dataset.mode));
     }
+    $("expert-back-quick-btn").addEventListener("click", () => setMode("quick"));
     let mode;
     try { mode = localStorage.getItem(modeKey); } catch (_) { /* Quick fix by default. */ }
     setMode(mode);

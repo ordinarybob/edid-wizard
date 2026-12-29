@@ -48,7 +48,7 @@ _HEADERS = {
     ),
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
     "Cache-Control": "no-store, max-age=0",
     "Cross-Origin-Resource-Policy": "same-origin",
@@ -343,21 +343,23 @@ class Reviews:
         return deliveries
 
 
-def _local(app: Flask) -> bool:
+def _local_failure(app: Flask) -> str | None:
     try:
         address = ipaddress.ip_address(request.remote_addr or "")
     except ValueError:
-        return False
+        return "host"
     if not address.is_loopback:
-        return False
+        return "host"
     port = app.config["EDID_WIZARD_PORT"]
     suffix = "" if port == 80 else f":{port}"
     host = request.environ.get("HTTP_HOST", "").lower()
     allowed = {"127.0.0.1", "localhost", "[::1]"}
     if host not in {name + suffix for name in allowed}:
-        return False
+        return "host"
     origin = request.headers.get("Origin")
-    return origin is None or origin.lower() == f"{request.scheme}://{host}"
+    if origin is not None and origin.lower() != f"{request.scheme}://{host}":
+        return "origin"
+    return None
 
 
 def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
@@ -436,9 +438,20 @@ def protect(app: Flask) -> None:
     def guard() -> None:
         g.started_ns = time.monotonic_ns()
         g.request_id = secrets.token_hex(8)
-        if not _local(app):
+        local_error = _local_failure(app)
+        if local_error is not None:
             g.refusal = "host_not_allowed"
-            abort(403, "Open the URL printed at startup. Only requests from the local editor address are allowed.")
+            if local_error == "origin":
+                abort(
+                    403,
+                    "Your browser blocked or omitted the local page origin for this request. "
+                    "Reload the page or re-launch EDID Wizard.",
+                )
+            abort(
+                403,
+                "Open the URL from your terminal or re-launch EDID Wizard from your application menu. "
+                "Only requests to this computer's local editor address are allowed.",
+            )
         if request.args and not (request.endpoint == "api_persist_status" and request.method == "GET"):
             abort(400, "This endpoint does not accept query parameters.")
         if request.content_length and request.content_length > app.config["MAX_CONTENT_LENGTH"]:
@@ -449,7 +462,11 @@ def protect(app: Flask) -> None:
         if session and session.get("origin") != request.host_url:
             session.clear()
         if request.endpoint not in ("index", "api_login", "api_csrf_token") and not session.get("owner"):
-            abort(401, "Open the editor using the launch link printed by the command line.")
+            abort(
+                401,
+                "Your local session is not signed in. Re-launch EDID Wizard from your application menu "
+                "or open the launch link from your terminal.",
+            )
         if "csrf_token" not in session:
             session.update(origin=request.host_url, csrf_token=secrets.token_urlsafe(32))
         if request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -472,7 +489,10 @@ def protect(app: Flask) -> None:
     def api_login() -> Response:
         data = body("token")
         if not matches(data["token"], app.config.get("EDID_WIZARD_AUTH_TOKEN")):
-            abort(401, "Invalid launch token. Use the current link from the command line.")
+            abort(
+                401,
+                "Invalid launch token. Re-launch EDID Wizard or use the current launch link from your terminal.",
+            )
         session.clear()
         session.update(origin=request.host_url, owner=secrets.token_hex(24), csrf_token=secrets.token_urlsafe(32))
         return jsonify(success=True, csrf_token=session["csrf_token"])

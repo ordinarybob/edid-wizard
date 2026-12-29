@@ -15,10 +15,14 @@
 
     <!-- Center Panel: Modification Controls -->
     <section id="center-panel" aria-labelledby="mod-title">
-        <h2 id="mod-title">Display editor</h2>
+        <div class="expert-panel-bar">
+            <h2 id="mod-title">Display editor</h2>
+            <button type="button" id="expert-back-quick-btn" class="mod-btn mod-btn-secondary"
+                    title="Return to the guided Quick fix view">&larr; Back to Quick fix</button>
+        </div>
         <section id="organizer" aria-label="Resolution and extension editor" hidden></section>
         <div id="mod-panels">
-            <div class="placeholder" id="mod-placeholder">Load an EDID to enable editing controls.</div>
+            <div class="placeholder" id="mod-placeholder">Read a display or open a file above to edit its EDID, or choose Back to Quick fix for step-by-step guidance.</div>
 
             {% include 'partials/mod_sections/base.html' %}
             {% include 'partials/mod_sections/dtd.html' %}

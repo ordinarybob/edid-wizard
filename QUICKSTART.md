@@ -1,6 +1,6 @@
 # Quick start
 
-[Install EDID Wizard 0.5.1](INSTALL.md) first. If you installed a native `.deb`, `.rpm` or Arch package, the `edid-wizard` command (`/usr/bin/edid-wizard`), desktop launcher and Polkit desktop authentication are already set up. If you installed a wheel or source copy, use your virtual environment or administrator path (on SteamOS, `/var/opt/edid-wizard/bin/edid-wizard` with `--method systemd` or `--method udev`). You can inspect, edit and export files without administrator privileges. If you only want to learn the editor, open `fixtures/lg-g4-oled.bin` and stop after exporting. Use your own display’s EDID for every hardware operation.
+[Install EDID Wizard 0.5.2](INSTALL.md) first. If you installed a native `.deb`, `.rpm` or Arch package, the `edid-wizard` command (`/usr/bin/edid-wizard`), desktop launcher and Polkit desktop authentication are already set up. If you installed a wheel or source copy, use your virtual environment or administrator path (on SteamOS, `/var/opt/edid-wizard/bin/edid-wizard` with `--method systemd` or `--method udev`). You can inspect, edit and export files without administrator privileges. If you only want to learn the editor, open `fixtures/lg-g4-oled.bin` and stop after exporting. Use your own display’s EDID for every hardware operation.
 
 ## Save the original
 

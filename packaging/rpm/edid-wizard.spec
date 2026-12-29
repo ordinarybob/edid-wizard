@@ -1,5 +1,5 @@
 Name:           edid-wizard
-Version:        0.5.1
+Version:        0.5.2
 Release:        1%{?dist}
 Summary:        Inspect and edit EDIDs and manage display overrides on Linux
 
@@ -335,6 +335,12 @@ chmod 0644 %{buildroot}%{_datadir}/applications/edid-wizard.desktop
 %attr(0644,root,root) %{_datadir}/applications/edid-wizard.desktop
 
 %changelog
+* Mon Dec 28 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.5.2-1
+- Fix Firefox blocking requests from the local web editor (read, edit, export, stop server)
+- Make Quick fix and Expert switching unmistakable and add a Back to Quick fix button inside Expert mode
+- Order and auto-select connected displays before disconnected ports and clarify empty-port messages
+- Update login, error, and session copy so desktop-icon launches make sense without a terminal
+
 * Sun Dec 27 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.5.1-1
 - Consistent 10-second visible recovery boot menu across all supported bootloaders
 

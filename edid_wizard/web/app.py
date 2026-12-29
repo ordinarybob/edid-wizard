@@ -550,7 +550,15 @@ def create_app() -> Flask:
 
     @app.get("/api/connectors")
     def api_connectors() -> Response:
-        return jsonify(connectors=list_drm_connectors())
+        connectors = list_drm_connectors()
+        connected: list[str] = []
+        for name in connectors:
+            try:
+                if system.connector_connected(name):
+                    connected.append(name)
+            except (OSError, ValueError):
+                continue
+        return jsonify(connectors=connectors, connected=connected)
 
     @app.get("/api/signal")
     def api_signal_all() -> Response:
@@ -644,7 +652,23 @@ def create_app() -> Flask:
         validate_connector(connector)
         if request.content_length or request.get_data():
             body()
-        return jsonify(document(parse_edid(read_edid_from_drm(connector)), connector=connector))
+        try:
+            raw = read_edid_from_drm(connector)
+        except system._EmptyEdid as exc:
+            try:
+                is_connected = system.connector_connected(connector)
+            except (OSError, ValueError):
+                is_connected = False
+            if not is_connected:
+                raise ValueError(
+                    f"{connector} has no connected display (empty EDID). "
+                    "Select a connected display or click Identify displays."
+                ) from exc
+            raise ValueError(
+                f"{connector} is connected, but Linux reported an empty EDID. "
+                "Open Display sources to inspect it, or open an EDID file offline."
+            ) from exc
+        return jsonify(document(parse_edid(raw), connector=connector))
 
     @app.post("/api/import/recovery")
     def api_recovery() -> Response:

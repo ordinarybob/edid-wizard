@@ -1,6 +1,6 @@
 pkgbase = edid-wizard
 	pkgdesc = Inspect and edit EDIDs and manage display overrides on Linux
-	pkgver = 0.5.1
+	pkgver = 0.5.2
 	pkgrel = 1
 	url = https://github.com/ordinarybob/edid-wizard
 	arch = any
@@ -12,7 +12,7 @@ pkgbase = edid-wizard
 	depends = python
 	depends = python-flask
 	optdepends = polkit: one-click desktop authentication
-	source = https://github.com/ordinarybob/edid-wizard/releases/download/v0.5.1/edid_wizard-0.5.1.tar.gz
-	sha256sums = c1063ec3b9f1fcce6e5546bac451b6668d823a1729aa4555e42815a49d7e15b9
+	source = https://github.com/ordinarybob/edid-wizard/releases/download/v0.5.2/edid_wizard-0.5.2.tar.gz
+	sha256sums = SKIP
 
 pkgname = edid-wizard

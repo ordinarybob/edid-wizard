@@ -864,7 +864,8 @@
             fields.addEventListener("pointerleave", () => mark(focusedRow()));
             fields.addEventListener("focusout", () => mark());
             document.addEventListener("focusin", showTip);
-            document.addEventListener("pointerover", showTip);
+            // Opening a dialog or scrolling can fire pointerover under a stationary pointer.
+            document.addEventListener("pointermove", showTip);
             document.addEventListener("focusout", hideTip);
             document.addEventListener("pointerout", event => {
                 if (tipTarget?.contains(event.target)) hideTip();

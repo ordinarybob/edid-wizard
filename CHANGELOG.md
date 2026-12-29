@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.2
+
+### Firefox fix, clearer mode switching and connected-display selection
+
+- **Fixed Firefox blocking every action after login.** Firefox could not read displays, open files, preview or apply edits, inspect display sources, export files, run trials, install overrides, or stop the server because the local editor sent a referrer setting that made Firefox omit the local page origin on `POST` requests. All local requests now work reliably in both Firefox and Chromium while still rejecting cross-origin requests and `Origin: null`.
+- **Made switching between Quick fix and Expert mode unmistakable.** The Quick fix / Expert switcher now sits beside the app title with a clear bordered button style even when inactive, and Expert mode now includes an explicit **Back to Quick fix** button inside the main editor panel (both before and after loading a display or file). Trying to leave Expert mode with an open Add form also scrolls that form into view alongside the reminder.
+- **Connected displays appear first and are selected automatically.** On multi-port GPUs, the connector dropdown now lists connected ports ahead of disconnected ones, selects the first connected port on startup, and shows a plain-English explanation if you manually try to read an empty or disconnected port.
+- **Clearer messages for desktop-icon launches.** The login page and session/origin error messages now make sense whether you launched EDID Wizard from your desktop icon or a terminal, instead of always pointing to a terminal window that does not exist.
+- **Live HTTP browser tests in Chromium and Firefox.** Added an automated end-to-end test suite that exercises the real loopback HTTP server with both Chromium and Firefox in CI.
+
 ## 0.5.1
 
 ### Consistent visible recovery boot menus across all bootloaders

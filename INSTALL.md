@@ -1,6 +1,6 @@
 # Installation
 
-EDID Wizard 0.5.1 runs on Linux with Python 3.10 or newer. The CLI uses only the Python standard library at runtime; the local web editor adds Flask.
+EDID Wizard 0.5.2 runs on Linux with Python 3.10 or newer. The CLI uses only the Python standard library at runtime; the local web editor adds Flask.
 
 For most Linux systems, install a native package from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) (build recipes also live in the [packaging directory](https://github.com/ordinarybob/edid-wizard/tree/main/packaging)). Native packages install `/usr/bin/edid-wizard`, the desktop application launcher, the app icon and scoped Polkit helpers automatically so one-click desktop authentication works out of the box.
 
@@ -10,10 +10,10 @@ To check the published timing and format examples before installing from source,
 
 ### Debian and Ubuntu (`.deb`)
 
-Download `edid-wizard_0.5.1-1_all.deb` from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it with `apt`:
+Download `edid-wizard_0.5.2-1_all.deb` from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it with `apt`:
 
 ```bash
-sudo apt install ./edid-wizard_0.5.1-1_all.deb
+sudo apt install ./edid-wizard_0.5.2-1_all.deb
 edid-wizard --version
 ```
 
@@ -21,21 +21,21 @@ You can launch **EDID Wizard** from your desktop application menu or run `edid-w
 
 ### Fedora, RHEL and openSUSE (`.rpm`)
 
-Download the `0.5.1` `.rpm` package from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it with `dnf`:
+Download the `0.5.2` `.rpm` package from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it with `dnf`:
 
 ```bash
-sudo dnf install ./edid-wizard-0.5.1-1*.noarch.rpm
+sudo dnf install ./edid-wizard-0.5.2-1*.noarch.rpm
 edid-wizard --version
 ```
 
-On openSUSE, install the same package with `sudo zypper install ./edid-wizard-0.5.1-1*.noarch.rpm`.
+On openSUSE, install the same package with `sudo zypper install ./edid-wizard-0.5.2-1*.noarch.rpm`.
 
 ### Fedora Silverblue, Kinoite and Bazzite (`rpm-ostree`)
 
 Layer the `.rpm` package onto your OSTree system and reboot into the new deployment:
 
 ```bash
-rpm-ostree install ./edid-wizard-0.5.1-1*.noarch.rpm
+rpm-ostree install ./edid-wizard-0.5.2-1*.noarch.rpm
 systemctl reboot
 ```
 
@@ -56,11 +56,11 @@ This installs `/usr/bin/edid-wizard`, the desktop entry, icon and Polkit policy.
 
 Do **not** run `steamos-readonly disable`. SteamOS uses an A/B read-only root filesystem that overwrites `/usr`, `/lib/firmware` and GRUB on OS updates. Because of this, EDID Wizard blocks firmware persistence on SteamOS and uses `/var/opt/edid-wizard` as its persistent administrator installation path.
 
-Download the `0.5.1` wheel from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it into `/var/opt/edid-wizard`:
+Download the `0.5.2` wheel from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it into `/var/opt/edid-wizard`:
 
 ```bash
 sudo /usr/bin/python3 -I -m venv /var/opt/edid-wizard
-sudo /var/opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.5.1-py3-none-any.whl
+sudo /var/opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.5.2-py3-none-any.whl
 sudo /var/opt/edid-wizard/bin/edid-wizard --version
 ```
 
@@ -81,7 +81,7 @@ edid-wizard --help
 To install from **PyPI**, replace the install line with `python -m pip install "edid-wizard[gui]"`. For a **local wheel**, create and activate the environment as above and replace the install line with the following, adjusting the path to your copy.
 
 ```bash
-python -m pip install "./dist/edid_wizard-0.5.1-py3-none-any.whl[gui]"
+python -m pip install "./dist/edid_wizard-0.5.2-py3-none-any.whl[gui]"
 ```
 
 Omit `[gui]` for the CLI alone. Extract the source archive for the documentation, example plans, desktop launcher and offline sample. In later sessions, activate the same environment or run `.venv/bin/edid-wizard` directly. Run `python -I -m edid_wizard --version` to check the installed package even from a directory containing another source copy.
@@ -102,7 +102,7 @@ printf '%s\n' "$launcher"
 "$launcher" --version
 ```
 
-Check that the version is `0.5.1`. From the extracted source directory, copy the template only if you have no personal entry yet.
+Check that the version is `0.5.2`. From the extracted source directory, copy the template only if you have no personal entry yet.
 
 ```bash
 entry="$HOME/.local/share/applications/edid-wizard.desktop"
@@ -120,7 +120,7 @@ If you installed a native `.deb`, `.rpm` or Arch package above, `/usr/bin/edid-w
 
 Otherwise, prepare a trusted, non-editable wheel for privileged operations. Systemd, udev and next-boot trials require an interpreter and package available at boot. The installer checks ownership, permissions, path and an isolated import. A working personal virtual environment can fail these checks.
 
-Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.5.1 wheel.
+Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.5.2 wheel.
 
 ```bash
 python -m pip install build
@@ -131,7 +131,7 @@ For a new installation under `/opt` (or `/var/opt/edid-wizard` on SteamOS), run 
 
 ```bash
 sudo /usr/bin/python3 -I -m venv /opt/edid-wizard
-sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.5.1-py3-none-any.whl
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.5.2-py3-none-any.whl
 sudo /opt/edid-wizard/bin/python -I -m edid_wizard --version
 sudo /opt/edid-wizard/bin/edid-wizard grace-revert --help
 ```
@@ -271,13 +271,13 @@ Review all recipients and follow [the same confirmation procedure](#apply-an-ove
 The installation above provides the CLI. To use **Test on display** or **Review installation** directly from the browser, also install the web dependencies. As a normal user with the same Python version, [download the wheels](https://pip.pypa.io/en/stable/cli/pip_download/) into a new directory.
 
 ```bash
-python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.5.1-py3-none-any.whl[gui]"
+python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.5.2-py3-none-any.whl[gui]"
 ```
 
 Review the files, then [install from the local directory](https://pip.pypa.io/en/stable/cli/pip_install/) and start the server in a private, interactive terminal.
 
 ```bash
-sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.5.1"
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.5.2"
 sudo /opt/edid-wizard/bin/edid-wizard gui --port 0 --no-browser
 ```
 

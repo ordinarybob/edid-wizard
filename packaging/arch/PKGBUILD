@@ -1,6 +1,6 @@
 # Maintainer: edid-wizard contributors <edid-wizard@users.noreply.github.com>
 pkgname=edid-wizard
-pkgver=0.5.1
+pkgver=0.5.2
 pkgrel=1
 pkgdesc="Inspect and edit EDIDs and manage display overrides on Linux"
 arch=('any')
@@ -10,9 +10,9 @@ depends=('python' 'python-flask')
 optdepends=('polkit: one-click desktop authentication')
 makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
 source=("$url/releases/download/v${pkgver}/edid_wizard-${pkgver}.tar.gz")
-# Pin the verified SHA-256 of the sealed release sdist (dist/edid_wizard-0.5.1.tar.gz)
-# before publishing v0.5.1 (e.g. via `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO`).
-sha256sums=('c1063ec3b9f1fcce6e5546bac451b6668d823a1729aa4555e42815a49d7e15b9')
+# Pin the verified SHA-256 of the sealed release sdist (dist/edid_wizard-0.5.2.tar.gz)
+# before publishing v0.5.2 (e.g. via `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO`).
+sha256sums=('SKIP')
 
 build() {
   cd "edid_wizard-${pkgver}"

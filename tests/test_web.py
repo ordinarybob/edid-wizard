@@ -499,10 +499,33 @@ class TestConnectorsEndpoint:
             "edid_wizard.web.app.list_drm_connectors",
             lambda: ["card0-HDMI-A-1", "card0-DP-1"],
         )
+        monkeypatch.setattr(
+            "edid_wizard.web.app.system.connector_connected",
+            lambda name: name == "card0-HDMI-A-1",
+        )
         resp = client.get("/api/connectors")
         assert resp.status_code == 200
         data = resp.get_json()
         assert data["connectors"] == ["card0-HDMI-A-1", "card0-DP-1"]
+        assert data["connected"] == ["card0-HDMI-A-1"]
+
+    def test_connectors_tolerates_status_errors(self, client, monkeypatch):
+        monkeypatch.setattr(
+            "edid_wizard.web.app.list_drm_connectors",
+            lambda: ["card0-DP-1", "card0-HDMI-A-1"],
+        )
+
+        def status(name):
+            if name == "card0-DP-1":
+                raise OSError("status unavailable")
+            return True
+
+        monkeypatch.setattr("edid_wizard.web.app.system.connector_connected", status)
+        resp = client.get("/api/connectors")
+        assert resp.status_code == 200
+        data = resp.get_json()
+        assert data["connectors"] == ["card0-DP-1", "card0-HDMI-A-1"]
+        assert data["connected"] == ["card0-HDMI-A-1"]
 
     def test_connectors_empty(self, client, monkeypatch):
         monkeypatch.setattr(
@@ -512,6 +535,7 @@ class TestConnectorsEndpoint:
         resp = client.get("/api/connectors")
         data = resp.get_json()
         assert data["connectors"] == []
+        assert data["connected"] == []
 
 
 class TestReadEndpoint:
@@ -547,6 +571,31 @@ class TestReadEndpoint:
         assert resp.status_code == 404
         data = resp.get_json()
         assert "error" in data
+
+    @pytest.mark.parametrize(
+        ("connected", "expected"),
+        [
+            (False, "has no connected display"),
+            (True, "is connected, but Linux reported an empty EDID"),
+            ("error", "has no connected display"),
+        ],
+    )
+    def test_read_empty_edid_explains_connection_state(self, client, monkeypatch, connected, expected):
+        from edid_wizard import system
+
+        def raise_empty(connector):
+            raise system._EmptyEdid(f"EDID file is empty for connector: {connector}")
+
+        def status(_connector):
+            if connected == "error":
+                raise OSError("status unreadable")
+            return connected
+
+        monkeypatch.setattr("edid_wizard.web.app.read_edid_from_drm", raise_empty)
+        monkeypatch.setattr("edid_wizard.web.app.system.connector_connected", status)
+        resp = client.post("/api/read/card1-DP-1")
+        assert resp.status_code == 400
+        assert expected in resp.get_json()["error"]
 
 
 class TestParseEndpoint:
@@ -2788,8 +2837,10 @@ class TestSecurityHeaders:
         assert resp.headers.get("X-Frame-Options") == "DENY"
 
     def test_referrer_policy_never_sends_launch_referrer(self, client):
+        # "same-origin" sends no Referer to cross-origin hosts while avoiding
+        # Firefox sending "Origin: null" on same-origin POST requests.
         resp = client.get("/")
-        assert resp.headers.get("Referrer-Policy") == "no-referrer"
+        assert resp.headers.get("Referrer-Policy") == "same-origin"
 
     def test_permissions_policy_disables_sensors(self, client):
         resp = client.get("/")
@@ -7070,6 +7121,12 @@ class TestModeToggleButtonPattern:
         # transition, not a no-op rename.
         assert 'role="group"' not in pre_fix_snippet
         assert 'aria-pressed' not in pre_fix_snippet
+
+    def test_expert_panel_includes_back_to_quick_fix_button(self, client):
+        html = client.get("/").get_data(as_text=True)
+        center = html.split('<section id="center-panel"', 1)[1].split("</section>", 1)[0]
+        assert 'id="expert-back-quick-btn"' in center
+        assert "Back to Quick fix" in center
 
 
 class TestGuidedStepTitleHeading:

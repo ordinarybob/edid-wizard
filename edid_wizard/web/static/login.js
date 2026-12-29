@@ -18,6 +18,8 @@
                     "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]').content,
                 },
                 credentials: "same-origin",
+                mode: "same-origin",
+                referrerPolicy: "same-origin",
                 redirect: "error",
                 body: JSON.stringify({token}),
             });
@@ -27,10 +29,10 @@
                 return;
             }
             message.textContent = response.status === 401
-                ? "Use the token from the latest launch link."
-                : "Refresh this page and try the latest launch link again.";
+                ? "Invalid launch token. Re-open EDID Wizard from your application menu, or paste the token from your current terminal launch link."
+                : "Could not sign in. Reload this page or re-launch EDID Wizard.";
         } catch {
-            message.textContent = "The local editor is unreachable. Check that it is running.";
+            message.textContent = "The local EDID Wizard server is not responding. Start EDID Wizard again.";
         }
         button.disabled = false;
         input.focus();

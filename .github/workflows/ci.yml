@@ -97,3 +97,26 @@ jobs:
           test -x /usr/libexec/edid-wizard/edid-wizard-live-helper
           test -x /usr/libexec/edid-wizard/edid-wizard-persist-helper
           test -f /usr/share/polkit-1/actions/io.github.ordinarybob.edid-wizard.policy
+
+  e2e-browsers:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install e2e dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[e2e]"
+
+      - name: Install Chromium and Firefox for Playwright
+        run: playwright install --with-deps chromium firefox
+
+      - name: Run live HTTP browser tests (Chromium and Firefox)
+        run: pytest -vv tests/e2e/test_live_http_browsers.py tests/e2e/test_gui_walkthrough.py

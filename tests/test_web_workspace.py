@@ -1083,8 +1083,9 @@ def test_trial_failure_is_reported_once_no_fallback_execution(display_page, surf
         assert "Check the reported display state before attempting another change." in text
         assert "Recovery backup: /simulated/backup.bin" in text
     else:
-        assert "Permission denied" in text and "privileges" in text and "untrusted command" not in text
-        assert "Export a reviewed file first." in text and "checking the target and file" in text
+        assert "Permission denied" in text and "Administrator access is needed" in text
+        assert "untrusted command" not in text
+        assert "Export a reviewed file first," in text and "preview command with sudo" in text
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == before
     assert screen.devices[PORT] == DISPLAY and not screen.trials
     assert len(screen.bodies("/api/write")) == 1

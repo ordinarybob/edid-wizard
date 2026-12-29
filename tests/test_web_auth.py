@@ -82,6 +82,28 @@ def test_strict_host_and_remote_address(app, host):
     assert client.get("/api/catalog", headers={"Origin": "http://localhost:9000"}).status_code == 403
 
 
+def test_null_origin_rejected_and_same_origin_post_allowed(app):
+    from pathlib import Path
+
+    client = authenticated_client(app)
+    resp = client.post("/api/connectors", headers={"Origin": "null"})
+    # POST /api/connectors is 405 normally, so before_request must reject with 403 first.
+    assert resp.status_code == 403
+    data = resp.get_json()
+    assert data["code"] == "host_not_allowed"
+    assert "local page origin" in data["error"]
+    assert "printed at startup" not in data["error"]
+
+    allowed = client.post("/api/diff", json={}, headers={"Origin": "http://127.0.0.1:5000"})
+    assert allowed.status_code != 403
+
+    static_dir = Path(__file__).resolve().parent.parent / "edid_wizard" / "web" / "static"
+    for name in ("app.js", "signal.js", "login.js"):
+        source = (static_dir / name).read_text(encoding="utf-8")
+        assert 'referrerPolicy: "no-referrer"' not in source, f"{name} must not use no-referrer"
+        assert "referrerPolicy: 'no-referrer'" not in source, f"{name} must not use no-referrer"
+
+
 def test_custom_bound_port_and_ipv6(app):
     default_cookie = app.config["SESSION_COOKIE_NAME"]
     app.config.update(listener_config(49876))

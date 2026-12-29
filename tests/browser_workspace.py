@@ -122,6 +122,7 @@ class DisplayPage:
 
         monkeypatch.setattr(web, "list_drm_connectors", lambda: list(self.devices))
         monkeypatch.setattr(web, "read_edid_from_drm", read)
+        monkeypatch.setattr(web.system, "connector_connected", lambda name, **kwargs: bool(self.devices.get(name)))
         monkeypatch.setattr(_signal, "read_live_signal", read_signal)
         monkeypatch.setattr(_signal, "read_all_live_signals", read_all_signals)
         monkeypatch.setattr(_polkit, "is_polkit_available", lambda **kwargs: False)

@@ -1,4 +1,4 @@
-EDID Wizard 0.5.1 on Linux
+EDID Wizard 0.5.2 on Linux
 ==========================
 
 If you installed a native .deb, .rpm or Arch package, the edid-wizard

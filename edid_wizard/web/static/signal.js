@@ -182,7 +182,7 @@
             credentials: "same-origin",
             mode: "same-origin",
             cache: "no-store",
-            referrerPolicy: "no-referrer",
+            referrerPolicy: "same-origin",
         });
         let data = null;
         const type = response.headers.get("Content-Type") || "";

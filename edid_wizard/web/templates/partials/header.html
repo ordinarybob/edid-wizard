@@ -2,6 +2,14 @@
 <header id="header">
     <div id="header-left">
         <h1>EDID Wizard</h1>
+        <div id="mode-toggle" class="mode-toggle" role="group" aria-label="Editor mode">
+            <button id="mode-toggle-quick" class="mode-toggle-btn" type="button"
+                    data-mode="quick" aria-pressed="true"
+                    title="Switch to the guided Quick fix view">Quick fix</button>
+            <button id="mode-toggle-expert" class="mode-toggle-btn" type="button"
+                    data-mode="expert" aria-pressed="false"
+                    title="Switch to the full Expert editor">Expert</button>
+        </div>
         <select id="connector-select" aria-label="Display connector" disabled>
             <option value="">Loading connectors…</option>
         </select>
@@ -13,12 +21,6 @@
         <button type="button" id="recover-file-btn" title="Review a missing checksum, repeated copies or speaker allocation repairs offline">Recover file</button>
         <input type="file" id="recover-file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe" hidden>
         <button type="button" id="wizards-btn">Wizards</button>
-        <div id="mode-toggle" class="mode-toggle" role="group" aria-label="Editor mode">
-            <button id="mode-toggle-quick" class="mode-toggle-btn" type="button"
-                    data-mode="quick" aria-pressed="true">Quick fix</button>
-            <button id="mode-toggle-expert" class="mode-toggle-btn" type="button"
-                    data-mode="expert" aria-pressed="false">Expert</button>
-        </div>
     </div>
     <div id="header-right">
         <div class="mod-actions header-actions" id="mod-actions" data-section="actions" hidden>
