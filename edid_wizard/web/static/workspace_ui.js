@@ -345,11 +345,28 @@
         return values;
     };
 
+    const DESCRIPTOR_TAG_LABELS = {
+        0xFF: "Monitor serial",
+        0xFE: "Unspecified text",
+        0xFD: "Display range limits",
+        0xFC: "Monitor name",
+        0xFB: "Color point data",
+        0xFA: "Standard timing identifiers",
+        0xF9: "Display color management",
+        0xF8: "CVT timing codes",
+        0xF7: "Established timings III",
+        0x10: "Dummy descriptor",
+    };
+
     api.baseDescriptorConflict = function (base, tag) {
         const slots = base.descriptors.flatMap((d, i) => d.tag === tag ? [i + 1] : []);
         if (slots.length < 2) return "";
-        return "Descriptor 0x" + tag.toString(16).toUpperCase() + " appears in slots " + slots.join(", ") +
-            ". In Resolutions → Base EDID → Four descriptor slots, review the copies and remove extras before editing.";
+        const hex = "0x" + tag.toString(16).toUpperCase().padStart(2, "0");
+        const name = Object.hasOwn(DESCRIPTOR_TAG_LABELS, tag)
+            ? `${DESCRIPTOR_TAG_LABELS[tag]} (${hex})`
+            : `Descriptor ${hex}`;
+        return `${name} appears in slots ${slots.join(", ")}. ` +
+            "In Resolutions → Base EDID → Four descriptor slots, review the copies and remove extras before editing.";
     };
 
     // The same profile identifies a row when editing, restoring or confirming removal.
@@ -436,8 +453,31 @@
         let modalBusy = false;
         let alertHomeParent = null;
         let alertHomeNext = null;
-        let preferences = {collapse: false, highlight: true};
+        let preferences = {collapse: false, highlight: true, showInspector: true, showHex: false};
         const prefKey = "edid-wizard-display-prefs";
+
+        function savePreferences() {
+            try {
+                let existing = {};
+                try {
+                    const parsed = JSON.parse(localStorage.getItem(prefKey) || "{}");
+                    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed;
+                } catch (_) { /* Replace unreadable storage with current preferences. */ }
+                localStorage.setItem(prefKey, JSON.stringify({...existing, ...preferences}));
+                return true;
+            } catch (_) {
+                return false;
+            }
+        }
+
+        function syncPaneToggles() {
+            document.body.classList.toggle("inspector-collapsed", !preferences.showInspector);
+            document.body.classList.toggle("hex-collapsed", !preferences.showHex);
+            const inspectorBtn = byId("toggle-inspector-btn");
+            if (inspectorBtn) inspectorBtn.setAttribute("aria-pressed", String(preferences.showInspector));
+            const hexBtn = byId("toggle-hex-btn");
+            if (hexBtn) hexBtn.setAttribute("aria-pressed", String(preferences.showHex));
+        }
 
         function placeTopAlert(banner) {
             if (!banner) return;
@@ -956,12 +996,21 @@
             const warning = node("label", null, "workspace-draft-label");
             warning.append(draft, " Save an offline draft. This does not establish compatibility with a display.");
             ordinary.append(warning);
-            const selectedDefaults = extensionDefaults(ordinary, data, select, draft);
+            const cruBox = node("div", null, "export-cru-panel");
+            const selectedDefaults = extensionDefaults(cruBox, data, select, draft);
             if (!review.valid_export && review.can_draft) {
                 ordinary.append(node("p", "Only a draft can be saved. Select the checkbox to acknowledge the warning.",
                     "workspace-warning"));
             }
-            const template = defaultTemplate(content, ordinary, data, formats);
+            const template = defaultTemplate(cruBox, ordinary, data, formats);
+            const organizerCru = api.organizer?.cruExportActions?.() || null;
+            if (organizerCru) cruBox.append(organizerCru);
+            let cruDetails = null;
+            if (cruBox.childNodes.length) {
+                cruDetails = node("details", null, "export-cru-details");
+                cruDetails.append(node("summary", "CRU files, templates & extension export"), cruBox);
+                content.append(cruDetails);
+            }
             content.append(comparison(data, preview.overallDiff, "Complete EDID · "));
             const modalResult = dialog({
                 title: "Review export", content, wide: true,
@@ -971,8 +1020,11 @@
                     {label: "Download", value: "download", id: "export-download", disabled: !review.valid_export},
                 ],
             });
-            content.addEventListener("change", () => {
+            content.addEventListener("change", event => {
                 const partial = template();
+                if (!partial && event.target === select && select.value === "cru-bin" && cruDetails) {
+                    cruDetails.open = true;
+                }
                 const action = byId("export-download");
                 action.textContent = partial ? "Download template" : "Download";
                 action.disabled = partial ? !partial.template_extensions.length :
@@ -1094,8 +1146,9 @@
             byteNodes = [];
             if (!snapshot) {
                 fields.replaceChildren(node("p", loading ? "Reading EDID…" :
-                    "Read a connector or open a file to inspect its EDID.", "placeholder"));
-                hex.replaceChildren();
+                    "Read a display or open a file above to inspect its details.", "placeholder"));
+                hex.replaceChildren(node("p", loading ? "Loading display bytes…" :
+                    "Read a display or open a file above to view raw bytes.", "placeholder"));
                 return;
             }
             const {data} = snapshot;
@@ -1114,7 +1167,8 @@
                 fragment.append(node("p", "CTA product information · IEEE " + product.identifier + source));
             }
             if (data.warnings.length) {
-                const list = section(fragment, `Warnings (${data.warnings.length})`);
+                const list = section(fragment, `Warnings (${data.warnings.length})`, true);
+                list.open = true;
                 for (const warning of data.warnings) list.append(node("p", warning, "workspace-warning"));
             }
             const r = data.field_byte_ranges;
@@ -1239,7 +1293,7 @@
         }
 
         function showHistory(snapshot) {
-            if (!snapshot) throw new Error("Load an EDID first.");
+            if (!snapshot) throw new Error("Read a display or open a file first.");
             const entries = histories.get(snapshot.key) || [];
             const pending = Boolean(api.workspace?.hasPending?.());
             byId("history-drawer-connector").textContent = snapshot.origin.connector || "this file";
@@ -1315,19 +1369,29 @@
                 {label: "Cancel", value: null}, {label: "Save", value: "save"},
             ]});
             if (selected !== "save") return;
-            preferences = {collapse: inputs.collapse.checked, highlight: inputs.highlight.checked};
+            preferences = {...preferences, collapse: inputs.collapse.checked, highlight: inputs.highlight.checked};
             toggleSections(preferences.collapse);
             if (!preferences.highlight) mark();
             // An operation can fail while Settings owns the dialog. Leave its recovery steps visible.
-            try {
-                localStorage.setItem(prefKey, JSON.stringify(preferences));
+            if (savePreferences()) {
                 notify("Display settings saved.", "info", {preserveAlert: true});
-            } catch (_) {
+            } else {
                 notify("Storage is unavailable. Settings will last until you reload.", "warning", {preserveAlert: true});
             }
         }
 
         function init() {
+            byId("toggle-inspector-btn")?.addEventListener("click", () => {
+                preferences.showInspector = !preferences.showInspector;
+                syncPaneToggles();
+                savePreferences();
+            });
+            byId("toggle-hex-btn")?.addEventListener("click", () => {
+                preferences.showHex = !preferences.showHex;
+                syncPaneToggles();
+                savePreferences();
+            });
+            syncPaneToggles();
             const dismiss = byId("top-alert-dismiss");
             if (dismiss) dismiss.addEventListener("click", clearTopAlert);
             byId("modal-close").addEventListener("click", () => modal.close());

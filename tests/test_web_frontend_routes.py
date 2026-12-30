@@ -68,8 +68,9 @@ def test_authenticated_page_serves_each_local_resource_once(page, client):
         reply = client.get(url)
         assert reply.status_code == 200 and reply.data.strip(), url
         assert reply.mimetype in ("application/javascript", "text/javascript", "text/css")
-    for name in ("workspace_ui", "workspace_fields", "workspace_trials", "session_recorder", "tooltips"):
+    for name in ("workspace_ui", "workspace_trials", "session_recorder", "tooltips"):
         assert page.assets.index("/static/" + name + ".js") < page.assets.index("/static/app.js")
+    assert "/static/workspace_fields.js" not in page.assets
     for name in ("status_bar", "guided_flow"):
         assert page.assets.index("/static/app.js") < page.assets.index("/static/" + name + ".js")
 
@@ -79,13 +80,16 @@ def test_page_distinguishes_editor_actions_and_device_operations(page):
     for name in ("guided-home", "guided-read-btn", "persist-status-bar", "mode-toggle",
                  "guided-inline-panel", "guided-delivery-bar", "installations-dialog",
                  "guided-trial-reason", "wiz-live", "wiz-download-draft",
-                 "mod-preview-btn", "mod-export-btn", "mod-apply-btn", "mod-reset-btn"):
+                 "organizer", "toggle-inspector-btn", "toggle-hex-btn", "expert-owner-help",
+                 "mod-preview-btn", "mod-export-btn", "mod-reset-btn", "mod-write-reason"):
         assert name in elements
     for name in ("guided-confirm-btn", "mod-write-btn", "mod-persist-btn"):
         assert "disabled" in elements[name]
-    assert "open" not in elements["mod-write-debugfs-details"]
+    for retired in ("mod-apply-btn", "mod-write-debugfs-details", "mod-actions-expert"):
+        assert retired not in elements
     assert "hidden" in elements["mod-actions"]
-    assert "hidden" in elements["mod-actions-expert"]
+    assert "hidden" in elements["mod-write-reason"]
+    assert "hidden" in elements["expert-owner-help"]
 
 
 def test_unique_label_targets_and_no_inline_actions(page):

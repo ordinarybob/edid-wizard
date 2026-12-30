@@ -1500,7 +1500,8 @@ def test_displayid_convert_preserves_every_timing_slot_and_nested_cta_selection(
     (0x20, _record(0x22, _timing(148500) + b"\x33", 0x11), "flags 0x11"),
 ])
 def test_displayid_convert_refuses_unrepresentable_records(version, record, reason):
-    original = _edid(_section(record.ljust(121, b"\0"), version=version, product=1))
+    product = 3 if reason == "RGBW" else 1
+    original = _edid(_section(record.ljust(121, b"\0"), version=version, product=product))
     action = "to-displayid-1" if version == 0x20 else "to-displayid-2"
     with pytest.raises(ValueError, match=reason):
         change(original, "extension", action, 1)

@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 {% include 'partials/head.html' %}
-<body class="quick-fix-mode">
+<body class="quick-fix-mode hex-collapsed">
 
 {% include 'partials/header.html' %}
 <div id="top-alert-banner" class="top-alert-banner" role="alert" hidden><span id="top-alert-text"></span><button type="button" id="top-alert-dismiss" class="mod-btn mod-btn-secondary" aria-label="Dismiss alert">Dismiss</button></div>
@@ -18,19 +18,14 @@
     <section id="center-panel" aria-labelledby="mod-title">
         <div class="expert-panel-bar">
             <h2 id="mod-title" tabindex="-1">Display editor</h2>
+            <div class="expert-pane-toggles" role="group" aria-label="Editor panes">
+                <button type="button" id="toggle-inspector-btn" class="mod-btn mod-btn-secondary expert-pane-toggle" aria-pressed="true" aria-controls="left-panel">Inspector</button>
+                <button type="button" id="toggle-hex-btn" class="mod-btn mod-btn-secondary expert-pane-toggle" aria-pressed="false" aria-controls="right-panel">Hex dump</button>
+            </div>
         </div>
+        <p id="expert-owner-help" class="expert-owner-help" role="note" hidden></p>
+        <p class="placeholder" id="mod-placeholder">Read a display or open a file above to edit its EDID, or choose Quick fix in the top bar for step-by-step guidance.</p>
         <section id="organizer" aria-label="Resolution and extension editor" hidden></section>
-        <div id="mod-panels">
-            <div class="placeholder" id="mod-placeholder">Read a display or open a file above to edit its EDID, or choose Quick fix in the top bar for step-by-step guidance.</div>
-
-            {% include 'partials/mod_sections/base.html' %}
-            {% include 'partials/mod_sections/dtd.html' %}
-            {% include 'partials/mod_sections/hf_vsdb.html' %}
-            {% include 'partials/mod_sections/hdmi_vsdb.html' %}
-            {% include 'partials/mod_sections/cta.html' %}
-            {% include 'partials/mod_sections/displayid.html' %}
-            {% include 'partials/mod_actions.html' %}
-        </div>
     </section>
 
     {% include 'partials/viewer_right.html' %}

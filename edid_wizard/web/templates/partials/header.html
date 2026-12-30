@@ -22,12 +22,13 @@
         <div class="mod-actions header-actions" id="mod-actions" data-section="actions" hidden>
             <button type="button" class="mod-btn mod-btn-primary" id="mod-preview-btn"
                     title="Compare proposed changes with the loaded EDID">Review changes</button>
-            <button type="button" class="mod-btn mod-btn-success" id="mod-apply-btn"
-                    title="Review pending edits and apply them to working edits">Apply</button>
+            <button type="button" class="mod-btn mod-btn-write" id="mod-write-btn" disabled
+                    title="Try a temporary reversible live DRM override (restores automatically if you do not confirm)">Test on display</button>
             <button type="button" class="mod-btn mod-btn-write" id="mod-persist-btn" disabled
                     title="Check how this connector can load an override on Linux">Install</button>
             <button type="button" class="mod-btn mod-btn-secondary" id="mod-reset-btn"
                     title="Discard edits and restore the opened EDID in this tab">Reset</button>
+            <span id="mod-write-reason" class="header-action-reason" hidden></span>
             <span id="mod-actions-reason" class="header-action-reason" hidden></span>
         </div>
         <details class="header-menu" id="header-file-menu">

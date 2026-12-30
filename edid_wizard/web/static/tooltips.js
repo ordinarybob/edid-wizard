@@ -143,9 +143,13 @@ window.TOOLTIPS = {
         label: "Maximum DSC slices",
         description: "This is a selector for a slice count and decoding rate. Choose one of the listed combinations supported by the display. The selector value differs from the physical count.",
     },
+    "monitor_serial": {
+        label: "Text serial number",
+        description: "A printable ASCII serial string of up to 13 characters in the base block. Separate from the numeric serial number.",
+    },
     "dsc_max_chunk": {
         label: "DSC chunk capacity",
-        description: "Total compressed data per line, from 1 to 64 KiB. Zero resets an existing code to 1 KiB with DSC enabled and leaves a missing field absent.",
+        description: "Maximum compressed video data allowed per line, from 1 to 64 KiB. Entering 0 resets an existing limit to 1 KiB with DSC enabled and leaves an unset limit empty.",
     },
     "dsc_frl_rate": {
         label: "Maximum FRL with DSC",
@@ -275,9 +279,89 @@ window.TOOLTIPS = {
         label: "Front center",
         description: "The front center speaker, often used for dialogue.",
     },
+    "dc_420_30bit": {
+        label: "4:2:0 30-bit deep color",
+        description: "Indicates support for 10-bit YCbCr 4:2:0 video over HDMI.",
+    },
+    "dc_420_36bit": {
+        label: "4:2:0 36-bit deep color",
+        description: "Indicates support for 12-bit YCbCr 4:2:0 video over HDMI.",
+    },
+    "dc_420_48bit": {
+        label: "4:2:0 48-bit deep color",
+        description: "Indicates support for 16-bit YCbCr 4:2:0 video over HDMI.",
+    },
+    "fva": {
+        label: "Fast VActive",
+        description: "Indicates support for sending active video lines faster than the refresh interval to reduce frame latency.",
+    },
+    "m_delta": {
+        label: "M delta",
+        description: "Indicates that the display expects variable refresh timing changes to stay within a limited step per frame.",
+    },
+    "negative_mvrr": {
+        label: "Negative M VRR",
+        description: "Indicates support for downward frame-rate smoothing during HDMI variable refresh.",
+    },
+    "qms_tfr_min": {
+        label: "QMS minimum frame rate",
+        description: "Indicates whether Quick Media Switching supports slowing to the minimum variable refresh rate.",
+    },
+    "qms_tfr_max": {
+        label: "QMS maximum frame rate",
+        description: "Indicates whether Quick Media Switching supports raising to the maximum variable refresh rate.",
+    },
+    "dsc_native_420": {
+        label: "DSC native 4:2:0",
+        description: "Indicates support for native YCbCr 4:2:0 encoding with Display Stream Compression.",
+    },
+    "dsc_all_bpp": {
+        label: "DSC all bit rates",
+        description: "Indicates support for all DSC compressed bits-per-pixel rates rather than only whole-number rates.",
+    },
+    "dsc_10bpc": {
+        label: "DSC 10-bit color",
+        description: "Indicates support for 10 bits per color channel with Display Stream Compression.",
+    },
+    "dsc_12bpc": {
+        label: "DSC 12-bit color",
+        description: "Indicates support for 12 bits per color channel with Display Stream Compression.",
+    },
+    "dsc_16bpc": {
+        label: "DSC 16-bit color",
+        description: "Indicates support for 16 bits per color channel with Display Stream Compression.",
+    },
+    "ictcp": {
+        label: "ICtCp colorimetry",
+        description: "Indicates support for ICtCp color encoding, typically paired with PQ or HLG HDR signals.",
+    },
+    "min_vblank_us": {
+        label: "Requested vertical blanking",
+        description: "Minimum vertical blanking duration in microseconds when calculating a reduced-blanking timing.",
+    },
+    "early_vsync": {
+        label: "Early vertical sync",
+        description: "Places the vertical sync pulse earlier within vertical blanking when using CVT-RB3 timing.",
+    },
+    "video_optimized": {
+        label: "Fractional video rate (1000/1001)",
+        description: "Scales the timing clock slightly so standard rates match 23.976, 59.94, or 119.88 Hz video.",
+    },
+    "gamma_unspecified": {
+        label: "Omit base gamma",
+        description: "Leaves the base gamma value unspecified in EDID 1.4 when transfer data is provided in an extension.",
+    },
+    "preferred_timing_native": {
+        label: "First timing is native",
+        description: "Marks the first detailed timing as the panel’s native pixel format and refresh rate.",
+    },
+    "native_color_depth": {
+        label: "Native panel color depth",
+        description: "Advertises the physical bit depth per color channel of the display panel.",
+    },
     "bl_br": {
-        label: "Speaker bit 3",
-        description: "CTA-861.7 uses this bit for the back pair (BL/BR). The corrected edid-decode CTA-861-J map reads it as the surround pair (LS/RS).",
+        label: "Rear or side surround speakers",
+        description: "Marks a pair of speakers behind or beside the listener. Older displays treat this setting as back left and right, while newer decoders read it as side surround left and right.",
     },
     "bc": {
         label: "Back center",
@@ -288,8 +372,8 @@ window.TOOLTIPS = {
         description: "Front speaker positions on either side of the center speaker.",
     },
     "rlc_rrc": {
-        label: "Speaker bit 6",
-        description: "CTA-861.7 treats RLC/RRC as a legacy alias for the back pair. The corrected edid-decode CTA-861-J map uses this bit for BL/BR and bit 3 for surrounds.",
+        label: "Back left and right speakers",
+        description: "Marks the back left and right speaker pair. Older audio layouts treated this as an alternate name for the rear pair, while newer decoders separate it from side surrounds.",
     },
     "ce_overunderscan": {
         label: "Consumer video scan",
@@ -481,7 +565,7 @@ window.TOOLTIPS = {
     },
     "model_year": {
         label: "DisplayID year",
-        description: "Use 2000–2255 for DisplayID 1.x or 2015–2255 for DisplayID 2.x. An unspecified year appears blank.",
+        description: "Use 2000–2255 for DisplayID 1.x or 2015–2255 for DisplayID 2.x. Leave blank to clear the year (unspecified).",
     },
     "model_string": {
         label: "DisplayID product name",
@@ -497,7 +581,7 @@ window.TOOLTIPS = {
     },
     "physical_address": {
         label: "HDMI physical address",
-        description: "Four hexadecimal digits separated by dots describe the HDMI routing path. Each digit corresponds to a port in the connection chain.",
+        description: "Four dot-separated port numbers describing the HDMI routing path, using decimal-formatted nibble notation 0–15 (hex A–F accepted, displayed as 10–15).",
     },
     "video_mode_search": {
         label: "Filter video formats",
@@ -529,7 +613,7 @@ window.TOOLTIPS = {
     },
     "displayid.product_identity.model_year": {
         label: "DisplayID model year",
-        description: "Model year in the DisplayID Product Identity block. Use 2000–2255 for DisplayID 1.x or 2015–2255 for DisplayID 2.x. An unspecified year appears blank.",
+        description: "Model year in the DisplayID Product Identity block. Use 2000–2255 for DisplayID 1.x or 2015–2255 for DisplayID 2.x. Leave blank to clear the year (unspecified).",
     },
     "displayid.product_identity.manufacturer": {
         label: "DisplayID manufacturer",
@@ -626,7 +710,9 @@ const _W3FIX_TOOLTIP_ALIASES = {
     "max_frame_avg_luminance_cd_m2": "hdr_max_avg_lum",
     "min_luminance_cd_m2": "hdr_min_lum",
     "max_tmds_clock_mhz": "clock_mhz",
-    "fapa_start_location": "fapa"
+    "fapa_start_location": "fapa",
+    "scdc_present": "scdc",
+    "format_code_extension": "audio_format_code_ext"
 };
 for (const [alias, key] of Object.entries(_W3FIX_TOOLTIP_ALIASES)) {
     window.TOOLTIPS[alias] = window.TOOLTIPS[key];

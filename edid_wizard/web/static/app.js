@@ -12,7 +12,6 @@
     const warning = $("warning-text");
     const tickets = new WeakSet();
     const modeKey = "edid-wizard-mode";
-    const openEntryNotice = "Choose Add or Cancel in Expert → Fields before switching to Quick fix.";
     let original = null;
     let current = null;
     let previousFile = null;
@@ -599,12 +598,10 @@
             a.blockOrigins.every((index, i) => index === b.blockOrigins[i]);
     }
 
-    function hasPending() {
-        return !!current && forms.hasPending();
-    }
+    const hasPending = () => false;
 
     function hasEdits() {
-        return !!current && (!sameCopy(current, original) || hasPending());
+        return !!current && !sameCopy(current, original);
     }
 
     function isBound() {
@@ -631,8 +628,10 @@
 
     function updateControls() {
         const busy = sessionBusy();
+        const edited = hasEdits();
         selector.disabled = busy || !connectors.length;
-        $("read-btn").disabled = busy || !selector.value;
+        const readBtn = $("read-btn");
+        if (readBtn) readBtn.disabled = busy || loading || !selector.value;
         const refreshBtn = $("refresh-btn");
         if (refreshBtn) refreshBtn.disabled = busy;
         $("display-sources-btn").disabled = busy || (!selector.value && !connectors.length);
@@ -647,11 +646,15 @@
                 busy ? "Finish the current action first." : "Open guided edits";
         }
         const previewBtn = $("mod-preview-btn");
-        if (previewBtn) previewBtn.disabled = busy || !current;
-        const applyBtn = $("mod-apply-btn");
-        if (applyBtn) applyBtn.disabled = busy || !current;
-        $("mod-actions").hidden = !current;
-        $("mod-actions-expert").hidden = !current;
+        if (previewBtn) {
+            previewBtn.disabled = busy || !current || !edited;
+            previewBtn.title = !current ? "Read a display or open a file first." :
+                busy ? "Finish the current action first." :
+                !edited ? "No changes to review yet." :
+                    "Compare changes with the loaded EDID";
+        }
+        const modActions = $("mod-actions");
+        if (modActions) modActions.hidden = !current;
         $("history-btn").disabled = busy || !current;
         const exportBtn = $("mod-export-btn");
         if (exportBtn) {
@@ -682,12 +685,10 @@
         const cancel = $("cancel-all-btn");
         cancel.textContent = "Clear all tab work";
         cancel.title = "Clear all edits, saved copies, history, copied items, and removal marks from this tab";
-        cancel.hidden = !(marked || drafts.size || hasPending() || ui.hasHistory() || api.hasOrganizerCopies?.());
+        cancel.hidden = !(marked || drafts.size || ui.hasHistory() || api.hasOrganizerCopies?.());
         cancel.disabled = cancel.hidden || busy;
-        $("workspace-dirty").hidden = !hasPending();
-        if (warning.textContent === openEntryNotice && !forms.hasOpenEntry()) {
-            warning.textContent = warning.title = "";
-        }
+        const dirtyEl = $("workspace-dirty");
+        if (dirtyEl) dirtyEl.hidden = true;
         const saveOrigBtn = $("save-original-btn");
         saveOrigBtn.hidden = !current || loading;
         saveOrigBtn.disabled = busy;
@@ -708,14 +709,15 @@
         const sourceEl = $("workspace-source");
         sourceEl.textContent = sourceText;
         sourceEl.title = sourceText;
-        const edited = hasEdits();
         const resetBtn = $("mod-reset-btn");
-        resetBtn.disabled = !edited || busy;
-        resetBtn.title = busy
-            ? "Finish the current action first."
-            : edited
-                ? "Discard edits and restore the original in this browser."
-                : "No edits to reset.";
+        if (resetBtn) {
+            resetBtn.disabled = !edited || busy;
+            resetBtn.title = busy
+                ? "Finish the current action first."
+                : edited
+                    ? "Discard edits and restore the original in this browser."
+                    : "No edits to reset.";
+        }
         const trialBlock = trials.isUnknown?.() ? "Trial status could not be checked. Use Recheck trials in the bottom bar." :
             trials.isActive?.() ? "A display trial is active. Open Display trial active in the bottom bar." :
             trials.isActing?.() ? "Wait for the current display trial action to finish." :
@@ -727,11 +729,18 @@
             rReason === "different_connector_selected" ? `Switch back to ${conn} or re-read before testing or installing.` :
             rReason === "invalidated" ? `Re-read ${conn} before testing or installing.` :
             rReason === "loading" ? "Wait for the current read to finish." :
-            hasPending() ? "Review and apply pending edits first." :
             !current.review.changed ? "Make a change before starting a trial or installing." : "";
         const writeReason = bindingBlock || (!current?.review?.can_activate ? current.review.activation_errors.join(" ") : "");
-        $("mod-write-btn").disabled = !current || !!writeReason || busy;
-        $("mod-write-reason").textContent = writeReason;
+        const writeBtn = $("mod-write-btn");
+        if (writeBtn) {
+            writeBtn.disabled = !current || !!writeReason || busy;
+            writeBtn.title = writeReason || "Test this EDID temporarily on the connected display.";
+        }
+        const writeReasonEl = $("mod-write-reason");
+        if (writeReasonEl) {
+            writeReasonEl.textContent = writeReason;
+            writeReasonEl.hidden = !writeReason;
+        }
         const persistBtn = $("mod-persist-btn");
         if (persistBtn) {
             if (bindingBlock) {
@@ -753,7 +762,6 @@
                 rReason === "offline" ? "Offline file · export only" :
                 rReason === "different_connector_selected" ? `Switch back to ${conn} or re-read` :
                 rReason === "invalidated" ? `Re-read ${conn} to test` :
-                hasPending() ? "Apply pending edits first" :
                 !current.review.changed ? "No changes yet" :
                 !current.review.can_activate && current.review.replacement_id ? "Use Install to replace override" :
                 !current.review.can_activate ? "Direct test blocked" :
@@ -772,8 +780,17 @@
         save.textContent = original?.origin.model_profile ? "Save candidate" : "Save original";
         save.title = original?.origin.model_profile ?
             "Save the profile candidate without any browser edits" : "Save the original EDID without any edits";
+        const placeholder = $("mod-placeholder");
+        if (placeholder) {
+            if (!Object.hasOwn(placeholder.dataset, "defaultText")) {
+                placeholder.dataset.defaultText = placeholder.textContent;
+            }
+            placeholder.hidden = Boolean(current);
+            if (!current) {
+                placeholder.textContent = loading ? "Reading EDID…" : placeholder.dataset.defaultText;
+            }
+        }
         ui.display(state, loading);
-        forms.populate(state, ui.collapsed());
         if (current) drafts.capture(key, sourceName, original, current);
         updateControls();
         announce("edid-workspace-change");
@@ -1445,18 +1462,16 @@
             if (order !== revision) throw stale();
         };
         const isSameConnectorRebind = Boolean(
-            rebindConnector && !hasPending() &&
+            rebindConnector &&
             selector.value === original?.origin?.connector &&
             rebindConnector === original?.origin?.connector
         );
         if (hasEdits() && !isSameConnectorRebind) {
             const choice = await ui.dialog({
                 title: "Switch source?",
-                message: "Reviewed edits stay in Saved copies until this tab is closed or reloaded." +
-                    (hasPending() ? " Switching discards pending fields." : ""),
+                message: "Reviewed edits stay in Saved copies until this tab is closed or reloaded.",
                 actions: [{label: "Cancel", value: null},
-                    {label: hasPending() ? "Discard pending fields" : "Continue", id: "replace-document",
-                        value: "replace", danger: hasPending()}],
+                    {label: "Continue", id: "replace-document", value: "replace"}],
             });
             if (choice !== "replace" || order !== revision) return;
         }
@@ -1516,7 +1531,7 @@
     async function reviewSelection(selection, removals = []) {
         const order = revision;
         const check = () => {
-            if (revision !== order || loading || hasPending() || trials.busy()) throw stale();
+            if (revision !== order || loading || trials.busy()) throw stale();
             if (selection.some(d => !connectors.includes(d.original.origin.connector))) {
                 throw new Error("A selected display is unavailable. Refresh the list and try again.");
             }
@@ -1553,7 +1568,6 @@
         const content = ui.node("div");
         const changes = ["all edit history", "copied timings, resolution sets and extension blocks"];
         if (drafts.size) changes.push(drafts.size === 1 ? "1 saved copy" : drafts.size + " saved copies");
-        if (hasPending()) changes.push("pending fields");
         if (marked.length) changes.push(marked.length === 1 ? "1 removal mark" : marked.length + " removal marks");
         content.append(ui.node("p", "This clears " + new Intl.ListFormat("en").format(changes) + " from this tab."));
         if (marked.length) content.append(ui.node("p", "Installations kept · " + marked.map(r => r.connector).join(", ")));
@@ -1578,13 +1592,11 @@
 
     async function showDrafts() {
         const order = revision;
-        const pendingEdits = hasPending();
-        const check = ({requireNoPending = false} = {}) => {
+        const check = () => {
             if (revision !== order || loading || preparingBatch) throw stale();
-            if (requireNoPending && hasPending()) throw new Error("Apply or reset pending fields before switching saved copies.");
         };
         check();
-        const choice = await drafts.choose(key, connectors, trials.busy(), pendingEdits);
+        const choice = await drafts.choose(key, connectors, trials.busy(), false);
         if (!choice) return;
         const {action, draft, selection} = choice;
         if (action === "unmark") {
@@ -1705,7 +1717,7 @@
         const reference = snapshot();
         if (!reference) throw new Error("Read a display or open a file first.");
         if (!Array.isArray(operations)) throw new Error("Edit operations must be an ordered list.");
-        const pending = includePending ? forms.collect() : [];
+        const pending = [];
         const steps = [...pending, ...structuredClone(operations)];
         const copy = steps.length === 1 && steps[0]?.type === "copy_resolutions" && steps[0].params;
         if (copy?.match_descriptors || copy?.cru_mask) includeRetainedText(copy, reference);
@@ -1725,7 +1737,6 @@
     async function preparePlan(plan) {
         const reference = snapshot();
         if (!reference) throw new Error("Read a display or open a file first.");
-        if (hasPending()) throw new Error("Apply or reset the pending fields before opening a plan.");
         const body = new FormData();
         const packet = {edid_hex: reference.data.edid_hex, original_hex: reference.original_hex, origin: reference.origin};
         body.set("document", new Blob([JSON.stringify(packet)], {type:"application/json"}), "document.json");
@@ -1782,7 +1793,6 @@
 
     async function importWithContext(reference, file, context, block) {
         fresh(reference);
-        if (hasPending()) throw new Error("Apply or reset pending fields before importing a file.");
         const body = new FormData();
         const packet = {original_hex: reference.original_hex, origin: reference.origin};
         if (["replace_extensions", "cru_file_copy", "cru_indexed_copy", "cru_extension_copy"].includes(context)) {
@@ -1863,7 +1873,7 @@
     function verifyPreview(preview) {
         if (!tickets.has(preview)) throw new Error("Review these changes before applying them.");
         fresh(preview);
-        if (preview.pending !== null && JSON.stringify(forms.collect()) !== preview.pending) throw stale();
+        if (preview.pending !== null && preview.pending !== "[]") throw stale();
     }
 
     async function commit(preview) {
@@ -1892,12 +1902,32 @@
         return result;
     }
 
-    async function reviewAndApply(operations = []) {
+    async function reviewChanges() {
         if (reviewOpen) return;
+        const reference = snapshot();
+        if (!reference) throw new Error("Read a display or open a file first.");
         reviewOpen = true;
         try {
-            const preview = await prepare(operations);
-            if (await showPreview(preview)) await commit(preview);
+            const diff = await reviewPost(reference, "/api/diff", {
+                original_hex: reference.original_hex,
+                modified_hex: reference.data.edid_hex,
+            });
+            fresh(reference);
+            const content = ui.comparison(reference.data, diff);
+            const message = !reference.data.review.changed && hasEdits()
+                ? "Only the saved original baseline used by Reset changed. The active EDID bytes are unchanged."
+                : !hasEdits()
+                    ? "No changes from the loaded EDID yet."
+                    : "Changes from the loaded EDID. Export or test on a display separately.";
+            await ui.dialog({
+                title: reference.origin.model_profile
+                    ? "Changes from the profile candidate"
+                    : "Changes from the original EDID",
+                message,
+                content,
+                wide: true,
+                actions: [{label: "Close", value: null}],
+            });
         } finally {
             reviewOpen = false;
         }
@@ -1949,7 +1979,6 @@
     async function reviewDelivery(replacementId = "") {
         const reference = snapshot();
         if (!readyForDevice()) throw new Error("Read this connector to bind the current display before continuing.");
-        if (hasPending()) throw new Error("Review and apply pending edits before changing the display.");
         const active = reference.data;
         if (!active.review.changed) throw new Error("No changes are ready to apply.");
         const eligible = review => review.can_activate ||
@@ -1957,7 +1986,7 @@
         if (!eligible(active.review)) throw new Error(active.review.activation_errors.join(" "));
         // A previous device request might have consumed the review. Never retry a mutation.
         const data = await reviewReference(reference, active, []);
-        if (!readyForDevice() || hasPending() || data.edid_hex !== active.edid_hex ||
+        if (!readyForDevice() || data.edid_hex !== active.edid_hex ||
             !eligible(data.review) || !data.review.changed) throw stale();
         const payload = freeze({original_hex: reference.original_hex, origin: reference.origin,
             edid_hex: data.edid_hex, review_token: data.review_token});
@@ -2080,7 +2109,7 @@
         const clip = block || clipboard;
         const checkSource = () => {
             fresh(reference);
-            if (hasPending() || (clip && !clip.current())) throw stale();
+            if (clip && !clip.current()) throw stale();
         };
         reviewOpen = true;
         try {
@@ -2233,27 +2262,7 @@
     }
 
     async function exportFile() {
-        let includePending = true;
-        if (hasPending()) {
-            const decision = await ui.dialog({
-                title: "Pending edits in form",
-                message: "You have unapplied field edits. Choose which copy to export.",
-                actions: [
-                    {label: "Cancel", value: null},
-                    {label: "Export applied copy only", id: "export-applied-only-btn", value: "applied"},
-                    {label: "Apply pending edits and export", id: "export-apply-first-btn", value: "apply"},
-                ],
-            });
-            if (!decision) return;
-            if (decision === "apply") {
-                const beforeRev = revision;
-                await reviewAndApply();
-                if (revision === beforeRev || hasPending()) return;
-            } else if (decision === "applied") {
-                includePending = false;
-            }
-        }
-        const preview = await prepare([], null, {includePending});
+        const preview = await prepare([], null, {includePending: false});
         verifyPreview(preview);
         const options = await ui.chooseExport(preview);
         if (!options) return;
@@ -2355,7 +2364,6 @@
 
     async function recall(reference, entry) {
         fresh(reference);
-        if (hasPending()) throw new Error("Apply or reset pending edits before restoring history.");
         const data = await reviewReference(reference, entry, []);
         if (data.edid_hex !== entry.edid_hex) throw stale();
         const preview = await reviewed(reference, data, [{type: "restore_history"}], null);
@@ -2364,11 +2372,6 @@
 
     function setMode(mode) {
         const expert = mode === "expert";
-        if (!expert && forms.hasOpenEntry()) {
-            notify(openEntryNotice, "warning");
-            document.querySelector("#mod-panels .mod-sub-form:not([hidden])")?.scrollIntoView({block: "nearest"});
-            return false;
-        }
         if (expert && document.body.classList.contains("quick-fix-mode") &&
             typeof window.closeInlineWizard === "function") {
             Promise.resolve(window.closeInlineWizard({force: true})).catch(() => {});
@@ -2429,57 +2432,13 @@
             return true;
         }
         if (!setMode("expert")) return false;
-        if (raw === "extensions" || raw === "modes" || raw === "timings") {
-            const areaBtn = document.querySelector(`#organizer .ew-nav button[data-area="${raw}"]`);
-            if (areaBtn) {
-                areaBtn.click();
-                areaBtn.scrollIntoView({block: "nearest"});
-                return true;
-            }
-        }
-        const sectionMap = {
-            vrr: "mod-hf-vsdb",
-            freesync: "mod-hf-vsdb",
-            hf: "mod-hf-vsdb",
-            hdmi_forum: "mod-hf-vsdb",
-            hdr: "mod-capabilities",
-            refresh: "mod-range-limits",
-            range: "mod-range-limits",
-            limits: "mod-range-limits",
-            color: "mod-base-identity",
-            bit_depth: "mod-base-identity",
-            depth: "mod-base-identity",
-            descriptor: "mod-base-identity",
-            base: "mod-base-identity",
-            identity: "mod-base-identity",
-            chromaticity: "mod-chromaticity",
-            timing: "mod-detailed-timings",
-            resolution: "mod-detailed-timings",
-            dtd: "mod-detailed-timings",
-            audio: "mod-audio",
-            hdmi: "mod-hdmi-vsdb",
-            displayid: "mod-displayid-timings",
-        };
-        const sectionId = sectionMap[raw] || (raw.startsWith("mod-") ? raw : "");
-        const section = sectionId ? $(sectionId) : null;
-        if (!section) return false;
-        section.hidden = false;
-        const header = section.querySelector(".mod-section-header");
-        if (header) {
-            header.classList.remove("collapsed");
-            header.setAttribute("aria-expanded", "true");
-        }
-        section.scrollIntoView({block: "nearest"});
-        const focusTarget = section.querySelector("input:not(:disabled), select:not(:disabled), button:not(:disabled)") || header;
-        focusTarget?.focus({preventScroll: true});
-        return true;
+        return Boolean(api.organizer?.jumpTo?.(raw));
     }
 
     const ui = api.createWorkspaceUI({
-        run, notify, recall, toggleSections: value => forms.collapse(value), historyChanged: updateControls,
+        run, notify, recall, toggleSections: () => {}, historyChanged: updateControls,
     });
     const drafts = api.createWorkspaceDrafts({ui, post, checked, checkedEdit, sameCopy});
-    const forms = api.createWorkspaceFields({run, notify, edited, reviewAndApply, ui, catalog});
     const trials = api.createWorkspaceTrials({run, notify, snapshot, fresh, reviewDelivery, post, request, ui,
         readyForDevice, hasPending, invalidate, updateControls});
 
@@ -2543,13 +2502,19 @@
 
     const action = (id, fn) => $(id)?.addEventListener("click", () => run(fn));
     ui.init();
-    forms.init();
     trials.init();
-    action("read-btn", () => runQuickSourceAction(() => replaceSource(() => loadConnector(selector.value), {rebindConnector: selector.value})));
+    action("read-btn", async () => {
+        const readBtn = $("read-btn");
+        if (readBtn) readBtn.disabled = true;
+        try {
+            return await runQuickSourceAction(() => replaceSource(() => loadConnector(selector.value), {rebindConnector: selector.value}));
+        } finally {
+            updateControls();
+        }
+    });
     action("refresh-btn", () => runQuickSourceAction(() => refreshConnectors(true)));
     action("display-sources-btn", inspectSources);
-    action("mod-preview-btn", reviewAndApply);
-    action("mod-apply-btn", reviewAndApply);
+    action("mod-preview-btn", reviewChanges);
     action("mod-reset-btn", reset);
     action("mod-export-btn", exportFile);
     action("save-original-btn", saveOriginal);
@@ -2641,7 +2606,6 @@
     for (const button of document.querySelectorAll("#mode-toggle [data-mode]")) {
         button.addEventListener("click", () => setMode(button.dataset.mode));
     }
-    $("expert-back-quick-btn")?.addEventListener("click", () => setMode("quick"));
     let mode;
     try { mode = localStorage.getItem(modeKey); } catch (_) { /* Quick fix by default. */ }
     setMode(mode);

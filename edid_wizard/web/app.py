@@ -20,6 +20,7 @@ from .._naming import validate_connector
 from ..diff import compare_documents
 from ..format import hex_dump
 from ..layout import EDID_HEADER
+from ..modifier.cta import _decode_max_lum
 from ..modifier.dispatch import MODIFIER_REGISTRY
 from ..modifier.transfer import cru_extension_copy
 from ..parser import EdidData, parse_edid
@@ -28,7 +29,7 @@ from ..parser.cta import iter_vic_table, resolve_vic
 from ..persist import cascade as _persist_cascade
 from ..persist._state import admin_cli, digest, validate_delivery
 from ..system import list_drm_connectors, read_edid_from_drm
-from ..validation import FRL_GBPS, validate_draft, validate_export
+from ..validation import DSC_SLICES, FRL_GBPS, validate_draft, validate_export
 from ._http import (
     DELIVERY,
     Reviews,
@@ -121,6 +122,29 @@ def _build_response(edid: EdidData) -> dict[str, Any]:
     }
 
 
+def _vic_ranges() -> list[list[int]]:
+    codes = [vic for vic, _ in iter_vic_table()]
+    if not codes:
+        return []
+    ranges: list[list[int]] = [[codes[0], codes[0]]]
+    for code in codes[1:]:
+        if code == ranges[-1][1] + 1:
+            ranges[-1][1] = code
+        else:
+            ranges.append([code, code])
+    return ranges
+
+
+_VIC_RANGES = _vic_ranges()
+_HDR_MAX_LUM_FLOOR = 50
+_HDR_MAX_LUM_CEIL = _decode_max_lum(255)
+_HDR_MIN_LUM_CEIL = _HDR_MAX_LUM_CEIL / 100
+_DID_TYPE_VII_CLOCK_MAX = 1 << 24
+_DID_TYPE_I_CLOCK_MAX = _DID_TYPE_VII_CLOCK_MAX * 10
+
+
+# Read-only reference endpoint (/api/hw-limits) derived from modifier, parser,
+# and validation constants; HTML templates do not duplicate these via data-limit-key.
 # Presentation hints only. The editor checks dependent fields and the actual display.
 # Bounds are inclusive unless marked exclusive. Ranges and values narrow the bounds.
 HW_LIMITS: dict[str, dict[str, Any]] = {
@@ -185,7 +209,7 @@ HW_LIMITS: dict[str, dict[str, Any]] = {
 
     # -- CTA-861 video data block -----------------------------------------
     "vic": {
-        "min": 1, "max": 219, "recommended": 97, "ranges": [[1, 127], [193, 219]],
+        "min": _VIC_RANGES[0][0], "max": _VIC_RANGES[-1][1], "recommended": 97, "ranges": _VIC_RANGES,
         "unit": "CTA-861-I VIC (1..127 or 193..219)",
     },
     "vic_native": {"min": 0, "max": 1, "recommended": 0, "unit": "bool (native flag only for VICs 1..64)"},
@@ -223,12 +247,14 @@ HW_LIMITS: dict[str, dict[str, Any]] = {
     "hdr_eotf_hdr_gamma": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
     "hdr_eotf_smpte_st2084": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
     "hdr_eotf_hlg": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
-    "hdr_max_luminance_cd_m2": {"min": 50, "max": 50 * 2 ** (255 / 32), "recommended": 1000, "unit": "cd/m²"},
+    "hdr_max_luminance_cd_m2": {
+        "min": _HDR_MAX_LUM_FLOOR, "max": _HDR_MAX_LUM_CEIL, "recommended": 1000, "unit": "cd/m²",
+    },
     "hdr_max_frame_avg_luminance_cd_m2": {
-        "min": 50, "max": 50 * 2 ** (255 / 32), "recommended": 400, "unit": "cd/m²",
+        "min": _HDR_MAX_LUM_FLOOR, "max": _HDR_MAX_LUM_CEIL, "recommended": 400, "unit": "cd/m²",
     },
     "hdr_min_luminance_cd_m2": {
-        "min": 0, "exclusive_min": True, "max": 50 * 2 ** (255 / 32) / 100, "recommended": 0.0001,
+        "min": 0, "exclusive_min": True, "max": _HDR_MIN_LUM_CEIL, "recommended": 0.0001,
         "unit": "cd/m² (positive, at most 1% of peak, requires peak luminance)",
     },
 
@@ -285,7 +311,9 @@ HW_LIMITS: dict[str, dict[str, Any]] = {
     "allm": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
     "fapa": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
     "dsc_1p2": {"min": 0, "max": 1, "recommended": 1, "unit": "bool"},
-    "dsc_max_slices": {"min": 0, "max": 7, "recommended": 4, "unit": "DSC slice code (0–7 supported)"},
+    "dsc_max_slices": {
+        "min": 0, "max": len(DSC_SLICES) - 1, "recommended": 4, "unit": "DSC slice code (0–7 supported)",
+    },
     "dsc_max_chunk_bytes_kb": {
         "min": 0, "max": 64, "recommended": 24, "unit": "KiB (1..64, 0 resets the code)",
     },
@@ -311,10 +339,10 @@ HW_LIMITS: dict[str, dict[str, Any]] = {
 
     # -- DisplayID Type I/VII detailed timing -----------------------------
     "displayid_pixel_clock_khz": {
-        "min": 1, "max": 16777216, "recommended": 594000, "step": 1, "unit": "kHz (Type VII, step 1)",
+        "min": 1, "max": _DID_TYPE_VII_CLOCK_MAX, "recommended": 594000, "step": 1, "unit": "kHz (Type VII, step 1)",
     },
     "displayid_type_i_pixel_clock_khz": {
-        "min": 10, "max": 167772160, "recommended": 594000, "step": 10, "unit": "kHz (Type I, step 10)",
+        "min": 10, "max": _DID_TYPE_I_CLOCK_MAX, "recommended": 594000, "step": 10, "unit": "kHz (Type I, step 10)",
     },
     # Both front porch and sync width require one unit and must fit inside blanking.
     "displayid_h_active": {"min": 1, "max": 65536, "recommended": 3840, "unit": "pixels"},

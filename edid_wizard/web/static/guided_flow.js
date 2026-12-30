@@ -299,7 +299,7 @@
         blocked("guided-export-btn", loading || (!snapshot ? "Read a display or open a file first." : ""));
         blocked("guided-trial-btn", loading || reason);
         blocked("guided-persist-btn", loading || installReason);
-        blocked("mod-persist-btn", loading || installReason);
+        blocked("mod-persist-btn", loading || installReason, "Check how this connector can load an override on Linux");
 
         const trialReasonDiffers = Boolean(reason && reason !== installReason);
         show("guided-trial-reason", trialReasonDiffers ? reason : "");
@@ -337,8 +337,88 @@
                 get("guided-delivery-reason")?.after(help);
             }
         }
+        syncExpertOwnerHelp(owner, inspected, loading || installReason, checkPort);
         renderCapabilityHint();
         renderRecovery();
+    }
+
+    function syncExpertOwnerHelp(owner, inspected, disabledReason, checkPort) {
+        const box = get("expert-owner-help");
+        const modPersistBtn = get("mod-persist-btn");
+        const setDescribedBy = enabled => {
+            if (!modPersistBtn) return;
+            const ids = (modPersistBtn.getAttribute("aria-describedby") || "")
+                .split(/\s+/)
+                .filter(id => id && id !== "expert-owner-help");
+            if (enabled) ids.push("expert-owner-help");
+            if (ids.length) modPersistBtn.setAttribute("aria-describedby", ids.join(" "));
+            else modPersistBtn.removeAttribute("aria-describedby");
+        };
+        if (!box) return;
+        const isExpert = document.body.classList.contains("expert-mode");
+        const validOwner = owner && status().validConnector(owner) ? owner : "";
+        let message = "";
+        let sig = "";
+        let cmd = "";
+        let cmdLabel = "Copy command";
+        if (isExpert && disabledReason && validOwner) {
+            const cli = adminCliName();
+            if (inspected?.service_reload_id && validDigest(inspected.service_reload_id)) {
+                message = `Finish pending service recovery on ${validOwner} in Installations → Retry service reload before installing another override.`;
+                sig = `reload:${validOwner}:${inspected.service_reload_id}`;
+                cmd = `sudo ${cli} retry-service-reload ${validOwner} --recovery-id ${inspected.service_reload_id} --confirm`;
+            } else if (isAccessLimited(inspected)) {
+                message = `Administrator access is required to verify the saved installation on ${validOwner}. Open Installations → Verify with Polkit, or check status in a terminal:`;
+                sig = `access:${validOwner}`;
+                cmd = `sudo ${cli} persist-status ${validOwner}`;
+            } else if (checkPort) {
+                const detail = inspected.issues.join(" ");
+                message = `An unowned override or conflict blocks installing on ${validOwner}. Resolve it before installing: ${detail}`;
+                sig = `conflict:${validOwner}:${detail}`;
+                cmd = `sudo ${cli} persist-status ${validOwner}`;
+            } else if (inspected?.transaction_pending) {
+                message = `A previous installation or removal is still pending on ${validOwner}. Open Installations to finish recovery before installing again.`;
+                sig = `tx:${validOwner}`;
+                cmd = `sudo ${cli} persist-status ${validOwner}`;
+            } else if (inspected?.state_label === "oneshot_consumed") {
+                message = `The previous one-shot trial on ${validOwner} has already run. Open Installations → Remove installation before installing again.`;
+                const id = inspected.installation_id || "";
+                sig = `oneshot:${validOwner}:${id}`;
+                if (/^[0-9a-f]{32}$/.test(id)) cmd = `sudo ${cli} unpersist ${validOwner} --installation-id ${id} --dry-run`;
+            } else if (inspected?.pending_confirmation) {
+                message = `A trial installation on ${validOwner} is waiting to be kept or removed. Open Installations before installing again.`;
+                const id = inspected.installation_id || "";
+                const canKeep = canConfirmRecord(status(), inspected);
+                sig = `confirm:${validOwner}:${id}:${canKeep}`;
+                if (/^[0-9a-f]{32}$/.test(id)) {
+                    cmd = canKeep
+                        ? `sudo ${cli} confirm ${validOwner} --installation-id ${id} --confirm`
+                        : `sudo ${cli} unpersist ${validOwner} --installation-id ${id} --dry-run`;
+                }
+            } else if (inspected?.error) {
+                message = `Could not verify the saved installation on ${validOwner}. Open Installations → Refresh status, or run this read-only check in a terminal:`;
+                sig = `err:${validOwner}:${inspected.error}`;
+                cmd = `sudo ${cli} persist-status ${validOwner}`;
+            } else if (!inspected && status().problem()) {
+                message = `Could not check saved installations for ${validOwner}. Open Installations → Refresh status or Verify with Polkit, or check status in a terminal:`;
+                sig = `problem:${validOwner}:${status().problem()}`;
+                cmd = `sudo ${cli} persist-status ${validOwner}`;
+            }
+        }
+        if (!message) {
+            box.hidden = true;
+            box.replaceChildren();
+            delete box.dataset.signature;
+            setDescribedBy(false);
+            return;
+        }
+        if (box.dataset.signature !== sig) {
+            box.replaceChildren(element("span", message));
+            if (cmd) box.append(" ", element("code", cmd), " ", makeCopyButton(cmd, cmdLabel));
+            box.dataset.signature = sig;
+        }
+        box.hidden = false;
+        setDescribedBy(true);
     }
 
     function capabilityNotes() {
@@ -2244,6 +2324,7 @@
         document.addEventListener("edid-capabilities-change", render);
         document.addEventListener("edid-installations-change", render);
         document.addEventListener("edid-trial-change", render);
+        document.addEventListener("edid-mode-change", render);
         document.addEventListener("edid-wizard-state", event => {
             activeWizardId = typeof event?.detail?.id === "string" ? event.detail.id : "";
             syncTaskCards();

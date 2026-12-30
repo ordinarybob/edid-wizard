@@ -6,7 +6,7 @@
 
 Choose **Identify displays** in Quick fix or Expert. Each readable entry shows the full DRM connector, the three-letter manufacturer code and four-digit hexadecimal model number, and the monitor name when available. Use the connector to distinguish identical models. **EDID unavailable** can mean an unplugged display, a read error or an empty property. Identification leaves the open document in place.
 
-Select the intended connector and choose **Read display** in Quick fix or **Read** in Expert. A different EDID since identification requires a new identification and read. In the status bar, choose **Save original** and **Download original**. The file `edid-original.bin` contains the original EDID bytes with no browser edits. Keep it private. Changing the numeric serial with `modify --serial` leaves text descriptors and extension identifiers intact. If you started from a file, this saves its decoded EDID as a binary. Use the downloaded path in place of `$HOME/original.bin` below.
+Select the intended connector and choose **Read display** in the top bar (Quick fix or Expert). A different EDID since identification requires a new identification and read. In **File → Save original**, choose **Download original**. The file `edid-original.bin` contains the original EDID bytes with no browser edits. Keep it private. Changing the numeric serial with `modify --serial` leaves text descriptors and extension identifiers intact. If you started from a file, this saves its decoded EDID as a binary. Use the downloaded path in place of `$HOME/original.bin` below.
 
 For a terminal read, start with the following commands in Bash.
 
@@ -35,7 +35,7 @@ If the display reports data that fails validation, investigate the original befo
 
 ### Compare display sources
 
-Select the connector and choose **Display sources**. The check leaves the editor unchanged. Use the SHA-256 values to tell the copies apart.
+Select the connector and choose **File → Display sources**. The check leaves the editor unchanged. Use the SHA-256 values to tell the copies apart.
 
 | Source | What the bytes represent |
 | --- | --- |
@@ -53,25 +53,22 @@ Run `edid-wizard gui`. In **Quick fix**, choose the same connector and **Read di
 For **Add a resolution**, choose the physical block in **Timing list**. Under **Placement**, append, insert or replace the intended entry. Enter the width, height and refresh rate, then pick the method under **Calculation**. Check how much room the list has before adding a mode. In **Manual**, turn on **Link axis constraints** to use the same back porch, blanking or total choice on both axes.
 
 1. Choose **Review changes** and inspect the modes, warnings and changed bytes. Check the encoded refresh rate or brightness as well as the value you entered.
-2. Choose **Apply changes** to update the browser copy. **Reset browser copy** returns to the original read. **History** keeps up to ten changes for the current document. If a replacement file fails to open, the previous offline file and its history stay available. A failed display read clears the binding.
-3. Open **Export, test or install → Export file**. Select **Binary (.bin)**, check the comparison and choose **Download**. Save `edid-modified.bin` as `$HOME/candidate.bin` or use its actual path below. Keep the original separate. If only an offline draft is available, stop here.
+2. Choose **Apply changes** to update the browser copy. **Reset** returns to the original read. **More → History** keeps up to ten changes for the current document. If a replacement file fails to open, the previous offline file and its history stay available. A failed display read clears the binding.
+3. Open **File → Export file** (or **Export, test or install → Export file** in Quick fix). Select **Binary (.bin)**, check the comparison and choose **Download**. Save `edid-modified.bin` as `$HOME/candidate.bin` or use its actual path below. Keep the original separate. If only an offline draft is available, stop here.
 
-**Cancel** in a review closes that dialog and leaves the current drafts in place. **Reset browser copy** affects the open edit. To discard all work in this tab, choose **Cancel all**, check the counts and choose **Discard all edits and marks**. This clears pending fields, drafts, edit history, copied timings, resolution sets, extension blocks and removal marks. Export anything you want to keep first. **Keep editing** or Escape leaves everything in place. Use the trial's own Undo action for an active display test.
+**Cancel** in a review closes that dialog and leaves the current saved copies in place. **Reset** affects the open edit. To discard all work in this tab, choose **More → Clear all tab work**, check the counts and confirm. This clears pending fields, saved copies, edit history, copied timings, resolution sets, extension blocks and removal marks. Export anything you want to keep first. **Keep editing** or Escape leaves everything in place. Use the trial's own Undo action for an active display test.
 
 To reuse a timing, open **Expert → Resolutions**. Choose **More… → Copy** on a saved row, or **Copy timing** inside an edit dialog and then **Cancel**. Choose the destination block and open **Edit** or **+ Add**. Select **Paste timing** or **Paste as CRU 1.5.3**. Check the [differences in image size, aspect and flags](STANDARDS.md#copy-a-detailed-resolution) before applying.
 
 For name, serial or range changes, choose **Expert → Resolutions → Base EDID → Include properties…**. Review which values fit before applying. [Property selection](STANDARDS.md#choose-which-properties-to-include) explains how to bring back excluded values.
 
-Select a block under **Expert → Extensions**. **Swap with…** exchanges positions. For a [type change](STANDARDS.md#swap-or-replace-an-extension), choose which records to keep. **Replace with empty…** clears the entire block. Review the loss before applying.
+Under **Expert → Extensions**, open a block's action menu to swap positions (**Swap with…**), [change its type](STANDARDS.md#swap-or-replace-an-extension) (choosing which records to keep), or **Replace with empty…** to clear the entire block. Review the loss before applying.
 
-In **Expert → All modes**, locate the detailed timing and note its block.
-
-- For the base block or first readable CTA extension, open **Fields → Detailed Timings**. For the first readable DisplayID section, use **Fields → DisplayID Timings**. Expand the matching entry, edit **Clock (kHz)** and choose **Preview**.
-- For a VTB block or a later CTA or DisplayID section, open **Resolutions** and select the **Resolution block**. Choose **Edit** on the timing. Set **Calculation** to **Manual** and **Calculate from** to **Pixel clock (kHz)**. Enter the clock and choose **Review changes**.
+In **Expert → All modes**, locate the detailed timing and choose **Edit** directly, or choose **Jump to block** to open its block in **Resolutions**. Toggle **Inspector** or **Hex dump** in the Expert panel bar to inspect the parsed structure or raw bytes alongside the editor. In the timing dialog, set **Calculation** to **Manual** and **Calculate from** to **Pixel clock (kHz)**, enter the clock and choose **Review changes**.
 
 Check the resulting rate and changed bytes, then choose **Apply changes** and **Export**. For records that refer to other modes, choose **Reset list** and review the linked modes together. [Editing and standards](STANDARDS.md) includes working file examples, byte limits and ordered CLI plans.
 
-**Review a file for this display.** After **Read display**, save your original. If you have edits, save them and choose **Reset browser copy**. In the status bar, choose **Review file for display**, select a complete EDID and choose **Compare file**. If the fresh display read differs, read the display again and restart the comparison.
+**Review a file for this display.** After **Read display**, save your original. If you have edits, save them and choose **Reset**. In **File**, choose **Review file for display**, select a complete EDID and choose **Compare file**. If the fresh display read differs, read the display again and restart the comparison.
 
 Check the connector, warnings, differences and SHA-256 hashes. The hashes cover the display read and the decoded EDID. A text file's own hash will differ.
 
@@ -109,7 +106,7 @@ Have a second working output, console or remote session available. A valid timin
 
 **Check the active mode.** Linux can report the edited EDID while the desktop still uses the old mode. Open display settings before starting and allow enough time to test the change. During the trial, select the intended resolution and refresh rate on the correct output. Check that both stay active and the picture stays stable. For a refresh cap, check that the modes you meant to remove are gone.
 
-When [Polkit desktop authentication](INSTALL.md#one-click-desktop-authentication-polkit) is configured, you can run **Test on display** directly from your standard user web session (live trials prompt once and fall back to terminal `sudo` commands if unconfigured or unavailable). Otherwise, use an [administrator web session](INSTALL.md#optional-administrator-web-session), read the connector, review your edit again and apply it to the browser copy.
+When [Polkit desktop authentication](INSTALL.md#one-click-desktop-authentication-polkit) is configured, you can run **Test on display** directly from your standard user web session (live trials prompt once and fall back to terminal `sudo` commands if unconfigured or unavailable). In **Expert**, **Test on display** and **Install** sit in the top header action bar. Otherwise, use an [administrator web session](INSTALL.md#optional-administrator-web-session), read the connector, review your edit again and apply it to the browser copy.
 
 1. Choose **Test on display**. Check the connector, proposed EDID hash and existing override. If the browser cannot read the override, the trial requires an empty slot. Set the timer to 1–120 seconds. It defaults to 15.
 2. Choose **Start trial** to apply the temporary override. Record the backup path. Closing the dialog leaves the timer running.
@@ -219,7 +216,7 @@ If every slot is empty, the command reports the refreshed EDIDs without asking f
 Use a group trial when each display needs its own edit and you want one decision for all of them. The browser trial requires an [administrator web session](INSTALL.md#optional-administrator-web-session). Keep a working console or remote session outside the group. All selected screens can go blank.
 
 1. In the same browser tab, read each connector, review its edit and choose **Apply changes** to update its browser copy. Export each candidate under a different name. Reloading or closing the tab clears its drafts.
-2. Open **Expert → Drafts**, select one eligible draft per connector and choose **Review selected displays**. The editor reads every selected display again. Check each connector’s changes and existing override. If an override is unreadable, the live test requires an empty slot. A changed slot or EDID stops the test. Review the displays again. Set the shared countdown, which defaults to 30 seconds.
+2. Open **More → Saved copies**, select one eligible saved copy per connector and choose **Review selected displays**. The editor reads every selected display again. Check each connector’s changes and existing override. If an override is unreadable, the live test requires an empty slot. A changed slot or EDID stops the test. Review the displays again. Set the shared countdown, which defaults to 30 seconds.
 3. Choose **Start group trial**. Check the active mode and picture on every display before choosing **Keep all**. Choose **Undo all**, press **F8** while this tab has focus or let the countdown expire to ask the server to restore every display in this trial. Leave the server running until it reports the result.
 
 For a terminal trial, repeat `--display` with each connector, its saved original and its candidate. Substitute your own connectors and files below. Preview the pairs and hashes first.
@@ -250,9 +247,9 @@ Save the backup path for each connector. Type `KEEP` and press Enter only if eve
 
 Stage new systemd installations, replacements and removals together. Each display receiving a trial needs a working override endpoint, a fresh read of its active EDID and an edited candidate. Undo temporary overrides first. Finish any pending installation trial before replacing it. Keep a working console outside the group.
 
-In **Expert → Drafts**, review the selected displays and choose **Check next-boot trial**. Check the connector, hashes, changes, planned files and any installation ID being replaced for each display. For a new set, choose **Install next-boot trials**. For replacements, check **Replace the systemd installation** for each named connector and choose **Replace and install trials**. The current picture stays unchanged.
+In **More → Saved copies**, review the selected displays and choose **Check next-boot trial**. Check the connector, hashes, changes, planned files and any installation ID being replaced for each display. For a new set, choose **Install next-boot trials**. For replacements, check **Replace the systemd installation** for each named connector and choose **Replace and install trials**. The current picture stays unchanged.
 
-**To remove saved overrides in the same operation**, mark the systemd installations in **Installations**. In **Drafts**, select the edits for the other displays and choose **Review edits and removals**. If you start without marks, choose **Combine with removals…**, select the saved systemd installations and choose **Review startup changes**. Check each connector and installation ID. Confirm each replacement and removal separately before choosing **Apply startup changes**.
+**To remove saved overrides in the same operation**, mark the systemd installations in **Installations**. In **More → Saved copies**, select the edits for the other displays and choose **Review edits and removals**. If you start without marks, choose **Combine with removals…**, select the saved systemd installations and choose **Review startup changes**. Check each connector and installation ID. Confirm each replacement and removal separately before choosing **Apply startup changes**.
 
 A combined group covers 2 to 16 different connectors, with at least one trial and one removal. A removal can target an unplugged display. It takes effect when the group is saved, ends any pending trial for that connector and keeps the backup. It leaves the current picture alone. If another display's trial expires, that recovery does not reinstate a removed override.
 
@@ -401,7 +398,7 @@ An ordinary udev installation responds to events on the selected connector and t
 
 In **Check or undo an installation**, choose a saved record and **Mark for removal**. The mark stays in this tab and keeps the draft intact. **Undo removal mark** makes the draft available for testing or installation again. No startup files change until confirmation. Replacing the marked installation invalidates the selection.
 
-To remove one marked installation, choose **Drafts → Review marked removals**. For direct removal, select the record in **Installations** and choose **Remove installation**. Check the connector and installation ID, then choose **Remove installation** in the confirmation dialog. You can mark a firmware or udev installation individually. Only systemd installations can be grouped.
+To remove one marked installation, choose **More → Saved copies → Review marked removals**. For direct removal, select the record in **Installations** and choose **Remove installation**. Check the connector and installation ID, then choose **Remove installation** in the confirmation dialog. You can mark a firmware or udev installation individually. Only systemd installations can be grouped.
 
 For CLI removal, preview the current installation by its full connector name and ID.
 
@@ -414,7 +411,7 @@ Reboot normally to clear already loaded state. Check `persist-status` and compar
 
 ## Remove several systemd installations
 
-In **Check or undo an installation**, check 2 to 16 saved systemd installations. These are the same marks shown in **Drafts**. Choose **Review removal** or **Drafts → Review marked removals**. Check every connector and installation ID, including any unplugged displays. **Cancel** preserves the marks. **Clear selection** removes them from the tab. **Remove selected installations** ends any pending trials in the selection and removes their startup settings. It preserves the backups and leaves the current picture alone.
+In **Check or undo an installation**, check 2 to 16 saved systemd installations. These are the same marks shown in **More → Saved copies**. Choose **Review removal** or **More → Saved copies → Review marked removals**. Check every connector and installation ID, including any unplugged displays. **Cancel** preserves the marks. **Clear selection** removes them from the tab. **Remove selected installations** ends any pending trials in the selection and removes their startup settings. It preserves the backups and leaves the current picture alone.
 
 For CLI removal, list the saved installations, including unplugged displays. You can remove a trial without verifying the active picture or keeping the installation.
 

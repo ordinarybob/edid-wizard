@@ -140,7 +140,6 @@
                 exclusiveMin: 0,
                 decimal: true,
                 tip: "refresh_hz",
-                limit: "refresh_hz",
             });
             const interlaced = check(settings, "interlaced", "Interlaced scanning", false, {tip: "interlaced"});
             const fieldLines = check(settings, "field-lines", "Lines per field");
@@ -385,14 +384,6 @@
                     clockStepHint.textContent = "Clock step: 10 kHz for EDID/CTA/VTB detailed timings.";
                 }
                 clockStepHint.hidden = manual.hidden;
-                // An interlaced EDID descriptor stores half the entered frame height.
-                if (destination) width.dataset.limitKey = displayid ? "displayid_h_active" : "dtd_h_active";
-                else delete width.dataset.limitKey;
-                if (destination && (!perField || fieldLines.checked)) {
-                    height.dataset.limitKey = displayid ? "displayid_v_active" : "dtd_v_active";
-                } else {
-                    delete height.dataset.limitKey;
-                }
                 visible(driver, !solve);
                 visible(pixel, solve || driver.value === "pixel_clock_khz");
                 visible(horizontal, !solve && driver.value === "h_rate_khz");

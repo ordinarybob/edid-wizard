@@ -86,37 +86,18 @@ class TestHeadingSemanticsR5:
         assert '<div class="guided-home-heading"' not in body
 
     def test_mod_sub_titles_are_h3_not_div(self, client):
-        import re
-
         body = self._index_body(client)
-        # Literal historical-bug shape: any div with the
-        # mod-sub-title class. There were five such divs total
-        # (4 in cta.html + 1 in hdmi_vsdb.html).
         assert '<div class="mod-sub-title"' not in body, (
             "rendered index must not contain any "
             "`<div class=\"mod-sub-title\"` - these sub-section "
             "labels were styled as headings but emitted as divs, "
             "invisible to heading navigation (MAJOR a11y)"
         )
-        required = (
-            ("Speaker Allocation", "cta.html capabilities"),
-            ("HDR Support", "cta.html capabilities"),
-            ("Colorimetry", "cta.html capabilities"),
-            ("Video Capability", "cta.html capabilities"),
-            ("Latency", "hdmi_vsdb.html"),
-        )
-        for label, where in required:
-            pat = re.compile(
-                r'<h3\b[^>]*class="[^"]*\bmod-sub-title\b[^"]*"'
-                r'[^>]*>\s*' + re.escape(label) + r'\s*</h3>',
-                re.IGNORECASE,
-            )
-            assert pat.search(body), (
-                f"rendered index must contain an `<h3 "
-                f"class=\"mod-sub-title\">{label}</h3>` "
-                f"({where}) - the sub-section label is required "
-                f"to be a heading for screen-reader navigation"
-            )
+        # Static mod_sections forms are retired; the center panel keeps
+        # its heading landmark and mounts dynamic sections inside #organizer.
+        assert "mod_sections" not in body
+        assert '<h2 id="mod-title" tabindex="-1">Display editor</h2>' in body
+        assert '<section id="organizer" aria-label="Resolution and extension editor" hidden></section>' in body
 
     def test_style_css_resets_heading_margins(self, client):
         body = self._style_css(client)
@@ -315,20 +296,30 @@ class TestIndexEndpoint:
         assert 'id="right-panel"' in body
         assert 'id="hex-viewer"' in body
 
-        # Each mod_sections/*.html partial tags its sections with a
-        # data-section attribute matching the partial name.
-        for section in (
-            "base", "dtd", "hf_vsdb", "hdmi_vsdb", "cta", "displayid",
-        ):
-            assert f'data-section="{section}"' in body, (
-                f"missing data-section=\"{section}\" marker — partial "
-                f"mod_sections/{section}.html may not be wired into "
-                f"index.html"
-            )
-
-        # mod_actions.html — action buttons partial.
+        # Unified Expert editor shell + pane toggles + header actions.
+        assert 'id="organizer"' in body
+        assert 'id="toggle-inspector-btn"' in body
+        assert 'id="toggle-hex-btn"' in body
+        assert 'id="expert-owner-help"' in body
+        assert 'hex-collapsed' in body
         assert 'id="mod-actions"' in body
-        assert 'id="mod-apply-btn"' in body
+        actions_start = body.index('id="mod-actions"')
+        actions_end = body.index("</div>", actions_start)
+        actions_html = body[actions_start:actions_end]
+        assert 'id="mod-write-btn"' in actions_html
+        assert 'id="mod-write-reason"' in actions_html
+        assert 'id="mod-persist-btn"' in actions_html
+        assert 'id="mod-preview-btn"' in actions_html
+        assert 'id="mod-reset-btn"' in actions_html
+        # Retired mod_sections partials and legacy controls must be gone.
+        for retired in (
+            "mod_sections",
+            'id="mod-apply-btn"',
+            'id="mod-actions-expert"',
+            'id="mod-write-debugfs-details"',
+            "/static/workspace_fields.js",
+        ):
+            assert retired not in body, f"retired marker still present: {retired}"
         # footer.html — status bar + app.js script tag.
         assert 'id="status-bar"' in body
         assert '/static/app.js' in body
@@ -372,40 +363,23 @@ class TestIndexEndpoint:
         assert "<summary>Show byte-level diff</summary>" not in body
 
     def test_mod_section_headers_are_keyboard_accessible(self, client):
-        """Round-1 a11y regression: every `.mod-section-header` collapsible
-        in mod_sections/*.html partials must expose role=button, tabindex=0,
-        and an initial aria-expanded state so keyboard / screen-reader users
-        can operate them. The historical bug shape was a bare
-        `<div class="mod-section-header">` with no role/tabindex/aria.
-        That literal shape must not reappear, and every header must carry
-        the a11y attributes. The arrow glyph inside must carry aria-hidden
-        so it isn't announced as content.
-        """
+        """Retired mod_sections collapsibles stay absent; the Expert pane
+        toggle buttons expose explicit button type, aria-pressed, and
+        aria-controls targeting the inspector and hex panes."""
         resp = client.get("/")
         assert resp.status_code == 200
         body = resp.data.decode("utf-8")
 
-        # Literal historical bug shape: bare `<div class="mod-section-header">`
-        # (single-attribute, no role/tabindex/aria).
-        assert '<div class="mod-section-header">' not in body, (
-            "regression: a `.mod-section-header` is missing "
-            "role/tabindex/aria-expanded - keyboard users cannot toggle it"
-        )
-
-        header_count = body.count('class="mod-section-header"')
-        assert header_count >= 13, (
-            f"expected >=13 mod-section-header partials, got {header_count}"
-        )
-        role_count = body.count('class="mod-section-header" role="button"')
-        assert role_count == header_count, (
-            f"{header_count - role_count} mod-section-header(s) missing role=button"
-        )
-        assert body.count('tabindex="0" aria-expanded=') >= header_count, (
-            "not every mod-section-header has tabindex=0 + aria-expanded"
-        )
-        assert body.count('<span class="arrow" aria-hidden="true">') >= header_count, (
-            "arrow span inside mod-section-header missing aria-hidden=true"
-        )
+        assert 'class="mod-section-header"' not in body
+        assert '<div class="mod-section-header">' not in body
+        assert (
+            'id="toggle-inspector-btn" class="mod-btn mod-btn-secondary '
+            'expert-pane-toggle" aria-pressed="true" aria-controls="left-panel"'
+        ) in body
+        assert (
+            'id="toggle-hex-btn" class="mod-btn mod-btn-secondary '
+            'expert-pane-toggle" aria-pressed="false" aria-controls="right-panel"'
+        ) in body
 
     def test_status_bar_has_aria_live_regions(self, client):
         """Round-1 status-bar-aria-live regression: footer.html's
@@ -456,30 +430,20 @@ class TestIndexEndpoint:
         )
 
     def test_sub_form_toggle_buttons_have_aria_expanded(self, client):
-        """Round-1 sub-form-aria-expanded regression."""
+        """Retired static sub-form toggle buttons stay removed and the
+        Expert pane toggle buttons retain aria-controls wiring."""
         resp = client.get("/")
         assert resp.status_code == 200
         body = resp.data.decode("utf-8")
 
-        bare_res = '<button class="mod-btn mod-btn-small" id="mod-add-resolution-btn" title='
-        bare_video = '<button class="mod-btn mod-btn-small" id="mod-add-video-btn" title='
-        bare_audio = '<button class="mod-btn mod-btn-small" id="mod-add-audio-btn" title='
-        assert bare_res not in body
-        assert bare_video not in body
-        assert bare_audio not in body
-
-        assert (
-            'id="mod-add-resolution-btn" aria-expanded="false" '
-            'aria-controls="mod-add-resolution-form"'
-        ) in body
-        assert (
-            'id="mod-add-video-btn" aria-expanded="false" '
-            'aria-controls="mod-add-video-form"'
-        ) in body
-        assert (
-            'id="mod-add-audio-btn" aria-expanded="false" '
-            'aria-controls="mod-add-audio-form"'
-        ) in body
+        for retired_id in (
+            'id="mod-add-resolution-btn"',
+            'id="mod-add-video-btn"',
+            'id="mod-add-audio-btn"',
+        ):
+            assert retired_id not in body
+        assert 'aria-controls="left-panel"' in body
+        assert 'aria-controls="right-panel"' in body
 
     def test_connector_selects_have_distinct_aria_labels(self, client):
         html = client.get("/").get_data(as_text=True)
@@ -2331,13 +2295,16 @@ class TestTooltipsInHtml:
 
         html = client.get("/").get_data(as_text=True)
         source = client.get("/static/tooltips.js").get_data(as_text=True)
-        keys = set(re.findall(r'data-tooltip-key="([^"]+)"', html))
-        assert {"manufacturer_id", "gamma", "video_mode_vic", "hdr_min_luminance_cd_m2",
-                "did_manufacturer_id", "dsc_max_chunk", "vrr_min"}.issubset(keys)
-        assert len(keys) >= 50
+        editor_fields = client.get("/static/editor_fields.js").get_data(as_text=True)
+        assert 'data-tooltip-key="' not in html
+        assert "window.TOOLTIPS" in editor_fields
+        required = {
+            "manufacturer_id", "gamma", "video_mode_vic", "hdr_min_luminance_cd_m2",
+            "did_manufacturer_id", "dsc_max_chunk", "vrr_min",
+        }
         canonical = set(re.findall(r'^    "([^"]+)": [{]', source, re.MULTILINE))
         aliases = dict(re.findall(r'^    "([^"]+)": "([^"]+)"', source, re.MULTILINE))
-        assert {aliases.get(key, key) for key in keys} <= canonical
+        assert {aliases.get(key, key) for key in required} <= canonical
         assert set(aliases.values()) <= canonical
         assert 'id="workspace-tooltip"' in html and 'role="tooltip"' in html
 
@@ -2395,35 +2362,25 @@ class TestCtaControlsHaveTooltipKey:
             return fh.read()
 
     def test_each_cta_control_line_carries_tooltip_key(self):
-        """For each of the 8 ids, the opening tag that declares id="<id>"
-        must also contain data-tooltip-key=.  Walks the literal tag from its
-        opening '<' through the next '>' so multi-line tag attribute blocks
-        (e.g. <input ... \\n ... >) resolve to a single tag span.
+        """Retired mod_sections/cta.html no longer ships legacy CTA control
+        IDs in server-rendered templates; editor_fields.js consumes tooltips.js."""
+        import os
 
-        Pins the historical bug shape: id present, data-tooltip-key absent
-        within the same opening tag.  Removing data-tooltip-key from any one
-        of these 8 controls fails this test."""
-        html = self._read(self._CTA_TEMPLATE)
-        for control_id, _expected_key in self._ID_KEY_PAIRS:
-            needle = f'id="{control_id}"'
-            id_pos = html.find(needle)
-            assert id_pos != -1, (
-                f"id={control_id!r} not found in {self._CTA_TEMPLATE}"
-            )
-            tag_open = html.rfind("<", 0, id_pos)
-            assert tag_open != -1, (
-                f"could not locate opening '<' for id={control_id!r}"
-            )
-            tag_close = html.find(">", id_pos)
-            assert tag_close != -1, (
-                f"could not locate closing '>' for id={control_id!r}"
-            )
-            tag_span = html[tag_open:tag_close + 1]
-            assert "data-tooltip-key=" in tag_span, (
-                f"Historical bug shape: id={control_id!r} declared without "
-                f"data-tooltip-key inside the same opening tag: "
-                f"{tag_span.strip()!r}"
-            )
+        cta_path = os.path.join(self._repo_root(), self._CTA_TEMPLATE)
+        assert not os.path.exists(cta_path), f"{self._CTA_TEMPLATE} must be retired"
+        templates_dir = os.path.join(
+            self._repo_root(), "edid_wizard", "web", "templates"
+        )
+        for root, _dirs, files in os.walk(templates_dir):
+            for name in files:
+                if not name.endswith(".html"):
+                    continue
+                with open(os.path.join(root, name), encoding="utf-8") as fh:
+                    html = fh.read()
+                for control_id, _expected_key in self._ID_KEY_PAIRS:
+                    assert f'id="{control_id}"' not in html, (
+                        f"retired CTA id={control_id!r} still in {name}"
+                    )
 
     def test_each_cta_control_tooltip_key_resolves_in_tooltips_js(self):
         """For each suggested key, it must appear in tooltips.js either as a
@@ -2500,24 +2457,23 @@ class TestCtaOverscanSelectsLimitKeyed:
         return html[tag_open:tag_close + 1]
 
     def test_each_overscan_select_carries_limit_key(self):
-        """For each of the 3 overscan selects, the opening tag declaring
-        id="<id>" must also contain data-limit-key="<canonical>" alongside
-        its existing data-tooltip-key. Pins the historical bug shape:
-        tooltip-key present, limit-key absent within the same opening tag."""
-        html = self._read(self._CTA_TEMPLATE)
-        for control_id, expected_limit in self._ID_LIMIT_PAIRS:
-            tag_span = self._extract_tag_span(html, control_id)
-            # Sanity: existing tooltip-key must still be present (do not
-            # silently regress the round-2 fix).
-            assert "data-tooltip-key=" in tag_span, (
-                f"id={control_id!r} lost its data-tooltip-key attribute"
-            )
-            expected_attr = f'data-limit-key="{expected_limit}"'
-            assert expected_attr in tag_span, (
-                f"Historical bug shape: id={control_id!r} declared without "
-                f"{expected_attr!r} inside the same opening tag: "
-                f"{tag_span.strip()!r}"
-            )
+        """X3.22 retires data-limit-key attributes alongside mod_sections/cta.html."""
+        import os
+
+        cta_path = os.path.join(self._repo_root(), self._CTA_TEMPLATE)
+        assert not os.path.exists(cta_path), f"{self._CTA_TEMPLATE} must be retired"
+        templates_dir = os.path.join(
+            self._repo_root(), "edid_wizard", "web", "templates"
+        )
+        for root, _dirs, files in os.walk(templates_dir):
+            for name in files:
+                if not name.endswith(".html"):
+                    continue
+                with open(os.path.join(root, name), encoding="utf-8") as fh:
+                    html = fh.read()
+                assert "data-limit-key=" not in html, (
+                    f"retired data-limit-key attribute found in {name}"
+                )
 
     def test_historical_bug_shape_rejected(self):
         """Literal historical-bug-shape pin: synthesize a pre-fix select tag
@@ -4595,39 +4551,47 @@ class TestDropStaleHdrLumWarningRegression:
         )
 
     def test_cta_partial_file_has_no_stale_warning(self):
-        """Belt-and-braces: read the cta.html partial directly and verify
-        neither the literal id nor the literal warning text survives in
-        the source. Guards against future copy-paste regressions even if
-        the partial is rendered through a different parent in some flow."""
+        """Retired cta.html stays absent and no remaining template carries
+        the stale warning id, warning text, or off-palette amber literal."""
         import os
-        partial_path = os.path.join(
+
+        templates_dir = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "edid_wizard", "web", "templates", "partials",
-            "mod_sections", "cta.html",
+            "edid_wizard", "web", "templates",
         )
-        with open(partial_path, encoding="utf-8") as fh:
-            source = fh.read()
-        assert 'id="mod-hdr-lum-payload-warning"' not in source, (
-            "cta.html still contains stale warning span id"
+        assert not os.path.exists(
+            os.path.join(templates_dir, "partials", "mod_sections", "cta.html")
         )
-        assert "raw EDID byte" not in source, (
-            "cta.html still contains stale 'raw EDID byte' warning text"
-        )
-        assert "#b58900" not in source, (
-            "cta.html still contains off-palette Solarized amber #b58900"
-        )
+        for root, _dirs, files in os.walk(templates_dir):
+            for name in files:
+                if not name.endswith(".html"):
+                    continue
+                path = os.path.join(root, name)
+                with open(path, encoding="utf-8") as fh:
+                    source = fh.read()
+                assert 'id="mod-hdr-lum-payload-warning"' not in source, (
+                    f"{name} contains stale warning span id"
+                )
+                assert "raw EDID byte" not in source, (
+                    f"{name} contains stale 'raw EDID byte' warning text"
+                )
+                assert "#b58900" not in source, (
+                    f"{name} contains off-palette Solarized amber #b58900"
+                )
 
 
 class TestHdrMinLumZeroTrapRegression:
-    """The input accepts fractional values and identifies the strict lower bound."""
+    """The HDR min luminance bound stays strictly positive in limits and tooltips."""
 
     def test_cta_partial_input_min_is_not_zero(self, client):
         html = client.get("/").get_data(as_text=True)
-        start = html.index('id="mod-hdr-min-lum"')
-        tag = html[start:html.index(">", start)]
-        assert 'min="0"' not in tag
-        assert 'step="any"' in tag
-        assert 'for="mod-hdr-min-lum">Min Luminance (cd/m², positive)' in html
+        assert 'id="mod-hdr-min-lum"' not in html
+        limits = client.get("/api/hw-limits").get_json()
+        assert limits["hdr_min_luminance_cd_m2"]["min"] == 0
+        assert limits["hdr_min_luminance_cd_m2"]["exclusive_min"] is True
+        tooltips = client.get("/static/tooltips.js").get_data(as_text=True)
+        assert '"hdr_min_lum"' in tooltips
+        assert "positive black level" in tooltips
 
 
 class TestResponsiveBreakpointsRegression:
@@ -5049,34 +5013,40 @@ class TestBaseHtmlNoInlineStyleOnStdTimingsHeader:
         line_end = source.find("\n", opener_idx)
         return source[opener_idx:line_end if line_end != -1 else None]
 
-    def test_header_row_does_not_use_inline_style(self):
-        """Pin the literal historical-bug shape: the inline
-        ``style="font-weight:bold...`` attribute must be gone from the
-        Standard Timings header row."""
-        with open(self._base_html_path(), encoding="utf-8") as fh:
-            source = fh.read()
-        header_line = self._std_timings_header_line(source)
-        assert 'style="font-weight:bold' not in header_line, (
-            "Standard Timings header row in base.html still uses inline "
-            "style=\"font-weight:bold; font-size:0.85em; "
-            "margin-bottom:4px;\" - this bypasses style.css and is not "
-            "theme-aware. Lift the declarations into a "
-            ".mod-field-col-header class in style.css and apply it on "
-            "the header row."
+    def _templates_dir(self):
+        import os
+        return os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "edid_wizard", "web", "templates",
         )
 
+    def test_header_row_does_not_use_inline_style(self):
+        """Retired base.html stays absent and no remaining template carries
+        the inline ``style="font-weight:bold`` attribute."""
+        import os
+        assert not os.path.exists(self._base_html_path())
+        for root, _dirs, files in os.walk(self._templates_dir()):
+            for name in files:
+                if not name.endswith(".html"):
+                    continue
+                with open(os.path.join(root, name), encoding="utf-8") as fh:
+                    source = fh.read()
+                assert 'style="font-weight:bold' not in source, (
+                    f"{name} still uses inline style=\"font-weight:bold"
+                )
+
     def test_header_row_uses_class_based_styling(self):
-        """The header row must declare ``class="mod-field-col-header"``
-        so it picks up the lifted-out rule in style.css."""
-        with open(self._base_html_path(), encoding="utf-8") as fh:
-            source = fh.read()
-        header_line = self._std_timings_header_line(source)
-        assert "mod-field-col-header" in header_line, (
-            "Standard Timings header row in base.html must apply "
-            'class="mod-field-col-header" so the column-header '
-            "styling is sourced from style.css instead of inline "
-            "attributes"
-        )
+        """No remaining template carries inline ``style=`` attributes."""
+        import os
+        for root, _dirs, files in os.walk(self._templates_dir()):
+            for name in files:
+                if not name.endswith(".html"):
+                    continue
+                with open(os.path.join(root, name), encoding="utf-8") as fh:
+                    source = fh.read()
+                assert "style=" not in source, (
+                    f"{name} still carries an inline style= attribute"
+                )
 
     def test_style_css_declares_mod_field_col_header_rule(self):
         """style.css must define the ``.mod-field-col-header`` selector
@@ -6755,65 +6725,63 @@ class TestModSectionAriaControls:
             ids.add(m.group(1))
         return ids
 
-    def test_every_static_header_has_aria_controls_to_sibling_body(self):
-        """Across all six mod_sections partials: every
-        ``.mod-section-header`` carries a non-empty
-        ``aria-controls="..."`` value matching the ``id`` on its
-        sibling ``.mod-section-body``. Also asserts a sensible
-        header count (>=13) so the test cannot silently skip
-        partials that get gutted."""
-        total_headers = 0
-        for partial in self.PARTIALS:
-            src = self._read_partial(partial)
-            pairs = self._parse_header_body_pairs(src)
-            body_ids = self._all_body_ids_in_partial(src)
-            assert pairs, (
-                f"{partial}: no .mod-section-header pairs found"
-            )
-            for header_open, body_open in pairs:
-                total_headers += 1
-                ac = self._attr_value(header_open, "aria-controls")
-                assert ac, (
-                    f"{partial}: header missing aria-controls -- "
-                    f"header tag was: {header_open!r}"
-                )
-                assert body_open is not None, (
-                    f"{partial}: header {header_open!r} has no "
-                    f"paired .mod-section-body sibling"
-                )
-                body_id = self._attr_value(body_open, "id")
-                assert body_id == ac, (
-                    f"{partial}: header aria-controls={ac!r} does "
-                    f"not match sibling body id={body_id!r}"
-                )
-                assert ac in body_ids, (
-                    f"{partial}: aria-controls={ac!r} does not "
-                    f"resolve to any .mod-section-body id in this "
-                    f"partial (available: {sorted(body_ids)})"
-                )
-        assert total_headers >= 13, (
-            f"expected >=13 mod-section-header pairs across the six "
-            f"partials, got {total_headers} -- a partial may have "
-            "been gutted and this test is silently undercounting"
-        )
+    def test_every_static_header_has_aria_controls_to_sibling_body(self, client):
+        """Retired mod_sections directory stays absent, and every rendered
+        aria-controls attribute (including Expert pane toggles) resolves."""
+        import os
+        from html.parser import HTMLParser
 
-    def test_literal_historical_bug_shape_no_longer_present(self):
-        """The literal pre-fix header substring -
-        ``mod-section-header" role="button" tabindex="0"
-        aria-expanded="true">`` with NO ``aria-controls`` before
-        the closing ``>`` - must not appear in any of the six
-        mod_sections partials. Pins the historical bug shape per
-        feedback_regression_check_needs_historical_bug_test."""
+        mod_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "edid_wizard", "web", "templates", "partials", "mod_sections",
+        )
+        assert not os.path.exists(mod_dir)
+
+        class _AriaControlsParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.ids = set()
+                self.controls = {}
+
+            def handle_starttag(self, tag, attrs):
+                attr_map = dict(attrs)
+                if "id" in attr_map:
+                    self.ids.add(attr_map["id"])
+                if "aria-controls" in attr_map:
+                    self.controls[attr_map.get("id", tag)] = attr_map["aria-controls"]
+
+        parser = _AriaControlsParser()
+        parser.feed(client.get("/").get_data(as_text=True))
+        assert parser.controls.get("toggle-inspector-btn") == "left-panel"
+        assert parser.controls.get("toggle-hex-btn") == "right-panel"
+        for elem_id, targets in parser.controls.items():
+            for target in targets.split():
+                assert target in parser.ids, (
+                    f"{elem_id}: aria-controls target {target!r} missing"
+                )
+
+    def test_literal_historical_bug_shape_no_longer_present(self, client):
+        """The retired bare .mod-section-header bug shape must not appear in
+        any remaining template or rendered index."""
+        import os
+
         bug_shape = (
             'mod-section-header" role="button" tabindex="0" '
             'aria-expanded="true">'
         )
-        for partial in self.PARTIALS:
-            src = self._read_partial(partial)
-            assert bug_shape not in src, (
-                f"{partial}: literal historical bug shape found - "
-                "a .mod-section-header still lacks aria-controls"
-            )
+        templates_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "edid_wizard", "web", "templates",
+        )
+        for root, _dirs, files in os.walk(templates_dir):
+            for name in files:
+                if not name.endswith(".html"):
+                    continue
+                with open(os.path.join(root, name), encoding="utf-8") as fh:
+                    assert bug_shape not in fh.read(), (
+                        f"{name}: literal historical bug shape found"
+                    )
+        assert bug_shape not in client.get("/").get_data(as_text=True)
 
     def test_parser_rejects_synthesized_pre_fix_header(self):
         """Sanity-check the parser used above: if a
@@ -7797,27 +7765,21 @@ class TestNoInlineStyleBypass:
     # ----- (a) cta.html #mod-video-vic -----
 
     def test_cta_html_video_vic_has_no_inline_style_attr(self):
-        """``#mod-video-vic`` opening tag must not carry an
-        inline ``style=`` attribute. The historical bug shape was
-        ``style="width:100%; font-family: monospace;"`` which
-        bypasses the theme-token system.
-        """
-        src = self._read(self.CTA_HTML)
-        tag = self._extract_vic_select_tag(src)
-        assert tag is not None, (
-            "cta.html must contain id=\"mod-video-vic\" element; "
-            "template structure changed"
+        """Retired cta.html stays absent and no remaining template carries
+        an inline ``style=`` attribute."""
+        assert not self._os.path.exists(self.CTA_HTML)
+        templates_dir = self._os.path.join(
+            self._os.path.dirname(self._os.path.dirname(self._os.path.abspath(__file__))),
+            "edid_wizard", "web", "templates",
         )
-        assert "style=" not in tag, (
-            "#mod-video-vic opening tag must not carry any "
-            "inline style= attribute; got tag=" + tag
-        )
-        assert 'class="mod-textarea-mono"' in tag, (
-            "#mod-video-vic must carry "
-            "class=\"mod-textarea-mono\" so the monospace + "
-            "100%-width styling routes through the theme-aware "
-            "stylesheet; got tag=" + tag
-        )
+        for root, _dirs, files in self._os.walk(templates_dir):
+            for name in files:
+                if not name.endswith(".html"):
+                    continue
+                src = self._read(self._os.path.join(root, name))
+                assert "style=" not in src, (
+                    f"{name} must not carry an inline style= attribute"
+                )
 
     # ----- (b) + (c) custom_resolution.js wizard chips + fieldset -----
 
@@ -7883,13 +7845,21 @@ class TestNoInlineStyleBypass:
         the old shape back into any one of them re-trips this
         test.
         """
-        cta_src = self._read(self.CTA_HTML)
         pre_fix_a = 'style="width:100%; font-family: monospace;"'
-        assert pre_fix_a not in cta_src, (
-            "cta.html still contains the literal historical-"
-            "bug shape `" + pre_fix_a + "` -- the inline-style "
-            "fix has been reverted"
+        templates_dir = self._os.path.join(
+            self._os.path.dirname(self._os.path.dirname(self._os.path.abspath(__file__))),
+            "edid_wizard", "web", "templates",
         )
+        for root, _dirs, files in self._os.walk(templates_dir):
+            for name in files:
+                if not name.endswith(".html"):
+                    continue
+                tpl_src = self._read(self._os.path.join(root, name))
+                assert pre_fix_a not in tpl_src, (
+                    f"{name} still contains the literal historical-"
+                    "bug shape `" + pre_fix_a + "` -- the inline-style "
+                    "fix has been reverted"
+                )
 
         cr_src = self._read(self.CUSTOM_RES_JS)
         pre_fix_b = 'style="margin: 0.15rem;"'
@@ -7981,15 +7951,18 @@ class TestBodyDefaultModeClass:
 
     @staticmethod
     def _body_open_carries_quick_fix_class(html: str) -> bool:
-        """True iff the substring starting at ``<body`` and extending
-        ~80 chars contains ``class="quick-fix-mode"``. Bounded window
-        keeps the rule from being fooled by an unrelated
-        ``quick-fix-mode`` token elsewhere in the document."""
+        """True iff the ``<body>`` opening tag's ``class`` attribute
+        contains the ``quick-fix-mode`` token. Bounded window keeps
+        the rule from being fooled by an unrelated ``quick-fix-mode``
+        token elsewhere in the document."""
+        import re
+
         idx = html.find("<body")
         if idx == -1:
             return False
-        window = html[idx:idx + 80]
-        return 'class="quick-fix-mode"' in window
+        window = html[idx:idx + 120]
+        match = re.search(r'<body\b[^>]*\bclass="([^"]*)"', window)
+        return match is not None and "quick-fix-mode" in match.group(1).split()
 
     def test_index_template_body_has_quick_fix_class(self):
         """Source template ``index.html`` ``<body`` opening tag must
@@ -8069,6 +8042,13 @@ class TestBodyDefaultModeClass:
         assert self._body_open_carries_quick_fix_class(post_fix), (
             "substring rule rejected a known-good post-fix <body> "
             "tag - the positive checks above are vacuous"
+        )
+        post_fix_multi = pre_fix.replace(
+            "<body>", '<body class="quick-fix-mode hex-collapsed">'
+        )
+        assert self._body_open_carries_quick_fix_class(post_fix_multi), (
+            "class-token rule rejected "
+            '<body class="quick-fix-mode hex-collapsed">'
         )
 
 

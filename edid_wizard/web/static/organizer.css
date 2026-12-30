@@ -1,14 +1,5 @@
 /* Expert editor, physical lists and modal field entry. */
-#center-panel[data-area]:not([data-area="fields"]) #mod-panels > :not(#mod-actions-expert),
 #organizer[hidden], #organizer [hidden], dialog.ew-dialog [hidden], dialog.ew-dialog:not([open]) { display: none; }
-#center-panel[data-area] #mod-title {
-    font-size: .78rem;
-    text-transform: uppercase;
-    letter-spacing: .09em;
-    border: 0;
-    padding: 0;
-    margin-bottom: .4rem;
-}
 #organizer, .ew-dialog {
     color: var(--text-primary);
     font-size: .875rem;

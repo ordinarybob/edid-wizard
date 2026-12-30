@@ -365,20 +365,42 @@ def set_property_inclusion(
     if text_serial is not None:
         values["serial"] = _text_descriptor(0xFF, "Monitor serial", text_serial, values.get("serial"))
 
+    want_range = "range" in include
+    template: bytes | None = None
     if range_template is not None:
-        if ("range" in values or limits is None or not isinstance(range_template, bytes)
-                or len(range_template) != 18 or range_template[:4] != b"\0\0\0\xfd"):
-            raise ValueError("A range template requires a missing descriptor and five limits")
-        # Reuse the formula only. Check the template before writing any values.
-        if issue := next(_descriptor_issues(range_template, revision, edid.base.raw[24] | 1), None):
-            raise ValueError(issue)
+        if want_range:
+            if (
+                "range" in values
+                or limits is None
+                or not isinstance(range_template, bytes)
+                or len(range_template) != 18
+                or range_template[:4] != b"\0\0\0\xfd"
+            ):
+                raise ValueError("A range template requires a missing descriptor and five limits")
+            # Reuse the formula only. Check the template before writing any values.
+            if issue := next(_descriptor_issues(range_template, revision, edid.base.raw[24] | 1), None):
+                raise ValueError(issue)
+            template = range_template
+        elif (
+            "range" not in values
+            and limits is not None
+        ):
+            if (
+                not isinstance(range_template, bytes)
+                or len(range_template) != 18
+                or range_template[:4] != b"\0\0\0\xfd"
+            ):
+                raise ValueError("A range template requires a missing descriptor and five limits")
+            if issue := next(_descriptor_issues(range_template, revision, edid.base.raw[24] | 1), None):
+                raise ValueError(issue)
+            template = range_template
     enable = False
     if limits is not None:
         if not isinstance(limits, tuple) or len(limits) != 5 or any(value is None for value in limits):
             raise ValueError("Provide five complete frequency limits")
-        values["range"], enable = _range_descriptor(revision, values.get("range", range_template), *limits)
-        if range_template is not None:
-            enable = range_template[10] == 2 or revision == 4 and range_template[10] in (0, 4)
+        values["range"], enable = _range_descriptor(revision, values.get("range", template), *limits)
+        if want_range and template is not None:
+            enable = template[10] == 2 or revision == 4 and template[10] in (0, 4)
 
     available = [i for i, row in enumerate(slots) if is_padding(row)]
     priority = [key for key in _PROPERTY_TAGS if key in include]

@@ -134,7 +134,7 @@ class _Section:
         return self.commit()
 
     def select(self, tag: int, row: int | None, create: bool, size: int = 0) -> tuple[int, bool]:
-        """Address a physical row. A missing index is unambiguous only for a single match."""
+        """Address a physical row; when row is None and create=True, append unless exactly one matches."""
         _bool("create", create)
         label = displayid_record_label(tag)
         if self.v2 != (tag >= 0x20):
@@ -145,14 +145,14 @@ class _Section:
             )
         if row is None:
             matches = [i for i, r in enumerate(self.records) if r.tag == tag]
-            if len(matches) > 1:
-                indices = format_choices(matches)
-                raise ValueError(
-                    f"Ambiguous {label} records in extension {self.index} "
-                    f"(matching record indices: {indices}); select a physical record_index"
-                )
-            if not matches:
+            if len(matches) != 1:
                 if not create:
+                    if len(matches) > 1:
+                        indices = format_choices(matches)
+                        raise ValueError(
+                            f"Ambiguous {label} records in extension {self.index} "
+                            f"(matching record indices: {indices}); select a physical record_index"
+                        )
                     raise ValueError(
                         f"No DisplayID record for {label} in extension {self.index}. Pass create=True to add one."
                     )
@@ -178,7 +178,16 @@ class _Section:
 
     def descriptors(self, tag: int, row: int | None, index: int, create: bool) -> tuple[int, list[bytes]]:
         """Read validated physical slots and optionally make room for a new descriptor."""
+        matches = [i for i, r in enumerate(self.records) if r.tag == tag]
         row, added = self.select(tag, row, create)
+        if added and index != 0:
+            indices = format_choices(matches)
+            label = displayid_record_label(tag)
+            if len(matches) > 1:
+                raise ValueError(
+                    f"Ambiguous {label} records in extension {self.index} "
+                    f"(matching record indices: {indices}); select a physical record_index for index {index}"
+                )
         record = self.records[row]
         flags = record.revision or 0
         items = [] if added else list(displayid_slots(tag, flags, record.payload))

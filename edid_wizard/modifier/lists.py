@@ -495,6 +495,8 @@ def _convert_displayid(
         raise ValueError("DisplayID test equipment cannot use generic display parameters")
 
     has_1x_params = to_v2 and any(r.tag == 0x01 for r in section.records)
+    if to_v2 and raw[3] == 1 and has_1x_params:
+        raise ValueError("DisplayID test equipment cannot convert a 0x01 Display parameters record to DisplayID 2.x")
     validated_rgbw: list[float] | None = None
     if has_1x_params:
         validated_rgbw = _check_confirmed_rgbw(edid, confirmed_native_rgbw)

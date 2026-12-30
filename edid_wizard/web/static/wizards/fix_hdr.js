@@ -196,7 +196,6 @@
                         optional: true,
                         decimal: true,
                         tip,
-                        limit: "hdr_" + key + "_cd_m2",
                         placeholder: existing != null ? formatNits(existing) + " nits" : "Unchanged",
                     };
                     if (index === 2) {

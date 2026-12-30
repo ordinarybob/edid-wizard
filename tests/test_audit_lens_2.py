@@ -1,8 +1,6 @@
 """Independent edit checks on complete documents and cross-record boundaries."""
 
-import re
 from argparse import Namespace
-from pathlib import Path
 
 import pytest
 
@@ -222,13 +220,7 @@ def test_short_records_cannot_consume_the_next_clock(data):
 def test_dsc_selector_labels_and_codes_match_linux(lg_g4):
     slices = [(0, 0), (1, 340), (2, 340), (4, 340), (8, 340), (8, 400), (12, 400), (16, 400)]
     assert editor_catalog()["dsc_slices"] == [list(pair) for pair in slices]
-    partial = Path(__file__).parents[1] / "edid_wizard/web/templates/partials/mod_sections/hf_vsdb.html"
-    menu = partial.read_text(encoding="utf-8").split('<select id="mod-dsc-max-slices"', 1)[1].split("</select>", 1)[0]
-    labels = re.findall(r'<option value="(\d+)">([^<]+)</option>', menu)
-    assert len(labels) == len(slices)
     for code, (count, clock) in enumerate(slices):
-        description = f"{count} slice{'s' if count != 1 else ''} at {clock} MHz" if count else "Unspecified"
-        assert labels[code] == (str(code), description)
         out = mod.set_dsc_max_slices(lg_g4, code)
         assert out.raw[340] == 0x50 | code
         assert (out.cta.hf_vsdb.dsc_max_slices, out.cta.hf_vsdb.dsc_clock_per_slice_mhz) == (count, clock)

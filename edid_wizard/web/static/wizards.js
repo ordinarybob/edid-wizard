@@ -63,7 +63,6 @@
             const info = window.TOOLTIPS?.[opts.tip];
             if (info?.description) control.title = info.description;
         }
-        if (opts.limit) control.dataset.limitKey = opts.limit;
         if (opts.note) {
             const note = add(wrapper, "span", opts.note, "wiz-help");
             note.id = control.id + "-note";
@@ -629,7 +628,7 @@
         }
         // Opening a modal blurs the focused field. Commit its change event
         // before binding this wizard to a particular document revision.
-        if (!priorReturnTo && returnTo?.matches?.("#mod-panels input, #mod-panels select")) returnTo.blur();
+        if (!priorReturnTo && returnTo?.matches?.("#organizer input, #organizer select")) returnTo.blur();
         const snapshot = ws.snapshot();
         if (!snapshot || !snapshot.data?.document) {
             const dialog = byId("wizard-dialog");

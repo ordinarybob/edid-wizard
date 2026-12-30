@@ -157,7 +157,6 @@
                 min: 1,
                 value: initial.min,
                 tip: "vrr_goal_min",
-                limit: hdmi && "vrr_min_hz",
             };
             if (hdmi) lowOpts.max = 48;
             const low = numeric(fields, "vrr-min", "Minimum (Hz)", lowOpts);
@@ -165,7 +164,6 @@
                 min: 1,
                 value: initial.max,
                 tip: "vrr_goal_max",
-                limit: hdmi && "vrr_max_hz",
             });
             let guidance = "Enter positive whole numbers within every advertised range.";
             if (hdmi) {
