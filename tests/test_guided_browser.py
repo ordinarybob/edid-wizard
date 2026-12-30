@@ -697,7 +697,10 @@ def test_error_dialog_shows_safe_administrative_check_for_resolved_method(displa
     error.wait_for()
     assert "More details." in error.inner_text()
     assert "More details." not in p.locator("#status-text").inner_text()
-    error.locator("summary").click()
+    if code == "permission":
+        assert error.locator("details.guided-command").evaluate("el => el.open")
+    else:
+        error.locator("summary").click()
     commands = error.locator("code").all_inner_texts()
     assert commands[-1] == f"sudo {admin_cli()} persist {PORT} edid-modified.bin --method {method} --grace --dry-run"
     assert not any("--confirm" in command for command in commands)
@@ -961,7 +964,7 @@ def test_recovery_errors_do_not_drop_commands_or_leave_stale_details(display_pag
     alert = p.get_by_role("alertdialog")
     alert.wait_for()
     assert "Administrator required" in alert.inner_text()
-    alert.locator("summary").click()
+    assert alert.locator("details.guided-command").evaluate("el => el.open")
     assert f"confirm {OWNER} --installation-id {RECORD} --confirm" in alert.inner_text()
     assert f"unpersist {OWNER} --installation-id {RECORD} --dry-run" in alert.inner_text()
     p.keyboard.press("Escape")
@@ -1262,11 +1265,17 @@ def test_group_removal_reviews_saved_owners_even_when_unplugged(display_page, ou
         assert page.locator("#guided-remove-group").is_hidden()
     else:
         assert set(screen.status) == {PORT, OWNER, ALT}
-        if outcome == "cancel":
+        if outcome in ("cancel", "refused"):
             assert checked.count() == 2
-            clear.click()
-        assert choices.count() == 2 and checked.count() == 0
-        assert review.is_disabled() and clear.is_disabled()
+            if outcome == "cancel":
+                clear.click()
+                assert choices.count() == 2 and checked.count() == 0
+                assert review.is_disabled() and clear.is_disabled()
+            else:
+                assert review.is_enabled() and clear.is_enabled()
+        else:
+            assert choices.count() == 2 and checked.count() == 0
+            assert review.is_disabled() and clear.is_disabled()
     assert not any(path.startswith("/api/read/") for path, _ in screen.requests)
     assert not any(screen.bodies(path) for path in (
         "/api/write", "/api/write-group", "/api/confirm", "/api/persist", "/api/persist-group", "/api/unpersist",
@@ -1466,3 +1475,209 @@ def test_group_boot_review_discloses_deadline_and_handles_polkit_cancel_calmly(d
     else:
         p.keyboard.press("Escape")
         p.locator("#modal-root").wait_for(state="hidden")
+
+
+def test_unknown_trials_and_pre_op_refusal_do_not_claim_active_trial(display_page):  # noqa: F811
+    model, p = display_page, display_page.page
+    model.failures["/api/trials"] = (500, {"error": "Trial service down"})
+    p.reload()
+    _status(p, "trials_unknown")
+    assert "Recheck trials" in p.locator("#trial-status-btn").inner_text()
+    assert "Trial service down" in p.locator("#status-summary-body").inner_text()
+    p.locator("#trial-status-btn").click()
+    p.locator("#trial-dialog[open]").wait_for()
+    assert "Trial service down" in p.locator("#trial-dialog .trial-sync-error").inner_text()
+    assert p.locator("#trial-dialog .trial-sync-error button", has_text="Retry").is_visible()
+    del model.failures["/api/trials"]
+    p.locator("#trial-dialog .trial-sync-error button", has_text="Retry").click()
+    p.locator("#trial-dialog .trial-sync-error").wait_for(state="hidden")
+    p.keyboard.press("Escape")
+
+    model.failures["/api/write"] = (403, {
+        "error": "This operation requires administrator access. Nothing was applied.",
+        "needs_sudo": True,
+        "polkit_reason": "pkexec_missing",
+    })
+    _edit(model)
+    p.locator("#guided-trial-btn").click()
+    p.locator("#start-display-trial").click()
+    alert = p.get_by_role("alertdialog")
+    alert.wait_for()
+    text = alert.inner_text()
+    assert "pkexec is not installed" in text
+    assert f"sudo {admin_cli()} write {PORT} edid-modified.bin --dry-run" in text
+    alert.locator("#modal-close").click()
+    assert p.evaluate("EDIDWIZ.workspace.readyForDevice()")
+    assert p.locator("#persist-status-bar").get_attribute("data-state-label") != "display_trial"
+
+
+def test_signal_hardware_button_and_separate_non_wire_fields(display_page):  # noqa: F811
+    model, p = display_page, display_page.page
+    model.replies[f"/api/signal/{PORT}"] = lambda body: {
+        "connector": PORT, "connected": True, "enabled": True, "dpms": "On",
+        "width": 3840, "height": 2160, "refresh_hz": 120.0,
+        "bpc": None, "pixel_format": None,
+        "max_bpc": 12, "colorspace": "BT2020_RGB", "framebuffer_format": "XBGR16161616F",
+        "vrr_capable": True, "vrr_active": None, "vrr_mode": "automatic",
+        "preferred_mode": "3840x2160@60",
+        "debugfs_enriched": False, "debugfs_access_limited": True,
+        "sources": ["compositor"], "summary": "3840×2160 @ 120 Hz",
+    }
+    model.read()
+    hw_btn = p.locator("#signal-hardware-btn")
+    hw_btn.wait_for(state="visible")
+    p.locator("#signal-details-toggle").click()
+    details = p.locator("#signal-details-panel").inner_text()
+    assert "12-bit cap" in details and "colorimetry, not chroma" in details
+    assert "buffer, not wire format" in details and "Auto (fullscreen)" in details
+    assert "EDID preferred, not active" in details
+
+    model.failures[f"/api/signal/{PORT}/hardware"] = (403, {
+        "error": "Authentication was cancelled. No changes were made.",
+        "code": "polkit_cancelled",
+    })
+    hw_btn.click()
+    p.locator("#status-text", has_text="Authentication was cancelled. No changes were made.").wait_for()
+    assert not p.locator("#warning-text").text_content()
+
+    del model.failures[f"/api/signal/{PORT}/hardware"]
+    model.replies[f"/api/signal/{PORT}/hardware"] = lambda body: {
+        "connector": PORT, "connected": True, "enabled": True, "dpms": "On",
+        "width": 3840, "height": 2160, "refresh_hz": 120.0,
+        "bpc": 10, "pixel_format": "RGB",
+        "debugfs_enriched": True, "debugfs_access_limited": False,
+        "sources": ["compositor", "debugfs"], "summary": "3840×2160 @ 120 Hz · 10-bit RGB",
+    }
+    hw_btn.click()
+    p.locator("#signal-summary-text", has_text="10-bit RGB").wait_for()
+    assert hw_btn.is_hidden()
+
+
+def test_reset_all_review_confirm_and_temp_override_note(display_page):  # noqa: F811
+    model, p = display_page, display_page.page
+    model.status[PORT] = _record(
+        installed_method="systemd", pending_confirmation=False, apply_verified=True,
+    )
+    model.status[OWNER] = _record(
+        installation_id="ab" * 16, installed_method="udev", pending_confirmation=False,
+        apply_verified=False, effective_hex=None,
+    )
+    model.replies["/api/reset-all"] = lambda body: (
+        {
+            "review_sha256": REVIEW,
+            "installations": [
+                {"connector": PORT, "method": "systemd", "mode": "ordinary",
+                 "installation_id": RECORD, "outcome": "reviewed", "backups": ["/test/a.bin"], "issue": ""},
+                {"connector": OWNER, "method": "udev", "mode": "ordinary",
+                 "installation_id": "ab" * 16, "outcome": "reviewed", "backups": ["/test/b.bin"], "issue": ""},
+            ],
+        }
+        if body.get("dry_run")
+        else {
+            "review_sha256": REVIEW,
+            "installations": [
+                {"connector": PORT, "method": "systemd", "outcome": "removed", "issue": ""},
+                {"connector": OWNER, "method": "udev", "outcome": "removed", "issue": ""},
+            ],
+        }
+    )
+    p.reload()
+    p.locator("#status-manage-btn", has_text="Installations (2)").click()
+    reset_btn = p.locator("#guided-reset-all-btn")
+    reset_btn.wait_for(state="visible")
+    reset_btn.click()
+    confirm_btn = p.locator("#guided-reset-all-confirm")
+    confirm_btn.wait_for()
+    dialog_text = p.locator("#modal-body").inner_text()
+    assert PORT in dialog_text and OWNER in dialog_text
+    assert "systemd" in dialog_text and "udev" in dialog_text
+    confirm_btn.click()
+    p.locator("#modal-title", has_text="Reset all complete").wait_for()
+    assert model.bodies("/api/reset-all") == [
+        {"dry_run": True},
+        {"confirm": True, "review_sha256": REVIEW},
+    ]
+    p.keyboard.press("Escape")
+
+    model.status[PORT] = {
+        "effective_hex": DISPLAY.hex(),
+        "temporary_override_active": True,
+        "temporary_override_sha256": "cd" * 32,
+        "issues": [],
+    }
+    p.evaluate("EDIDWIZ.statusBar.refresh()")
+    note = p.locator("#guided-temp-override-note")
+    note.wait_for(state="visible")
+    assert PORT in note.inner_text() and "Display sources" in note.inner_text()
+
+
+def test_capabilities_hint_and_install_failure_survives_revision_drift(display_page):  # noqa: F811
+    model, p = display_page, display_page.page
+    model.replies["/api/capabilities"] = lambda body: {
+        "polkit_available": False,
+        "polkit_reason": "policy_mismatch",
+        "admin_cli": admin_cli(),
+        "is_root": False,
+        "host_environment": {
+            "kind": "steamos",
+            "firmware_supported": False,
+            "firmware_refusal_reason": "SteamOS uses a read-only root filesystem.",
+        },
+        "secure_boot": {"enabled": True, "can_rebuild_uki": False, "reason": "sbctl not enrolled"},
+    }
+    p.reload()
+    _installer(model)
+    _edit(model)
+    hint = p.locator("#guided-capability-hint")
+    hint.wait_for(state="visible")
+    hint_text = hint.inner_text()
+    assert "policy does not match" in hint_text
+    assert "SteamOS uses a read-only root filesystem." in hint_text
+    assert "sbctl not enrolled" in hint_text
+
+    p.locator("#guided-persist-btn").click()
+    env_note = p.locator("#persist-env-note")
+    env_note.wait_for(state="visible")
+    assert "SteamOS" in env_note.inner_text()
+    p.locator("#persist-check").click()
+    p.locator("#persist-confirm").wait_for()
+    model.failures[PERSIST] = (500, {
+        "error": "Installation failed.",
+        "code": "install_failed",
+        "rolled_back": False,
+        "backup_path": "/var/lib/edid-wizard/backups/x.bin",
+        "errors": ["dracut failed"],
+    })
+    model.delay.add(PERSIST)
+    with p.expect_request("**/api/persist"):
+        p.locator("#persist-confirm").click()
+    p.evaluate("name => EDIDWIZ.workspace.selectConnector(name)", ALT)
+    model.release()
+    alert = p.get_by_role("alertdialog")
+    alert.wait_for()
+    text = alert.inner_text()
+    assert "dracut failed" in text
+    assert "/var/lib/edid-wizard/backups/x.bin" in text
+    assert "Rollback was not confirmed" in text
+
+
+def test_identify_preserves_connected_unreadable_and_selection(display_page):  # noqa: F811
+    model, p = display_page, display_page.page
+    model.replies["/api/connectors"] = lambda body: {
+        "connectors": [ALT, PORT],
+        "connected": [PORT],
+        "statuses": {ALT: "disconnected", PORT: "connected"},
+    }
+    model.replies["/api/status"] = lambda body: {
+        "connector_count": 2,
+        "connected_displays": [],
+        "read_errors": {PORT: "Empty EDID", ALT: "Disconnected"},
+        "statuses": {PORT: "connected", ALT: "disconnected"},
+    }
+    p.reload()
+    p.locator("#guided-refresh-btn").click()
+    p.locator("#guided-connector-select option", has_text="connected · EDID unavailable").wait_for(state="attached")
+    assert p.locator("#guided-connector-select").input_value() == PORT
+    labels = p.locator("#guided-connector-select option").all_text_contents()
+    assert labels[0].startswith(PORT) and "connected · EDID unavailable" in labels[0]
+    assert labels[1].startswith(ALT) and "disconnected · EDID unavailable" in labels[1]

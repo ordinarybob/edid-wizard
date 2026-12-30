@@ -71,6 +71,10 @@ def test_summaries_describe_the_records_in_all_extensions(lg_g4, monkeypatch, ca
     row, = json.loads(capsys.readouterr().out)["connectors"]
     assert row["Connector"] == PORT and row["Manufacturer"] == source.base.manufacturer_id
     assert tuple(row[name] for name in ("HDMI", "FRL", "VRR", "DSC")) == expected
+    if kind == "conflict":
+        assert "Conflicting FORUM" in row["link_error"]
+    else:
+        assert "link_error" not in row
     assert main(["read-all"]) == 0
     summary = capsys.readouterr().out
     if kind == "conflict":

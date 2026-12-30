@@ -89,7 +89,7 @@ def boot_id() -> str:
 def checked_path(value: str) -> str:
     """Accept only unambiguous systemd, udev and shell path tokens."""
     if not os.path.isabs(value) or not re.fullmatch(r"[A-Za-z0-9/+_.:@-]+", value):
-        raise ValueError(f"Unsupported path in service command: {value!r}")
+        raise ValueError(f"Unsupported path characters in service command: {value}")
     return value
 
 
@@ -247,15 +247,24 @@ class Installation:
             raw = self.backup.read_bytes()
             expected = self.artifacts.get(str(self.backup))
             if expected is not None and digest(raw) != expected:
-                raise PersistError(f"Original EDID backup changed at {self.backup}")
+                raise PersistError(
+                    f"Original EDID backup changed at {self.backup}. "
+                    f"Preserve this backup and run sudo edid-wizard persist-status {self.connector} as administrator."
+                )
             backup = json.loads(raw)
             if not isinstance(backup, dict):
                 raise ValueError("Invalid backup")
             data = bytes.fromhex(backup["original"])
         except (ValueError, TypeError, KeyError, OSError, RecursionError) as exc:
-            raise PersistError(f"Original EDID backup unavailable at {self.backup}") from exc
+            raise PersistError(
+                f"Original EDID backup unavailable at {self.backup}. "
+                f"Run sudo edid-wizard persist-status {self.connector} as administrator before removing or retrying."
+            ) from exc
         if digest(data) != self.original_sha256:
-            raise PersistError(f"Original EDID backup changed at {self.backup}")
+            raise PersistError(
+                f"Original EDID backup changed at {self.backup}. "
+                f"Preserve this backup and run sudo edid-wizard persist-status {self.connector} as administrator."
+            )
         # Older records only pin the original EDID. Their transaction archives
         # also name the generation-specific backup as absent before installation.
         # A baseline-only copy cannot supply any prior files for replay.
@@ -421,7 +430,10 @@ def _decode_installation(connector: str, path: Path, data: bytes) -> Installatio
             raise ValueError("Invalid installation fields")
         return record
     except (TypeError, KeyError, ValueError, AttributeError, RecursionError) as exc:
-        raise PersistError(f"Invalid installation record {path}. No method was inferred.") from exc
+        raise PersistError(
+            f"Invalid installation record {path}. No method was inferred. "
+            f"Preserve this file and run sudo edid-wizard persist-status {connector} as administrator."
+        ) from exc
 
 
 def _state_entries(state_dir: str) -> Iterator[tuple[str, str, Path]]:
@@ -483,7 +495,11 @@ def list_installations(*, state_dir: str = GRACE_STATE_DIR) -> list[str]:
 
 def installed_method(connector: str, *, state_dir: str = GRACE_STATE_DIR) -> str | None:
     """Resolve the owner, independently of today's available tools or preference."""
-    record = read_installation(connector, state_dir)
+    record = (
+        read_installation(connector)
+        if state_dir == GRACE_STATE_DIR
+        else read_installation(connector, state_dir=state_dir)
+    )
     if record:
         return record.method
     return None
@@ -581,14 +597,16 @@ def validate_baseline(
             ):
                 raise ConfirmGateError(
                     f"A separate override is present on {connector}. Save your candidate. For a temporary test, "
-                    "use Undo now or run restore-override with that test's .bin backup and --confirm. "
-                    "Read the original display again before installing."
+                    "use Undo now or run sudo edid-wizard restore-override with that test's backup file and "
+                    "--confirm (or preview clearing it with sudo edid-wizard clear-override "
+                    f"{connector} --rescan --dry-run). Read the original display again before installing."
                 )
             # Even a staged override must be replayable if the live replacement fails.
             if observed.activation_issue:
                 raise ConfirmGateError(
                     f"{observed.activation_issue} Cannot guarantee rollback of the existing override. "
-                    f"Use clear-override {connector} --confirm, reconnect and read the display again."
+                    f"Run sudo edid-wizard clear-override {connector} --rescan --dry-run to preview clearing it, "
+                    "then re-run with --confirm, reconnect, and read the display again."
                 )
             if actual != original and not observed.active:
                 raise ConfirmGateError(
@@ -627,23 +645,42 @@ def reject_conflicts(connector: str, roots: Paths, previous: Installation | None
     grace = roots.grace_files(connector)
     trial = roots.trial_files(connector)
     if any(regular_file(p) is not None for p in grace):
-        raise ValueError(f"grace install pending for {connector}. Confirm or remove it first.")
+        raise ValueError(
+            f"grace install pending for {connector}. Confirm it after rebooting into the trial boot, "
+            f"or remove it with sudo edid-wizard unpersist {connector} --confirm."
+        )
     if previous and previous.oneshot:
         from .oneshot import confirmed_oneshot, witnessed
 
         if not confirmed_oneshot(previous):
             # Only an application witnessed on this boot can still be confirmed.
             if previous.activation != "applied" or not witnessed(previous, boot_id()):
-                raise ValueError("Prior recovery state is incomplete for this boot. Remove the installation first.")
-            raise ValueError(f"udev oneshot install pending for {connector}. Confirm or remove it first.")
+                raise ValueError(
+                    f"Prior recovery state is incomplete for this boot on {connector}. "
+                    f"Remove the installation with sudo edid-wizard unpersist {connector} --confirm first."
+                )
+            raise ValueError(
+                f"udev oneshot install pending for {connector}. Confirm it on this boot with "
+                f"sudo edid-wizard confirm {connector} --confirm, or remove it with "
+                f"sudo edid-wizard unpersist {connector} --confirm."
+            )
         if previous.artifacts.get(str(previous.backup)) is None:
-            raise ConfirmGateError(f"The confirmed one-shot has no verified backup for {connector}")
+            raise ConfirmGateError(
+                f"The confirmed one-shot has no verified backup for {connector}. "
+                f"Run sudo edid-wizard persist-status {connector} as administrator."
+            )
     elif any(regular_file(p) is not None for p in trial):
-        raise ValueError(f"udev oneshot install pending for {connector}. Confirm or remove it first.")
+        raise ValueError(
+            f"udev oneshot install pending for {connector}. Confirm or remove it with "
+            f"sudo edid-wizard unpersist {connector} --confirm first."
+        )
     if previous:
         previous.check_files()
         if previous.grace:
-            raise ValueError("Prior recovery state is incomplete. Remove the prior installation first.")
+            raise ValueError(
+                f"Prior recovery state is incomplete for {connector}. "
+                f"Remove the prior installation with sudo edid-wizard unpersist {connector} --confirm first."
+            )
     if conflict := writer_conflict(connector, roots, previous):
         raise ValueError(conflict)
 

@@ -185,7 +185,7 @@ def test_rediscover_original_loader_or_leave_installation_intact(discover, tmp_p
     sibling = lab.regular.with_name("original-edid-recovery.conf")
     owned = (lab.regular, sibling, result.path, lab.roots.record(PORT), *list((tmp_path / "plugins").iterdir()))
     unchanged = {path: path.read_bytes() for path in owned}
-    assert persist.auto_select_method(PORT)[0] == "udev"
+    assert persist.auto_select_method(PORT)[0] == "systemd"
     lab.systemd_boot = False
     with pytest.raises(NoSupportedBootloaderError):
         lab.remove("firmware")
@@ -376,10 +376,10 @@ def test_explicit_firmware_uses_real_plan_or_fails_before_publication(discover, 
     monkeypatch.setattr(persist, "install_firmware_edid", partial(
         persist.install_firmware_edid, **lab.options("firmware"), grace_service_dir=lab.roots.services,
     ))
-    assert persist.auto_select_method(PORT)[0] == "udev"
+    assert persist.auto_select_method(PORT)[0] == "systemd"
     assert main([*args, "--dry-run"]) == 0
     preview = capsys.readouterr().out
-    assert "SystemdBootBackend" in preview and "Builder" in preview and "grubby" not in preview
+    assert "systemd-boot" in preview and "Builder" in preview and "grubby" not in preview
     assert all(label in preview for label in lab.boot_plan)
     assert not lab.roots.record(PORT).exists() and not lab.image.registered
     with monkeypatch.context() as unavailable:

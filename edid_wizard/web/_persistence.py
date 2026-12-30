@@ -12,12 +12,13 @@ from flask import Flask, Response, abort, g, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 from .. import _polkit, persist, system
-from .._errors import ConfirmGateError, PersistError
+from .._errors import ConfirmGateError, PersistError, format_empty_edid_error
 from .._naming import validate_connector
 from ..persist._state import admin_cli, validate_delivery
 from ._http import (
     DELIVERY,
     Reviews,
+    _sanitize_public_text,
     body,
     confirmed,
     fields,
@@ -180,6 +181,146 @@ def _summarize_install_errors(errors: Any) -> str:
     return "Installation failed. Check its status and recovery details."
 
 
+def _empty_edid_message(connector: str) -> str:
+    try:
+        connected: bool | None = system.connector_connected(connector)
+    except (OSError, ValueError):
+        connected = None
+    return format_empty_edid_error(connector, connected=connected)
+
+
+def _check_permanent_safety_web(
+    connector: str,
+    original: bytes,
+    candidate: bytes,
+    *,
+    allow_untested: bool,
+    allow_single_display_unsupervised: bool,
+) -> tuple[Response, int] | None:
+    """Enforce permanent-persist safety and return GUI-friendly structured refusals."""
+    try:
+        persist.require_permanent_persist_safety(
+            connector,
+            original,
+            candidate,
+            allow_untested=allow_untested,
+            allow_single_display_unsupervised=allow_single_display_unsupervised,
+        )
+    except ValueError as exc:
+        text = str(exc)
+        low = text.lower()
+        if "without a confirmed live display trial" in low:
+            return jsonify(
+                error=(
+                    f"This edit for {connector} has not passed a live display trial on this boot. "
+                    "Choose \"Trial on the next boot\" (recommended), test it live with Test on display, "
+                    "or check \"Install permanently without a live display test on this boot\" to proceed."
+                ),
+                code="untested_permanent_refused",
+                status=400,
+                success=False,
+                request_id=getattr(g, "request_id", None),
+            ), 400
+        if "unsupervised" in low or "single" in low:
+            return jsonify(
+                error=(
+                    f"Untested permanent installation on single display {connector} cannot be completed "
+                    "from the web editor without an SSH or serial recovery session. Choose "
+                    "\"Trial on the next boot\" (recommended), test this edit live first, or connect "
+                    "a second display or SSH session before installing permanently."
+                ),
+                code="single_display_unsupervised_refused",
+                status=400,
+                success=False,
+                request_id=getattr(g, "request_id", None),
+            ), 400
+        raise
+    return None
+
+
+def _live_trial_verified(connector: str, original: bytes, candidate: bytes) -> bool | None:
+    probe = getattr(persist, "has_live_trial_witness", None)
+    if not callable(probe):
+        return False
+    try:
+        return bool(probe(connector, original, candidate))
+    except PermissionError:
+        return None
+    except (OSError, ValueError):
+        return False
+
+
+def _single_display_flag(connector: str) -> bool | None:
+    probe = getattr(system, "is_single_active_display", None)
+    if not callable(probe):
+        return None
+    try:
+        return bool(probe(connector))
+    except (OSError, ValueError):
+        return None
+
+
+def _serialize_reset_entry(entry: Any) -> dict[str, Any]:
+    if isinstance(entry, dict):
+        return dict(entry)
+    return {
+        "connector": entry.connector,
+        "outcome": entry.outcome,
+        "method": entry.method,
+        "installation_id": entry.installation_id,
+        "mode": entry.mode,
+        "backups": list(entry.backups),
+        "issue": (
+            _sanitize_public_text(entry.issue, default="Operation failed. Check installation status.")
+            if entry.issue
+            else None
+        ),
+        "recovery_record": entry.recovery_record,
+        "kernel_parameter": entry.kernel_parameter,
+        "boot_targets": list(entry.boot_targets),
+        "plan_sha256": entry.plan_sha256,
+    }
+
+
+def _serialize_reset_report(report: Any, *, dry_run: bool) -> dict[str, Any]:
+    if isinstance(report, dict):
+        out = dict(report)
+        out.setdefault("dry_run", dry_run)
+        if out.get("issue"):
+            out["issue"] = _sanitize_public_text(
+                str(out["issue"]), default="Reset check reported an error. Check installation status.",
+            )
+        raw_items = out.get("installations")
+        if isinstance(raw_items, list):
+            sanitized_items = []
+            for item in raw_items:
+                if isinstance(item, dict):
+                    row = dict(item)
+                    if row.get("issue"):
+                        row["issue"] = _sanitize_public_text(
+                            str(row["issue"]), default="Operation failed. Check installation status.",
+                        )
+                    sanitized_items.append(row)
+                else:
+                    sanitized_items.append(item)
+            out["installations"] = sanitized_items
+        return out
+    entries = [_serialize_reset_entry(item) for item in report.installations]
+    removed = sum(1 for item in entries if item.get("outcome") == "removed")
+    return {
+        "ok": bool(report.ok),
+        "dry_run": dry_run,
+        "review_sha256": report.review_sha256,
+        "issue": (
+            _sanitize_public_text(report.issue, default="Reset check reported an error. Check installation status.")
+            if report.issue
+            else None
+        ),
+        "installations": entries,
+        "removed": removed,
+    }
+
+
 def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
     @app.get("/api/installations")
     def api_installations() -> Response:
@@ -187,9 +328,19 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
             return jsonify(connectors=persist.list_installations())
         except PermissionError:
             g.needs_sudo = True
-            abort(403, f"Cannot read installation records. Check access with sudo {admin_cli()} persist-status.")
-        except (OSError, PersistError):
-            abort(409, f"Cannot verify all installation records. Check them with sudo {admin_cli()} persist-status.")
+            g.sudo_command = f"sudo {admin_cli()} persist-status"
+            abort(
+                403,
+                "Cannot read installation records (read-only status checks do not prompt via Polkit). "
+                f"Check access with sudo {admin_cli()} persist-status.",
+            )
+        except (OSError, PersistError) as exc:
+            detail = _sanitize_public_text(
+                str(exc),
+                exc,
+                default="Cannot verify all installation records.",
+            )
+            abort(409, f"{detail} Check them with sudo {admin_cli()} persist-status.")
 
     @app.post("/api/installations/verify")
     def api_installations_verify() -> Response:
@@ -210,9 +361,19 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
             return jsonify(connectors=persist.list_installations())
         except PermissionError:
             g.needs_sudo = True
-            abort(403, f"Cannot read installation records. Check access with sudo {admin_cli()} persist-status.")
-        except (OSError, PersistError):
-            abort(409, f"Cannot verify all installation records. Check them with sudo {admin_cli()} persist-status.")
+            g.sudo_command = f"sudo {admin_cli()} persist-status"
+            abort(
+                403,
+                "Cannot read installation records (read-only status checks do not prompt via Polkit). "
+                f"Check access with sudo {admin_cli()} persist-status.",
+            )
+        except (OSError, PersistError) as exc:
+            detail = _sanitize_public_text(
+                str(exc),
+                exc,
+                default="Cannot verify all installation records.",
+            )
+            abort(409, f"{detail} Check them with sudo {admin_cli()} persist-status.")
 
     @app.route("/api/persist-status", methods=["GET", "POST"])
     def api_persist_status() -> Response:
@@ -230,7 +391,20 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
         if elevate and use_polkit():
             status_data = _polkit.invoke_persist_status_helper(connector, loaded_hex=loaded)
             return jsonify(**{**status_data, "connector": connector})
-        return jsonify(connector=connector, **persist.get_persistence_status(connector, loaded_hex=loaded))
+        try:
+            status_data = persist.get_persistence_status(connector, loaded_hex=loaded)
+        except (PermissionError, PersistError) as exc:
+            if isinstance(exc, ConfirmGateError) or not is_permission_error(exc):
+                raise
+            g.needs_sudo = True
+            g.sudo_command = f"sudo {admin_cli()} persist-status {connector}"
+            if isinstance(exc, PermissionError):
+                raise
+            raise PermissionError(
+                "Cannot inspect installation status (read-only status checks do not prompt via Polkit). "
+                f"Run sudo {admin_cli()} persist-status {connector}."
+            ) from exc
+        return jsonify(connector=connector, **status_data)
 
     @app.post("/api/persist")
     def api_persist() -> tuple[Response, int]:
@@ -279,9 +453,10 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
             if dry:
                 if not use_polkit():
                     g.needs_sudo = True
+                    g.sudo_command = f"sudo {admin_cli()} persist-status {connector}"
                     abort(
                         403,
-                        "Cannot verify the installation or its backup. "
+                        "Cannot verify the installation or its backup (read-only checks do not prompt via Polkit). "
                         f"Check access with sudo {admin_cli()} persist-status {connector}.",
                     )
                 owner_deferred = True
@@ -300,7 +475,11 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
         if owner and not dry and expected != owner:
             abort(409, "Review the active installation again before replacing it.")
         with trials.reserve(connector):
-            if system.read_edid_from_drm(connector) != original:
+            try:
+                current_edid = system.read_edid_from_drm(connector)
+            except system._EmptyEdid as exc:
+                raise ValueError(_empty_edid_message(connector)) from exc
+            if current_edid != original:
                 abort(409, "The display changed since preview. Read the connector again.")
             if via_polkit:
                 reviews.check(data, device=True, consume=False)
@@ -352,17 +531,22 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                     resolved, loader, image, recovery = persist.preflight_install(connector, method)
                     if not explicit_mode:
                         if resolved == "udev" and not persist._paths.uses_systemd_udev():
-                            once, grace = True, False
-                        else:
-                            grace, once = True, False
+                            raise ValueError(
+                                "Next-boot trial recovery requires systemd, which is not active on this host. "
+                                "Choose an explicit one-shot udev trial (immediate, no countdown) or permanent "
+                                "installation."
+                            )
+                        grace, once = True, False
                     if not grace and not once:
-                        persist.require_permanent_persist_safety(
+                        refusal = _check_permanent_safety_web(
                             connector,
                             original,
                             candidate,
                             allow_untested=allow_untested,
                             allow_single_display_unsupervised=allow_single,
                         )
+                        if refusal is not None:
+                            return refusal
                     try:
                         previous = persist.preflight_candidate(
                             connector, candidate, resolved, grace=grace, oneshot=once, expected_original=original,
@@ -374,7 +558,12 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                         if use_polkit():
                             return _invoke_preflight_persist()
                         g.needs_sudo = True
-                        abort(403, "Cannot verify the installation or its backup. Run the check as an administrator.")
+                        g.sudo_command = f"sudo {admin_cli()} persist {connector} <file> --dry-run"
+                        abort(
+                            403,
+                            "Cannot verify the installation or its backup. "
+                            f"Run the check as an administrator with sudo {admin_cli()} persist-status {connector}.",
+                        )
                     if owner and previous != owner:
                         abort(409, "The active installation changed. Read the connector again.")
                     plan = persist.installation_review(
@@ -386,6 +575,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                         raise
                     if not use_polkit():
                         g.needs_sudo = True
+                        g.sudo_command = f"sudo {admin_cli()} persist-status {connector}"
                         raise PermissionError(
                             f"Cannot verify the installation. Run sudo {admin_cli()} persist-status {connector}."
                         ) from exc
@@ -394,22 +584,28 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                     "connector": connector, "dry_run": True, "method": resolved, "grace": grace, "oneshot": once,
                     "planned_paths": list(plan.paths), "recovery_entry": recovery,
                     "boot_targets": list(plan.boot_targets), "review_sha256": plan.sha256,
+                    "live_trial_verified": _live_trial_verified(connector, original, candidate),
+                    "single_display": _single_display_flag(connector),
                 }
                 return jsonify(**details, previous_installation_id=previous), 200
             resolved, loader, image, recovery = persist.preflight_install(connector, method)
             if not explicit_mode:
                 if resolved == "udev" and not persist._paths.uses_systemd_udev():
-                    once, grace = True, False
-                else:
-                    grace, once = True, False
+                    raise ValueError(
+                        "Next-boot trial recovery requires systemd, which is not active on this host. "
+                        "Choose an explicit one-shot udev trial (immediate, no countdown) or permanent installation."
+                    )
+                grace, once = True, False
             if not grace and not once:
-                persist.require_permanent_persist_safety(
+                refusal = _check_permanent_safety_web(
                     connector,
                     original,
                     candidate,
                     allow_untested=allow_untested,
                     allow_single_display_unsupervised=allow_single,
                 )
+                if refusal is not None:
+                    return refusal
             previous = expected or None
             plan = persist.installation_review(
                 connector, original, candidate, previous=previous, method=resolved, grace=grace, oneshot=once,
@@ -486,7 +682,11 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
         echo = {"removals": data["removals"]} if removals else {}
         with trials.reserve(connectors):
             for edit in edits:
-                if system.read_edid_from_drm(edit.connector) != edit.original:
+                try:
+                    current_edid = system.read_edid_from_drm(edit.connector)
+                except system._EmptyEdid as exc:
+                    raise ValueError(_empty_edid_message(edit.connector)) from exc
+                if current_edid != edit.original:
                     abort(409, f"The display on {edit.connector} changed. Read it again.")
             polkit_planned: list[dict[str, Any]] | None = None
             if not dry and via_polkit:
@@ -505,6 +705,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                         raise
                     if not use_polkit():
                         g.needs_sudo = True
+                        g.sudo_command = f"sudo {admin_cli()} persist-status"
                         if isinstance(exc, PermissionError):
                             raise
                         raise PermissionError(
@@ -590,6 +791,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                     raise
                 if not use_polkit():
                     g.needs_sudo = True
+                    g.sudo_command = f"sudo {admin_cli()} persist-status"
                     if isinstance(exc, PermissionError):
                         raise
                     raise PermissionError(
@@ -656,3 +858,52 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
         validate_connector(data["connector"])
         with trials.reserve(data["connector"]):
             return _change_installation(data, remove=request.path == "/api/unpersist")
+
+    @app.post("/api/reset-all")
+    def api_reset_all() -> tuple[Response, int]:
+        data = body(optional=("dry_run", "confirm", "review_sha256"))
+        dry = flag(data, "dry_run")
+        if dry:
+            if flag(data, "confirm") or "review_sha256" in data:
+                raise ValueError("Preview all installations before confirming removal.")
+            supplied: str | None = None
+        else:
+            confirmed(data)
+            supplied = data.get("review_sha256")
+            if not isinstance(supplied, str) or not re.fullmatch("[0-9a-f]{64}", supplied):
+                raise ValueError("Supply the review digest from the reset preview.")
+
+        cmd = f"sudo {admin_cli()} reset-all --dry-run"
+        is_root = bool(hasattr(os, "geteuid") and os.geteuid() == 0)
+        if not dry:
+            if trials.has_active():
+                abort(
+                    409,
+                    "A display trial or installation is still active. "
+                    "Finish or cancel it before removing all saved installations.",
+                )
+            g.sudo_command = cmd
+            via_polkit = privilege_or_polkit("reset_all")
+            assert supplied is not None
+            if via_polkit:
+                helper_data = _polkit.invoke_reset_all_helper(supplied)
+                return jsonify(**_serialize_reset_report(helper_data, dry_run=False)), 200
+            report = persist.reset_all(confirm=True, review_sha256=supplied)
+            return jsonify(**_serialize_reset_report(report, dry_run=False)), 200
+
+        if not is_root and use_polkit():
+            helper_data = _polkit.invoke_preflight_reset_all_helper()
+            return jsonify(**_serialize_reset_report(helper_data, dry_run=True)), 200
+        if not is_root:
+            g.needs_sudo = True
+            g.sudo_command = cmd
+            raise PermissionError(
+                f"Administrator access is required to preview all saved installations. Run {cmd}."
+            )
+        try:
+            report = persist.preflight_reset_all()
+        except PermissionError:
+            g.needs_sudo = True
+            g.sudo_command = cmd
+            raise
+        return jsonify(**_serialize_reset_report(report, dry_run=True)), 200

@@ -97,6 +97,7 @@
             </h3>
             <div class="guided-step-body" id="guided-body-5" hidden>
                 <p>Choose a saved installation independently of the open editor. Check the picture before keeping a trial.</p>
+                <p class="guided-hint">To inspect or clear a kept temporary override, open Display sources (Step 1) or Trial history in the bottom bar.</p>
                 <div class="guided-pick-row">
                     <label for="guided-recovery-select">Installation</label>
                     <select id="guided-recovery-select" disabled><option value="">Checking installations…</option></select>
@@ -105,6 +106,7 @@
                 </div>
                 <p id="guided-recovery-notice" role="status"></p>
                 <div id="guided-recovery-details"></div>
+                <p id="guided-temp-override-note" class="guided-hint" hidden></p>
                 <div class="guided-actions">
                     <button type="button" class="mod-btn" id="guided-open-saved-btn" aria-describedby="guided-recovery-notice" disabled>Open saved copy offline</button>
                     <button type="button" class="mod-btn" id="guided-open-original-btn"
@@ -115,6 +117,7 @@
                     <button type="button" class="mod-btn" id="guided-mark-btn"
                             aria-describedby="guided-recovery-notice" disabled>Mark for removal</button>
                     <button type="button" class="mod-btn" id="guided-revert-btn" aria-describedby="guided-recovery-notice" disabled>Remove installation</button>
+                    <button type="button" class="mod-btn mod-btn-danger" id="guided-reset-all-btn" hidden>Reset all installations</button>
                 </div>
                 <fieldset id="guided-remove-group" hidden disabled>
                     <legend>Remove several systemd installations</legend>

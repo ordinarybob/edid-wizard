@@ -166,6 +166,9 @@ def test_capabilities_reports_polkit_root_and_shutdown(app, client, monkeypatch)
     assert caps["polkit_available"] is False
     assert caps["is_root"] is False
     assert caps["can_shutdown"] is False
+    assert caps["polkit_reason"] == "policy_missing"
+    assert caps["polkit_detail"]
+    assert caps["admin_cli"]
 
     _set_polkit(monkeypatch, True)
     app.config["EDID_WIZARD_SHUTDOWN"] = lambda: None
@@ -173,12 +176,166 @@ def test_capabilities_reports_polkit_root_and_shutdown(app, client, monkeypatch)
     assert caps_ready["polkit_available"] is True
     assert caps_ready["is_root"] is False
     assert caps_ready["can_shutdown"] is True
+    assert caps_ready["polkit_reason"] == "ready"
+    assert caps_ready["polkit_detail"]
 
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     _set_polkit(monkeypatch, False)
     caps_root = client.get("/api/capabilities").get_json()
     assert caps_root["is_root"] is True
     assert caps_root["polkit_available"] is False
+
+
+def test_signal_hardware_endpoint_direct_polkit_merge_and_403(app, client, monkeypatch):
+    assert authenticated_client(app, csrf=False).post(f"/api/signal/{CONNECTOR}/hardware").status_code == 403
+    assert client.post("/api/signal/invalid_connector/hardware").status_code == 400
+
+    # 1. Unprivileged read already debugfs-enriched -> returns directly without Polkit.
+    enriched = _sample_reading(CONNECTOR, debugfs_enriched=True)
+    _patch_signal_api(monkeypatch, lambda conn, **kw: enriched)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    _set_polkit(monkeypatch, True)
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_signal_helper",
+        lambda conn: pytest.fail("Polkit must not run when already debugfs_enriched"),
+        raising=False,
+    )
+    direct = client.post(f"/api/signal/{CONNECTOR}/hardware")
+    assert direct.status_code == 200 and direct.get_json()["debugfs_enriched"] is True
+
+    # 2. Non-root without debugfs and with Polkit -> invokes helper and merges local compositor reading.
+    local_only = _sample_reading(
+        CONNECTOR,
+        bpc=None,
+        pixel_format=None,
+        link_rate=None,
+        dsc_active=None,
+        refresh_hz=120.0,
+        hdr_active=True,
+        sources=("sysfs", "compositor"),
+        debugfs_enriched=False,
+    )
+    root_debugfs = _sample_reading(
+        CONNECTOR,
+        bpc=10,
+        pixel_format="RGB",
+        link_rate="12G4L",
+        dsc_active=True,
+        refresh_hz=None,
+        hdr_active=None,
+        sources=("sysfs", "debugfs"),
+        debugfs_enriched=True,
+    )
+    _patch_signal_api(monkeypatch, lambda conn, **kw: local_only)
+    helper_calls: list[str] = []
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_signal_helper",
+        lambda conn: helper_calls.append(conn) or root_debugfs.to_dict(),
+        raising=False,
+    )
+    merged_resp = client.post(f"/api/signal/{CONNECTOR}/hardware")
+    assert merged_resp.status_code == 200
+    merged = merged_resp.get_json()
+    assert helper_calls == [CONNECTOR]
+    assert merged["bpc"] == 10 and merged["link_rate"] == "12G4L" and merged["dsc_active"] is True
+    assert merged["refresh_hz"] == 120.0 and merged["hdr_active"] is True
+    assert merged["debugfs_enriched"] is True
+
+    # 3. Non-root without Polkit -> 403 needs_sudo with sudo <admin_cli> status <connector>.
+    _set_polkit(monkeypatch, False)
+    denied = client.post(f"/api/signal/{CONNECTOR}/hardware")
+    assert denied.status_code == 403
+    denied_json = denied.get_json()
+    assert denied_json["needs_sudo"] is True
+    assert denied_json["polkit_reason"] == "policy_missing"
+    assert denied_json["polkit_detail"]
+    assert f"status {CONNECTOR}" in denied_json["command"]
+    assert denied_json["hint"]
+
+    # 4. Polkit cancel -> 403 polkit_cancelled without needs_sudo.
+    _set_polkit(monkeypatch, True)
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_signal_helper",
+        lambda conn: (_ for _ in ()).throw(PolkitCancelledError("cancelled")),
+        raising=False,
+    )
+    cancelled = client.post(f"/api/signal/{CONNECTOR}/hardware")
+    assert cancelled.status_code == 403
+    assert cancelled.get_json()["code"] == "polkit_cancelled"
+    assert "needs_sudo" not in cancelled.get_json()
+
+
+def test_polkit_trial_merges_local_compositor_telemetry_and_skips_mocked_settle(
+    app, client, monkeypatch, lg_g4_raw, tmp_path,
+):
+    _prepare_persist_mocks(monkeypatch, lg_g4_raw)
+    _set_polkit(monkeypatch, True)
+
+    local_before = _sample_reading(
+        CONNECTOR, bpc=None, link_rate=None, refresh_hz=144.0, hdr_active=True, debugfs_enriched=False,
+        sources=("sysfs", "compositor"),
+    )
+    local_after = _sample_reading(
+        CONNECTOR, bpc=None, link_rate=None, refresh_hz=60.0, hdr_active=False, debugfs_enriched=False,
+        sources=("sysfs", "compositor"),
+    )
+    root_before = _sample_reading(
+        CONNECTOR, bpc=10, link_rate="12G4L", refresh_hz=None, hdr_active=None, debugfs_enriched=True,
+        sources=("sysfs", "debugfs"),
+    )
+    root_after = _sample_reading(
+        CONNECTOR, bpc=8, link_rate="6G4L", refresh_hz=None, hdr_active=None, debugfs_enriched=True,
+        sources=("sysfs", "debugfs"),
+    )
+    local_iter = iter([local_before, local_after])
+    _patch_signal_api(monkeypatch, lambda conn, **kw: next(local_iter))
+    assert _trials._should_settle_signal([CONNECTOR]) is False
+
+    backup_path = str(tmp_path / "merge-trial.bin")
+
+    class _MergeSession:
+        def start(self, edits: list[dict[str, Any]], timeout_seconds: int) -> dict[str, Any]:
+            return {
+                "snapshots": [{
+                    "connector": CONNECTOR,
+                    "original_sha256": digest(lg_g4_raw),
+                    "applied_sha256": digest(lg_g4_raw),
+                    "previous_sha256": None,
+                    "backup_path": backup_path,
+                    "metadata_sha256": "c" * 64,
+                    "activate": True,
+                }],
+                "signals": {
+                    CONNECTOR: {
+                        "before": root_before.to_dict(),
+                        "after": root_after.to_dict(),
+                        "diff": diff_signals(root_before, root_after).to_dict(),
+                    }
+                },
+            }
+
+        def decide(self, decision: str) -> dict[str, Any]:
+            return {"state": "reverted"}
+
+        def close(self) -> None:
+            pass
+
+    _patch_polkit_helpers(monkeypatch, trial_cls=_MergeSession)
+    proposed = device_delivery(client, monkeypatch, lg_g4_raw)
+    started = client.post("/api/write", json={**proposed, "timeout_seconds": 20})
+    assert started.status_code == 200
+    body = started.get_json()
+    try:
+        assert body["signal_before"]["bpc"] == 10 and body["signal_before"]["refresh_hz"] == 144.0
+        assert body["signal_after"]["bpc"] == 8 and body["signal_after"]["refresh_hz"] == 60.0
+        assert body["signal_diff"]["changed"] is True
+        changed_fields = {item["field"] for item in body["signal_diff"]["changes"]}
+        assert {"bpc", "refresh_hz", "hdr_active"}.issubset(changed_fields)
+    finally:
+        client.post("/api/trial", json={"trial_id": body["trial_id"], "decision": "undo"})
 
 
 # ---------------------------------------------------------------------------

@@ -45,10 +45,14 @@ def require_debugfs_unlocked(mode: str | None, method: str) -> None:
     """Never recommend a live override on the strength of a failed status read."""
     if mode == "unknown":
         raise LockdownActiveError(
-            f"Cannot verify kernel lockdown for {method}. Check {_LOCKDOWN_PATH} or preview --method=firmware."
+            f"Cannot verify whether kernel lockdown is active for {method}. "
+            "Check system security settings, or preview a firmware installation to check boot-time support."
         )
     if mode is not None:
-        raise LockdownActiveError(f"{method} blocked by kernel_lockdown. Preview --method=firmware instead.")
+        raise LockdownActiveError(
+            f"{method} is blocked because kernel lockdown is active (mode: {mode}). "
+            "Preview a firmware installation to check boot-time support."
+        )
 
 
 def probe_debugfs_writable(debugfs_path: str) -> bool:

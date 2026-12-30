@@ -10,7 +10,18 @@ from typing import Any
 
 from . import editor, system, validation
 from ._atomic import atomic_write
-from ._cli_common import EX_GENERIC, EX_OK, UsageError, command, emit, json_requested, logger, preview, preview_exit
+from ._cli_common import (
+    EX_GENERIC,
+    EX_OK,
+    UsageError,
+    command,
+    emit,
+    json_requested,
+    logger,
+    preview,
+    preview_exit,
+    read_drm_edid,
+)
 from .backup import FILE_BACKUP_DIR, create_backup, restore_backup
 from .backup import _directory as _backup_directory
 from .diagnostics import compare_observations, observations
@@ -192,7 +203,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
             validation.validate_export(data, data)
         else:
             try:
-                baseline = system.read_edid_from_drm(connector) if connector is not None else load_edid(args.original)
+                baseline = read_drm_edid(connector) if connector is not None else load_edid(args.original)
                 before = parse_edid(baseline)
             except (ValueError, OSError):
                 # Preserve the file's own warnings even when the comparison cannot start.

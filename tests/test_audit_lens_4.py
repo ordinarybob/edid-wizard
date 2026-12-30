@@ -58,7 +58,7 @@ def test_privileged_trial_identifies_debugfs_lockdown(web, monkeypatch, mode, nu
     assert response.json["state"] == "failed" and not response.json.get("needs_sudo")
     assert not response.json["apply_verified"] and path not in response.json["error"]
     if code == "kernel_lockdown":
-        assert "lockdown" in response.json["error"].lower() and "firmware" in response.json["error"]
+        assert "lockdown" in response.json["error"].lower() and "firmware" in response.json["error"].lower()
 
 
 def test_refusal_and_preview_never_consume_the_review_or_write(web, monkeypatch, tmp_path):

@@ -91,7 +91,7 @@ def test_null_origin_rejected_and_same_origin_post_allowed(app):
     assert resp.status_code == 403
     data = resp.get_json()
     assert data["code"] == "host_not_allowed"
-    assert "local page origin" in data["error"]
+    assert "Origin: null" in data["error"]
     assert "printed at startup" not in data["error"]
 
     allowed = client.post("/api/diff", json={}, headers={"Origin": "http://127.0.0.1:5000"})

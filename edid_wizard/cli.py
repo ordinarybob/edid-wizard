@@ -401,6 +401,11 @@ def cmd_read_all(args: argparse.Namespace) -> int:
 
     if not edids:
         print("No connectors with EDID data found.")
+        if fmt == "summary":
+            print(
+                "If a connected display has an empty or corrupt EDID, capture its raw bytes with: "
+                "edid-wizard read <connector> --raw -o capture.bin --confirm"
+            )
         return 0
 
     if fmt == "binary":
@@ -427,13 +432,27 @@ def cmd_read_all(args: argparse.Namespace) -> int:
         print(f"--- {connector} ---")
         try:
             edid = parse_edid(data)
-            print(f"  Manufacturer: {edid.base.manufacturer_id}")
-            print(f"  Model:        {edid.base.model_code}")
-            for label, value in zip(("HDMI", "FRL", "VRR", "DSC"), _link_summary(edid), strict=True):
-                if value != "-":
-                    print(f"  {label + ':':14}{value}")
         except ValueError as e:
-            print(f"  (parse error: {e})")
+            print(f"  (could not parse EDID: {e})")
+            print(
+                "  To save the raw bytes for inspection, run: "
+                f"edid-wizard read {connector} --raw -o {connector}.bin --confirm"
+            )
+            continue
+        print(f"  Manufacturer: {edid.base.manufacturer_id}")
+        print(f"  Model:        {edid.base.model_code}")
+        try:
+            link_items = _link_summary(edid)
+        except ValueError as e:
+            print(f"  (could not summarize link capabilities: {e})")
+            print(
+                "  To save the raw bytes for inspection, run: "
+                f"edid-wizard read {connector} --raw -o {connector}.bin --confirm"
+            )
+            continue
+        for label, value in zip(("HDMI", "FRL", "VRR", "DSC"), link_items, strict=True):
+            if value != "-":
+                print(f"  {label + ':':14}{value}")
     return 0
 
 
@@ -442,14 +461,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     """Show a status table of all connectors with key EDID info."""
     drm_base = getattr(args, "drm_base", "/sys/class/drm/")
     edids = read_all_edids(drm_base=drm_base)
+    as_json = json_requested(args)
 
-    if not edids and not json_requested(args):
+    if not edids and not as_json:
         print("No connectors with EDID data found.")
         return 0
 
     # Build rows
     headers = ["Connector", "Manufacturer", "Model", "HDMI", "FRL", "VRR", "DSC"]
     rows: list[list[str]] = []
+    link_errors: dict[str, str] = {}
     for connector, data in sorted(edids.items()):
         try:
             edid = parse_edid(data)
@@ -457,13 +478,20 @@ def cmd_status(args: argparse.Namespace) -> int:
             rows.append([connector, "?", "?", "?", "?", "?", "?"])
             continue
         try:
-            link = _link_summary(edid, raw=json_requested(args))
-        except ValueError:
-            link = ("?", "?", "?", "?")
+            link = _link_summary(edid, raw=as_json)
+        except ValueError as err:
+            reason = " ".join(str(err).split()) or "could not summarize link capabilities"
+            link_errors[connector] = reason
+            link = ("?", "?", "?", "?") if as_json else ("unavailable", "unavailable", "unavailable", "unavailable")
         rows.append([connector, edid.base.manufacturer_id, str(edid.base.model_code), *link])
 
-    if getattr(args, "json", False):
-        json_rows = [dict(zip(headers, row, strict=True)) for row in rows]
+    if as_json:
+        json_rows = []
+        for row in rows:
+            item = dict(zip(headers, row, strict=True))
+            if row[0] in link_errors:
+                item["link_error"] = link_errors[row[0]]
+            json_rows.append(item)
         emit({"connectors": json_rows})
         return 0
 
@@ -480,6 +508,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(sep_line)
     for row in rows:
         print(" | ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+    for connector, reason in link_errors.items():
+        print(f"Warning: {connector}: link summary unavailable ({reason})")
     return EX_OK
 
 

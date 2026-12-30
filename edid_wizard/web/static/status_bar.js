@@ -19,10 +19,23 @@
     let generation = 0;
     let fetching = false;
     let trialBusy = false;
+    let trialUnknown = false;
+    let trialActive = false;
+    let trialActiveConnectors = [];
+    let trialKeptConnectors = [];
+    let trialSyncError = "";
+    let lastMarksNotice = "";
     let lastSignalConnector = null;
 
     const isAccessLimited = status =>
         Boolean(status && (status.state_label === "access_limited" || status.verification_access_limited === true));
+
+    const validDigest = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+
+    const knownDisplayLabels = new Set([
+        "none", "rehearsal_pending", "pending_reboot", "trial_boot_active", "trial_boot_unverified",
+        "oneshot_consumed", "active", "disconnected", "inactive", "reload_pending", "access_limited", "error",
+    ]);
 
     function notifySignal(connector, force = false) {
         const target = connector || null;
@@ -40,46 +53,123 @@
     }
 
     function bound(snapshot) {
-        return snapshot && workspace().readyForDevice() ? snapshot.origin.connector : null;
+        if (!snapshot || !snapshot.origin?.connector) return null;
+        if (workspace().readyForDevice()) return snapshot.origin.connector;
+        const why = typeof workspace().readyReason === "function" ? workspace().readyReason() : "";
+        if (why === "trial_unknown") return snapshot.origin.connector;
+        if (why === "trial_active" && !trialActiveConnectors.includes(snapshot.origin.connector)) {
+            return snapshot.origin.connector;
+        }
+        return null;
+    }
+
+    function hasKeptTempOverride(connector) {
+        if (!connector) return false;
+        return trialKeptConnectors.includes(connector) || records.get(connector)?.temporary_override_active === true;
+    }
+
+    function temporaryOverrides() {
+        const map = new Map();
+        for (const [connector, record] of records.entries()) {
+            if (record?.temporary_override_active === true) {
+                map.set(connector, {
+                    connector,
+                    sha256: validDigest(record.temporary_override_sha256) ? record.temporary_override_sha256 : null,
+                });
+            }
+        }
+        for (const connector of trialKeptConnectors) {
+            if (!map.has(connector)) {
+                const rec = records.get(connector);
+                map.set(connector, {
+                    connector,
+                    sha256: validDigest(rec?.temporary_override_sha256) ? rec.temporary_override_sha256 : null,
+                });
+            }
+        }
+        return [...map.values()].sort((a, b) => a.connector.localeCompare(b.connector));
     }
 
     function summarize(snapshot, target, status) {
         const loaded = snapshot?.data.edid_hex;
         const active = status?.effective_hex;
         const saved = status?.persisted_hex;
+        const activeForTarget = trialActive && (!target || !trialActiveConnectors.length || trialActiveConnectors.includes(target));
+        const displayLabel = typeof status?.display_state_label === "string" && knownDisplayLabels.has(status.display_state_label)
+            ? status.display_state_label : "";
         let label = "none";
-        if (snapshot && !snapshot.origin.connector) label = "file";
-        else if (trialBusy) label = "display_trial";
+        if (activeForTarget) label = "display_trial";
+        else if (snapshot && !snapshot.origin.connector) label = "file";
+        else if (trialUnknown) label = "trials_unknown";
         else if (snapshot && !target) label = "unbound";
         else if (target && !status) label = fetching ? "checking" : "status_fetch_failed";
         else if (status?.error) label = "status_fetch_failed";
         else if (isAccessLimited(status)) label = "access_limited";
-        else if (status?.service_reload_id || status?.issues?.length) label = "mismatch_needs_investigation";
-        else if (status?.state_label === "oneshot_consumed") label = "oneshot_consumed";
+        else if (status?.service_reload_id || displayLabel === "reload_pending") label = "service_reload_pending";
+        else if (status?.issues?.length) label = "mismatch_needs_investigation";
+        else if (status?.state_label === "oneshot_consumed" || displayLabel === "oneshot_consumed") label = "oneshot_consumed";
+        else if (displayLabel && displayLabel !== "none" && displayLabel !== "active") label = displayLabel;
         else if (status?.pending_confirmation) label = verified(status) ? "trial_ready" : "trial_waiting";
         else if (status?.installation_id && saved !== loaded) label = "persisted_drifted_from_loaded";
         else if (status?.installation_id) label = verified(status)
             ? "active_matches_persisted" : "persisted_pending_reboot";
+        else if (target && hasKeptTempOverride(target)) label = "temporary_override_active";
         else if (target) label = "loaded_only";
         let installation = target ? "Checking…" : "No bound display";
         if (status?.error || (status?.state_label === "access_limited" && !status?.installed_method)) installation = "Unavailable";
         else if (status?.installed_method) installation = status.installed_method + (status.pending_confirmation ? " · trial" : "");
         else if (saved) installation = "Unverified file";
-        else if (status) installation = status.issues?.length ? "Unverified" : "None found";
+        else if (status) installation = status.issues?.length ? "Unverified" : (hasKeptTempOverride(target) ? "Temporary override" : "None found");
+        const isPendingReboot = displayLabel === "pending_reboot" ||
+            Boolean(status?.installation_id && status?.pending_confirmation && !status?.trial_boot_id && !status?.udev_oneshot && !verified(status));
         let live = target ? "Not verified" : "Not checked";
-        if (active) {
+        if (isPendingReboot && !active) {
+            live = "Original EDID (override pending reboot)";
+        } else if (active) {
             if (verified(status)) live = "Installed bytes verified";
+            else if (isPendingReboot && active === snapshot?.original_hex) live = "Original EDID (override pending reboot)";
             else if (active === loaded) live = "Matches browser copy";
             else if (active === snapshot?.original_hex) live = "Matches original read";
             else live = "Different EDID";
+        } else if (status?.edid_read_error) {
+            live = "EDID unreadable";
         }
-        const accessNote = label === "access_limited" && Array.isArray(status?.access_notes) && status.access_notes.length
-            ? status.access_notes.join(" ") : "";
-        const issue = label === "mismatch_needs_investigation" && !status.installation_id &&
-            !status.service_reload_id && status.issues?.join(" ");
-        const body = issue || (accessNote ? accessNote + (strings?.access_limited?.body ? " " + strings.access_limited.body : "") : "") ||
-            strings?.[label]?.body || (strings ? "Checking display and installation status…" :
-            "Installation descriptions are unavailable.");
+        const parts = [];
+        if (label === "status_fetch_failed" && status?.error) {
+            parts.push(status.error);
+        } else if (label === "trials_unknown") {
+            if (trialSyncError) parts.push(trialSyncError);
+            parts.push(strings?.trials_unknown?.body || "Could not verify whether a display trial is active. Use Recheck trials in the bottom bar to retry.");
+        } else if (label === "access_limited") {
+            const accessNote = Array.isArray(status?.access_notes) && status.access_notes.length
+                ? status.access_notes.join(" ") : "";
+            if (accessNote) parts.push(accessNote);
+            if (strings?.access_limited?.body) parts.push(strings.access_limited.body);
+        } else if (label === "mismatch_needs_investigation" && status?.issues?.length) {
+            parts.push(status.issues.join(" "));
+        } else if (label === "service_reload_pending") {
+            parts.push(status?.issues?.length ? status.issues.join(" ") : (strings?.service_reload_pending?.body || "Previous files were restored. Retry service reload under Installations."));
+        } else if (label === "temporary_override_active") {
+            parts.push(strings?.temporary_override_active?.body ||
+                "A temporary override is active and clears on reboot or unplug. Open Trial history or Display sources to inspect or undo it before installing permanently.");
+            if (validDigest(status?.temporary_override_sha256)) {
+                parts.push("SHA-256 " + status.temporary_override_sha256.slice(0, 12) + "…");
+            }
+        } else {
+            parts.push(strings?.[label]?.body || (strings ? "Checking display and installation status…" :
+                "Installation descriptions are unavailable."));
+        }
+        if (status?.edid_read_error && !active) {
+            parts.push(String(status.edid_read_error));
+        }
+        if (status?.last_recovery_event || (Array.isArray(status?.quarantined_trials) && status.quarantined_trials.length) ||
+            (Array.isArray(status?.reboot_witnesses) && status.reboot_witnesses.length)) {
+            parts.push("Recent automatic recovery event recorded; open Installations for details.");
+        }
+        if (unavailable) {
+            parts.push("Installations check failed: " + unavailable);
+        }
+        const body = parts.filter(Boolean).join(" ");
         return {label, installation, live, body};
     }
 
@@ -105,7 +195,8 @@
         byId("status-summary-body").textContent = summary.body;
         const waiting = owners.filter(name => {
             const record = records.get(name);
-            return record?.transaction_pending || record?.service_reload_id || record?.pending_confirmation;
+            return record?.transaction_pending || record?.service_reload_id || record?.pending_confirmation ||
+                record?.error || record?.issues?.length;
         }).length;
         byId("status-manage-btn").textContent = waiting ? waiting + " pending · Manage" :
             (owners.length ? "Installations (" + owners.length + ")" : "Installations");
@@ -212,7 +303,8 @@
             marked().every(item => item.installed_method === "systemd" && !item.group_recovery_path);
     }
 
-    function marksChanged() {
+    function marksChanged(fromUser = true) {
+        if (fromUser) lastMarksNotice = "";
         document.dispatchEvent(new CustomEvent("edid-removal-change"));
         render();
     }
@@ -283,8 +375,13 @@
             return !canMark(record) || record.installation_id !== id ||
                 (marks.size > 1 && (record.installed_method !== "systemd" || record.group_recovery_path));
         })) {
-            clearMarks();
-            workspace().notify("The installations changed or could not be verified. Removal marks were cleared.", "warning");
+            const notice = "The installations changed or could not be verified. Removal marks were cleared.";
+            lastMarksNotice = notice;
+            marks.clear();
+            marksChanged(false);
+            const groupNotice = byId("guided-remove-group-notice");
+            if (groupNotice) groupNotice.textContent = notice;
+            workspace().notify(notice, "warning");
         } else render();
         const activeConnector = bound(workspace().snapshot());
         if (activeConnector && (!connectorChanged || activeConnector !== connector)) {
@@ -311,6 +408,9 @@
         refresh,
         verifyWithPolkit,
         verified,
+        temporaryOverrides,
+        hasKeptTempOverride,
+        marksNotice: () => lastMarksNotice,
         owners: () => owners.slice(),
         status: connector => records.get(connector) || null,
         problem: () => unavailable,
@@ -327,12 +427,35 @@
             });
         document.addEventListener("edid-workspace-change", refresh);
         document.addEventListener("edid-trial-change", event => {
-            trialBusy = event.detail.busy;
+            const detail = event?.detail || {};
+            trialBusy = Boolean(detail.busy);
+            if (detail.unknown === undefined && detail.active === undefined) {
+                trialUnknown = false;
+                trialActive = trialBusy;
+                trialActiveConnectors = [];
+                trialKeptConnectors = [];
+                trialSyncError = "";
+            } else {
+                trialUnknown = Boolean(detail.unknown);
+                trialActive = Boolean(detail.active);
+                trialActiveConnectors = Array.isArray(detail.active_connectors) ? detail.active_connectors.slice() : [];
+                trialKeptConnectors = Array.isArray(detail.kept_connectors) ? detail.kept_connectors.slice() : [];
+                trialSyncError = typeof detail.sync_error === "string" ? detail.sync_error : "";
+            }
             refresh();
         });
         document.addEventListener("visibilitychange", () => {
             if (document.visibilityState === "visible" && !fetching) refresh();
         });
+        const initialTrial = typeof workspace().trialStatus === "function" ? workspace().trialStatus() : null;
+        if (initialTrial) {
+            trialBusy = Boolean(initialTrial.busy);
+            trialUnknown = Boolean(initialTrial.unknown);
+            trialActive = Boolean(initialTrial.active);
+            trialActiveConnectors = Array.isArray(initialTrial.active_connectors) ? initialTrial.active_connectors.slice() : [];
+            trialKeptConnectors = Array.isArray(initialTrial.kept_connectors) ? initialTrial.kept_connectors.slice() : [];
+            trialSyncError = typeof initialTrial.sync_error === "string" ? initialTrial.sync_error : "";
+        }
         refresh();
     }
     document.addEventListener("DOMContentLoaded", setup, {once: true});

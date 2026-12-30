@@ -12,8 +12,16 @@
     "body": "Read the intended connector again before testing or installing."
   },
   "display_trial": {
-    "headline": "Check the display trial",
-    "body": "Open the trial controls to check the result or undo the temporary override."
+    "headline": "Display trial active",
+    "body": "Open Display trial active in the bottom bar to check the result, keep it, or undo the temporary override."
+  },
+  "trials_unknown": {
+    "headline": "Trial status unavailable",
+    "body": "Could not verify whether a display trial is active. Use Recheck trials in the bottom bar to retry."
+  },
+  "temporary_override_active": {
+    "headline": "Temporary override active",
+    "body": "A temporary override is active and clears on reboot or unplug. Open Trial history or Display sources to inspect or undo it before installing permanently."
   },
   "loaded_only": {
     "headline": "Display read",
@@ -23,27 +31,63 @@
     "headline": "Installed EDID verified",
     "body": "Linux reports the installed EDID. Check the picture separately."
   },
+  "active": {
+    "headline": "Installed EDID verified",
+    "body": "Linux reports the installed EDID. Check the picture separately."
+  },
+  "pending_reboot": {
+    "headline": "Pending next reboot",
+    "body": "Installation is staged and will take effect after you restart. It is not active yet."
+  },
   "persisted_pending_reboot": {
     "headline": "Installed, activation unverified",
-    "body": "Check the installation details before assuming a reboot will activate it."
+    "body": "Check the installation details under Installations before assuming a reboot will activate it."
   },
   "persisted_drifted_from_loaded": {
     "headline": "Browser copy differs",
     "body": "The installed EDID and this browser copy are different."
   },
+  "disconnected": {
+    "headline": "Installed (display disconnected)",
+    "body": "This display is currently disconnected. Saved settings remain installed."
+  },
+  "inactive": {
+    "headline": "Installed (not active)",
+    "body": "The saved installation is present, but Linux is not currently reporting the installed EDID."
+  },
+  "rehearsal_pending": {
+    "headline": "Recovery rehearsal pending",
+    "body": "Restart for the rehearsal, check the picture, then keep or remove it under Installations before the boot confirmation timer expires."
+  },
+  "service_reload_pending": {
+    "headline": "Service reload needed",
+    "body": "Previous files were restored, but reloading the service manager failed. Retry the service reload under Installations."
+  },
+  "reload_pending": {
+    "headline": "Service reload needed",
+    "body": "Previous files were restored, but reloading the service manager failed. Retry the service reload under Installations."
+  },
   "access_limited": {
     "headline": "Installation access limited",
-    "body": "Choose Verify with Polkit under Installations to check saved overrides, or run sudo persist-status as administrator in a terminal. You can still inspect the current EDID."
+    "body": "Read-only status checks do not prompt via Polkit. Choose Verify with Polkit under Installations to check saved overrides, or run sudo edid-wizard persist-status as administrator in a terminal. You can still inspect the current EDID."
   },
   "mismatch_needs_investigation": {
     "headline": "Check installation",
     "body": "The recorded configuration could not be fully verified."
   },
+  "error": {
+    "headline": "Check installation",
+    "body": "The recorded configuration could not be verified."
+  },
   "status_fetch_failed": {
     "headline": "Status unavailable",
-    "body": "The browser copy is unchanged. Refresh installation status to try again."
+    "body": "The browser copy is unchanged. Open Installations to refresh status and try again."
   },
   "trial_ready": {
+    "headline": "Check the picture",
+    "body": "Linux reports the installed EDID. Keep or remove this trial under Installations before the boot confirmation timer expires (auto-reboots into recovery after a 60-second warning)."
+  },
+  "trial_boot_active": {
     "headline": "Check the picture",
     "body": "Linux reports the installed EDID. Keep or remove this trial under Installations before the boot confirmation timer expires (auto-reboots into recovery after a 60-second warning)."
   },
@@ -52,6 +96,10 @@
     "body": "This trial cannot run again. Remove it under Installations before starting a new trial."
   },
   "trial_waiting": {
+    "headline": "Trial awaiting verification",
+    "body": "Keep is available once Linux reports the installed EDID and the trial checks pass. Keep a next-boot trial before the boot confirmation timer expires (auto-reboots into recovery after a 60-second warning)."
+  },
+  "trial_boot_unverified": {
     "headline": "Trial awaiting verification",
     "body": "Keep is available once Linux reports the installed EDID and the trial checks pass. Keep a next-boot trial before the boot confirmation timer expires (auto-reboots into recovery after a 60-second warning)."
   },

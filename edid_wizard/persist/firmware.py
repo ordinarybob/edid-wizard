@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,7 +75,11 @@ def check_firmware_selector(connector: str) -> None:
         if name != connector and extract_connector_suffix(name).startswith(suffix)
     ]
     if collisions:
-        raise ValueError(f"Ambiguous firmware selector {suffix} also matches {', '.join(collisions)}")
+        raise ValueError(
+            f"Ambiguous firmware selector {suffix} also matches {', '.join(collisions)}. "
+            "Firmware boot parameters omit the card number and match connector prefixes; "
+            "resolve the conflicting connector or check live methods with sudo edid-wizard persist-status."
+        )
 
 
 def _check_search_order(
@@ -105,8 +110,38 @@ def _check_search_order(
         except OSError as error:
             raise PersistError(f"Cannot check the higher-priority firmware path {other}") from error
         raise PersistError(
-            f"Firmware at {other} takes precedence over {target}. Resolve the conflict before proceeding."
+            f"Firmware at {other} takes precedence over {target}. "
+            "Move or remove the conflicting file before installing or retrying."
         )
+
+
+def _verify_image_file(
+    image: InitramfsBackend,
+    path: str,
+    preserve: Callable[[str], bool],
+    *,
+    expected_bytes: bytes | None = None,
+    expected_sha256: str | None = None,
+) -> bool | None:
+    """Pass caller-pinned expectations when the backend's verify_firmware_file supports them."""
+    params: Mapping[str, inspect.Parameter]
+    try:
+        params = inspect.signature(image.verify_firmware_file).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if (
+        (expected_bytes is not None and "expected_bytes" in params)
+        or (expected_sha256 is not None and "expected_sha256" in params)
+    ):
+        kwargs: dict[str, Any] = {}
+        if "preserve" in params:
+            kwargs["preserve"] = preserve
+        if expected_bytes is not None and "expected_bytes" in params:
+            kwargs["expected_bytes"] = expected_bytes
+        if expected_sha256 is not None and "expected_sha256" in params:
+            kwargs["expected_sha256"] = expected_sha256
+        return image.verify_firmware_file(path, **kwargs)
+    return verify_regenerated_firmware(image, path, preserve)
 
 
 @dataclass
@@ -115,6 +150,7 @@ class FirmwareTarget:
     image: InitramfsBackend
     arg: str
     path: str
+    expected_sha256: str | None = None
 
     @classmethod
     def resolve(
@@ -143,7 +179,14 @@ class FirmwareTarget:
         require_matching_loader(bootloader, initramfs)
         if not record.bootloader:
             record.bootloader, record.initramfs = names
-        return cls(bootloader, initramfs, get_firmware_kernel_param(record.connector), str(record.primary[0]))
+        expected_sha256 = record.sha256 if record.sha256 and not record.rehearsal else None
+        return cls(
+            bootloader,
+            initramfs,
+            get_firmware_kernel_param(record.connector),
+            str(record.primary[0]),
+            expected_sha256=expected_sha256,
+        )
 
     def review(
         self, record: Installation, active: bytes, candidate: bytes, previous: str | None,
@@ -177,7 +220,10 @@ class FirmwareTarget:
         existing = self.loader.has_kernel_arg(self.arg)
         registered = self.image.is_firmware_file_registered(self.path)
         if existing is not replacing or registered is not replacing:
-            raise PersistError("The firmware mapping or image registration does not match installation ownership")
+            raise PersistError(
+                "The firmware mapping or image registration does not match installation ownership. "
+                "Run sudo edid-wizard persist-status to inspect existing boot settings before retrying."
+            )
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -209,7 +255,24 @@ class FirmwareTarget:
             raise BootloaderInvocationError(f"Could not verify bootloader mapping for {self.arg}")
         if self.image.is_firmware_file_registered(self.path) is not present:
             raise InitramfsRegenerateError(f"Could not verify image registration for {self.path}")
-        if verify_regenerated_firmware(self.image, self.path, preserve) is not present:
+        expected_bytes: bytes | None = None
+        expected_sha256: str | None = self.expected_sha256 if present else None
+        if present:
+            target_file = Path(self.path)
+            if target_file.is_file():
+                try:
+                    raw = target_file.read_bytes()
+                    if expected_sha256 is None or digest(raw) == expected_sha256:
+                        expected_bytes = raw
+                except OSError:
+                    expected_bytes = None
+        if _verify_image_file(
+            self.image,
+            self.path,
+            preserve,
+            expected_bytes=expected_bytes,
+            expected_sha256=expected_sha256,
+        ) is not present:
             raise InitramfsRegenerateError(f"Could not verify generated image contents for {self.path}")
         if present:
             _check_search_order(Path(self.path), self.image.target_kernel_releases(), self.image)

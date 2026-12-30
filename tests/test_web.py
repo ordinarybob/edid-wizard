@@ -508,24 +508,35 @@ class TestConnectorsEndpoint:
         data = resp.get_json()
         assert data["connectors"] == ["card0-HDMI-A-1", "card0-DP-1"]
         assert data["connected"] == ["card0-HDMI-A-1"]
+        assert data["statuses"] == {
+            "card0-HDMI-A-1": "connected",
+            "card0-DP-1": "disconnected",
+        }
 
     def test_connectors_tolerates_status_errors(self, client, monkeypatch):
         monkeypatch.setattr(
             "edid_wizard.web.app.list_drm_connectors",
-            lambda: ["card0-DP-1", "card0-HDMI-A-1"],
+            lambda: ["card0-DP-1", "card0-HDMI-A-1", "card0-DP-2"],
         )
 
         def status(name):
             if name == "card0-DP-1":
                 raise OSError("status unavailable")
+            if name == "card0-DP-2":
+                raise PermissionError("denied")
             return True
 
         monkeypatch.setattr("edid_wizard.web.app.system.connector_connected", status)
         resp = client.get("/api/connectors")
         assert resp.status_code == 200
         data = resp.get_json()
-        assert data["connectors"] == ["card0-DP-1", "card0-HDMI-A-1"]
+        assert data["connectors"] == ["card0-DP-1", "card0-HDMI-A-1", "card0-DP-2"]
         assert data["connected"] == ["card0-HDMI-A-1"]
+        assert data["statuses"] == {
+            "card0-DP-1": "unknown",
+            "card0-HDMI-A-1": "connected",
+            "card0-DP-2": "unreadable",
+        }
 
     def test_connectors_empty(self, client, monkeypatch):
         monkeypatch.setattr(
@@ -536,6 +547,7 @@ class TestConnectorsEndpoint:
         data = resp.get_json()
         assert data["connectors"] == []
         assert data["connected"] == []
+        assert data["statuses"] == {}
 
 
 class TestReadEndpoint:
@@ -575,9 +587,9 @@ class TestReadEndpoint:
     @pytest.mark.parametrize(
         ("connected", "expected"),
         [
-            (False, "has no connected display"),
-            (True, "is connected, but Linux reported an empty EDID"),
-            ("error", "has no connected display"),
+            (False, "No display is currently detected on card1-DP-1"),
+            (True, "Linux reports card1-DP-1 as connected, but its EDID data is empty"),
+            ("error", "Linux did not return any EDID data for card1-DP-1"),
         ],
     )
     def test_read_empty_edid_explains_connection_state(self, client, monkeypatch, connected, expected):
@@ -672,6 +684,48 @@ class TestStatusEndpoint:
         assert data["connector_count"] == 1
         assert len(data["connected_displays"]) == 1
         assert data["connected_displays"][0]["connector"] == "card0-HDMI-A-1"
+        assert data["connected_displays"][0]["status"] == "connected"
+        assert data["connected_displays"][0]["edid_error"] is None
+        assert data["statuses"] == {"card0-HDMI-A-1": "connected"}
+
+    def test_status_preserves_connected_status_on_unreadable_empty_edid(self, client, monkeypatch, lg_g4_raw):
+        from edid_wizard import system
+
+        monkeypatch.setattr(
+            "edid_wizard.web.app.list_drm_connectors",
+            lambda: ["card0-HDMI-A-1", "card0-DP-1", "card0-DP-2", "card0-DP-3"],
+        )
+
+        def read_edid(connector):
+            if connector == "card0-HDMI-A-1":
+                return lg_g4_raw
+            if connector == "card0-DP-3":
+                raise PermissionError("denied")
+            raise system._EmptyEdid(f"EDID file is empty for connector: {connector}")
+
+        def is_connected(connector):
+            if connector == "card0-DP-3":
+                raise PermissionError("denied")
+            return connector in ("card0-HDMI-A-1", "card0-DP-1")
+
+        monkeypatch.setattr("edid_wizard.web.app.read_edid_from_drm", read_edid)
+        monkeypatch.setattr("edid_wizard.web.app.system.connector_connected", is_connected)
+        data = client.get("/api/status").get_json()
+        assert data["connector_count"] == 4
+        assert data["statuses"] == {
+            "card0-HDMI-A-1": "connected",
+            "card0-DP-1": "connected",
+            "card0-DP-2": "disconnected",
+            "card0-DP-3": "unreadable",
+        }
+        by_conn = {entry["connector"]: entry for entry in data["connectors"]}
+        assert by_conn["card0-DP-1"]["status"] == "connected"
+        assert "as connected, but its EDID data is empty" in by_conn["card0-DP-1"]["edid_error"]
+        assert by_conn["card0-DP-2"]["status"] == "disconnected"
+        assert "No display is currently detected" in by_conn["card0-DP-2"]["edid_error"]
+        assert by_conn["card0-DP-3"]["status"] == "unreadable"
+        assert "Permission denied" in by_conn["card0-DP-3"]["edid_error"]
+        assert data["read_errors"]["card0-DP-1"] == by_conn["card0-DP-1"]["edid_error"]
 
 
 class TestHexDump:
@@ -1586,7 +1640,7 @@ class TestModifyErrorHandling:
             content_type="application/json",
         )
         assert resp.status_code == 400
-        assert "edid_hex" in resp.get_json()["error"].lower()
+        assert "required field" in resp.get_json()["error"].lower()
 
     def test_modify_invalid_hex(self, client):
         resp = client.post(

@@ -23,6 +23,7 @@ from ._cli_common import (
     logger,
     preview,
     preview_exit,
+    read_drm_edid,
     review_hint,
     review_request,
 )
@@ -82,7 +83,7 @@ def cmd_read(args: argparse.Namespace) -> int:
         raise UsageError("--raw saves binary bytes only. Omit --output-format or select bin.")
     if preview(args):
         return preview_exit(args)
-    data = system.read_edid_from_drm(args.connector, raw=True) if capture else system.read_edid_from_drm(args.connector)
+    data = read_drm_edid(args.connector, raw=capture)
     save_copy(data, args, raw_capture=capture)
     return EX_OK
 
@@ -122,7 +123,7 @@ def cmd_write(args: argparse.Namespace) -> int:
         if trial and (sys.stdin is None or not sys.stdin.isatty()):
             raise UsageError("An interactive terminal is required for a display trial")
     candidate = load_edid(args.input, getattr(args, "input_format", "auto"))
-    actual = system.read_edid_from_drm(connector)
+    actual = read_drm_edid(connector)
     system.validate_connector_candidate(connector, actual, candidate)
     if not dry_run:
         _quarantine.check_not_quarantined(connector, candidate, clear=clear_q)
@@ -211,7 +212,7 @@ def reviewed_displays(
     for connector, source, modified in displays:
         validate_connector(connector)
         original = load_edid(source)
-        if system.read_edid_from_drm(connector) != original:
+        if read_drm_edid(connector) != original:
             raise ValueError(f"The active EDID on {connector} differs from the supplied original")
         candidate = load_edid(modified)
         # A managed override may hide original capabilities. Group preflight
@@ -588,6 +589,10 @@ def _reprobe_group(
                 keep()
 
     # A clean cancellation verified the old staged state and the new empty-slot readbacks under lock.
+    if trial and kept:
+        for item in reviews:
+            if item.current.override is not None:
+                persist.record_live_trial_witness(item.connector, item.current.original, item.current.override)
     rows = []
     for item, scanned in zip(reviews, refreshed, strict=True):
         staged = item.current.override is not None
@@ -681,6 +686,8 @@ def cmd_reprobe(args: argparse.Namespace) -> int:
             if kept:
                 keep()
         # Both outcomes were verified while the trial held the connector lock.
+        if kept:
+            persist.record_live_trial_witness(connector, current.original, staged)
         after = replace(current, original=staged) if kept else current
     result = after.summary(connector)
     if as_json:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from .._backend_cascade import first_probing_backend, probing_backends
@@ -57,6 +59,137 @@ _INITRAMFS_BACKEND_CASCADE: tuple[type[InitramfsBackend], ...] = (
     BoosterBackend,
 )
 
+_BACKEND_LABELS: dict[str, str] = {
+    "RpmOstreeBootBackend": "rpm-ostree",
+    "GrubbyBackend": "grubby",
+    "UkiBootBackend": "UKI (systemd-boot)",
+    "SystemdBootBackend": "systemd-boot",
+    "LimineBackend": "Limine",
+    "RefindBackend": "rEFInd",
+    "UpdateGrubBackend": "update-grub",
+    "GrubMkconfigBackend": "grub-mkconfig",
+    "RpmOstreeInitramfsBackend": "rpm-ostree",
+    "UkiInitramfsBackend": "UKI",
+    "DracutBackend": "dracut",
+    "UpdateInitramfsBackend": "update-initramfs",
+    "MkinitcpioBackend": "mkinitcpio",
+    "BoosterBackend": "booster",
+}
+
+
+def _backend_label(cls: type) -> str:
+    return _BACKEND_LABELS.get(cls.__name__, "unknown backend")
+
+
+def _probe_live_eligibility(
+    connector: str | None = None,
+    *,
+    propagate_permission_errors: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Return usable live methods (in preference order) and reasons others were skipped."""
+    from . import _run, detect_lockdown_mode, probe_debugfs_writable
+
+    skip_reasons: list[str] = []
+    mode = detect_lockdown_mode()
+    if mode == "unknown":
+        skip_reasons.append(
+            "kernel lockdown status could not be verified at /sys/kernel/security/lockdown"
+        )
+        return [], skip_reasons
+    if mode is not None:
+        skip_reasons.append(
+            f"kernel lockdown is active (mode: {mode}), which blocks debugfs writes for systemd and udev"
+        )
+        return [], skip_reasons
+
+    if connector is not None:
+        try:
+            writable = probe_debugfs_writable(_debugfs_path_for_connector(connector))
+        except PermissionError:
+            if propagate_permission_errors:
+                raise
+            skip_reasons.append(
+                f"debugfs override endpoint for {connector} could not be inspected with current permissions"
+            )
+            return [], skip_reasons
+        if not writable:
+            skip_reasons.append(f"no writable debugfs override endpoint was found for {connector}")
+            return [], skip_reasons
+
+    def tool_available(cmd: list[str]) -> bool:
+        try:
+            return _run(cmd).returncode == 0
+        except PermissionError:
+            if propagate_permission_errors:
+                raise
+            skip_reasons.append(f"permission denied running {cmd[0]}")
+            return False
+        except (OSError, subprocess.TimeoutExpired):
+            skip_reasons.append(f"{cmd[0]} is unavailable")
+            return False
+
+    available: list[str] = []
+    systemd_active = _paths.uses_systemd_udev()
+    if systemd_active and tool_available(["systemctl", "--version"]):
+        available.append("systemd")
+    elif not systemd_active:
+        skip_reasons.append("systemd is not active on this host")
+
+    if tool_available(["udevadm", "version"]):
+        available.append("udev")
+
+    if "systemd" not in available and not systemd_active and tool_available(["systemctl", "--version"]):
+        available.append("systemd")
+
+    return available, skip_reasons
+
+
+def format_live_alternatives_advice(connector: str | None = None) -> str:
+    """Summarize verified live-method alternatives without recommending blocked methods."""
+    try:
+        available, skip_reasons = _probe_live_eligibility(connector, propagate_permission_errors=False)
+    except (OSError, ValueError):
+        return ""
+    if available:
+        flags = " or ".join(f"--method {name}" for name in available)
+        return f"Available live alternative(s): {flags}."
+    if skip_reasons:
+        return (
+            "Live methods (systemd/udev) are also unavailable: "
+            + "; ".join(dict.fromkeys(skip_reasons))
+            + "."
+        )
+    return "Live methods (systemd/udev) are unavailable on this host."
+
+
+def _manual_firmware_example(connector: str | None) -> str:
+    from .._naming import extract_connector_suffix
+
+    if connector:
+        try:
+            suffix = extract_connector_suffix(connector)
+            return f"drm.edid_firmware={suffix}:edid/{connector}.bin"
+        except ValueError:
+            pass
+    return "drm.edid_firmware=HDMI-A-1:edid/card1-HDMI-A-1.bin"
+
+
+def _format_skip_details(
+    *,
+    live_skip_reasons: Sequence[str],
+    probe_errors: Sequence[str],
+    connector: str | None,
+) -> str:
+    parts: list[str] = []
+    if probe_errors:
+        parts.append("Probe details: " + "; ".join(probe_errors) + ".")
+    if live_skip_reasons:
+        parts.append("Live methods skipped: " + "; ".join(dict.fromkeys(live_skip_reasons)) + ".")
+    advice = format_live_alternatives_advice(connector)
+    if advice:
+        parts.append(advice)
+    return " ".join(parts)
+
 
 def _status_probe_err(cls: type, err: BaseException) -> None:
     logger.debug(
@@ -107,18 +240,24 @@ def _resolve_status_initramfs_backend() -> InitramfsBackend | None:
 
 
 def firmware_backends(
-    *, bootloader_name: str = "", initramfs_name: str = "",
+    *,
+    bootloader_name: str = "",
+    initramfs_name: str = "",
+    live_skip_reasons: Sequence[str] = (),
+    connector: str | None = None,
 ) -> tuple[BootloaderBackend, InitramfsBackend]:
     """Resolve firmware independently of debugfs. Optional names pin existing ownership."""
     from .._initramfs_backends import select_image_backend
 
     check_firmware_host_allowed()
+    probe_errors: list[str] = []
 
     def _select_probe_err(cls: type, err: BaseException) -> None:
         logger.warning(
             "%s.probe() raised — treating as not-present: %s",
             cls.__name__, err,
         )
+        probe_errors.append(f"{_backend_label(cls)}: {err}")
 
     def _bootloader_construct_err(cls: type, err: BaseException) -> None:
         if isinstance(err, PermissionError):
@@ -127,9 +266,15 @@ def firmware_backends(
             "%s() constructor raised during firmware-backend selection: %s",
             cls.__name__, err,
         )
+        extra = _format_skip_details(
+            live_skip_reasons=live_skip_reasons,
+            probe_errors=probe_errors,
+            connector=connector,
+        )
+        suffix = f" {extra}" if extra else ""
         raise NoSupportedBootloaderError(
-            f"Bootloader backend {cls.__name__} probed True but its "
-            f"constructor raised {type(err).__name__}: {err}"
+            f"The {_backend_label(cls)} bootloader manager was detected but could not be initialized: "
+            f"{err}.{suffix}"
         ) from err
 
     def _initramfs_construct_err(cls: type, err: BaseException) -> None:
@@ -139,9 +284,15 @@ def firmware_backends(
             "%s() constructor raised during firmware-backend selection: %s",
             cls.__name__, err,
         )
+        extra = _format_skip_details(
+            live_skip_reasons=live_skip_reasons,
+            probe_errors=probe_errors,
+            connector=connector,
+        )
+        suffix = f" {extra}" if extra else ""
         raise NoSupportedInitramfsError(
-            f"Initramfs backend {cls.__name__} probed True but its "
-            f"constructor raised {type(err).__name__}: {err}"
+            f"The {_backend_label(cls)} initramfs manager was detected but could not be initialized: "
+            f"{err}.{suffix}"
         ) from err
 
     bootloader = first_probing_backend(
@@ -151,16 +302,23 @@ def firmware_backends(
         propagate_permission_errors=True,
     )
     if bootloader is None:
+        example = _manual_firmware_example(connector)
+        extra = _format_skip_details(
+            live_skip_reasons=live_skip_reasons,
+            probe_errors=probe_errors,
+            connector=connector,
+        )
+        detail = f" {extra}" if extra else ""
         raise NoSupportedBootloaderError(
             "No supported bootloader manager found on this system. "
             "The firmware install path requires one of: rpm-ostree, grubby, "
             "UKI (systemd-boot), systemd-boot (active), Limine, rEFInd, "
             "update-grub, or grub-mkconfig. "
-            "Manual install: add `drm.edid_firmware=<conn>:edid/<file>` "
-            "to your kernel cmdline and embed the EDID file in the "
-            "initramfs."
+            f"Manual setup: add {example} (omit the cardN- prefix before the colon) "
+            f"to your kernel command line and embed the EDID file in your initramfs.{detail}"
         )
 
+    probe_errors.clear()
     candidates = list(probing_backends(
         (cls for cls in _INITRAMFS_BACKEND_CASCADE if not initramfs_name or cls.__name__ == initramfs_name),
         on_probe_error=_select_probe_err,
@@ -168,36 +326,55 @@ def firmware_backends(
         propagate_permission_errors=True,
     ))
     if not candidates:
+        extra = _format_skip_details(
+            live_skip_reasons=live_skip_reasons,
+            probe_errors=probe_errors,
+            connector=connector,
+        )
+        detail = f" {extra}" if extra else ""
         raise NoSupportedInitramfsError(
             "No supported initramfs manager found. "
-            "Expected rpm-ostree, UKI, dracut, update-initramfs, mkinitcpio, or booster."
+            "Expected rpm-ostree, UKI, dracut, update-initramfs, mkinitcpio, or booster. "
+            "Manual regeneration commands: dracut --force, update-initramfs -u, mkinitcpio -P, "
+            f"or booster build.{detail}"
         )
     return bootloader, select_image_backend(bootloader, candidates)
+
+
+def _call_firmware_backends(
+    fn: object,
+    *,
+    live_skip_reasons: Sequence[str] | None = None,
+    connector: str | None = None,
+) -> tuple[BootloaderBackend, InitramfsBackend]:
+    try:
+        fw_params = inspect.signature(fn).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        fw_params = {}  # type: ignore[assignment]
+    accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in fw_params.values())
+    fw_kwargs: dict[str, object] = {}
+    if live_skip_reasons is not None and ("live_skip_reasons" in fw_params or accepts_var_kw):
+        fw_kwargs["live_skip_reasons"] = live_skip_reasons
+    if connector is not None and ("connector" in fw_params or accepts_var_kw):
+        fw_kwargs["connector"] = connector
+    return fn(**fw_kwargs)  # type: ignore[operator,no-any-return]
 
 
 def auto_select_method(
     connector: str | None = None,
 ) -> tuple[str, BootloaderBackend | None, InitramfsBackend | None, bool]:
     """Choose a method for a new install. Never use this to infer existing ownership."""
-    from . import _run, detect_lockdown_mode, probe_debugfs_writable, require_firmware_support
+    from . import require_firmware_support
 
-    def available(cmd: list[str]) -> bool:
-        try:
-            return _run(cmd).returncode == 0
-        except PermissionError:
-            raise
-        except (OSError, subprocess.TimeoutExpired):
-            return False
+    available, skip_reasons = _probe_live_eligibility(connector, propagate_permission_errors=True)
+    if available:
+        return available[0], None, None, False
 
-    if detect_lockdown_mode() is None and (
-        connector is None or probe_debugfs_writable(_debugfs_path_for_connector(connector))
-    ):
-        if available(["udevadm", "version"]):
-            return "udev", None, None, False
-        if available(["systemctl", "--version"]):
-            return "systemd", None, None, False
-
-    bootloader, initramfs = firmware_backends()
+    bootloader, initramfs = _call_firmware_backends(
+        firmware_backends,
+        live_skip_reasons=skip_reasons,
+        connector=connector,
+    )
     require_firmware_support(initramfs)
     return "firmware", bootloader, initramfs, bool(bootloader.supports_recovery_entry)
 
@@ -261,8 +438,46 @@ def installation_review(
     return InstallReview(paths, parameter, tuple(labels), digest(encode_json(["install-review-v1", plan])))
 
 
-def preflight_install(
+@dataclass(frozen=True)
+class AdvisoryPreflight:
+    """Result of a read-only preview that may degrade cleanly when debugfs is root-only."""
+
+    method: str | None
+    loader: BootloaderBackend | None
+    image: InitramfsBackend | None
+    recovery: bool
+    access_limited: bool = False
+    access_note: str = ""
+
+
+def preflight_install_advisory(
     connector: str, method: str = "auto", *, grace: bool = False,
+) -> AdvisoryPreflight:
+    """Preview an installation method, returning access_limited instead of crashing on 0700 debugfs."""
+    from .._naming import validate_connector
+
+    validate_connector(connector)
+    try:
+        resolved, loader, image, recovery = preflight_install(connector, method, grace=grace)
+        return AdvisoryPreflight(resolved, loader, image, recovery)
+    except PermissionError:
+        chosen = method if method in ("firmware", "systemd", "udev") else "auto"
+        cmd = f"sudo edid-wizard persist {connector} your-edid.bin --method {chosen} --dry-run"
+        return AdvisoryPreflight(
+            None if chosen == "auto" else chosen,
+            None,
+            None,
+            False,
+            access_limited=True,
+            access_note=(
+                f"Cannot inspect protected installation or debugfs files for {connector} with current permissions. "
+                f"Run {cmd} as administrator to complete the preview."
+            ),
+        )
+
+
+def preflight_install(
+    connector: str, method: str = "auto", *, grace: bool = False, prefer_existing: bool = True,
 ) -> tuple[str, BootloaderBackend | None, InitramfsBackend | None, bool]:
     """Resolve and check a proposed installation without writing any configuration.
 
@@ -281,21 +496,38 @@ def preflight_install(
         probe_debugfs_writable,
         require_firmware_support,
     )
+    from ._state import installed_method
 
     validate_connector(connector)
+    if method == "auto" and prefer_existing:
+        existing = installed_method(connector)
+        if existing in ("firmware", "systemd", "udev"):
+            method = existing
     if method == "auto":
         method, loader, image, recovery = auto_select_method(connector)
     elif method == "firmware":
-        loader, image = firmware_backends()
+        loader, image = _call_firmware_backends(firmware_backends, connector=connector)
         require_firmware_support(image)
         recovery = bool(loader.supports_recovery_entry)
     elif method in ("udev", "systemd"):
         require_debugfs_unlocked(detect_lockdown_mode(), method)
-        if not probe_debugfs_writable(_debugfs_path_for_connector(connector)):
-            raise ValueError("The selected connector has no available debugfs override endpoint")
+        try:
+            writable = probe_debugfs_writable(_debugfs_path_for_connector(connector))
+        except PermissionError as exc:
+            raise PermissionError(
+                f"Cannot inspect the debugfs override endpoint for {connector} with current permissions. "
+                f"Run sudo edid-wizard persist {connector} your-edid.bin --method {method} --dry-run "
+                "as administrator to verify this method."
+            ) from exc
+        if not writable:
+            raise ValueError(
+                f"No writable debugfs override endpoint is available for {connector}. "
+                "Check whether the display driver exposes debugfs overrides or run "
+                f"sudo edid-wizard persist-status {connector}."
+            )
         tool = ["udevadm", "version"] if method == "udev" else ["systemctl", "--version"]
         if _run(tool).returncode:
-            raise ValueError(f"{method} cannot be installed because {tool[0]} is unavailable")
+            raise ValueError(f"{method} cannot be installed because {tool[0]} is unavailable on this host")
         if method == "udev" and grace and (
             not _paths.uses_systemd_udev() or find_executable("systemctl") is None
         ):

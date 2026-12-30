@@ -213,26 +213,35 @@ def test_grace_confirmation_rechecks_services_after_the_final_display_read(lab, 
 @pytest.mark.parametrize("when", ["read", "commit", "repeat"])
 @pytest.mark.parametrize("change", ["exchange", "missing", "claim", "backup"])
 def test_oneshot_confirmation_holds_the_witnesses_and_backup_through_display_reads(lab, monkeypatch, when, change):
-    owner = install(lab, oneshot=True)
     roots = lab.roots
+    owner = _kept_oneshot(lab) if when == "repeat" else install(lab, oneshot=True)
     keep = dict(confirm=True, expected_installation_id=owner.installation_id, state_dir=roots.state)
-    if when == "repeat":
-        assert persist.confirm_oneshot(PORT, **keep)
     before = roots.record(PORT).read_bytes()
     _, installed, applied, permanent, claim = roots.trial_files(PORT)
+    new_rule = roots.primary(PORT, "udev", oneshot=False)[1]
     observe = system.override_status
 
     def interrupt(port):
         current = observe(port)
-        if permanent.exists() == (when != "read"):
+        trigger = (
+            (not permanent.exists() and not new_rule.exists())
+            if when == "read"
+            else (new_rule.exists() if when == "commit" else permanent.exists())
+        )
+        if trigger:
             monkeypatch.setattr(system, "override_status", observe)
-            if change == "exchange":
+            if when == "commit" and change == "exchange":
+                original = new_rule.rename(new_rule.with_suffix(".original"))
+                new_rule.write_bytes(original.read_bytes())
+            elif when == "commit" and change == "missing":
+                new_rule.unlink()
+            elif change == "exchange":
                 original = applied.rename(applied.with_suffix(".original"))
                 applied.write_bytes(original.read_bytes())
             elif change == "missing":
                 installed.unlink()
             elif change == "claim":
-                claim.write_bytes(applied.read_bytes())
+                claim.write_bytes(b"interrupted claim" if when == "commit" else applied.read_bytes())
             else:
                 owner.backup_path.unlink()
         return current
@@ -242,15 +251,26 @@ def test_oneshot_confirmation_holds_the_witnesses_and_backup_through_display_rea
         persist.confirm_oneshot(PORT, **keep)
     assert roots.record(PORT).read_bytes() == before
     assert permanent.exists() == (when == "repeat")
+    assert not new_rule.exists() or (when == "commit" and change == "exchange")
     assert roots.journal(PORT).exists() == (when == "commit")
     assert lab.writes == [(PORT, EDIT)] and not lab.restores
 
 
 def _kept_oneshot(lab):
+    """Create a legacy confirmed 91- one-shot installation for backward-compat migration tests."""
+    from edid_wizard.persist import _io, oneshot
+
     prior = install(lab, oneshot=True)
-    assert persist.confirm_oneshot(
-        PORT, confirm=True, state_dir=lab.roots.state, expected_installation_id=prior.installation_id,
-    )
+    roots = lab.roots
+    record = _state.read_installation(PORT, roots.state)
+    assert record is not None
+    permanent = roots.trial_files(PORT)[3]
+    backup_digest = record.artifacts.get(str(record.backup))
+    with _io.Transaction(roots, PORT, record.files, "udev").protect() as tx:
+        tx.retain_backup(PORT, record.installation_id)
+        tx.publish(permanent, oneshot.witness(record, record.boot))
+        record.activation = "confirmed"
+        record.publish(tx, backup_digest=backup_digest)
     return prior
 
 
@@ -274,7 +294,7 @@ def test_oneshot_confirmation_rechecks_the_owner_after_reading_the_backup(lab, m
         record.write_bytes(replacement)
 
     monkeypatch.setattr(_manage.Transaction, "retain_backup", change_owner)
-    with pytest.raises(ConfirmGateError, match="one-shot installation changed"):
+    with pytest.raises(ConfirmGateError, match="one-shot .* changed"):
         persist.confirm_oneshot(
             PORT, confirm=True, state_dir=lab.roots.state, expected_installation_id=trial.installation_id,
         )
@@ -1045,3 +1065,159 @@ def test_concurrent_update_during_publication_is_preserved_for_recovery(lab, mon
     assert path.read_bytes() == expected and not lab.roots.record(PORT).exists()
     assert not lab.services.enabled and lab.active == DISPLAY and lab.override is None
     assert len(lab.restores) == len(lab.writes) == int(oneshot)
+
+
+def test_confirm_oneshot_promotes_atomically_to_permanent_90_rule_and_rolls_back(lab):
+    roots = lab.roots
+    trial = install(lab, oneshot=True)
+    old_rule = roots.primary(PORT, "udev", oneshot=True)[1]
+    new_rule = roots.primary(PORT, "udev", oneshot=False)[1]
+    assert old_rule.is_file() and not new_rule.exists()
+    assert persist.is_oneshot_install_pending(PORT, state_dir=roots.state) is True
+
+    # Reload failure rolls back promotion cleanly, leaving 91- rule and markers intact.
+    before = state(lab)
+    lab.services.failures["udevadm", "control", "--reload-rules"] = 1
+    with pytest.raises(PersistError, match="udevadm"):
+        persist.confirm_oneshot(
+            PORT, confirm=True, state_dir=roots.state, expected_installation_id=trial.installation_id,
+        )
+    assert state(lab) == before and old_rule.is_file() and not new_rule.exists()
+
+    # Retry succeeds and promotes atomically to 90- permanent udev rule.
+    assert persist.confirm_oneshot(
+        PORT, confirm=True, state_dir=roots.state, expected_installation_id=trial.installation_id,
+    )
+    assert new_rule.is_file() and not old_rule.exists()
+    assert all(not p.exists() for p in roots.trial_files(PORT))
+    assert not roots.journal(PORT).exists()
+    assert persist.is_oneshot_install_pending(PORT, state_dir=roots.state) is False
+    record = _state.read_installation(PORT, roots.state)
+    assert record is not None and not record.oneshot and record.activation == "confirmed"
+    report = lab.status()
+    assert report["udev_oneshot"] is False
+    assert report["udev_rule_path"] == str(new_rule)
+    assert report["pending_confirmation"] is False
+    assert report["apply_verified"] is True
+    assert report["display_state_label"] == "Active"
+
+
+def test_status_isolates_unrelated_boot_probe_errors_for_local_installs(lab, monkeypatch):
+    owner = install(lab)
+    assert apply.apply_installed(PORT, owner.installation_id, state_dir=lab.roots.state)
+
+    class _DeniedLoader:
+        supports_recovery_entry = True
+
+        def has_kernel_arg(self, _arg):
+            raise PermissionError("grub.cfg denied")
+
+        def has_recovery_entry(self):
+            raise RuntimeError("entry parse failed")
+
+    class _DeniedBuilder:
+        def is_firmware_file_registered(self, _path):
+            raise PermissionError("initrd denied")
+
+    monkeypatch.setattr(persist, "_resolve_status_bootloader_backend", lambda: _DeniedLoader())
+    monkeypatch.setattr(persist, "_resolve_status_initramfs_backend", lambda: _DeniedBuilder())
+    report = lab.status()
+    assert report["issues"] == []
+    assert report["access_notes"] == []
+    assert report["boot_probe_notes"]
+    assert report["apply_verified"] is True
+    assert report["state_label"] == "active_matches_persisted"
+    assert report["display_state_label"] == "Active"
+    assert report["firmware_kernel_arg_next_boot"] is None
+    assert report["firmware_recovery_entry"] is None
+    assert report["firmware_initramfs_snippet"] is None
+
+
+def test_status_reports_oneshot_consumed_after_reboot_without_confirm(lab):
+    install(lab, oneshot=True)
+    # Simulate rebooting back to native EDID without confirming.
+    lab.boot = "5c3785e7-cb64-4681-acd3-7355ae783e33"
+    lab.active = DISPLAY
+    lab.override = None
+    report = lab.status()
+    assert report["issues"] == []
+    assert report["state_label"] == "oneshot_consumed"
+    assert "ended" in report["display_state_label"].lower()
+    assert report["apply_verified"] is False
+
+
+def test_status_surfaces_quarantine_witnesses_temp_override_and_edid_error(lab, monkeypatch):
+    qdir = Path(lab.roots.state) / f"quarantined-{PORT}-{'a' * 32}"
+    qdir.mkdir(parents=True)
+    (qdir / "reason.txt").write_text(
+        f"connector={PORT}\ninstallation_id={'a' * 32}\nmethod=systemd\nreason=tier1 failed\n",
+        encoding="utf-8",
+    )
+    witness_file = Path(lab.roots.state) / f"deadline-reboot-{PORT}-{'b' * 32}.witness"
+    witness_file.write_text(json.dumps({"connector": PORT, "installation_id": "b" * 32, "boot": lab.boot}))
+    lab.override = EDIT
+    lab.active = EDIT
+
+    report = lab.status()
+    assert report["issues"] == []
+    assert report["temporary_override_active"] is True
+    assert report["temporary_override_sha256"] == _state.digest(EDIT)
+    assert "Temporary override active" in report["display_state_label"]
+    assert report["quarantined_trials"] == [{
+        "installation_id": "a" * 32,
+        "path": str(qdir),
+        "reason": "tier1 failed",
+        "method": "systemd",
+        "access_limited": False,
+    }]
+    assert report["reboot_witnesses"] == [{
+        "kind": "deadline",
+        "installation_id": "b" * 32,
+        "boot": lab.boot,
+        "path": str(witness_file),
+    }]
+
+    # PermissionError reading quarantine reason.txt never poisons status.
+    real_read_text = Path.read_text
+
+    def deny_reason(path, *args, **kwargs):
+        if path == qdir / "reason.txt":
+            raise PermissionError("0600 root only")
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", deny_reason)
+    monkeypatch.setattr(system, "override_status", lambda _c: system.OverrideStatus(True, DISPLAY, None))
+    monkeypatch.setattr(persist, "read_edid_from_drm", lambda _c: (_ for _ in ()).throw(PermissionError("denied")))
+    report2 = lab.status()
+    assert report2["issues"] == []
+    assert report2["quarantined_trials"][0]["access_limited"] is True
+    assert report2["quarantined_trials"][0]["reason"] is None
+    assert report2["connected"] is True
+    assert report2["edid_read_error"] is not None and "Permission denied" in report2["edid_read_error"]
+
+
+def test_status_and_firmware_pass_pinned_expectations_when_supported(lab, monkeypatch):
+    from edid_wizard.persist import firmware
+
+    calls = []
+
+    class _PinAwareImage:
+        def verify_firmware_file(self, path, *, expected_bytes=None, expected_sha256=None):
+            calls.append((path, expected_bytes, expected_sha256))
+            return True
+
+    assert firmware._verify_image_file(
+        _PinAwareImage(), "/lib/firmware/edid/card0-HDMI-A-1.bin", lambda _p: False,
+        expected_bytes=EDIT, expected_sha256=_state.digest(EDIT),
+    ) is True
+    assert calls == [("/lib/firmware/edid/card0-HDMI-A-1.bin", EDIT, _state.digest(EDIT))]
+
+
+def test_record_live_trial_witness_logs_warning_on_failure(tmp_path, caplog):
+    from edid_wizard.persist import _trial_witness
+
+    with caplog.at_level("WARNING"):
+        assert _trial_witness.record_live_trial_witness(
+            PORT, DISPLAY, EDIT, state_dir=str(tmp_path), current_boot="invalid",
+        ) is False
+    assert any("invalid or unreadable boot ID" in rec.getMessage() for rec in caplog.records)

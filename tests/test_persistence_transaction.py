@@ -444,10 +444,10 @@ def test_status_rechecks_writer_and_trial_recovery_after_the_active_display_read
     assert result["pre_install_sha256"] is None and "pre_install_hex" not in result
     assert result["systemd_service"] and result["systemd_service_enabled"] is trial
     if change == "disabled":
-        issue = "Trial recovery is not enabled" if trial else "Systemd service is not enabled"
+        needle = "is not enabled"
     else:
-        issue = "Cannot verify trial recovery" if trial else "Cannot check systemd activation"
-    assert any(issue in message for message in result["issues"])
+        needle = "Cannot verify trial recovery unit" if trial else "Cannot check systemd activation"
+    assert any(needle in message for message in result["issues"])
     assert not lab.services.failures and (unit.name in lab.services.enabled) == (change == "unreadable")
     _assert_only_service_queries(lab)
 
@@ -636,7 +636,7 @@ def test_oneshot_cannot_be_kept_on_successful_write_without_visible_activation(l
     assert all(not p.exists() for p in lab.roots.trial_files(PORT))
     assert all(not p.exists() for p in lab.roots.primary(PORT, "udev", oneshot=True))
     assert not lab.roots.record(PORT).exists()
-    with pytest.raises(ConfirmGateError, match="missing installation"):
+    with pytest.raises(ConfirmGateError, match="No one-shot .* found|missing installation"):
         persist.confirm_oneshot(PORT, state_dir=lab.roots.state, confirm=True)
     assert not lab.status()["apply_verified"]
 

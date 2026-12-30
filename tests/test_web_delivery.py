@@ -952,3 +952,102 @@ def test_polkit_trial_session_env_observe_recovery_and_unlaunched_no_burn(
     )
     assert rec_ok.status_code == 200
     assert live_ops == ["review_recovery", "restore_override"]
+
+
+def test_origin_null_mismatch_and_stop_server_launch_copy(app, client, lg_g4_raw):
+    # Omitted Origin passes local checks.
+    omitted = client.post("/api/diff", json={"original_hex": lg_g4_raw.hex(), "modified_hex": lg_g4_raw.hex()})
+    assert omitted.status_code == 200
+
+    # Origin: null reports null origin without claiming "omitted" or advising reload/re-launch.
+    null_origin = client.post(
+        "/api/diff",
+        json={"original_hex": lg_g4_raw.hex(), "modified_hex": lg_g4_raw.hex()},
+        headers={"Origin": "null"},
+    )
+    assert null_origin.status_code == 403
+    null_msg = null_origin.json["error"]
+    assert "Origin: null" in null_msg and "omitted" not in null_msg.lower()
+    assert "reloading alone will not fix" in null_msg.lower()
+
+    # Cross-origin mismatch reports a different origin.
+    mismatch = client.post(
+        "/api/diff",
+        json={"original_hex": lg_g4_raw.hex(), "modified_hex": lg_g4_raw.hex()},
+        headers={"Origin": "http://localhost:9999"},
+    )
+    assert mismatch.status_code == 403
+    assert "different origin" in mismatch.json["error"].lower()
+    assert "omitted" not in mismatch.json["error"].lower()
+
+    # Unsigned session and invalid launch token tell desktop users to Stop server first.
+    anon = local_client(app)
+    unsigned = anon.get("/api/connectors")
+    assert unsigned.status_code == 401 and "Stop server" in unsigned.json["error"]
+    csrf = anon.get("/api/csrf-token").json["csrf_token"]
+    bad_login = anon.post("/api/login", json={"token": "wrong"}, headers={"X-CSRF-Token": csrf})
+    assert bad_login.status_code == 401 and "Stop server" in bad_login.json["error"]
+
+
+def test_http_validation_and_lockdown_messages_are_plain_english(client, monkeypatch, lg_g4_raw):
+    from edid_wizard._errors import LockdownActiveError
+    from edid_wizard.web import _http
+
+    extra = client.post("/api/diff", json={"original_hex": lg_g4_raw.hex(), "modified_hex": lg_g4_raw.hex(), "x": 1})
+    assert extra.status_code == 400 and "Unexpected field" not in extra.json["error"]
+    assert "'" not in extra.json["error"]
+
+    missing = client.post("/api/diff", json={"original_hex": lg_g4_raw.hex()})
+    assert missing.status_code == 400 and "original_hex" not in missing.json["error"]
+
+    bad_hex = client.post("/api/parse", json={"edid_hex": "zz"})
+    assert bad_hex.status_code == 400 and "edid_hex" not in bad_hex.json["error"]
+
+    unconfirmed = client.post("/api/unpersist", json={
+        "connector": CONNECTOR, "installation_id": "a" * 32, "confirm": False,
+    })
+    assert unconfirmed.status_code == 400 and "confirm=true" not in unconfirmed.json["error"]
+
+    status_lock, data_lock = _http.failure(
+        LockdownActiveError("systemd blocked by kernel_lockdown. Preview --method=firmware instead.")
+    )
+    assert status_lock == 403 and data_lock["code"] == "kernel_lockdown"
+    assert "kernel_lockdown" not in data_lock["error"]
+    assert "--method=firmware" not in data_lock["error"]
+    assert "lockdown" in data_lock["error"].lower() and "firmware" in data_lock["error"].lower()
+
+    # Complete-file import preserves format_empty_edid_error on _EmptyEdid.
+    payload = device_delivery(client, monkeypatch, lg_g4_raw)
+    monkeypatch.setattr(
+        "edid_wizard.web.app.read_edid_from_drm",
+        lambda conn: (_ for _ in ()).throw(system._EmptyEdid(f"EDID file is empty for connector: {conn}")),
+    )
+    monkeypatch.setattr("edid_wizard.web.app.system.connector_connected", lambda conn: True)
+    complete = client.post("/api/import", data=_complete_upload(payload, lg_g4_raw))
+    assert complete.status_code == 409
+    assert "as connected, but its EDID data is empty" in complete.json["error"]
+
+
+def test_override_status_403_includes_connection_status_and_sudo_metadata(client, monkeypatch):
+    import os
+
+    from edid_wizard import _polkit
+    from edid_wizard._polkit_contract import PolkitStatus
+
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(_polkit, "is_polkit_available", lambda **kw: False)
+    monkeypatch.setattr(_polkit, "polkit_status", lambda **kw: PolkitStatus(available=False, reason="policy_missing"))
+    monkeypatch.setattr(
+        system, "override_status", lambda connector, **kw: (_ for _ in ()).throw(PermissionError("0700 debugfs")),
+    )
+    monkeypatch.setattr("edid_wizard.web.app.system.connector_connected", lambda conn: True)
+
+    resp = client.post("/api/override-status", json={"connector": CONNECTOR})
+    assert resp.status_code == 403
+    data = resp.get_json()
+    assert data["needs_sudo"] is True
+    assert data["polkit_reason"] == "policy_missing"
+    assert data["polkit_detail"]
+    assert f"override-status {CONNECTOR}" in data["command"]
+    assert data["connected"] is True
+    assert data["connection_status"] == "connected"

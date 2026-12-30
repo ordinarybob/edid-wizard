@@ -95,7 +95,19 @@
         if (!snapshot) return "Read the intended display first.";
         if (!snapshot.origin.connector) return "This file is offline. Read a connector to test or install changes.";
         if (status().isMarked(snapshot.origin.connector)) return "Undo the removal mark in Drafts before using these edits.";
-        if (!w().readyForDevice()) return "Finish any display trial, then read the intended display again.";
+        if (!w().readyForDevice()) {
+            const why = typeof w().readyReason === "function" ? w().readyReason() : "";
+            if (why === "trial_unknown") {
+                return "Trial status could not be checked. Use Recheck trials in the bottom bar before testing or installing.";
+            }
+            if (why === "trial_active") {
+                return "A display trial is active. Open Display trial active in the bottom bar to finish it first.";
+            }
+            if (why === "trial_action") {
+                return "Wait for the current display trial action to finish.";
+            }
+            return "Read the intended display in Step 1 before testing or installing.";
+        }
         if (w().hasPending()) return "Review and apply pending edits before testing or installing.";
         if (!snapshot.data.review.changed) return "Change a setting to enable testing and installation.";
         if (!snapshot.data.review.can_activate && !(installation && replacementFor(snapshot)))
@@ -192,8 +204,48 @@
                 get("guided-delivery-reason").after(help);
             }
         }
+        renderCapabilityHint();
         if (!snapshot && active !== 5) openStep(1);
         renderRecovery();
+    }
+
+    function capabilityNotes() {
+        const caps = typeof w().getCapabilities === "function" ? w().getCapabilities() : null;
+        if (!caps || typeof caps !== "object") return [];
+        const notes = [];
+        if (!caps.is_root && caps.polkit_available === false) {
+            const reasonText = typeof w().polkitReasonText === "function"
+                ? w().polkitReasonText(caps.polkit_reason, caps.polkit_detail)
+                : "Desktop authentication (Polkit) is unavailable. Terminal sudo commands will be shown when needed.";
+            notes.push(reasonText);
+        }
+        const hostEnv = caps.host_environment;
+        if (hostEnv && hostEnv.firmware_supported === false) {
+            notes.push(hostEnv.firmware_refusal_reason ||
+                `Firmware at boot is unavailable on this host (${hostEnv.kind || "read-only"}).`);
+        }
+        const sb = caps.secure_boot;
+        if (sb && sb.enabled === true && sb.can_rebuild_uki === false && sb.reason) {
+            notes.push(`Secure Boot UKI status: ${sb.reason}`);
+        }
+        return notes;
+    }
+
+    function renderCapabilityHint() {
+        const anchor = get("guided-delivery-reason");
+        if (!anchor) return;
+        const notes = capabilityNotes();
+        let box = get("guided-capability-hint");
+        if (!notes.length) {
+            box?.remove();
+            return;
+        }
+        if (!box) {
+            box = element("p", "", "guided-hint");
+            box.id = "guided-capability-hint";
+            anchor.after(box);
+        }
+        box.textContent = notes.join(" ");
     }
 
     function assertCurrent(reference, packet = null, previous = null) {
@@ -292,11 +344,21 @@
             method.value = previous.installed_method;
             method.disabled = true;
             mode.querySelector('option[value="oneshot"]').disabled = true;
+            form.append(element(
+                "p",
+                `This connector already has a ${previous.installed_method} installation. Replacing keeps the same method; remove it in Step 5 first to switch methods.`,
+                "guided-hint"
+            ));
         }
         const recovery = element("p");
         recovery.id = "persist-recovery-description";
         mode.setAttribute("aria-describedby", recovery.id);
         form.append(recovery);
+        const caps = typeof w().getCapabilities === "function" ? w().getCapabilities() : null;
+        const envNote = element("p", "", "workspace-warning");
+        envNote.id = "persist-env-note";
+        envNote.hidden = true;
+        form.append(envNote);
         const untestedRow = element("label");
         const untestedBox = element("input");
         untestedBox.type = "checkbox";
@@ -304,12 +366,35 @@
         untestedRow.append(untestedBox, element("span", "Install permanently without a live display test on this boot"));
         untestedRow.hidden = true;
         form.append(untestedRow);
+        const liveTested = previous?.live_trial_verified === true;
+        const permanentNote = element("p", "", "guided-hint");
+        permanentNote.id = "persist-permanent-note";
+        permanentNote.hidden = true;
+        form.append(permanentNote);
         function explain() {
             details.textContent = descriptions[method.value];
             recovery.textContent = trialHints[mode.value];
+            const warnings = [];
+            if (caps?.host_environment?.firmware_supported === false &&
+                (method.value === "firmware" || method.value === "auto")) {
+                warnings.push(caps.host_environment.firmware_refusal_reason ||
+                    "Firmware at boot is unavailable on this host.");
+            }
+            if (caps?.secure_boot?.enabled === true && caps?.secure_boot?.can_rebuild_uki === false &&
+                (method.value === "firmware" || method.value === "auto")) {
+                warnings.push(caps.secure_boot.reason || "Secure Boot UKI rebuilding is currently blocked.");
+            }
+            envNote.hidden = !warnings.length;
+            envNote.textContent = warnings.join(" ");
             const permanent = mode.value === "permanent";
-            untestedRow.hidden = !permanent;
-            if (!permanent) untestedBox.checked = false;
+            permanentNote.hidden = !permanent;
+            if (permanent) {
+                permanentNote.textContent = liveTested
+                    ? "Tested live on this boot. Untested single-display permanent installs remain CLI-only."
+                    : "Untested single-display permanent installs are CLI-only. Prefer Trial on the next boot, or run a live display test first.";
+            }
+            untestedRow.hidden = !permanent || liveTested;
+            if (!permanent || liveTested) untestedBox.checked = false;
         }
         mode.addEventListener("change", () => {
             if (mode.value === "oneshot") method.value = "udev";
@@ -336,7 +421,9 @@
     function commandHelp(connector, options, identifier = "", canKeep = false) {
         const details = element("details", null, "guided-command");
         details.append(element("summary", "Terminal instructions for an administrator"));
-        const cli = document.querySelector('meta[name="admin-cli"]').content;
+        const cli = typeof w().adminCli === "function"
+            ? w().adminCli()
+            : (document.querySelector('meta[name="admin-cli"]')?.content || "edid-wizard");
         details.append(element("p", "Check the administrator installation path. If it differs, use the absolute path to your root-owned copy."));
         const command = text => details.append(element("code", "sudo " + cli + " " + text));
         if (!connector) {
@@ -395,23 +482,35 @@
     }
 
     function checks(record) {
+        const pendingReboot = record.display_state_label === "pending_reboot" ||
+            Boolean(record.pending_confirmation && !record.trial_boot_id && !record.udev_oneshot && !record.effective_hex &&
+                record.connected !== false && !record.issues?.length);
+        const currentDisplay = status().verified(record) ? "Installed bytes verified" :
+            pendingReboot ? "Pending next reboot (not active yet)" :
+            record.effective_hex ? "Installed bytes not verified" :
+            record.connected === true || record.display_state_label === "connected_empty" ? "Connected · empty or unreadable EDID" :
+            record.connected === false || record.display_state_label === "disconnected" ? "Display disconnected" :
+            "No current EDID available";
         const labels = [
             ["Connector", record.connector],
             ["Method", record.installed_method],
-            ["Current display", status().verified(record) ? "Installed bytes verified" :
-                (record.effective_hex ? "Installed bytes not verified" : "No current EDID available")],
+            ["Current display", currentDisplay],
             ["Installation ID", record.installation_id],
             ["Backup", record.backup_path],
             ["Backup checked", record.backup_path ?
                 (record.backup_verified == null ? "Unknown" : record.backup_verified ? "Yes" : "No") : null],
         ];
         const state = value => value === true ? "Verified" : value === false ? "Not verified" : "Unknown";
+        const boot0Firmware = record.installed_method === "firmware" && record.pending_confirmation && !record.trial_boot_id;
         if (record.installed_method === "firmware") {
-            labels.push(["Running boot mapping", state(record.firmware_kernel_arg_current_boot)],
+            labels.push(
+                ["Running boot mapping", boot0Firmware && !record.firmware_kernel_arg_current_boot
+                    ? "Pending next reboot" : state(record.firmware_kernel_arg_current_boot)],
                 ["Next boot mapping", state(record.firmware_kernel_arg_next_boot)],
                 ["Image registration", state(record.firmware_initramfs_snippet)],
                 ["Boot image", state(record.firmware_image_verified)],
-                ["Running kernel support", state(record.firmware_running_kernel_supported)],
+                ["Running kernel support", boot0Firmware && record.firmware_running_kernel_supported == null
+                    ? "Pending next reboot" : state(record.firmware_running_kernel_supported)],
                 ["Target kernel support", state(record.firmware_kernel_supported)],
                 ["Recovery entry", state(record.firmware_recovery_entry)]);
         } else if (record.installed_method === "systemd") {
@@ -424,6 +523,16 @@
             labels.push(["Confirmation deadline", `${seconds} s from first recovery boot (60 s warning before auto-reboot)`]);
         }
         return pairs(labels);
+    }
+
+    function canConfirmRecord(bar, record) {
+        if (!record?.pending_confirmation) return false;
+        if (bar.verified(record)) return true;
+        return record.display_state_label === "rehearsal_pending" &&
+            !isAccessLimited(record) &&
+            !record.issues?.length &&
+            (record.apply_verified === true ||
+                Boolean(record.trial_boot_id && record.persisted_hex && record.persisted_hex === record.effective_hex));
     }
 
     function recoveryText(record) {
@@ -464,14 +573,18 @@
         get("guided-remove-group-review").disabled = !valid;
         const help = get("guided-remove-group-command");
         help.hidden = !valid;
-        const cli = document.querySelector('meta[name="admin-cli"]').content;
+        const cli = typeof w().adminCli === "function"
+            ? w().adminCli()
+            : (document.querySelector('meta[name="admin-cli"]')?.content || "edid-wizard");
         const entries = installations.map(row => " --installation " + row.connector + " " + row.installation_id);
         help.querySelector("code").textContent = valid ? "sudo " + cli + " unpersist-group" + entries.join("") + " --dry-run" : "";
         get("guided-remove-group-clear").disabled = !count;
         const journal = get("guided-remove-group").dataset.journal;
+        const driftNotice = typeof status().marksNotice === "function" ? status().marksNotice() : "";
         get("guided-remove-group-notice").textContent = journal ?
-            "Group changes paused. Check the recovery record and refresh status. " + journal : count + " selected" +
-            (count > 16 ? ". Choose up to 16 installations." : "");
+            "Group changes paused. Check the recovery record and refresh status. " + journal :
+            (!count && driftNotice) ? driftNotice :
+            count + " selected" + (count > 16 ? ". Choose up to 16 installations." : "");
     }
 
     function clearRemovals() {
@@ -575,7 +688,6 @@
                 reportPolkitCancelled();
                 return;
             }
-            clearRemovals();
             await status().refresh();
             throw error;
         }
@@ -681,10 +793,31 @@
         const available = recoveryId && record?.installation_id === recoveryId &&
             record.connector === currentOwner && !record.error && !record.transaction_pending && !reload;
         const marked = bar.isMarked(currentOwner);
-        const ready = available && !marked && record.pending_confirmation && bar.verified(record);
+        const ready = available && !marked && canConfirmRecord(bar, record);
         const mark = get("guided-mark-btn");
         mark.textContent = marked ? "Undo removal mark" : "Mark for removal";
         mark.disabled = busy || !available || (!marked && !bar.canMark(record));
+        const resetAllBtn = get("guided-reset-all-btn");
+        if (resetAllBtn) {
+            const showResetAll = !bar.loading() && (names.length > 0 || (Boolean(bar.problem()) &&
+                (typeof bar.problemStatus !== "function" || bar.problemStatus() === 403)));
+            resetAllBtn.hidden = !showResetAll;
+            resetAllBtn.disabled = busy || !showResetAll;
+        }
+        const tempNote = get("guided-temp-override-note");
+        if (tempNote) {
+            const tempList = typeof bar.temporaryOverrides === "function" ? bar.temporaryOverrides() : [];
+            tempNote.hidden = !tempList.length;
+            if (tempList.length) {
+                const summary = tempList
+                    .map(item => item.connector + (item.sha256 ? " (" + item.sha256.slice(0, 12) + "…)" : ""))
+                    .join(", ");
+                tempNote.textContent = `Temporary override active on ${summary}. It clears on reboot or unplug. ` +
+                    "Open Display sources (Step 1) or Trial history in the bottom bar to inspect or undo it before installing permanently.";
+            } else {
+                tempNote.textContent = "";
+            }
+        }
         const waiting = names.filter(name => {
             const item = bar.status(name);
             return item?.transaction_pending || item?.service_reload_id || item?.pending_confirmation;
@@ -716,6 +849,22 @@
                 details.append(checks(record), help);
             } else if (bar.problem() || record?.error || record?.issues?.length || isAccessLimited(record)) {
                 details.append(commandHelp(currentOwner || record?.connector, null));
+            }
+            const events = [];
+            if (record?.last_recovery_event) events.push(record.last_recovery_event);
+            if (Array.isArray(record?.quarantined_trials)) events.push(...record.quarantined_trials);
+            if (Array.isArray(record?.reboot_witnesses)) events.push(...record.reboot_witnesses);
+            if (events.length) {
+                const section = element("div", null, "guided-install-review");
+                section.append(element("h3", "Recent automatic recovery events"));
+                const list = element("ul", null, "guided-paths");
+                for (const ev of events) {
+                    const text = typeof ev === "string" ? ev :
+                        [ev?.kind, ev?.reason, ev?.path].filter(Boolean).join(" · ") || "Recovery event recorded";
+                    list.append(element("li", text));
+                }
+                section.append(list);
+                details.append(section);
             }
             shownRecord = record;
             shownProblem = bar.problem();
@@ -829,9 +978,15 @@
             const record = status().status(connector);
             const matching = record?.installation_id === result.installation_id;
             const summary = element("div", null, "guided-install-review");
+            const activationText = result.apply_verified
+                ? "The connector reported the installed bytes."
+                : (result.method === "udev" && !result.grace && !result.oneshot
+                    ? "Rule installed. Hotplug events or a reboot will load it."
+                    : result.grace
+                        ? "Pending next reboot (not active yet). Restart to begin the boot trial."
+                        : "Installation completed. Restart to apply.");
             summary.append(pairs([["Installation ID", result.installation_id], ["Method", result.method],
-                ["Backup", result.backup_path], ["Activation", result.apply_verified ?
-                    "The connector reported the installed bytes." : "Installation completed. Live adoption was not verified."]]));
+                ["Backup", result.backup_path], ["Activation", activationText]]));
             summary.append(element("p", matching ? recoveryText(record) :
                 "The current status could not verify this installation. Refresh before taking another action."));
             summary.append(commandHelp(connector, null, matching ? result.installation_id : "",
@@ -845,12 +1000,15 @@
                 return;
             }
             if (attempted) await status().refresh();
-            if (w().snapshot()?.revision !== reference.revision) {
-                if (attempted) w().notify("Check the installation status for " + connector + " before trying again.", "warning");
-                return;
-            }
             if (attempted) w().notify("Check the installation status for " + connector + ".", "warning");
             const details = element("div");
+            if (error.data?.needs_sudo && typeof w().needsSudoContent === "function") {
+                const reason = error.data?.polkit_reason ?? w().getCapabilities?.()?.polkit_reason ?? "";
+                const polkitDetail = error.data?.polkit_detail ?? w().getCapabilities?.()?.polkit_detail ?? "";
+                if (typeof w().polkitReasonText === "function") {
+                    details.append(element("p", w().polkitReasonText(reason, polkitDetail)));
+                }
+            }
             if (attempted && !error.data?.needs_sudo) {
                 details.append(element("p", "Check the installation status before trying again. Do not assume the request was undone."));
             }
@@ -860,6 +1018,9 @@
                 details.append(element("p", "Rollback was not confirmed. Check the installation status before making further changes.", "workspace-warning"));
             } else if (attempted && Array.isArray(error.data?.rolled_back) && error.data.rolled_back.length) {
                 details.append(element("p", "Rolled back: " + error.data.rolled_back.map(item => String(item)).join(", ")));
+            }
+            if (error.data?.backup_path) {
+                details.append(element("p", `Recovery backup: ${error.data.backup_path}`, "workspace-command"));
             }
             const installErrors = Array.isArray(error.data?.errors)
                 ? error.data.errors.map(item => String(item ?? "").trim()).filter(Boolean)
@@ -871,6 +1032,7 @@
                 details.append(list);
             }
             const locked = error.data?.code === "kernel_lockdown";
+            const firmwareRefused = error.data?.code === "unsupported_backend" || error.data?.code === "firmware_refused";
             let hint = resolved;
             if (hardwareReason(reference, true) || status().status(connector)?.installation_id !== previous.installation_id) {
                 hint = null;
@@ -882,11 +1044,101 @@
                 if (resolved.oneshot) {
                     details.append(element("p", "Firmware cannot run a one-shot trial. The command below previews a trial with recovery after a restart."));
                 }
+            } else if (firmwareRefused && resolved.method === "firmware" && !previous.installation_id) {
+                details.append(element("p", "If your system allows live overrides, choose Systemd service or Udev connector rule instead."));
             }
-            details.append(installationHelp(hint));
-            await w().dialog({title: attempted ? "Installation needs attention" : "Installation check failed",
-                message: error.message, content: details, error: true});
+            const helpPanel = installationHelp(hint);
+            if (error.data?.needs_sudo) helpPanel.open = true;
+            details.append(helpPanel);
+            const title = firmwareRefused
+                ? "Firmware persistence is unavailable"
+                : attempted ? "Installation needs attention" : "Installation check failed";
+            await w().dialog({title, message: error.message, content: details, error: true});
         }
+    }
+
+    async function resetAll() {
+        const cli = typeof w().adminCli === "function"
+            ? w().adminCli()
+            : (document.querySelector('meta[name="admin-cli"]')?.content || "edid-wizard");
+        let plan;
+        try {
+            plan = await post("/api/reset-all", {dry_run: true});
+        } catch (error) {
+            if (isPolkitCancelled(error)) {
+                reportPolkitCancelled();
+                return;
+            }
+            throw error;
+        }
+        const rows = Array.isArray(plan?.installations) ? plan.installations : [];
+        if (!rows.length) {
+            await w().dialog({title: "Reset all installations", message: "No saved installations were found."});
+            await status().refresh();
+            return;
+        }
+        const content = element("div", null, "guided-install-review");
+        const hasIssue = Boolean(plan.issue) || rows.some(row => row?.issue || row?.outcome === "blocked");
+        if (plan.issue) content.append(element("p", plan.issue, "workspace-warning"));
+        for (const row of rows) {
+            const card = element("section", null, "trial-card");
+            card.append(element("h3", row.connector + (row.method ? " · " + row.method : "")));
+            card.append(pairs([
+                ["Mode", row.mode],
+                ["Installation ID", row.installation_id],
+                ["Status", row.outcome],
+                ["Recovery record", row.recovery_record],
+                ["Kernel parameter", row.kernel_parameter],
+            ]));
+            if (Array.isArray(row.backups) && row.backups.length) {
+                card.append(element("p", "Backups: " + row.backups.join(", "), "workspace-command"));
+            }
+            if (row.issue) card.append(element("p", row.issue, "workspace-warning"));
+            content.append(card);
+        }
+        const canConfirm = !hasIssue && validDigest(plan.review_sha256);
+        const actions = canConfirm
+            ? [cancel, {label: "Reset all installations", id: "guided-reset-all-confirm", value: "confirm", danger: true}]
+            : [{label: "Close", value: null}];
+        if (!canConfirm) {
+            const help = element("details", null, "guided-command");
+            help.append(element("summary", "Inspect reset-all in an administrator terminal"),
+                element("code", `sudo ${cli} reset-all --dry-run`));
+            content.append(help);
+        }
+        const choice = await w().dialog({
+            title: canConfirm ? `Reset all ${rows.length} installations?` : "Cannot reset all installations yet",
+            message: canConfirm
+                ? "This removes every listed startup installation (including disconnected displays). Existing backups stay preserved. Reboot to refresh active displays."
+                : "Resolve the reported issues before resetting all installations.",
+            content, wide: true, actions,
+        });
+        if (choice !== "confirm" || !canConfirm) return;
+        let result;
+        try {
+            result = await post("/api/reset-all", {confirm: true, review_sha256: plan.review_sha256});
+        } catch (error) {
+            if (isPolkitCancelled(error)) {
+                reportPolkitCancelled();
+                return;
+            }
+            await status().refresh();
+            throw error;
+        }
+        await status().refresh();
+        const doneRows = Array.isArray(result?.installations) ? result.installations : [];
+        const summary = element("div", null, "guided-install-review");
+        if (result?.issue) summary.append(element("p", result.issue, "workspace-warning"));
+        for (const row of doneRows) {
+            const line = [row.connector, row.outcome, row.issue].filter(Boolean).join(" · ");
+            summary.append(element("p", line, row.outcome === "removed" ? "" : "workspace-warning"));
+        }
+        await w().dialog({
+            title: "Reset all complete",
+            message: "Review each result below. Reboot to refresh the active displays.",
+            content: summary,
+            wide: true,
+        });
     }
 
     async function reviewMarked(selection) {
@@ -910,7 +1162,7 @@
             record.transaction_pending || record.service_reload_id || (!remove && status().isMarked(connector))) {
             throw new Error("The installation changed. Refresh before continuing.");
         }
-        if (!remove && !(record.pending_confirmation && status().verified(record))) {
+        if (!remove && !canConfirmRecord(status(), record)) {
             throw new Error("Test and verify the installed display before keeping it.");
         }
         const choice = await w().dialog({
@@ -929,7 +1181,7 @@
         if (!matches() || selected?.installation_id !== id || selected.pending_confirmation !== record.pending_confirmation ||
             selected.trial_boot_id !== record.trial_boot_id || selected.backup_path !== record.backup_path ||
             selected.transaction_pending || selected.service_reload_id || (!remove && status().isMarked(connector)) ||
-            (!remove && !(selected.pending_confirmation && status().verified(selected)))) {
+            (!remove && !canConfirmRecord(status(), selected))) {
             throw new Error("The selected installation changed during review. Refresh and try again.");
         }
         try {
@@ -949,10 +1201,19 @@
             const latest = status().status(connector);
             const available = latest?.installation_id === id &&
                 !latest.transaction_pending && !latest.service_reload_id;
+            const content = element("div", null, "guided-install-review");
+            if (error.data?.needs_sudo && typeof w().polkitReasonText === "function") {
+                const reason = error.data?.polkit_reason ?? w().getCapabilities?.()?.polkit_reason ?? "";
+                const polkitDetail = error.data?.polkit_detail ?? w().getCapabilities?.()?.polkit_detail ?? "";
+                content.append(element("p", w().polkitReasonText(reason, polkitDetail)));
+            }
+            const help = commandHelp(connector, null, available ? id : "",
+                available && latest.pending_confirmation && latest.state_label !== "oneshot_consumed");
+            if (error.data?.needs_sudo) help.open = true;
+            content.append(help);
             await w().dialog({
                 title: "Check installation for " + connector, message: error.message,
-                content: commandHelp(connector, null, available ? id : "",
-                    available && latest.pending_confirmation && latest.state_label !== "oneshot_consumed"), error: true,
+                content, error: true,
             });
             return;
         }
@@ -992,14 +1253,23 @@
             await status().refresh();
             const latest = status().status(connector);
             const options = latest?.service_reload_id === recovery ? {recovery} : null;
+            const content = element("div", null, "guided-install-review");
+            if (error.data?.needs_sudo && typeof w().polkitReasonText === "function") {
+                const reason = error.data?.polkit_reason ?? w().getCapabilities?.()?.polkit_reason ?? "";
+                const polkitDetail = error.data?.polkit_detail ?? w().getCapabilities?.()?.polkit_detail ?? "";
+                content.append(element("p", w().polkitReasonText(reason, polkitDetail)));
+            }
+            const help = commandHelp(connector, options);
+            if (error.data?.needs_sudo) help.open = true;
+            content.append(help);
             await w().dialog({title: "Check recovery for " + connector, message: error.message,
-                content: commandHelp(connector, options), error: true});
+                content, error: true});
             return;
         }
         await status().refresh();
     }
 
-    async function run(label, action, control) {
+    async function run(label, action, control, context = {}) {
         if (working) return;
         const trigger = control || document.activeElement;
         working = true;
@@ -1010,8 +1280,11 @@
         try {
             await action();
         } catch (error) {
+            if (error?.name === "StaleReview") return;
             if (isPolkitCancelled(error)) {
                 reportPolkitCancelled();
+            } else if (typeof w().reportError === "function") {
+                w().reportError(error, context);
             } else {
                 w().notify(error.message || "The action could not be completed.", "error");
             }
@@ -1046,11 +1319,21 @@
 
     app.recovery = Object.freeze({
         busy: () => working,
-        reviewMarked: selected => run("Checking marked installations…", () => reviewMarked(selected), get("drafts-btn")),
+        reviewMarked: selected => run(
+            "Checking marked installations…",
+            () => reviewMarked(selected),
+            get("drafts-btn"),
+            selected.length === 1
+                ? {action: "unpersist", connector: selected[0].connector, installation_id: selected[0].installation_id, allowExport: false}
+                : {action: "unpersist-group", installations: selected, allowExport: false},
+        ),
     });
 
     function setup() {
-        const click = (id, label, action) => get(id).addEventListener("click", event => run(label, action, event.currentTarget));
+        const click = (id, label, action, contextFn) => get(id).addEventListener(
+            "click",
+            event => run(label, action, event.currentTarget, typeof contextFn === "function" ? contextFn() : (contextFn || {})),
+        );
         for (const i of [1, 2, 3, 4, 5]) {
             get("guided-heading-" + i).addEventListener("click", () => openStep(i));
         }
@@ -1081,9 +1364,11 @@
         click("guided-preview-btn", "Reviewing changes…", preview);
         click("guided-reset-btn", "Resetting the browser copy…", () => w().reset());
         click("guided-export-btn", "Preparing an export…", () => localReview(w().snapshot(), w().exportFile()));
-        click("guided-trial-btn", "Preparing a display test…", () => w().startTrial());
+        click("guided-trial-btn", "Preparing a display test…", () => w().startTrial(),
+            () => ({action: "write", connector: w().snapshot()?.origin?.connector || get("guided-connector-select").value, allowExport: true}));
         for (const id of ["guided-persist-btn", "mod-persist-btn"]) {
-            click(id, "Checking the installation…", installation);
+            click(id, "Checking the installation…", installation,
+                () => ({action: "persist", connector: w().snapshot()?.origin?.connector || get("guided-connector-select").value, allowExport: true}));
         }
         get("status-manage-btn").addEventListener("click", () => {
             if (!w().setMode("quick")) return;
@@ -1107,25 +1392,34 @@
             clearRemovals();
             get("guided-remove-group-list").querySelector("input")?.focus();
         });
-        click("guided-remove-group-review", "Reviewing selected installations\u2026", removeGroup);
+        click("guided-remove-group-review", "Reviewing selected installations\u2026", removeGroup,
+            () => ({action: "unpersist-group", installations: selectedRemovals(), allowExport: false}));
         click("guided-recovery-refresh", "Checking installations…", () => status().refresh());
         click("guided-verify-polkit-btn", "Verifying installation with Polkit…", async () => {
             const target = isAccessLimited(shownRecord)
                 ? (shownRecord.connector || currentOwner || null)
                 : (currentOwner && isAccessLimited(status().status(currentOwner)) ? currentOwner : null);
             await status().verifyWithPolkit(target);
-        });
+        }, () => ({action: "persist-status", connector: currentOwner || shownRecord?.connector || "", allowExport: false}));
         click("guided-open-saved-btn", "Checking the saved EDID…", openSavedCopy);
         click("guided-open-original-btn", "Checking the pre-install EDID…", () => openSavedCopy(true));
-        click("guided-confirm-btn", "Checking the trial…", () => recover(false));
-        click("guided-reload-btn", "Checking restored files…", retryReload);
-        click("guided-revert-btn", "Checking the installation…", () => recover(true));
+        click("guided-confirm-btn", "Checking the trial…", () => recover(false),
+            () => ({action: "confirm", connector: currentOwner, installation_id: recoveryId, allowExport: false}));
+        click("guided-reload-btn", "Checking restored files…", retryReload,
+            () => ({action: "retry-service-reload", connector: currentOwner, recovery_id: status().status(currentOwner)?.service_reload_id || "", allowExport: false}));
+        click("guided-revert-btn", "Checking the installation…", () => recover(true),
+            () => ({action: "unpersist", connector: currentOwner, installation_id: recoveryId, allowExport: false}));
+        if (get("guided-reset-all-btn")) {
+            click("guided-reset-all-btn", "Checking all installations…", resetAll,
+                {action: "reset-all", allowExport: false});
+        }
         document.addEventListener("edid-workspace-change", documentChanged);
         document.addEventListener("edid-workspace-input", () => {
             checkController?.abort();
             render();
         });
         document.addEventListener("edid-connectors-change", syncSource);
+        document.addEventListener("edid-capabilities-change", render);
         document.addEventListener("edid-installations-change", render);
         document.addEventListener("edid-trial-change", render);
         document.addEventListener("edid-wizard-committed", () => openStep(3, true));

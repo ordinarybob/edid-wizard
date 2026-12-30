@@ -10,7 +10,7 @@ import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, TypeVar
 
 from . import system
 from ._logging import get_logger
@@ -25,6 +25,7 @@ __all__ = [
     "diff_signals",
     "format_signal_summary",
     "format_signal_table",
+    "merge_signal_readings",
     "parse_amdgpu_debugfs",
     "parse_drm_atomic_state",
     "parse_gdctl_output",
@@ -39,8 +40,21 @@ __all__ = [
 
 logger = get_logger(__name__)
 
+_T = TypeVar("_T")
+
+
+class _CompositorParser(Protocol):
+    def __call__(
+        self,
+        text: str,
+        connector_suffix: str,
+        *,
+        require_card_match: bool = False,
+    ) -> dict[str, Any]: ...
+
+
 CompositorRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
-_CompositorProbe = tuple[str, tuple[str, ...], Callable[[str, str], dict[str, Any]]]
+_CompositorProbe = tuple[str, tuple[str, ...], _CompositorParser]
 
 _DEFAULT_DRM_BASE = "/sys/class/drm"
 _DEFAULT_DEBUG_BASE = "/sys/kernel/debug/dri"
@@ -53,6 +67,7 @@ _REFRESH_DOWNGRADE_HZ = 0.5
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _TREE_PREFIX_RE = re.compile(r"^(?:[\s│├└─|]|\\--|\+--|--)+")
 _CARD_PREFIX_RE = re.compile(r"\Acard\d+-", re.ASCII | re.IGNORECASE)
+_CARD_PREFIX_CAPTURE_RE = re.compile(r"\Acard(\d+)-", re.ASCII | re.IGNORECASE)
 _CONNECTOR_PARTS_RE = re.compile(r"\A([A-Za-z]+(?:-[A-Za-z]+)*)-?(\d+)\Z", re.ASCII)
 _SYSFS_MODE_RE = re.compile(r"\A(\d{2,5})[xX](\d{2,5})[ip]?\Z", re.ASCII)
 
@@ -89,9 +104,19 @@ _DP_KHZ_RATE_NAMES: dict[int, str] = {
     2000000: "UHBR20",
 }
 
+_DP_LANE_RATE_GBPS: dict[str, float] = {
+    "RBR": 1.62,
+    "HBR": 2.7,
+    "HBR2": 5.4,
+    "HBR3": 8.1,
+    "UHBR10": 10.0,
+    "UHBR13.5": 13.5,
+    "UHBR20": 20.0,
+}
+
 _FULL_CHROMA_FORMATS = frozenset({"rgb", "ycbcr 4:4:4", "ycbcr444"})
 _SUBSAMPLED_FORMATS = frozenset({"ycbcr 4:2:2", "ycbcr422", "ycbcr 4:2:0", "ycbcr420"})
-_TRUTHY_TOKENS = frozenset({"1", "y", "yes", "true", "on", "enabled", "active", "always", "auto", "automatic"})
+_TRUTHY_TOKENS = frozenset({"1", "y", "yes", "true", "on", "enabled", "active", "always"})
 _FALSY_TOKENS = frozenset({"0", "n", "no", "false", "off", "disabled", "inactive", "never"})
 
 
@@ -119,16 +144,37 @@ def _connector_aliases(name: str) -> set[str]:
     return aliases
 
 
-def _connector_match_rank(candidate: str, target: str) -> int | None:
-    cand_clean = _CARD_PREFIX_RE.sub("", candidate.strip()).lower()
-    targ_clean = _CARD_PREFIX_RE.sub("", target.strip()).lower()
+def _split_card_prefix(name: str) -> tuple[str | None, str]:
+    stripped = name.strip()
+    match = _CARD_PREFIX_CAPTURE_RE.match(stripped)
+    if match:
+        return match.group(1), stripped[match.end():].lower()
+    return None, stripped.lower()
+
+
+def _connector_match_rank(candidate: str, target: str, *, require_card_match: bool = False) -> int | None:
+    cand_card, cand_clean = _split_card_prefix(candidate)
+    targ_card, targ_clean = _split_card_prefix(target)
     if not cand_clean or not targ_clean:
         return None
+    if cand_card is not None and targ_card is not None and cand_card != targ_card:
+        return None
+    exact_card = cand_card is not None and targ_card is not None and cand_card == targ_card
+    if require_card_match and not exact_card:
+        return None
     if cand_clean == targ_clean:
-        return 0
+        return 0 if exact_card else 1
     if cand_clean in _connector_aliases(targ_clean):
-        return 1
+        return 2 if exact_card else 3
     return None
+
+
+def _select_unique_best_match(items: Sequence[tuple[int, _T]]) -> _T | None:
+    if not items:
+        return None
+    best_rank = min(rank for rank, _ in items)
+    best = [item for rank, item in items if rank == best_rank]
+    return best[0] if len(best) == 1 else None
 
 
 def _valid_bpc(value: int) -> int | None:
@@ -262,6 +308,46 @@ def _read_bounded_text(path: Path, max_bytes: int) -> str | None:
         return None
 
 
+def _read_debugfs_text(path: Path, max_bytes: int) -> tuple[str | None, bool]:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None, False
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None, False
+        return raw.decode("utf-8", errors="replace"), False
+    except PermissionError:
+        return None, True
+    except OSError:
+        return None, False
+
+
+def _suffix_ambiguous_across_cards(connector: str, drm_base: str) -> bool:
+    target_card = extract_card_number(connector)
+    target_aliases = _connector_aliases(extract_connector_suffix(connector))
+    try:
+        entries = list(Path(drm_base).iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        name = entry.name
+        if name == connector or not _CARD_PREFIX_CAPTURE_RE.match(name):
+            continue
+        try:
+            validate_connector(name)
+        except ValueError:
+            continue
+        if extract_card_number(name) == target_card:
+            continue
+        if extract_connector_suffix(name).lower() not in target_aliases:
+            continue
+        status_text = _read_bounded_text(entry / "status", 128)
+        if status_text is not None and status_text.strip().lower() == "connected":
+            return True
+    return False
+
+
 def _read_connector_driver(connector: str, drm_base: str) -> str | None:
     card = extract_card_number(connector)
     candidates = (
@@ -293,7 +379,12 @@ def _parse_sysfs_first_mode(modes_text: str | None) -> tuple[int, int] | None:
     return None
 
 
-def parse_gdctl_output(text: str, connector_suffix: str) -> dict[str, Any]:
+def parse_gdctl_output(
+    text: str,
+    connector_suffix: str,
+    *,
+    require_card_match: bool = False,
+) -> dict[str, Any]:
     """Parse GNOME `gdctl show` output for a single connector."""
     if not text or not connector_suffix:
         return {}
@@ -333,7 +424,11 @@ def parse_gdctl_output(text: str, connector_suffix: str) -> dict[str, Any]:
         mon_match = re.match(r"^Monitor\s+(\S+)(?:\s|$)", line)
         if mon_match and current_log_lines is None:
             _flush_monitor()
-            current_mon_rank = _connector_match_rank(mon_match.group(1).rstrip(":,"), connector_suffix)
+            current_mon_rank = _connector_match_rank(
+                mon_match.group(1).rstrip(":,"),
+                connector_suffix,
+                require_card_match=require_card_match,
+            )
             current_mon_lines = [line]
             continue
         if current_log_lines is not None:
@@ -345,9 +440,11 @@ def parse_gdctl_output(text: str, connector_suffix: str) -> dict[str, Any]:
     _flush_logical()
 
     result: dict[str, Any] = {}
-    if monitor_blocks:
-        monitor_blocks.sort(key=lambda item: item[0])
-        block = monitor_blocks[0][1]
+    selected_block = _select_unique_best_match(monitor_blocks)
+    if monitor_blocks and selected_block is None:
+        return {}
+    if selected_block is not None:
+        block = selected_block
         expect_current_mode = False
         last_mode: tuple[int, int, float, bool] | None = None
 
@@ -420,14 +517,19 @@ def parse_gdctl_output(text: str, connector_suffix: str) -> dict[str, Any]:
             vrr_match = re.match(r"^(?:variable refresh rate|vrr)(?:\s+(capable|supported))?\s*[:=]\s*(.+)$", low)
             if vrr_match:
                 is_cap = vrr_match.group(1) is not None
-                parsed_bool = _parse_bool_token(vrr_match.group(2).split()[0])
-                if parsed_bool is not None:
-                    if is_cap:
-                        result["vrr_capable"] = parsed_bool
-                    else:
-                        result["vrr_active"] = parsed_bool
-                        if parsed_bool:
-                            result["vrr_capable"] = True
+                raw_token = vrr_match.group(2).split()[0].strip().lower().rstrip(",;.")
+                if not is_cap and raw_token in {"auto", "automatic"}:
+                    result["vrr_capable"] = True
+                    result["vrr_mode"] = "automatic"
+                else:
+                    parsed_bool = _parse_bool_token(raw_token)
+                    if parsed_bool is not None:
+                        if is_cap:
+                            result["vrr_capable"] = parsed_bool
+                        else:
+                            result["vrr_active"] = parsed_bool
+                            if parsed_bool:
+                                result["vrr_capable"] = True
                 continue
 
             color_match = re.match(r"^color mode\s*[:=]\s*(.+)$", low)
@@ -459,11 +561,14 @@ def parse_gdctl_output(text: str, connector_suffix: str) -> dict[str, Any]:
                     result["hdr_format"] = "HDR10"
                 continue
 
-            bpc_match = re.match(r"^(?:max\s+)?(?:bpc|bit depth|color depth)\s*[:=]\s*(\d+)", low)
-            if bpc_match and (bpc := _valid_bpc(int(bpc_match.group(1)))) is not None:
-                result["bpc"] = bpc
+            bpc_match = re.match(r"^(max\s+)?(?:bpc|bit depth|color depth)\s*[:=]\s*(\d+)", low)
+            if bpc_match and (bpc := _valid_bpc(int(bpc_match.group(2)))) is not None:
+                if bpc_match.group(1):
+                    result["max_bpc"] = bpc
+                else:
+                    result["bpc"] = bpc
 
-    best_logical: tuple[int, float] | None = None
+    logical_matches: list[tuple[int, float]] = []
     for block in logical_blocks:
         block_scale: float | None = None
         block_rank: int | None = None
@@ -477,22 +582,28 @@ def parse_gdctl_output(text: str, connector_suffix: str) -> dict[str, Any]:
             mon_tok = tokens[0] if tokens else ""
             if mon_tok.lower() == "monitor" and len(tokens) >= 2:
                 mon_tok = tokens[1]
-            rank = _connector_match_rank(mon_tok.rstrip(":,"), connector_suffix)
+            rank = _connector_match_rank(
+                mon_tok.rstrip(":,"),
+                connector_suffix,
+                require_card_match=require_card_match,
+            )
             if rank is not None and (block_rank is None or rank < block_rank):
                 block_rank = rank
-        if (
-            block_rank is not None
-            and block_scale is not None
-            and (best_logical is None or block_rank < best_logical[0])
-        ):
-            best_logical = (block_rank, block_scale)
+        if block_rank is not None and block_scale is not None:
+            logical_matches.append((block_rank, block_scale))
 
-    if best_logical is not None and "scale" not in result:
-        result["scale"] = best_logical[1]
+    logical_scale = _select_unique_best_match(logical_matches)
+    if logical_scale is not None and "scale" not in result:
+        result["scale"] = logical_scale
     return result
 
 
-def parse_kscreen_output(text: str, connector_suffix: str) -> dict[str, Any]:
+def parse_kscreen_output(
+    text: str,
+    connector_suffix: str,
+    *,
+    require_card_match: bool = False,
+) -> dict[str, Any]:
     """Parse KDE `kscreen-doctor -o` output for a single connector."""
     if not text or not connector_suffix:
         return {}
@@ -506,17 +617,20 @@ def parse_kscreen_output(text: str, connector_suffix: str) -> dict[str, Any]:
         if header:
             if current_rank is not None:
                 sections.append((current_rank, current_lines))
-            current_rank = _connector_match_rank(header.group(1).rstrip(":,"), connector_suffix)
+            current_rank = _connector_match_rank(
+                header.group(1).rstrip(":,"),
+                connector_suffix,
+                require_card_match=require_card_match,
+            )
             current_lines = [raw_line]
         elif current_rank is not None:
             current_lines.append(raw_line)
     if current_rank is not None:
         sections.append((current_rank, current_lines))
 
-    if not sections:
+    lines = _select_unique_best_match(sections)
+    if lines is None:
         return {}
-    sections.sort(key=lambda item: item[0])
-    lines = sections[0][1]
 
     result: dict[str, Any] = {}
     in_modes = False
@@ -588,24 +702,31 @@ def parse_kscreen_output(text: str, connector_suffix: str) -> dict[str, Any]:
             if val in {"incapable", "unsupported"}:
                 result["vrr_capable"] = False
                 result["vrr_active"] = False
+                result["vrr_mode"] = "incapable"
             elif val in {"never", "disabled", "off", "no", "false"}:
                 result["vrr_capable"] = True
                 result["vrr_active"] = False
-            elif val in {"always", "automatic", "auto", "enabled", "on", "yes", "true"}:
+                result["vrr_mode"] = "never" if val == "never" else "off"
+            elif val in {"automatic", "auto"}:
+                result["vrr_capable"] = True
+                result["vrr_mode"] = "automatic"
+            elif val in {"always", "enabled", "on", "yes", "true"}:
                 result["vrr_capable"] = True
                 result["vrr_active"] = True
+                if val == "always":
+                    result["vrr_mode"] = "always"
             continue
 
         bpc_m = re.match(r"^color resolution\s*:\s*(?:automatic\s*\((\d+)\)|(\d+))", low)
         if bpc_m:
             raw_bpc = int(bpc_m.group(1) or bpc_m.group(2))
             if (bpc := _valid_bpc(raw_bpc)) is not None:
-                result["bpc"] = bpc
+                result["max_bpc"] = bpc
             continue
 
         bpc_alt = re.match(r"^(?:max\s+)?bpc\s*:\s*(\d+)", low)
         if bpc_alt and (bpc := _valid_bpc(int(bpc_alt.group(1)))) is not None:
-            result["bpc"] = bpc
+            result["max_bpc"] = bpc
             continue
 
         rgb_m = re.match(r"^rgb\s*range\s*:\s*(\S+)", line, re.IGNORECASE)
@@ -616,7 +737,12 @@ def parse_kscreen_output(text: str, connector_suffix: str) -> dict[str, Any]:
     return result
 
 
-def parse_sway_outputs(text: str, connector_suffix: str) -> dict[str, Any]:
+def parse_sway_outputs(
+    text: str,
+    connector_suffix: str,
+    *,
+    require_card_match: bool = False,
+) -> dict[str, Any]:
     """Parse `swaymsg -t get_outputs` JSON for a single connector."""
     if not text or not connector_suffix:
         return {}
@@ -627,20 +753,20 @@ def parse_sway_outputs(text: str, connector_suffix: str) -> dict[str, Any]:
     if not isinstance(payload, list):
         return {}
 
-    matched: tuple[int, dict[str, Any]] | None = None
+    matches: list[tuple[int, dict[str, Any]]] = []
     for entry in payload:
         if not isinstance(entry, dict):
             continue
         name = entry.get("name")
         if not isinstance(name, str):
             continue
-        rank = _connector_match_rank(name, connector_suffix)
-        if rank is not None and (matched is None or rank < matched[0]):
-            matched = (rank, entry)
+        rank = _connector_match_rank(name, connector_suffix, require_card_match=require_card_match)
+        if rank is not None:
+            matches.append((rank, entry))
 
-    if matched is None:
+    entry = _select_unique_best_match(matches)
+    if entry is None:
         return {}
-    entry = matched[1]
     result: dict[str, Any] = {}
 
     active = entry.get("active")
@@ -688,7 +814,12 @@ def parse_sway_outputs(text: str, connector_suffix: str) -> dict[str, Any]:
     return result
 
 
-def parse_hyprctl_monitors(text: str, connector_suffix: str) -> dict[str, Any]:
+def parse_hyprctl_monitors(
+    text: str,
+    connector_suffix: str,
+    *,
+    require_card_match: bool = False,
+) -> dict[str, Any]:
     """Parse `hyprctl monitors -j` JSON for a single connector."""
     if not text or not connector_suffix:
         return {}
@@ -699,20 +830,20 @@ def parse_hyprctl_monitors(text: str, connector_suffix: str) -> dict[str, Any]:
     if not isinstance(payload, list):
         return {}
 
-    matched: tuple[int, dict[str, Any]] | None = None
+    matches: list[tuple[int, dict[str, Any]]] = []
     for entry in payload:
         if not isinstance(entry, dict):
             continue
         name = entry.get("name")
         if not isinstance(name, str):
             continue
-        rank = _connector_match_rank(name, connector_suffix)
-        if rank is not None and (matched is None or rank < matched[0]):
-            matched = (rank, entry)
+        rank = _connector_match_rank(name, connector_suffix, require_card_match=require_card_match)
+        if rank is not None:
+            matches.append((rank, entry))
 
-    if matched is None:
+    entry = _select_unique_best_match(matches)
+    if entry is None:
         return {}
-    entry = matched[1]
     result: dict[str, Any] = {}
 
     disabled = entry.get("disabled")
@@ -754,26 +885,23 @@ def parse_hyprctl_monitors(text: str, connector_suffix: str) -> dict[str, Any]:
 
     fmt = entry.get("currentFormat")
     if isinstance(fmt, str):
-        fmt_up = fmt.strip().upper()
-        if "2101010" in fmt_up:
-            result["bpc"] = 10
-        elif "16161616F" in fmt_up:
-            result["bpc"] = 10
-            if "hdr_active" not in result:
-                result["hdr_active"] = True
-        elif "16161616" in fmt_up:
-            result["bpc"] = 16
-        elif "8888" in fmt_up or "RGB888" in fmt_up or "BGR888" in fmt_up:
-            result["bpc"] = 8
+        fmt_clean = fmt.strip()
+        if fmt_clean:
+            result["framebuffer_format"] = fmt_clean
 
     return result
 
 
-def parse_xrandr_output(text: str, connector_suffix: str) -> dict[str, Any]:
+def parse_xrandr_output(
+    text: str,
+    connector_suffix: str,
+    *,
+    require_card_match: bool = False,
+) -> dict[str, Any]:
     """Parse X11 `xrandr --verbose` (or compact `xrandr`) output for a single connector."""
     if not text or not connector_suffix:
         return {}
-    sections: list[tuple[int, str, list[str]]] = []
+    sections: list[tuple[int, tuple[str, list[str]]]] = []
     current_rank: int | None = None
     current_status = ""
     current_lines: list[str] = []
@@ -781,7 +909,7 @@ def parse_xrandr_output(text: str, connector_suffix: str) -> dict[str, Any]:
     for line in text.splitlines():
         if line and not line[0].isspace():
             if current_rank is not None:
-                sections.append((current_rank, current_status, current_lines))
+                sections.append((current_rank, (current_status, current_lines)))
             current_rank = None
             current_status = ""
             current_lines = []
@@ -789,7 +917,11 @@ def parse_xrandr_output(text: str, connector_suffix: str) -> dict[str, Any]:
                 continue
             header = _XRANDR_HEADER_RE.match(line)
             if header:
-                rank = _connector_match_rank(header.group(1), connector_suffix)
+                rank = _connector_match_rank(
+                    header.group(1),
+                    connector_suffix,
+                    require_card_match=require_card_match,
+                )
                 if rank is not None:
                     current_rank = rank
                     current_status = header.group(2)
@@ -798,12 +930,12 @@ def parse_xrandr_output(text: str, connector_suffix: str) -> dict[str, Any]:
             current_lines.append(line)
 
     if current_rank is not None:
-        sections.append((current_rank, current_status, current_lines))
+        sections.append((current_rank, (current_status, current_lines)))
 
-    if not sections:
+    selected = _select_unique_best_match(sections)
+    if selected is None:
         return {}
-    sections.sort(key=lambda item: item[0])
-    _, status_str, lines = sections[0]
+    status_str, lines = selected
 
     result: dict[str, Any] = {}
     if status_str == "connected":
@@ -880,7 +1012,7 @@ def parse_xrandr_output(text: str, connector_suffix: str) -> dict[str, Any]:
 
         bpc_m = re.match(r"^max bpc:\s*(\d+)\b", stripped, re.IGNORECASE)
         if bpc_m and (bpc := _valid_bpc(int(bpc_m.group(1)))) is not None:
-            result["bpc"] = bpc
+            result["max_bpc"] = bpc
             continue
 
         vrr_m = re.match(r"^vrr_capable:\s*(\S+)", stripped, re.IGNORECASE)
@@ -896,9 +1028,8 @@ def parse_xrandr_output(text: str, connector_suffix: str) -> dict[str, Any]:
         cs_m = re.match(r"^Colorspace:\s*(.+)$", stripped, re.IGNORECASE)
         if cs_m:
             cs_val = cs_m.group(1).strip()
-            result["colorspace"] = cs_val
-            if (pf := _normalize_pixel_format(cs_val)) is not None:
-                result["pixel_format"] = pf
+            if cs_val:
+                result["colorspace"] = cs_val
             continue
 
         hdr_m = re.match(r"^HDR_OUTPUT_METADATA:\s*(.*)$", stripped, re.IGNORECASE)
@@ -963,10 +1094,9 @@ def parse_drm_atomic_state(text: str, connector_suffix: str) -> dict[str, Any]:
             current_lines.append(line)
     _flush()
 
-    if not connectors:
+    conn_lines = _select_unique_best_match(connectors)
+    if conn_lines is None:
         return {}
-    connectors.sort(key=lambda item: item[0])
-    conn_lines = connectors[0][1]
 
     result: dict[str, Any] = {}
     attached_crtc: str | None = None
@@ -1007,15 +1137,14 @@ def parse_drm_atomic_state(text: str, connector_suffix: str) -> dict[str, Any]:
 
         bpc_m = re.match(r"^(?:max_requested_bpc|max[_\s]+bpc)\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
         if bpc_m and (bpc := _valid_bpc(int(bpc_m.group(1)))) is not None:
-            result["bpc"] = bpc
+            result["max_bpc"] = bpc
             continue
 
         cs_m = re.match(r"^colorspace\s*[:=]\s*(.+)$", line, re.IGNORECASE)
         if cs_m:
             cs_val = cs_m.group(1).strip()
-            result["colorspace"] = cs_val
-            if (pf := _normalize_pixel_format(cs_val)) is not None:
-                result["pixel_format"] = pf
+            if cs_val:
+                result["colorspace"] = cs_val
             continue
 
         vrr_cap_m = re.match(r"^vrr_capable\s*[:=]\s*(\S+)", line, re.IGNORECASE)
@@ -1214,7 +1343,7 @@ def _parse_i915_block_fields(lines: list[str]) -> dict[str, Any]:
             if bpp >= 18 and bpp % 3 == 0 and (bpc := _valid_bpc(bpp // 3)) is not None:
                 data["bpc"] = bpc
 
-        bpc_m = re.search(r"\b(?:output\s+)?bpc\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
+        bpc_m = re.search(r"(?<!max )(?<!max_)\b(?:output\s+)?bpc\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
         if bpc_m and "bpc" not in data and (bpc := _valid_bpc(int(bpc_m.group(1)))) is not None:
             data["bpc"] = bpc
 
@@ -1301,7 +1430,15 @@ def parse_i915_display_info(text: str, connector_suffix: str) -> dict[str, Any]:
             current_kind = "crtc"
             current_lines = [line]
             continue
-        conn_hdr = re.match(r"^connector\s+\d+:\s+type\s+([^\s,]+)", stripped, re.IGNORECASE)
+        modern_conn_hdr = (
+            re.match(r"^\[CONNECTOR:\d+:([^\]]+)\]:?", line)
+            if line and not line[0].isspace()
+            else re.match(r"^\[CONNECTOR:\d+:([^\]]+)\]:", stripped)
+            if current_kind != "crtc"
+            else None
+        )
+        legacy_conn_hdr = re.match(r"^connector\s+\d+:\s+type\s+([^\s,]+)", stripped, re.IGNORECASE)
+        conn_hdr = modern_conn_hdr or legacy_conn_hdr
         if conn_hdr:
             _flush()
             current_kind = "connector"
@@ -1316,12 +1453,12 @@ def parse_i915_display_info(text: str, connector_suffix: str) -> dict[str, Any]:
     _flush()
 
     result: dict[str, Any] = {}
-    if conn_blocks:
-        conn_blocks.sort(key=lambda item: item[0])
-        result.update(_parse_i915_block_fields(conn_blocks[0][1]))
-    if crtc_blocks:
-        crtc_blocks.sort(key=lambda item: item[0])
-        result.update(_parse_i915_block_fields(crtc_blocks[0][1]))
+    selected_conn = _select_unique_best_match(conn_blocks)
+    if selected_conn is not None:
+        result.update(_parse_i915_block_fields(selected_conn))
+    selected_crtc = _select_unique_best_match(crtc_blocks)
+    if selected_crtc is not None:
+        result.update(_parse_i915_block_fields(selected_crtc))
     return result
 
 
@@ -1375,6 +1512,7 @@ def _probe_compositor(
     connector_suffix: str,
     *,
     compositor_runner: CompositorRunner | None,
+    require_card_match: bool = False,
 ) -> tuple[str | None, dict[str, Any]]:
     runner = _run_cmd if compositor_runner is None else compositor_runner
     use_env_filter = compositor_runner is None
@@ -1388,7 +1526,7 @@ def _probe_compositor(
             continue
         if completed.returncode != 0 or not completed.stdout:
             continue
-        parsed = parser(completed.stdout, connector_suffix)
+        parsed = parser(completed.stdout, connector_suffix, require_card_match=require_card_match)
         if parsed:
             return name, parsed
     return None, {}
@@ -1398,48 +1536,74 @@ def _read_debugfs_layers(
     connector: str,
     *,
     debug_base: str,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
     card_num = extract_card_number(connector)
     suffix = extract_connector_suffix(connector)
     try:
         root = Path(debug_base).resolve(strict=True)
         card_dir = (root / card_num).resolve(strict=True)
+        is_card_dir = card_dir.is_relative_to(root) and card_dir.is_dir()
+    except PermissionError:
+        return {}, {}, True
     except OSError:
-        return {}, {}
-    if not card_dir.is_relative_to(root) or not card_dir.is_dir():
-        return {}, {}
+        return {}, {}, False
+    if not is_card_dir:
+        return {}, {}, False
 
+    access_limited = False
     atomic_data: dict[str, Any] = {}
-    state_text = _read_bounded_text(card_dir / "state", _MAX_DEBUGFS_BYTES)
+    state_text, denied = _read_debugfs_text(card_dir / "state", _MAX_DEBUGFS_BYTES)
+    if denied:
+        access_limited = True
     if state_text:
         atomic_data = parse_drm_atomic_state(state_text, suffix)
 
     driver_data: dict[str, Any] = {}
     conn_dir = card_dir / suffix
-    if conn_dir.is_dir() and not conn_dir.is_symlink():
-        output_bpc = _read_bounded_text(conn_dir / "output_bpc", _MAX_SYSFS_BYTES)
-        link_settings = (
-            _read_bounded_text(conn_dir / "dp_link_settings", _MAX_SYSFS_BYTES)
-            or _read_bounded_text(conn_dir / "link_settings", _MAX_SYSFS_BYTES)
-        )
-        dsc_info = (
-            _read_bounded_text(conn_dir / "dsc_fec_support", _MAX_SYSFS_BYTES)
-            or _read_bounded_text(conn_dir / "dsc_info", _MAX_SYSFS_BYTES)
-            or _read_bounded_text(conn_dir / "dsc_clock_en", _MAX_SYSFS_BYTES)
-        )
-        amdgpu_parsed = parse_amdgpu_debugfs(output_bpc, link_settings, dsc_info)
+    try:
+        has_conn_dir = not conn_dir.is_symlink() and conn_dir.is_dir()
+    except PermissionError:
+        access_limited = True
+        has_conn_dir = False
+    except OSError:
+        has_conn_dir = False
+    if has_conn_dir:
+        output_bpc, denied = _read_debugfs_text(conn_dir / "output_bpc", _MAX_SYSFS_BYTES)
+        if denied:
+            access_limited = True
+        link_settings: str | None = None
+        for link_name in ("dp_link_settings", "link_settings"):
+            candidate_text, denied = _read_debugfs_text(conn_dir / link_name, _MAX_SYSFS_BYTES)
+            if denied:
+                access_limited = True
+            if candidate_text:
+                link_settings = candidate_text
+                break
+        amdgpu_parsed = parse_amdgpu_debugfs(output_bpc, link_settings, None)
+        for dsc_name in ("dsc_fec_support", "dsc_info", "dsc_clock_en"):
+            dsc_text, denied = _read_debugfs_text(conn_dir / dsc_name, _MAX_SYSFS_BYTES)
+            if denied:
+                access_limited = True
+            if not dsc_text:
+                continue
+            dsc_parsed = parse_amdgpu_debugfs(None, None, dsc_text)
+            if "dsc_active" in dsc_parsed:
+                amdgpu_parsed["dsc_active"] = dsc_parsed["dsc_active"]
+                break
         if amdgpu_parsed:
             driver_data.update(amdgpu_parsed)
 
     for info_name in ("i915_display_info", "display_info"):
-        info_text = _read_bounded_text(card_dir / info_name, _MAX_DEBUGFS_BYTES)
+        info_text, denied = _read_debugfs_text(card_dir / info_name, _MAX_DEBUGFS_BYTES)
+        if denied:
+            access_limited = True
         if info_text:
             i915_parsed = parse_i915_display_info(info_text, suffix)
             if i915_parsed:
                 driver_data.update(i915_parsed)
                 break
 
-    return atomic_data, driver_data
+    return atomic_data, driver_data, access_limited
 
 
 def _opt_bool(data: dict[str, Any], key: str) -> bool | None:
@@ -1464,6 +1628,54 @@ def _opt_str(data: dict[str, Any], key: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def merge_signal_readings(base: SignalReading, overlay: SignalReading) -> SignalReading:
+    """Merge non-None fields from `overlay` onto `base`, combining sources and summary."""
+    hdr_active = overlay.hdr_active if overlay.hdr_active is not None else base.hdr_active
+    hdr_format = overlay.hdr_format if overlay.hdr_format is not None else base.hdr_format
+    if overlay.hdr_active is False and overlay.hdr_format is None:
+        hdr_format = None
+    vrr_active = overlay.vrr_active if overlay.vrr_active is not None else base.vrr_active
+    vrr_capable = overlay.vrr_capable if overlay.vrr_capable is not None else base.vrr_capable
+    if vrr_active is True and vrr_capable is None:
+        vrr_capable = True
+    debugfs_enriched = bool(base.debugfs_enriched or overlay.debugfs_enriched)
+    debugfs_access_limited = (
+        False if debugfs_enriched else bool(base.debugfs_access_limited or overlay.debugfs_access_limited)
+    )
+    merged = SignalReading(
+        connector=base.connector or overlay.connector,
+        connected=overlay.connected if overlay.connected is not None else base.connected,
+        enabled=overlay.enabled if overlay.enabled is not None else base.enabled,
+        dpms=overlay.dpms if overlay.dpms is not None else base.dpms,
+        driver=overlay.driver if overlay.driver is not None else base.driver,
+        width=overlay.width if overlay.width is not None else base.width,
+        height=overlay.height if overlay.height is not None else base.height,
+        refresh_hz=overlay.refresh_hz if overlay.refresh_hz is not None else base.refresh_hz,
+        bpc=overlay.bpc if overlay.bpc is not None else base.bpc,
+        max_bpc=overlay.max_bpc if overlay.max_bpc is not None else base.max_bpc,
+        pixel_format=overlay.pixel_format if overlay.pixel_format is not None else base.pixel_format,
+        colorspace=overlay.colorspace if overlay.colorspace is not None else base.colorspace,
+        framebuffer_format=(
+            overlay.framebuffer_format if overlay.framebuffer_format is not None else base.framebuffer_format
+        ),
+        hdr_active=hdr_active,
+        hdr_format=hdr_format,
+        vrr_capable=vrr_capable,
+        vrr_active=vrr_active,
+        vrr_mode=overlay.vrr_mode if overlay.vrr_mode is not None else base.vrr_mode,
+        link_status=overlay.link_status if overlay.link_status is not None else base.link_status,
+        link_rate=overlay.link_rate if overlay.link_rate is not None else base.link_rate,
+        dsc_active=overlay.dsc_active if overlay.dsc_active is not None else base.dsc_active,
+        scale=overlay.scale if overlay.scale is not None else base.scale,
+        preferred_mode=overlay.preferred_mode if overlay.preferred_mode is not None else base.preferred_mode,
+        compositor=overlay.compositor if overlay.compositor is not None else base.compositor,
+        sources=tuple(dict.fromkeys((*base.sources, *overlay.sources))),
+        debugfs_enriched=debugfs_enriched,
+        debugfs_access_limited=debugfs_access_limited,
+    )
+    return replace(merged, summary=format_signal_summary(merged))
+
+
 def read_live_signal(
     connector: str,
     *,
@@ -1472,10 +1684,10 @@ def read_live_signal(
     compositor_runner: CompositorRunner | None = None,
     allow_debugfs: bool | None = None,
     allow_compositor: bool = True,
+    include_debugfs: bool = True,
 ) -> SignalReading:
     """Collect best-effort negotiated signal telemetry for one DRM connector."""
     validate_connector(connector)
-    suffix = extract_connector_suffix(connector)
 
     sources: list[str] = []
     connected: bool | None = None
@@ -1486,18 +1698,24 @@ def read_live_signal(
     height: int | None = None
     refresh_hz: float | None = None
     bpc: int | None = None
+    max_bpc: int | None = None
     pixel_format: str | None = None
+    colorspace: str | None = None
+    framebuffer_format: str | None = None
     hdr_active: bool | None = None
     hdr_format: str | None = None
     vrr_capable: bool | None = None
     vrr_active: bool | None = None
+    vrr_mode: str | None = None
     link_status: str | None = None
     link_rate: str | None = None
     dsc_active: bool | None = None
     scale: float | None = None
+    preferred_mode: str | None = None
     compositor: str | None = None
     debugfs_enriched = False
-    sysfs_fallback_mode: tuple[int, int] | None = None
+    debugfs_access_limited = False
+    sysfs_preferred_mode: tuple[int, int] | None = None
 
     # Layer 1: Sysfs
     conn_dir = Path(drm_base) / connector
@@ -1530,7 +1748,10 @@ def read_live_signal(
             link_status = link_text.strip()
 
         driver = _read_connector_driver(connector, drm_base)
-        sysfs_fallback_mode = _parse_sysfs_first_mode(_read_bounded_text(conn_dir / "modes", _MAX_SYSFS_BYTES))
+        sysfs_preferred_mode = _parse_sysfs_first_mode(_read_bounded_text(conn_dir / "modes", _MAX_SYSFS_BYTES))
+
+    if connected is not False and sysfs_preferred_mode is not None:
+        preferred_mode = f"{sysfs_preferred_mode[0]}x{sysfs_preferred_mode[1]}"
 
     # Layer 2: Compositor (unprivileged; skipped when disabled, non-host drm_base,
     # or root without a desktop display session unless a runner is injected)
@@ -1545,7 +1766,12 @@ def read_live_signal(
         and (compositor_runner is not None or (host_drm and (not is_root or has_session_display)))
     )
     if should_probe_compositor:
-        comp_name, comp_data = _probe_compositor(suffix, compositor_runner=compositor_runner)
+        suffix_ambiguous = _suffix_ambiguous_across_cards(connector, drm_base)
+        comp_name, comp_data = _probe_compositor(
+            connector,
+            compositor_runner=compositor_runner,
+            require_card_match=suffix_ambiguous,
+        )
         if comp_name is not None and comp_data:
             compositor = comp_name
             sources.append("compositor")
@@ -1561,20 +1787,33 @@ def read_live_signal(
             height = _opt_int(comp_data, "height")
             refresh_hz = _opt_float(comp_data, "refresh_hz")
             bpc = _opt_int(comp_data, "bpc")
+            max_bpc = _opt_int(comp_data, "max_bpc")
             pixel_format = _opt_str(comp_data, "pixel_format")
+            colorspace = _opt_str(comp_data, "colorspace")
+            framebuffer_format = _opt_str(comp_data, "framebuffer_format")
             hdr_active = _opt_bool(comp_data, "hdr_active")
             hdr_format = _opt_str(comp_data, "hdr_format")
             vrr_capable = _opt_bool(comp_data, "vrr_capable")
             vrr_active = _opt_bool(comp_data, "vrr_active")
+            vrr_mode = _opt_str(comp_data, "vrr_mode")
             scale = _opt_float(comp_data, "scale")
 
-    # Layer 3: DRM / Driver debugfs enrichment (privileged or explicitly enabled)
-    should_read_debugfs = allow_debugfs is True or (allow_debugfs is None and is_root)
+    # Layer 3: DRM / Driver debugfs enrichment (attempted when enabled; records PermissionError cleanly)
+    should_read_debugfs = include_debugfs and allow_debugfs is not False
     if connected is not False and should_read_debugfs:
-        atomic_data, driver_data = _read_debugfs_layers(connector, debug_base=debug_base)
+        try:
+            atomic_data, driver_data, debugfs_perm_error = _read_debugfs_layers(
+                connector,
+                debug_base=debug_base,
+            )
+        except PermissionError:
+            atomic_data, driver_data, debugfs_perm_error = {}, {}, True
+
         if atomic_data or driver_data:
             debugfs_enriched = True
             sources.append("debugfs")
+        elif debugfs_perm_error:
+            debugfs_access_limited = True
 
         mode_from_atomic = False
         if atomic_data:
@@ -1588,12 +1827,14 @@ def read_live_signal(
             if (ahz := _opt_float(atomic_data, "refresh_hz")) is not None:
                 refresh_hz = ahz
                 mode_from_atomic = True
-            if bpc is None:
-                bpc = _opt_int(atomic_data, "bpc")
-            if pixel_format is None:
-                pixel_format = _opt_str(atomic_data, "pixel_format")
+            if (amax_bpc := _opt_int(atomic_data, "max_bpc")) is not None:
+                max_bpc = amax_bpc
+            if (acs := _opt_str(atomic_data, "colorspace")) is not None:
+                colorspace = acs
             if (ahdr := _opt_bool(atomic_data, "hdr_active")) is not None:
                 hdr_active = ahdr
+                if not ahdr and _opt_str(atomic_data, "hdr_format") is None:
+                    hdr_format = None
             if (ahdr_fmt := _opt_str(atomic_data, "hdr_format")) is not None:
                 hdr_format = ahdr_fmt
             if (avrr_cap := _opt_bool(atomic_data, "vrr_capable")) is not None:
@@ -1625,9 +1866,6 @@ def read_live_signal(
             if (dvrr := _opt_bool(driver_data, "vrr_active")) is not None:
                 vrr_active = dvrr
 
-    if width is None and height is None and connected is not False and enabled is not False and sysfs_fallback_mode:
-        width, height = sysfs_fallback_mode
-
     if vrr_active is True and vrr_capable is None:
         vrr_capable = True
 
@@ -1641,18 +1879,24 @@ def read_live_signal(
         height=height,
         refresh_hz=refresh_hz,
         bpc=bpc,
+        max_bpc=max_bpc,
         pixel_format=pixel_format,
+        colorspace=colorspace,
+        framebuffer_format=framebuffer_format,
         hdr_active=hdr_active,
         hdr_format=hdr_format,
         vrr_capable=vrr_capable,
         vrr_active=vrr_active,
+        vrr_mode=vrr_mode,
         link_status=link_status,
         link_rate=link_rate,
         dsc_active=dsc_active,
         scale=scale,
+        preferred_mode=preferred_mode,
         compositor=compositor,
         sources=tuple(dict.fromkeys(sources)),
         debugfs_enriched=debugfs_enriched,
+        debugfs_access_limited=debugfs_access_limited,
     )
     return replace(reading, summary=format_signal_summary(reading))
 
@@ -1681,6 +1925,34 @@ def read_all_live_signals(
             continue
         readings.append(reading)
     return readings
+
+
+def _link_rate_bandwidth_gbps(rate: str | None) -> tuple[float, bool] | None:
+    if not rate:
+        return None
+    text = rate.strip()
+    frl_m = re.search(r"\b(\d+(?:\.\d+)?)G(\d+)L\b", text, re.IGNORECASE)
+    if frl_m:
+        return float(frl_m.group(1)) * int(frl_m.group(2)), True
+
+    lanes: int | None = None
+    lanes_m = re.search(r"\b(\d+)\s*lanes?\b|\bx\s*(\d+)\b", text, re.IGNORECASE)
+    if lanes_m:
+        lane_val = int(lanes_m.group(1) or lanes_m.group(2))
+        if 1 <= lane_val <= 8:
+            lanes = lane_val
+
+    dp_m = re.search(r"\b(UHBR20|UHBR13\.5|UHBR10|HBR3|HBR2|HBR|RBR)\b", text, re.IGNORECASE)
+    if dp_m:
+        per_lane = _DP_LANE_RATE_GBPS[dp_m.group(1).upper()]
+        return (per_lane * lanes, True) if lanes is not None else (per_lane, False)
+
+    gbps_m = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:Gbps|Gbit/s|GT/s)\b", text, re.IGNORECASE)
+    if gbps_m:
+        val = float(gbps_m.group(1))
+        return (val * lanes, True) if lanes is not None else (val, False)
+
+    return None
 
 
 def diff_signals(before: SignalReading, after: SignalReading) -> SignalDiff:
@@ -1760,14 +2032,25 @@ def diff_signals(before: SignalReading, after: SignalReading) -> SignalDiff:
     ):
         old_res = f"{before.width}×{before.height}"
         new_res = f"{after.width}×{after.height}"
-        _add(
-            "resolution",
-            "Resolution",
-            old_res,
-            new_res,
-            "info",
-            f"Resolution changed from {old_res} to {new_res}",
-        )
+        if after.width * after.height < before.width * before.height:
+            _add(
+                "resolution",
+                "Resolution",
+                old_res,
+                new_res,
+                "warning",
+                f"Resolution dropped from {old_res} to {new_res}",
+                is_downgrade=True,
+            )
+        else:
+            _add(
+                "resolution",
+                "Resolution",
+                old_res,
+                new_res,
+                "info",
+                f"Resolution changed from {old_res} to {new_res}",
+            )
 
     # Refresh rate (0.15 Hz jitter tolerance; > 0.5 Hz drop is a downgrade)
     if before.refresh_hz is not None and after.refresh_hz is not None:
@@ -1920,14 +2203,33 @@ def diff_signals(before: SignalReading, after: SignalReading) -> SignalDiff:
 
     # Link rate
     if before.link_rate is not None and after.link_rate is not None and before.link_rate != after.link_rate:
-        _add(
-            "link_rate",
-            "Link rate",
-            before.link_rate,
-            after.link_rate,
-            "info",
-            f"Link rate changed from {before.link_rate} to {after.link_rate}",
+        before_bw = _link_rate_bandwidth_gbps(before.link_rate)
+        after_bw = _link_rate_bandwidth_gbps(after.link_rate)
+        rate_dropped = (
+            before_bw is not None
+            and after_bw is not None
+            and before_bw[1] == after_bw[1]
+            and after_bw[0] < before_bw[0] - 1e-6
         )
+        if rate_dropped:
+            _add(
+                "link_rate",
+                "Link rate",
+                before.link_rate,
+                after.link_rate,
+                "warning",
+                f"Link rate dropped from {before.link_rate} to {after.link_rate}",
+                is_downgrade=True,
+            )
+        else:
+            _add(
+                "link_rate",
+                "Link rate",
+                before.link_rate,
+                after.link_rate,
+                "info",
+                f"Link rate changed from {before.link_rate} to {after.link_rate}",
+            )
 
     # DSC
     if before.dsc_active is not None and after.dsc_active is not None and before.dsc_active != after.dsc_active:
@@ -1953,7 +2255,12 @@ def format_signal_summary(reading: SignalReading) -> str:
     if reading.connected is False:
         return "Disconnected"
     if reading.enabled is False:
-        return "No active signal"
+        disabled_parts: list[str] = ["Disabled"]
+        if reading.dpms and reading.dpms.lower() != "on":
+            disabled_parts.append(f"DPMS {reading.dpms}")
+        if reading.link_status and reading.link_status.lower() != "good":
+            disabled_parts.append(f"Link {reading.link_status}")
+        return " · ".join(disabled_parts)
 
     parts: list[str] = []
 
@@ -1971,9 +2278,18 @@ def format_signal_summary(reading: SignalReading) -> str:
         parts.append(f"{reading.bpc}-bit")
     elif reading.pixel_format:
         parts.append(reading.pixel_format)
+    else:
+        if reading.max_bpc is not None:
+            parts.append(f"max {reading.max_bpc}-bit")
+        if reading.colorspace and reading.colorspace.strip().lower() not in {"default", "unknown", "none"}:
+            parts.append(f"colorspace {reading.colorspace}")
+        if reading.max_bpc is None and reading.framebuffer_format:
+            parts.append(f"fb {reading.framebuffer_format}")
 
     if reading.vrr_active is True:
         parts.append("VRR on")
+    elif reading.vrr_mode and reading.vrr_mode.lower() in {"auto", "automatic"}:
+        parts.append("VRR auto (fullscreen)")
     elif reading.vrr_active is False:
         parts.append("VRR off")
 
@@ -1996,7 +2312,7 @@ def format_signal_summary(reading: SignalReading) -> str:
     if reading.dpms and reading.dpms.lower() != "on":
         parts.append(f"DPMS {reading.dpms}")
 
-    return " · ".join(parts) if parts else "No active signal"
+    return " · ".join(parts) if parts else "No mode reported"
 
 
 def _status_label(reading: SignalReading) -> str:

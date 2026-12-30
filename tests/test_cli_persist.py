@@ -529,7 +529,7 @@ def test_preview_is_comment_only_and_never_mutates(lab, capsys, method, explicit
     assert captured.out and all(line.startswith("# ") for line in captured.out.splitlines())
     if not explicit:
         assert "--confirm" in captured.err
-    resolved = "udev" if method == "auto" else method
+    resolved = "systemd" if method == "auto" else method
     assert f"Method: {resolved}" in captured.out
     for file in persist.planned_paths(PORT, resolved, grace=grace):
         assert str(file) in captured.out
@@ -537,7 +537,11 @@ def test_preview_is_comment_only_and_never_mutates(lab, capsys, method, explicit
         assert persist.get_firmware_kernel_param(PORT) in captured.out
         assert lab.loader.preflights and "Recovery entry supported: True" in captured.out
     if grace:
-        assert "grace-revert" in captured.out and "--installation-id=preview" in captured.out
+        assert "grace-revert" in captured.out and "--installation-id=preview" not in captured.out
+        assert "--verbose" in captured.out
+        if explicit:
+            assert main(["--verbose", *args]) == 0
+            assert "--installation-id=preview" in capsys.readouterr().out
     assert not lab.writes and not lab.loader.args and not lab.services.enabled
     assert not Path(lab.roots.state).exists()
 
@@ -613,7 +617,7 @@ def test_status_explains_active_and_pending_without_raw_edid(lab, method, capsys
     text = capsys.readouterr().out
     status = json.loads(text)
     assert len(status["connectors"]) == 1
-    assert status["recommended_method"] == "udev"
+    assert status["recommended_method"] == "systemd"
     assert status["desktop_environment"] == "GNOME"
     item = status["connectors"][0]
     assert item["installation_id"] == identifier and item["installed_method"] == method
@@ -707,6 +711,8 @@ def test_recovery_command_rejects_other_generation_and_directories(lab, tmp_path
 
 @pytest.mark.parametrize("method", ["udev", "auto"])
 def test_one_shot_requires_active_evidence_and_same_generation(lab, capsys, monkeypatch, method):
+    if method == "auto":
+        monkeypatch.setattr(persist, "auto_select_method", lambda _c: ("udev", None, None, False))
     identifier = install(lab, method, "--oneshot")
     out = capsys.readouterr().out
     assert "One-shot EDID verified on this boot" in out
@@ -743,7 +749,7 @@ def test_cli_replaces_a_confirmed_one_shot_using_its_verified_display_baseline(l
     assert main([*args, "--dry-run"]) == 0
     preview = capsys.readouterr().out
     assert f"--previous-installation-id {prior}" in preview
-    assert "confirmed one-shot rule" in preview and "restore the prior installation" in preview
+    assert "restore the prior installation" in preview
     pin, = re.findall(r"--review-sha256 ([0-9a-f]{64}) --confirm$", preview, re.M)
     assert main([*args, "--confirm"]) == 64
     assert main([*args, "--previous-installation-id", "0" * 32, "--confirm"]) == 64
@@ -842,7 +848,7 @@ def test_lockdown_and_missing_debugfs_block_explicit_preview(lab, method, monkey
     args = ["persist", PORT, str(lab.file), "--method", method, "--dry-run"]
     monkeypatch.setattr(persist, "detect_lockdown_mode", lambda: "integrity")
     assert main(args) == 1
-    assert "--method=firmware" in capsys.readouterr().err
+    assert "firmware installation" in capsys.readouterr().err
     monkeypatch.setattr(persist, "detect_lockdown_mode", lambda: None)
     monkeypatch.setattr(persist, "probe_debugfs_writable", lambda path: False)
     assert main(args) == 1
@@ -1077,3 +1083,105 @@ def test_mixed_boot_group_checks_selection_and_combined_limit_before_access(boot
     assert not checks
     assert main([*args, *approval]) != 0
     assert checks == ["persist-group", "unpersist-group"]
+
+
+def test_grace_revert_ignores_invocation_id_env(monkeypatch):
+    seen: list[bool] = []
+
+    def fake_revert(connector, **kwargs):
+        seen.append(kwargs["emergency_fallback"])
+        return "ok"
+
+    monkeypatch.setenv("INVOCATION_ID", "unit-invocation-123")
+    monkeypatch.setattr(persist, "run_grace_revert", fake_revert)
+    assert main(["grace-revert", PORT, "--installation-id", "a" * 32]) == 0
+    assert main(["grace-revert", PORT, "--installation-id", "a" * 32, "--emergency-fallback"]) == 0
+    assert seen == [False, True]
+
+
+def test_persist_status_text_formats_contract_d_without_raw_dicts_or_tokens(monkeypatch, capsys):
+    second = "card1-DP-2"
+    sha_full = "ab" * 32
+    monkeypatch.setattr(system, "list_drm_connectors", lambda: [PORT, second])
+    monkeypatch.setattr(persist, "list_installations", lambda: [])
+    monkeypatch.setattr(persist, "preflight_install", lambda connector: ("systemd", None, None, False))
+
+    def fake_status(connector):
+        base = {
+            "installation_id": None,
+            "installed_method": None,
+            "activation": "none",
+            "pending_confirmation": False,
+            "apply_verified": False,
+            "backup_verified": None,
+            "backup_path": None,
+            "issues": [],
+            "access_notes": [],
+            "desktop_environment": "XFCE",
+            "host_environment": {
+                "kind": "steamos",
+                "ostree_booted": False,
+                "steamos": True,
+                "usr_readonly": True,
+                "firmware_dir_readonly": True,
+                "recommended_install_prefix": "/var/opt/edid-wizard",
+                "firmware_supported": False,
+                "firmware_refusal_reason": "SteamOS replaces /lib/firmware on updates.",
+            },
+            "secure_boot": {
+                "enabled": True,
+                "uki_signer": "sbctl",
+                "can_rebuild_uki": False,
+                "reason": "Keys not enrolled.",
+            },
+            "persisted_hex": None,
+            "effective_hex": None,
+            "loaded_hex": None,
+            "state_label": "mismatch_needs_investigation",
+            "display_state_label": "Needs attention",
+            "quarantined_trials": [{"path": "/var/lib/edid-wizard/q", "reason": "link failed"}],
+            "reboot_witnesses": [{"kind": "deadline_reboot", "path": "/var/lib/edid-wizard/w"}],
+            "temporary_override_active": True if connector == PORT else None,
+            "temporary_override_sha256": sha_full if connector == PORT else None,
+            "edid_read_error": "display returned empty EDID" if connector == second else None,
+        }
+        return base
+
+    monkeypatch.setattr(persist, "get_persistence_status", fake_status)
+    assert main(["persist-status"]) == 0
+    text = capsys.readouterr().out
+    assert text.count("Desktop environment: XFCE") == 1
+    assert text.count("Host environment: SteamOS") == 1
+    assert text.count("Secure Boot: enabled") == 1
+    assert "Needs attention" in text
+    assert "mismatch_needs_investigation" not in text
+    assert "{'" not in text
+    assert "unknown" not in text.lower()
+    assert sha_full not in text and sha_full[:12] in text
+    assert "Temporary override: active" in text
+    assert "Temporary override: not checked" in text
+    assert "display returned empty EDID" in text
+    assert "link failed" in text
+    assert "deadline reboot" in text
+
+    assert main(["persist-status", PORT, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    item = payload["connectors"][0]
+    assert item["state_label"] == "mismatch_needs_investigation"
+    assert item["display_state_label"] == "Needs attention"
+    assert item["temporary_override_active"] is True
+    assert item["temporary_override_sha256"] == sha_full
+    assert item["quarantined_trials"] and item["reboot_witnesses"]
+
+
+def test_persist_formats_empty_edid_error(tmp_path, monkeypatch, caplog):
+    candidate = tmp_path / "cand.bin"
+    candidate.write_bytes(display_variant())
+    monkeypatch.setattr(system, "read_edid_from_drm", lambda c: (_ for _ in ()).throw(
+        system._EmptyEdid(f"EDID file is empty for connector: {c}"),
+    ))
+    monkeypatch.setattr(system, "connector_connected", lambda c: False)
+    assert main(["persist", PORT, str(candidate), "--dry-run"]) == 1
+    message = " ".join(r.getMessage() for r in caplog.records)
+    assert f"No display is currently detected on {PORT}" in message
+    assert "EDID file is empty" not in message

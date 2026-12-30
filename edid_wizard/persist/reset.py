@@ -104,7 +104,10 @@ def _capture_owner(connector: str, roots: Paths) -> tuple[Installation, Transact
     if record is None:
         writer = next((p for p in _writer_paths(roots, connector) if regular_file(p) is not None), None)
         detail = f". Preserving {writer}" if writer else ""
-        raise ConfirmGateError(f"No installation owner is available for {connector}{detail}")
+        raise ConfirmGateError(
+            f"No installation owner is available for {connector}{detail}. "
+            f"Run sudo edid-wizard persist-status {connector} as administrator before manual cleanup."
+        )
     # The record cannot choose the directories operated on by a bulk removal.
     # Ignore unused method defaults, which may differ for a custom installation.
     expected = replace(record, roots=roots)
@@ -132,7 +135,10 @@ def _capture_owner(connector: str, roots: Paths) -> tuple[Installation, Transact
     if record.oneshot and not confirmed_oneshot(record) and (
         record.activation != "applied" or not witnessed(record, record.boot)
     ):
-        raise ConfirmGateError(f"Cannot identify the one-shot evidence for {connector}")
+        raise ConfirmGateError(
+            f"Cannot identify the one-shot evidence for {connector}. "
+            f"Remove it with sudo edid-wizard unpersist {connector} --confirm."
+        )
     if os.name == "posix":
         for path, before in tx.previous.items():
             if before and (before.owner[0] not in (0, os.getuid()) or before.mode & 0o022):

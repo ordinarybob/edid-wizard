@@ -75,3 +75,36 @@ class ConfirmGateError(ValueError, PersistError):
     unreadable current boot_id, and the last_apply != current_bootid
     boot-mismatch gate.
     """
+
+
+def format_empty_edid_error(
+    connector: str,
+    *,
+    connected: bool | None = None,
+    driver: str | None = None,
+) -> str:
+    """Return a plain-English, actionable message when DRM reports zero EDID bytes."""
+    if connected is False:
+        return (
+            f"No display is currently detected on {connector}, so Linux returned no EDID data. "
+            "Check the cable and power on the monitor or TV, then click Identify displays "
+            "(or run `edid-wizard read-all` in a terminal). "
+            "If you previously saved a backup, open it with Open file."
+        )
+    driver_note = f" (driver: {driver})" if driver else ""
+    if connected is True:
+        return (
+            f"Linux reports {connector} as connected{driver_note}, but its EDID data is empty. "
+            "This usually happens when the display is asleep, an AVR/KVM/dock is not passing EDID, "
+            "or a driver failed to probe the screen. Wake the display or replug the cable and try again. "
+            "To inspect saved overrides or capture raw bytes, run "
+            f"`sudo edid-wizard override-status {connector}` or "
+            f"`edid-wizard read {connector} --raw` (or open a backup file with Open file)."
+        )
+    return (
+        f"Linux did not return any EDID data for {connector}{driver_note}. "
+        "The port may be disconnected, asleep, or blocked by an adapter/AVR. "
+        "Check the cable and power, refresh displays, or run "
+        f"`sudo edid-wizard override-status {connector}` / `edid-wizard read {connector} --raw` "
+        "to diagnose the port. You can also open a previously saved EDID backup with Open file."
+    )

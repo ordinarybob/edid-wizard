@@ -334,10 +334,13 @@ class TestPart2SafeDefaultPersistAndWitness:
             PORT, confirm=True, expected_installation_id=status["installation_id"], **lab.options("systemd"),
         )
 
-        # Without systemd, default udev persist chooses --oneshot automatically.
+        # Without systemd, unflagged udev persist refuses instead of running an uncountdowned live write.
         capsys.readouterr()
         monkeypatch.setattr("edid_wizard.persist._paths.uses_systemd_udev", lambda: False)
-        assert cli.main(["persist", PORT, str(cand_file), "--method", "udev", "--dry-run"]) == 0
+        assert cli.main(["persist", PORT, str(cand_file), "--method", "udev", "--dry-run"]) == 64
+        err_text = capsys.readouterr().err
+        assert "--oneshot" in err_text and "--no-grace" in err_text
+        assert cli.main(["persist", PORT, str(cand_file), "--method", "udev", "--oneshot", "--dry-run"]) == 0
         assert "udev trial" in capsys.readouterr().out.lower()
 
         # Flag conflict checks.
@@ -1643,6 +1646,9 @@ class TestPart8NonDdcDriverAndEmergencyBaselineReplay:
         # Display is NOT left with 0 bytes: pre-trial baseline EDID is active!
         assert env.connectors[PORT]["edid"].read_bytes() == DISPLAY
         assert env.connectors[PORT]["override"].read_bytes() == DISPLAY
+        assert snap.emergency_baseline_replayed is True
+        with pytest.raises(ValueError, match=r"newer override.*clear-override"):
+            system._check_restore_slot(snap, DISPLAY)
 
 
 # ===========================================================================
@@ -2004,11 +2010,17 @@ class TestE1Stage1LiveSafetyAndRelight:
         )
         assert not (rules_dir / f"92-edid-wizard-live-{PORT}.rules").exists()
 
-        # Rule includes ENV{HOTPLUG}=="1" and rejects whitespace in paths.
+        # Rule includes ENV{HOTPLUG}=="1", ENV{PROPERTY}=="", connector narrowing, and rejects whitespace.
         rule = _live_guard.render_live_guard_rule(
             PORT, "/usr/bin/python3", runtime_dir=str(run_dir), volatile_rules_dir=str(rules_dir),
         )
-        assert 'ENV{HOTPLUG}=="1"' in rule
+        connector_lines = [line for line in rule.splitlines() if f'KERNEL=="{PORT}"' in line]
+        card_lines = [line for line in rule.splitlines() if 'KERNEL=="card0"' in line]
+        assert len(connector_lines) == 1
+        assert len(card_lines) == 3
+        assert all('ENV{HOTPLUG}=="1"' in line and 'ENV{PROPERTY}==""' in line for line in card_lines)
+        assert "$attr{card0-HDMI-A-1/connector_id}" in rule
+        assert "/bin/grep -Fxq 'connector[$env{CONNECTOR}]: HDMI-A-1'" in rule
         with pytest.raises(ValueError, match="Unsafe python_path"):
             _live_guard.render_live_guard_rule(PORT, "/opt/my venv/python")
         assert not _live_guard.arm_live_override_guard(
@@ -2304,3 +2316,16 @@ class TestE1Stage1LiveSafetyAndRelight:
         env.connectors[PORT]["force"].unlink()
         assert system.apply_emergency_baseline_edid(PORT, DISPLAY, drm_base=str(env.drm), debug_base=str(env.debug))
         assert env.connectors[PORT]["override"].read_bytes() == DISPLAY
+
+    def test_relight_failure_logged_at_warning_level(self, caplog, monkeypatch):
+        monkeypatch.setattr(
+            _relight,
+            "recover_display_output",
+            Mock(side_effect=RuntimeError("compositor busy")),
+        )
+        with caplog.at_level("WARNING", logger="edid_wizard.system"):
+            system._run_relight_queue([(PORT, None, "/tmp/fake-drm", False)])
+        assert any(
+            rec.levelname == "WARNING" and "compositor busy" in rec.getMessage() and PORT in rec.getMessage()
+            for rec in caplog.records
+        )

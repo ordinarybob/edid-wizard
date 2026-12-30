@@ -159,7 +159,10 @@ def test_reset_all_reviews_disconnected_mixed_owners_and_keeps_backups(lab, monk
     assert all(call.args[0][:2] == ["systemctl", "is-enabled"] for call in lab.services.run.call_args_list)
     entries = {item["connector"]: item for item in preview["installations"]}
     assert list(entries) == sorted([PORT, FIRST, SECOND, port, rehearsal])
-    assert entries[port]["mode"] == ("confirmed one-shot" if confirmed else "one-shot trial")
+    assert entries[port]["mode"] == ("ordinary" if confirmed else "one-shot trial")
+    if confirmed:
+        assert lab.roots.primary(port, "udev", oneshot=False)[1].exists()
+        assert not lab.roots.primary(port, "udev", oneshot=True)[1].exists()
     assert entries[rehearsal]["mode"] == "rehearsal" and not entries[rehearsal]["backups"]
     assert set(entries[FIRST]["backups"]) == {str(service.backup_path), str(trial.backup_path)}
     assert entries[PORT]["method"] == "firmware" and entries[SECOND]["method"] == "udev"

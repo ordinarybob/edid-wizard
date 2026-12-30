@@ -38,6 +38,7 @@ from ..editor import MAX_PLAN_BYTES, strict_json
 from ..interchange import MAX_INPUT_BYTES
 from ..layout import MAX_EDID
 from ..persist._io import encode_json
+from ..persist._state import admin_cli
 from ..system import OverrideRollbackError
 from . import listener_config
 
@@ -88,7 +89,9 @@ _SAFE_POLKIT_ERROR_KEYS: frozenset[str] = frozenset({
     "trigger_fired",
 })
 _EXIT_CODE_RE = re.compile(r":\s*exit\s+(\d+)\b")
-_REDACT_PATH_RE = re.compile(r"/(?:home|root|tmp|var/tmp|private)/[^\s'\",;:)\]]+")
+_REDACT_PATH_RE = re.compile(
+    r"/(?:home|root|tmp|var/tmp|var/lib|private|mnt|media|opt|srv|run)/[^\s'\",;:)\]]+"
+)
 _SECRET_TERM_RE = re.compile(
     r"\b(?:password|passwd|secret|token|cookie|authorization|csrf|api[_-]?key|private[_-]?key)\b",
     re.IGNORECASE,
@@ -147,13 +150,166 @@ def is_unlaunched_polkit_error(exc: BaseException) -> bool:
     return False
 
 
-def _safe_polkit_reason() -> str | None:
+_FALLBACK_POLKIT_DETAILS: dict[str, str] = {
+    "ready": "Desktop authentication (Polkit) is configured and ready.",
+    "pkexec_missing": "The pkexec program is not installed on this system.",
+    "policy_missing": "The EDID Wizard Polkit policy is not installed yet.",
+    "policy_mismatch": "The installed EDID Wizard Polkit policy does not match this version.",
+    "policy_unreadable": "The EDID Wizard Polkit policy could not be read.",
+    "policy_untrusted": "The EDID Wizard Polkit policy has unsafe ownership or permissions.",
+    "helpers_missing": "The EDID Wizard Polkit helper scripts are not installed yet.",
+    "helpers_unreadable": "The EDID Wizard Polkit helper scripts could not be read.",
+    "helpers_untrusted": "The EDID Wizard Polkit helper scripts have unsafe ownership or permissions.",
+    "helpers_not_executable": "The EDID Wizard Polkit helper scripts are not executable.",
+}
+_POLKIT_REPAIR_REASONS: frozenset[str] = frozenset({
+    "policy_missing",
+    "policy_mismatch",
+    "policy_unreadable",
+    "policy_untrusted",
+    "helpers_missing",
+    "helpers_unreadable",
+    "helpers_untrusted",
+    "helpers_not_executable",
+})
+_READ_ONLY_SUDO_ENDPOINTS: frozenset[str] = frozenset({
+    "api_installations",
+    "api_persist_status",
+    "api_read",
+})
+
+
+def describe_polkit_reason_safe(reason: str | None) -> str | None:
+    """Return plain-English guidance for a Polkit status reason without leaking private paths."""
+    if not reason:
+        return None
+    describer = getattr(_polkit, "describe_polkit_reason", None)
+    if callable(describer):
+        try:
+            detail = describer(reason)
+        except Exception:
+            detail = None
+        if isinstance(detail, str) and detail.strip():
+            return detail.strip()
+    return _FALLBACK_POLKIT_DETAILS.get(
+        reason,
+        "Desktop authentication (Polkit) is not ready for this installation.",
+    )
+
+
+def _polkit_reason_info() -> tuple[str | None, str | None]:
     if hasattr(os, "geteuid") and os.geteuid() == 0:
-        return None
+        return None, None
     try:
-        return _polkit.polkit_status().reason
+        reason = _polkit.polkit_status().reason
     except Exception:
-        return None
+        return None, None
+    if not reason:
+        return None, None
+    return reason, describe_polkit_reason_safe(reason)
+
+
+def _safe_polkit_reason() -> str | None:
+    return _polkit_reason_info()[0]
+
+
+def _default_sudo_command(cli: str) -> str:
+    endpoint = request.endpoint or ""
+    connector = (request.view_args or {}).get("connector") if request.view_args else None
+    conn_arg = connector if isinstance(connector, str) and connector else "<connector>"
+    commands: dict[str, str] = {
+        "api_write": f"sudo {cli} write {conn_arg} <file> --dry-run",
+        "api_write_group": f"sudo {cli} write-group <connector>=<file> ... --dry-run",
+        "api_trial_recovery": f"sudo {cli} restore-override <backup> --dry-run",
+        "api_persist": f"sudo {cli} persist {conn_arg} <file> --dry-run",
+        "api_persist_group": f"sudo {cli} persist-group <connector>=<file> ... --dry-run",
+        "api_unpersist": f"sudo {cli} unpersist {conn_arg} --dry-run",
+        "api_unpersist_group": f"sudo {cli} unpersist-group <connector> ... --dry-run",
+        "change_installation": (
+            f"sudo {cli} unpersist {conn_arg} --dry-run"
+            if request.path == "/api/unpersist"
+            else f"sudo {cli} confirm {conn_arg} --dry-run"
+        ),
+        "retry_service_reload": f"sudo {cli} retry-service-reload {conn_arg} --confirm",
+        "api_reset_all": f"sudo {cli} reset-all --dry-run",
+        "api_installations": f"sudo {cli} persist-status",
+        "api_installations_verify": f"sudo {cli} persist-status",
+        "api_persist_status": f"sudo {cli} persist-status {conn_arg}",
+        "api_override_status": f"sudo {cli} override-status {conn_arg}",
+        "api_installation_original": f"sudo {cli} persist-status {conn_arg}",
+        "api_read": f"sudo {cli} read {conn_arg}",
+        "api_signal_hardware": f"sudo {cli} status {conn_arg}",
+    }
+    return commands.get(endpoint, f"sudo {cli} persist-status")
+
+
+def sudo_remediation(command: str | None = None) -> dict[str, Any]:
+    """Build structured needs_sudo metadata with Polkit reason and runnable sudo command."""
+    cli = admin_cli()
+    cmd = command or getattr(g, "sudo_command", None) or _default_sudo_command(cli)
+    reason, detail = _polkit_reason_info()
+    out: dict[str, Any] = {"needs_sudo": True, "command": cmd}
+    if reason is not None:
+        out["polkit_reason"] = reason
+    if detail is not None:
+        out["polkit_detail"] = detail
+    read_only = (request.endpoint or "") in _READ_ONLY_SUDO_ENDPOINTS
+    ro_note = " Read-only status checks do not trigger a desktop Polkit prompt." if read_only else ""
+    if reason in _POLKIT_REPAIR_REASONS:
+        out["hint"] = (
+            f"Check desktop authentication with `sudo {cli} install-polkit --dry-run`, "
+            f"or run `{cmd}` in a terminal.{ro_note}"
+        )
+    elif reason == "pkexec_missing":
+        out["hint"] = f"Install pkexec for desktop authentication, or run `{cmd}` in a terminal.{ro_note}"
+    else:
+        out["hint"] = f"Run `{cmd}` in a terminal with administrator access.{ro_note}"
+    return out
+
+
+def _sanitize_public_text(
+    text: str,
+    exc: BaseException | None = None,
+    *,
+    default: str,
+) -> str:
+    """Redact private paths, exception filenames, and secret-bearing lines from public messages."""
+    first_line = text.splitlines()[0].strip() if text else ""
+    if not first_line or _SECRET_TERM_RE.search(first_line):
+        return default
+    if exc is not None:
+        for attr in ("filename", "filename2"):
+            filename = getattr(exc, attr, None)
+            if isinstance(filename, (str, bytes)):
+                fn_text = os.fsdecode(filename)
+                if fn_text:
+                    first_line = first_line.replace(fn_text, "<path>")
+    cleaned = _REDACT_PATH_RE.sub("<path>", first_line)
+    if len(cleaned) > _MAX_DIAGNOSTIC_LEN:
+        cleaned = cleaned[: _MAX_DIAGNOSTIC_LEN - 3].rstrip() + "..."
+    return cleaned
+
+
+def _plain_lockdown_message(exc: BaseException) -> str:
+    """Translate raw kernel lockdown and CLI wording into plain browser-safe text."""
+    default = (
+        "Kernel lockdown blocks direct overrides. "
+        "Choose Firmware at boot in Review installation to check support."
+    )
+    cleaned = _sanitize_public_text(str(exc), exc, default=default)
+    cleaned = re.sub(r"\bkernel_lockdown\b", "kernel lockdown", cleaned)
+    cleaned = re.sub(r"/sys/kernel/security/lockdown", "the system lockdown setting", cleaned)
+    cleaned = re.sub(
+        r"\b[Pp]review\s+--method[= ]firmware(?:\s+instead)?\.?",
+        "Choose Firmware at boot in Review installation to check support.",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"--method[= ]firmware",
+        "Firmware at boot in Review installation",
+        cleaned,
+    )
+    return cleaned
 
 
 def _safe_diagnostic_message(
@@ -172,11 +328,12 @@ def _safe_diagnostic_message(
     trusted = bool(getattr(exc, "public", False) or getattr(exc, "user_safe", False))
     if not trusted and not pattern.search(first_line):
         return default
-    filename = getattr(exc, "filename", None)
-    if isinstance(filename, (str, bytes)):
-        fn_text = os.fsdecode(filename)
-        if fn_text:
-            first_line = first_line.replace(fn_text, "<path>")
+    for attr in ("filename", "filename2"):
+        filename = getattr(exc, attr, None)
+        if isinstance(filename, (str, bytes)):
+            fn_text = os.fsdecode(filename)
+            if fn_text:
+                first_line = first_line.replace(fn_text, "<path>")
     cleaned = _REDACT_PATH_RE.sub("<path>", first_line)
     if len(cleaned) > _MAX_DIAGNOSTIC_LEN:
         cleaned = cleaned[: _MAX_DIAGNOSTIC_LEN - 3].rstrip() + "..."
@@ -204,10 +361,12 @@ def fields(value: Any, required: tuple[str, ...], optional: tuple[str, ...] = ()
         raise ValueError("Expected a JSON object")
     unknown = set(value).difference(required, optional)
     if unknown:
-        raise ValueError(f"Unexpected field {min(unknown)!r}")
+        logger.debug("Rejected unexpected request field: %s", min(unknown))
+        raise ValueError("The request contained an unrecognized setting. Reload the page and try again.")
     missing = [key for key in required if key not in value]
     if missing:
-        raise ValueError(f"Missing {', '.join(missing)}")
+        logger.debug("Rejected request missing fields: %s", ", ".join(missing))
+        raise ValueError("A required field is missing from the request. Reload the page and try again.")
     return value
 
 
@@ -236,20 +395,22 @@ def hex_data(data: dict[str, Any], field: str) -> bytes:
     value = data.get(field)
     if (not isinstance(value, str) or not 0 < len(value) <= 2 * MAX_EDID
             or len(value) % 2 or not re.fullmatch("[0-9a-fA-F]+", value)):
-        raise ValueError(f"Invalid hex string in {field}. Expected a complete EDID.")
+        logger.debug("Invalid EDID hex payload in field %s", field)
+        raise ValueError("Expected a valid complete EDID in hexadecimal format.")
     return bytes.fromhex(value)
 
 
 def flag(data: dict[str, Any], key: str) -> bool:
     value = data.get(key, False)
     if not isinstance(value, bool):
-        raise ValueError(f"{key} must be a boolean")
+        logger.debug("Non-boolean value supplied for flag %s", key)
+        raise ValueError("Expected a boolean (true or false) option.")
     return value
 
 
 def confirmed(data: dict[str, Any]) -> None:
     if not flag(data, "confirm"):
-        raise ValueError("Explicit confirm=true is required")
+        raise ValueError("Explicit confirmation is required before continuing.")
 
 
 def privilege(action: str) -> None:
@@ -525,7 +686,7 @@ def _local_failure(app: Flask) -> str | None:
         return "host"
     origin = request.headers.get("Origin")
     if origin is not None and origin.lower() != f"{request.scheme}://{host}":
-        return "origin"
+        return "origin_null" if origin.lower() == "null" else "origin_mismatch"
     return None
 
 
@@ -534,7 +695,9 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
     status, code, message = 500, "internal_error", "The request failed. Check the current display state."
     extra: dict[str, Any] = {}
     if isinstance(exc, HTTPException):
-        status, code, message = exc.code or 500, exc.name.lower().replace(" ", "_"), exc.description or exc.name
+        status, code = exc.code or 500, exc.name.lower().replace(" ", "_")
+        raw_desc = (exc.description or exc.name).splitlines()[0].strip()
+        message = _REDACT_PATH_RE.sub("<path>", raw_desc) if raw_desc else exc.name
     elif isinstance(exc, system.RecoveryUnverified):
         return 500, exc.details()
     elif isinstance(exc, _polkit.PolkitCancelledError):
@@ -543,7 +706,11 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
     elif isinstance(exc, _polkit.PolkitHelperError):
         status = exc.status_code if 400 <= exc.status_code <= 599 else 500
         code = exc.code or "polkit_helper_error"
-        message = str(exc) or "The privileged helper reported an error."
+        message = _sanitize_public_text(
+            str(exc),
+            exc,
+            default="The privileged helper reported an error.",
+        )
         if isinstance(exc.payload, dict):
             for key in _SAFE_POLKIT_ERROR_KEYS:
                 if key in exc.payload:
@@ -555,22 +722,41 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
                 if reason is not None:
                     extra["polkit_reason"] = reason
     elif isinstance(exc, (OverrideRollbackError, PersistenceRollbackError)):
-        code, message = "rollback_failed", str(exc)
+        code = "rollback_failed"
+        message = str(exc).splitlines()[0].strip() or (
+            "Rollback did not finish cleanly. Check the current display state and backup."
+        )
         extra["rollback_failed"] = True
     elif isinstance(exc, LockdownActiveError):
-        status, code, message = 403, "kernel_lockdown", str(exc)
+        status, code, message = 403, "kernel_lockdown", _plain_lockdown_message(exc)
     elif isinstance(exc, PermissionError) and is_lockdown_permission_error(exc, exc.filename):
         status, code = 403, "kernel_lockdown"
-        message = "Kernel lockdown blocks direct overrides. Preview a firmware installation to check support."
+        message = (
+            "Kernel lockdown blocks direct overrides. "
+            "Choose Firmware at boot in Review installation to check support."
+        )
     elif isinstance(exc, ConfirmGateError):
-        status, code, message = 409, "confirmation_refused", str(exc)
+        status, code = 409, "confirmation_refused"
+        message = _sanitize_public_text(
+            str(exc),
+            exc,
+            default="Confirmation was refused. Refresh status and review again.",
+        )
     elif isinstance(exc, (NoSupportedBootloaderError, NoSupportedInitramfsError)):
-        status, code, message = 409, "unsupported_backend", str(exc)
+        status, code = 409, "unsupported_backend"
+        message = _sanitize_public_text(
+            str(exc),
+            exc,
+            default="No supported boot manager or boot image tool was found.",
+        )
     elif isinstance(exc, PermissionError):
         status, code = 403, "permission_denied"
         message = _safe_diagnostic_message(
             exc,
-            default="Access denied. Check permissions and inspect the current state before retrying.",
+            default=(
+                f"Access denied. Check permissions or run `sudo {admin_cli()} persist-status` in a terminal "
+                "(read-only status checks do not trigger a desktop Polkit prompt)."
+            ),
             pattern=_PERMISSION_DIAGNOSTIC_RE,
         )
     elif isinstance(exc, FileNotFoundError):
@@ -597,6 +783,7 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
             status, code = 409, "unsupported_backend"
         else:
             code = "bootloader_error" if is_bootloader else "initramfs_error"
+            extra["hint"] = f"Check installation and recovery details with `sudo {admin_cli()} persist-status`."
     elif isinstance(exc, subprocess.TimeoutExpired):
         status, code = 504, "backend_timeout"
         message = "A system command timed out. Check the current state before retrying."
@@ -626,9 +813,19 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
         else:
             message = _safe_diagnostic_message(exc, default=default_os)
     elif isinstance(exc, ValueError):
-        status, code, message = 400, "invalid_request", str(exc)
+        status, code = 400, "invalid_request"
+        message = _sanitize_public_text(
+            str(exc),
+            exc,
+            default="The request could not be processed. Check your inputs and try again.",
+        )
     elif isinstance(exc, PersistError):
-        code, message = "persistence_error", str(exc)
+        code = "persistence_error"
+        message = _sanitize_public_text(
+            str(exc),
+            exc,
+            default="The persistence operation failed. Check installation status before retrying.",
+        )
     return status, {"error": message, "code": code, **extra}
 
 
@@ -653,16 +850,24 @@ def protect(app: Flask) -> None:
         local_error = _local_failure(app)
         if local_error is not None:
             g.refusal = "host_not_allowed"
-            if local_error == "origin":
+            if local_error == "origin_null":
                 abort(
                     403,
-                    "Your browser blocked or omitted the local page origin for this request. "
-                    "Reload the page or re-launch EDID Wizard.",
+                    "Your browser sent Origin: null for this request (often caused by strict privacy "
+                    "settings or an extension). Open the exact local EDID Wizard URL in a standard tab "
+                    "or allow origin headers for localhost; reloading alone will not fix this.",
+                )
+            if local_error == "origin_mismatch":
+                abort(
+                    403,
+                    "This request came from a different origin than the local EDID Wizard address. "
+                    "Open the exact loopback URL printed at launch in a standard tab.",
                 )
             abort(
                 403,
-                "Open the URL from your terminal or re-launch EDID Wizard from your application menu. "
-                "Only requests to this computer's local editor address are allowed.",
+                "Open the URL from your terminal or click Stop server in any existing EDID Wizard tab "
+                "before re-launching from your application menu. Only requests to this computer's local "
+                "editor address are allowed.",
             )
         if request.args and not (request.endpoint == "api_persist_status" and request.method == "GET"):
             abort(400, "This endpoint does not accept query parameters.")
@@ -676,8 +881,9 @@ def protect(app: Flask) -> None:
         if request.endpoint not in ("index", "api_login", "api_csrf_token") and not session.get("owner"):
             abort(
                 401,
-                "Your local session is not signed in. Re-launch EDID Wizard from your application menu "
-                "or open the launch link from your terminal.",
+                "Your local session is not signed in. Click Stop server in any existing EDID Wizard tab "
+                "before re-launching from your application menu (a new launch starts a fresh session "
+                "without earlier drafts or trial history), or open the launch link from your terminal.",
             )
         if "csrf_token" not in session:
             session.update(origin=request.host_url, csrf_token=secrets.token_urlsafe(32))
@@ -703,7 +909,9 @@ def protect(app: Flask) -> None:
         if not matches(data["token"], app.config.get("EDID_WIZARD_AUTH_TOKEN")):
             abort(
                 401,
-                "Invalid launch token. Re-launch EDID Wizard or use the current launch link from your terminal.",
+                "Invalid launch token. Click Stop server in any existing EDID Wizard tab before "
+                "re-launching from your application menu (a new launch starts a fresh session), "
+                "or use the current launch link from your terminal.",
             )
         session.clear()
         session.update(origin=request.host_url, owner=secrets.token_hex(24), csrf_token=secrets.token_urlsafe(32))
@@ -723,21 +931,22 @@ def protect(app: Flask) -> None:
             details["error"] = details["error"].rstrip(".") + ". No changes were committed."
         if status == 413:
             details.update(code="payload_too_large", error="Use an EDID file up to 4 MiB or JSON up to 1 MiB.")
+        error_extra = getattr(g, "error_extra", None)
+        if isinstance(error_extra, dict):
+            for key, value in error_extra.items():
+                details.setdefault(key, value)
         if (
             isinstance(exc, PermissionError)
             and not isinstance(exc, _polkit.PolkitCancelledError)
             and getattr(g, "privilege_check", False)
         ):
-            details["needs_sudo"] = True
             details["error"] = "This operation requires administrator access. Nothing was applied."
-            reason = _safe_polkit_reason()
-            if reason is not None:
-                details["polkit_reason"] = reason
+            details.update(sudo_remediation())
         elif status == 403 and getattr(g, "needs_sudo", False) and not isinstance(exc, _polkit.PolkitCancelledError):
-            details["needs_sudo"] = True
-            reason = _safe_polkit_reason()
-            if reason is not None:
-                details["polkit_reason"] = reason
+            details.update(sudo_remediation())
+        elif details.get("needs_sudo") is True and not isinstance(exc, _polkit.PolkitCancelledError):
+            for key, value in sudo_remediation().items():
+                details.setdefault(key, value)
         return jsonify(**details, status=status, success=False, request_id=getattr(g, "request_id", None)), status
 
     @app.after_request

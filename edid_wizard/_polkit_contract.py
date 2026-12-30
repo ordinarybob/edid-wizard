@@ -29,6 +29,7 @@ LIVE_OPERATIONS: frozenset[str] = frozenset({
     "override_status",
     "validate_delivery",
     "preflight_removal",
+    "preflight_reset_all",
 })
 PERSIST_OPERATIONS: frozenset[str] = frozenset({
     "persist",
@@ -37,6 +38,7 @@ PERSIST_OPERATIONS: frozenset[str] = frozenset({
     "unpersist_group",
     "confirm",
     "retry_service_reload",
+    "reset_all",
 })
 
 MAX_HELPER_REQUEST_BYTES = 2 * 1024 * 1024

@@ -28,6 +28,47 @@ from ._http import (
 )
 
 _FINAL = ("kept", "reverted", "failed", "rollback_failed")
+_HOST_DRM_BASE = "/sys/class/drm"
+_SIGNAL_SETTLE_MAX_SECONDS = 0.8
+_SIGNAL_SETTLE_POLL_INTERVAL = 0.2
+_SIGNAL_SETTLE_FIELDS: tuple[str, ...] = (
+    "width",
+    "height",
+    "refresh_hz",
+    "bpc",
+    "pixel_format",
+    "hdr_active",
+    "vrr_active",
+    "dpms",
+    "link_status",
+    "link_rate",
+    "dsc_active",
+)
+_MERGE_SIGNAL_FIELDS: tuple[str, ...] = (
+    "connected",
+    "enabled",
+    "dpms",
+    "driver",
+    "width",
+    "height",
+    "refresh_hz",
+    "bpc",
+    "max_bpc",
+    "pixel_format",
+    "colorspace",
+    "framebuffer_format",
+    "hdr_active",
+    "hdr_format",
+    "vrr_capable",
+    "vrr_active",
+    "vrr_mode",
+    "link_status",
+    "link_rate",
+    "dsc_active",
+    "scale",
+    "preferred_mode",
+    "compositor",
+)
 _SESSION_ENV_ALLOWLIST: tuple[str, ...] = (
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
@@ -93,6 +134,95 @@ def _safe_read_signal(connector: str) -> _signal.SignalReading | None:
     try:
         return _signal.read_live_signal(connector)
     except Exception:
+        return None
+
+
+_DEFAULT_READ_LIVE_SIGNAL = _signal.read_live_signal
+_DEFAULT_SAFE_READ_SIGNAL = _safe_read_signal
+
+
+def read_local_compositor_signal(connector: str) -> _signal.SignalReading | None:
+    """Read unprivileged compositor signal telemetry with debugfs explicitly disabled."""
+    try:
+        params = inspect.signature(_signal.read_live_signal).parameters
+        accepts_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+        kwargs: dict[str, Any] = {}
+        if "allow_debugfs" in params:
+            kwargs["allow_debugfs"] = False
+        elif "include_debugfs" in params:
+            kwargs["include_debugfs"] = False
+        elif accepts_var_kw:
+            kwargs["allow_debugfs"] = False
+        if "allow_compositor" in params or accepts_var_kw:
+            kwargs["allow_compositor"] = True
+        return _signal.read_live_signal(connector, **kwargs)
+    except Exception:
+        return None
+
+
+def merge_signal_readings_safe(
+    root_reading: _signal.SignalReading,
+    local_reading: _signal.SignalReading | None,
+) -> _signal.SignalReading:
+    """Merge local compositor fields into a root/debugfs signal reading safely."""
+    if local_reading is None:
+        return root_reading
+    merger = getattr(_signal, "merge_signal_readings", None)
+    if callable(merger):
+        try:
+            merged_result = merger(root_reading, local_reading)
+            if isinstance(merged_result, _signal.SignalReading):
+                return merged_result
+        except Exception:
+            pass
+    from dataclasses import replace
+
+    updates: dict[str, Any] = {}
+    for field_name in _MERGE_SIGNAL_FIELDS:
+        root_val = getattr(root_reading, field_name, None)
+        local_val = getattr(local_reading, field_name, None)
+        if root_val is None and local_val is not None:
+            updates[field_name] = local_val
+    merged_sources = tuple(dict.fromkeys((*root_reading.sources, *local_reading.sources)))
+    if merged_sources != root_reading.sources:
+        updates["sources"] = merged_sources
+    if not root_reading.debugfs_enriched and local_reading.debugfs_enriched:
+        updates["debugfs_enriched"] = True
+    if updates:
+        merged = replace(root_reading, **updates)
+        try:
+            return replace(merged, summary=_signal.format_signal_summary(merged))
+        except Exception:
+            return merged
+    return root_reading
+
+
+def _should_settle_signal(connectors: Sequence[str]) -> bool:
+    if _safe_read_signal is not _DEFAULT_SAFE_READ_SIGNAL:
+        return False
+    if _signal.read_live_signal is not _DEFAULT_READ_LIVE_SIGNAL:
+        return False
+    return any(os.path.isdir(os.path.join(_HOST_DRM_BASE, name)) for name in connectors)
+
+
+def _should_capture_local_polkit_signal(connector: str) -> bool:
+    if _signal.read_live_signal is not _DEFAULT_READ_LIVE_SIGNAL:
+        return True
+    return os.path.isdir(os.path.join(_HOST_DRM_BASE, connector))
+
+
+def _signal_fingerprint(reading: _signal.SignalReading | None) -> tuple[Any, ...]:
+    if reading is None:
+        return ()
+    return tuple(getattr(reading, field_name, None) for field_name in _SIGNAL_SETTLE_FIELDS)
+
+
+def _parse_signal_dict(raw: Any) -> _signal.SignalReading | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return _signal.SignalReading.from_dict(raw)
+    except (KeyError, TypeError, ValueError):
         return None
 
 
@@ -259,6 +389,7 @@ class Trial:
         self.connectors = frozenset(edit.connector for edit in edits)
         self.trial_id = secrets.token_urlsafe(24)
         self._via_polkit = via_polkit
+        self._local_before_signals: dict[str, _signal.SignalReading | None] = {}
         self._metadata: dict[str, str] = {}
         # Trials owns these counters under its registry lock. A later trial
         # invalidates earlier approvals even if undo restores identical bytes.
@@ -350,19 +481,48 @@ class Trial:
             target["signal_after"] = after.to_dict() if after is not None else None
             target["signal_diff"] = diff.to_dict() if diff is not None else None
 
-    def _apply_polkit_signals(self, raw_signals: Any) -> None:
-        if not isinstance(raw_signals, dict):
+    def _apply_polkit_signals(
+        self,
+        raw_signals: Any,
+        local_after_map: dict[str, _signal.SignalReading | None] | None = None,
+    ) -> None:
+        after_locals = local_after_map or {}
+        if not isinstance(raw_signals, dict) and not self._local_before_signals and not after_locals:
             return
+        signals_map = raw_signals if isinstance(raw_signals, dict) else {}
         for target in self._targets:
-            entry = raw_signals.get(target["connector"])
+            connector = target["connector"]
+            entry = signals_map.get(connector)
+            entry_dict = entry if isinstance(entry, dict) else {}
+            raw_before = entry_dict.get("before")
+            raw_after = entry_dict.get("after")
+            raw_diff = entry_dict.get("diff")
+
+            local_before = self._local_before_signals.get(connector)
+            local_after = after_locals.get(connector)
+
+            if local_before is not None or local_after is not None:
+                before_reading = _parse_signal_dict(raw_before)
+                after_reading = _parse_signal_dict(raw_after)
+                if before_reading is not None and local_before is not None:
+                    before_reading = merge_signal_readings_safe(before_reading, local_before)
+                elif before_reading is None:
+                    before_reading = local_before
+                if after_reading is not None and local_after is not None:
+                    after_reading = merge_signal_readings_safe(after_reading, local_after)
+                elif after_reading is None:
+                    after_reading = local_after
+                target["signal_before"] = before_reading.to_dict() if before_reading is not None else None
+                target["signal_after"] = after_reading.to_dict() if after_reading is not None else None
+                diff = _safe_diff_signals(before_reading, after_reading)
+                target["signal_diff"] = diff.to_dict() if diff is not None else None
+                continue
+
             if not isinstance(entry, dict):
                 continue
-            before = entry.get("before")
-            after = entry.get("after")
-            diff = entry.get("diff")
-            target["signal_before"] = before if isinstance(before, dict) else None
-            target["signal_after"] = after if isinstance(after, dict) else None
-            target["signal_diff"] = diff if isinstance(diff, dict) else None
+            target["signal_before"] = raw_before if isinstance(raw_before, dict) else None
+            target["signal_after"] = raw_after if isinstance(raw_after, dict) else None
+            target["signal_diff"] = raw_diff if isinstance(raw_diff, dict) else None
 
     def awaits_recovery(self, connector: str) -> bool:
         with self._lock:
@@ -394,6 +554,42 @@ class Trial:
             target = next(row for row in self._targets if row["connector"] == connector)
             target["recovery"] = {"action": action, "backup_path": backup}
 
+    def _settle_direct_signals(
+        self,
+        edits: list[system.DisplayEdit],
+        before_map: dict[str, _signal.SignalReading | None],
+        after_map: dict[str, _signal.SignalReading | None],
+    ) -> None:
+        """Refresh signal_after briefly on real host DRM while the trial stays pending."""
+        connectors = [edit.connector for edit in edits]
+        if not _should_settle_signal(connectors):
+            return
+        host_connectors = [name for name in connectors if os.path.isdir(os.path.join(_HOST_DRM_BASE, name))]
+        if not host_connectors:
+            return
+        settle_deadline = time.monotonic() + min(_SIGNAL_SETTLE_MAX_SECONDS, float(self.timeout))
+        while True:
+            with self._lock:
+                if self._state != "pending":
+                    return
+                remaining = settle_deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                self._lock.wait(min(_SIGNAL_SETTLE_POLL_INTERVAL, remaining))
+                if self._state != "pending":
+                    return
+            updated: dict[str, _signal.SignalReading | None] = {}
+            for name in host_connectors:
+                candidate = _safe_read_signal(name)
+                if candidate is not None and _signal_fingerprint(candidate) != _signal_fingerprint(after_map.get(name)):
+                    updated[name] = candidate
+            if updated:
+                after_map.update(updated)
+                with self._lock:
+                    if self._state != "pending":
+                        return
+                    self._apply_direct_signals(before_map, after_map)
+
     def _run_direct(self, edits: list[system.DisplayEdit]) -> None:
         before_map = {edit.connector: _safe_read_signal(edit.connector) for edit in edits}
         with _write(edits, timeout=self.timeout) as (snapshots, keep):
@@ -403,10 +599,15 @@ class Trial:
                     raise ValueError("The verified display does not match the reviewed target")
                 self._apply_direct_signals(before_map, after_map)
                 # A shutdown request may already be restoring this trial.
-                if self._state == "starting":
+                entered_pending = self._state == "starting"
+                if entered_pending:
                     self._deadline = time.monotonic() + self.timeout
                     self._state = "pending"
                     self._lock.notify_all()
+            if entered_pending:
+                self._settle_direct_signals(edits, before_map, after_map)
+            with self._lock:
+                if self._state == "pending":
                     self._lock.wait_for(
                         lambda: self._state != "pending", max(0.0, self._deadline - time.monotonic())
                     )
@@ -424,11 +625,15 @@ class Trial:
             self._lock.notify_all()
 
     def _enter_polkit_pending(self, edits: list[system.DisplayEdit], pending_data: dict[str, Any]) -> None:
+        local_after_map: dict[str, _signal.SignalReading | None] = {}
+        for edit in edits:
+            if _should_capture_local_polkit_signal(edit.connector):
+                local_after_map[edit.connector] = read_local_compositor_signal(edit.connector)
         with self._lock:
             raw_snapshots = pending_data.get("snapshots")
             if not isinstance(raw_snapshots, list) or not self._recovery_from_polkit(edits, raw_snapshots):
                 raise ValueError("The verified display does not match the reviewed target")
-            self._apply_polkit_signals(pending_data.get("signals"))
+            self._apply_polkit_signals(pending_data.get("signals"), local_after_map)
             # A shutdown request may already be restoring this trial.
             if self._state == "starting":
                 self._deadline = time.monotonic() + self.timeout
@@ -490,6 +695,9 @@ class Trial:
 
     def _run_polkit(self, edits: list[system.DisplayEdit]) -> None:
         edit_dicts = _polkit_edit_dicts(edits)
+        for edit in edits:
+            if _should_capture_local_polkit_signal(edit.connector):
+                self._local_before_signals[edit.connector] = read_local_compositor_signal(edit.connector)
         session = _polkit.PolkitLiveTrialSession()
         try:
             pending_data = _start_polkit_session(session, edit_dicts, self.timeout)
@@ -663,6 +871,9 @@ class Trials:
             self._mutations.update(trial.connectors)
 
         released = False
+        for edit in edits:
+            if _should_capture_local_polkit_signal(edit.connector):
+                trial._local_before_signals[edit.connector] = read_local_compositor_signal(edit.connector)
         session = _polkit.PolkitLiveTrialSession()
         try:
             try:
@@ -875,7 +1086,13 @@ class Trials:
                     current = bypass.current if bypass else system.review_restore_override(saved)
                 except PermissionError:
                     if not use_polkit():
+                        try:
+                            backup_path, _, _ = trial.recovery_metadata(connector)
+                            cmd = f"sudo {admin_cli()} restore-override {shlex.quote(backup_path)} --dry-run"
+                        except HTTPException:
+                            cmd = f"sudo {admin_cli()} restore-override <backup> --dry-run"
                         g.needs_sudo = True
+                        g.sudo_command = cmd
                         raise
                     saved = None
                     bypass = None
@@ -920,6 +1137,11 @@ class Trials:
                 return {**plan, "dry_run": True, "review_sha256": reviews.recovery_review(approval, None)}
 
             is_bypass = action == "bypass"
+            try:
+                backup_for_cmd, _, _ = trial.recovery_metadata(connector)
+                g.sudo_command = f"sudo {admin_cli()} restore-override {shlex.quote(backup_for_cmd)} --dry-run"
+            except HTTPException:
+                g.sudo_command = f"sudo {admin_cli()} restore-override <backup> --dry-run"
             via_polkit = privilege_or_polkit("bypass_override" if is_bypass else "restore_override")
             if via_polkit or saved is None:
                 reviews.recovery_review(approval, supplied, consume=False)

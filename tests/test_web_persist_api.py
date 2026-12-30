@@ -593,3 +593,155 @@ def test_http_failure_preserves_actionable_diagnostics_and_direct_install_errors
     )
     failed = client.post("/api/persist", json={**proposed, "method": "systemd"})
     assert failed.status_code == 500 and "dracut failed" in failed.json["error"]
+
+
+def test_persist_api_read_only_permission_errors_and_reset_all(client, monkeypatch, proposed):
+    import os
+
+    from edid_wizard import _polkit
+    from edid_wizard._errors import ConfirmGateError, PersistError
+    from edid_wizard._polkit_contract import PolkitStatus
+    from edid_wizard.persist.reset import ResetEntry, ResetReport
+
+    _enable_unprivileged_polkit(monkeypatch, available=False, reason="policy_missing")
+    monkeypatch.setattr(
+        persist,
+        "list_installations",
+        lambda: (_ for _ in ()).throw(PersistError("state dir damaged")),
+    )
+    damaged = client.get("/api/installations")
+    assert damaged.status_code == 409 and "state dir damaged" in damaged.json["error"]
+
+    monkeypatch.setattr(
+        persist,
+        "get_persistence_status",
+        lambda connector, **kw: (_ for _ in ()).throw(PermissionError("0600 record")),
+    )
+    ps = client.get("/api/persist-status", query_string={"connector": CONNECTOR})
+    assert ps.status_code == 403 and ps.json["needs_sudo"] is True
+    assert ps.json["polkit_reason"] == "policy_missing" and ps.json["polkit_detail"]
+    assert f"persist-status {CONNECTOR}" in ps.json["command"]
+    assert "do not trigger a desktop Polkit prompt" in ps.json["hint"]
+
+    # Non-root without Polkit: /api/reset-all dry_run returns 403 with needs_sudo and sudo reset-all command.
+    ra_denied = client.post("/api/reset-all", json={"dry_run": True})
+    assert ra_denied.status_code == 403 and ra_denied.json["needs_sudo"] is True
+    assert "reset-all --dry-run" in ra_denied.json["command"]
+    assert ra_denied.json["polkit_reason"] == "policy_missing"
+
+    # Non-root with Polkit: /api/reset-all delegates to preflight and reset helpers.
+    monkeypatch.setattr(_polkit, "is_polkit_available", lambda **kw: True)
+    monkeypatch.setattr(_polkit, "polkit_status", lambda **kw: PolkitStatus(available=True, reason="ready"))
+    digest_val = "d" * 64
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_preflight_reset_all_helper",
+        lambda: calls.append(("preflight", None)) or {
+            "ok": True, "review_sha256": digest_val, "installations": [], "issue": "",
+        },
+        raising=False,
+    )
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_reset_all_helper",
+        lambda sha: calls.append(("reset", sha)) or {
+            "ok": True, "review_sha256": sha, "installations": [], "issue": "", "removed": 0,
+        },
+        raising=False,
+    )
+    ra_dry = client.post("/api/reset-all", json={"dry_run": True})
+    assert ra_dry.status_code == 200 and ra_dry.json["review_sha256"] == digest_val
+    ra_ok = client.post("/api/reset-all", json={"confirm": True, "review_sha256": digest_val})
+    assert ra_ok.status_code == 200 and ra_ok.json["dry_run"] is False
+    assert calls == [("preflight", None), ("reset", digest_val)]
+
+    # Root direct path + ConfirmGateError stays 409 confirmation_refused.
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(system, "require_root", lambda action: None)
+    sample = ResetReport(
+        installations=(ResetEntry(CONNECTOR, "reviewed", "systemd", INSTALLATION_ID, "ordinary"),),
+        review_sha256=digest_val,
+    )
+    monkeypatch.setattr(persist, "preflight_reset_all", lambda: sample)
+    root_dry = client.post("/api/reset-all", json={"dry_run": True})
+    assert root_dry.status_code == 200 and root_dry.json["ok"] is True
+    assert root_dry.json["installations"][0]["connector"] == CONNECTOR
+    monkeypatch.setattr(
+        persist,
+        "reset_all",
+        lambda **kw: (_ for _ in ()).throw(ConfirmGateError("Installations changed")),
+    )
+    stale = client.post("/api/reset-all", json={"confirm": True, "review_sha256": digest_val})
+    assert stale.status_code == 409 and stale.json["code"] == "confirmation_refused"
+
+
+def test_permanent_persist_safety_gui_messages_and_empty_edid(client, monkeypatch, proposed):
+    monkeypatch.setattr(system, "read_edid_from_drm", lambda connector: bytes.fromhex(proposed["original_hex"]))
+    monkeypatch.setattr(persist, "preflight_install", lambda *a: ("systemd", None, None, False))
+    monkeypatch.setattr(persist, "preflight_candidate", lambda *a, **kw: None)
+    monkeypatch.setattr(persist, "has_live_trial_witness", lambda *a, **kw: True)
+    monkeypatch.setattr(system, "is_single_active_display", lambda conn: True)
+
+    preview = client.post("/api/persist", json={**proposed, "dry_run": True, "confirm": False})
+    assert preview.status_code == 200
+    assert preview.json["live_trial_verified"] is True
+    assert preview.json["single_display"] is True
+
+    def refuse_untested(*a, **kw):
+        raise ValueError("Refusing permanent persistence without a confirmed live display trial on this boot.")
+
+    monkeypatch.setattr(persist, "require_permanent_persist_safety", refuse_untested)
+    untested = client.post("/api/persist", json={**proposed, "grace": False, "oneshot": False})
+    assert untested.status_code == 400 and untested.json["code"] == "untested_permanent_refused"
+    assert "Trial on the next boot" in untested.json["error"]
+    assert "--allow-untested" not in untested.json["error"]
+
+    def refuse_single(*a, **kw):
+        raise ValueError("Refusing untested permanent boot persistence; pass --allow-single-display-unsupervised.")
+
+    monkeypatch.setattr(persist, "require_permanent_persist_safety", refuse_single)
+    single = client.post(
+        "/api/persist",
+        json={**proposed, "grace": False, "oneshot": False, "allow_untested": True},
+    )
+    assert single.status_code == 400 and single.json["code"] == "single_display_unsupervised_refused"
+    assert "--allow-single-display-unsupervised" not in single.json["error"]
+
+    monkeypatch.setattr(
+        system,
+        "read_edid_from_drm",
+        lambda conn: (_ for _ in ()).throw(system._EmptyEdid(f"EDID file is empty for connector: {conn}")),
+    )
+    monkeypatch.setattr(system, "connector_connected", lambda conn: False)
+    empty = client.post("/api/persist", json={**proposed, "dry_run": True, "confirm": False})
+    assert empty.status_code == 400 and "No display is currently detected" in empty.json["error"]
+
+
+def test_web_persist_refuses_unflagged_udev_without_systemd(tmp_path, monkeypatch):
+    from functools import partial
+
+    from edid_wizard.persist._paths import Paths
+    from tests.persist_lab import DISPLAY, PORT, Lab
+
+    lab = Lab(tmp_path, monkeypatch)
+    local_paths = partial(Paths, **vars(lab.roots))
+    monkeypatch.setattr("edid_wizard.persist._paths.Paths", local_paths)
+    monkeypatch.setattr("edid_wizard.persist._paths.uses_systemd_udev", lambda: False)
+    monkeypatch.setattr(system, "read_edid_from_drm", lambda _c: DISPLAY)
+    monkeypatch.setattr(system, "list_drm_connectors", lambda: [PORT])
+    monkeypatch.setattr(system, "require_root", lambda _op: None)
+    monkeypatch.setattr(persist, "preflight_install", lambda *a, **kw: ("udev", None, None, False))
+    monkeypatch.setattr(persist, "preflight_candidate", partial(cascade.preflight_candidate, roots=lab.roots))
+
+    client = authenticated_client(create_app())
+    packet = {**device_delivery(client, monkeypatch, DISPLAY), "method": "udev"}
+
+    refused = client.post("/api/persist", json={**packet, "dry_run": True, "confirm": False})
+    assert refused.status_code == 400
+    assert "systemd" in refused.json["error"].lower()
+    assert "one-shot" in refused.json["error"].lower()
+
+    explicit = client.post("/api/persist", json={**packet, "dry_run": True, "confirm": False, "oneshot": True})
+    assert explicit.status_code == 200
+    assert explicit.json["method"] == "udev" and explicit.json["oneshot"] is True and explicit.json["grace"] is False

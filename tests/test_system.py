@@ -794,3 +794,78 @@ class TestE1LinkStatusAndForceContracts:
         endpoint = system._Endpoint("card0-HDMI-A-1", str(tmp_path / "drm"), node, -1, (0, 0))
         with pytest.raises(ValueError, match=r"observed force='on'.*video="):
             endpoint.check_force()
+
+
+class TestStage2ReprobeTimeoutSshAndLockdown:
+    def test_reprobe_timeout_default_and_env_override(self, monkeypatch):
+        monkeypatch.delenv(system._REPROBE_TIMEOUT_ENV, raising=False)
+        assert system._REPROBE_TIMEOUT >= 3.0
+        assert system._reprobe_timeout() == system._REPROBE_TIMEOUT
+        monkeypatch.setenv(system._REPROBE_TIMEOUT_ENV, "5.5")
+        assert system._reprobe_timeout() == 5.5
+        monkeypatch.setenv(system._REPROBE_TIMEOUT_ENV, "999")
+        assert system._reprobe_timeout() == system._MAX_REPROBE_TIMEOUT
+        monkeypatch.setenv(system._REPROBE_TIMEOUT_ENV, "-1")
+        assert system._reprobe_timeout() == system._REPROBE_TIMEOUT
+        monkeypatch.setenv(system._REPROBE_TIMEOUT_ENV, "bad")
+        assert system._reprobe_timeout() == system._REPROBE_TIMEOUT
+
+    def test_ssh_ancestor_detection_and_sudo_hint(self, tmp_path, monkeypatch):
+        if os.name != "posix":
+            monkeypatch.setattr(system.os, "name", "posix")
+        proc_root = tmp_path / "proc"
+        for pid, comm, ppid in (
+            (300, "python (work)", 200),
+            (200, "sudo", 100),
+            (100, "sshd-session", 1),
+        ):
+            pdir = proc_root / str(pid)
+            pdir.mkdir(parents=True)
+            (pdir / "comm").write_text(f"{comm}\n", encoding="ascii")
+            (pdir / "stat").write_text(f"{pid} ({comm}) S {ppid} 1 1 0\n", encoding="ascii")
+        # Spoofed non-root sshd-session without a verified root-owned executable is rejected.
+        assert system._has_ssh_ancestor(start_pid=300, proc_root=str(proc_root)) is False
+        with monkeypatch.context() as verified:
+            verified.setattr(system, "_is_verified_sshd_process", lambda p: p == proc_root / "100")
+            assert system._has_ssh_ancestor(start_pid=300, proc_root=str(proc_root)) is True
+
+        # Non-SSH tree returns False cleanly.
+        (proc_root / "100" / "comm").write_text("systemd\n", encoding="ascii")
+        assert system._has_ssh_ancestor(start_pid=300, proc_root=str(proc_root)) is False
+
+        # Cycle guard prevents infinite loops.
+        (proc_root / "200" / "stat").write_text("200 (sudo) S 300 1 1 0\n", encoding="ascii")
+        assert system._has_ssh_ancestor(start_pid=300, proc_root=str(proc_root)) is False
+
+        # Explicit environ={} skips ancestor walk; SUDO_UID triggers ancestor check and sudo hint.
+        monkeypatch.setattr(system, "_has_ssh_ancestor", lambda: True)
+        assert system.is_ssh_session(environ={}) is False
+        assert system.is_ssh_session(environ={"SUDO_UID": "1000"}) is True
+
+        drm = tmp_path / "drm"
+        conn = drm / "card0-HDMI-A-1"
+        conn.mkdir(parents=True)
+        (conn / "status").write_bytes(b"connected\n")
+        monkeypatch.setattr(system, "_has_ssh_ancestor", lambda: False)
+        monkeypatch.setattr(system.os, "ttyname", lambda fd: "/dev/pts/0", raising=False)
+        with pytest.raises(ValueError, match=r"sudo --preserve-env=SSH_CONNECTION"):
+            system.check_unsupervised_single_display(
+                "card0-HDMI-A-1",
+                drm_base=str(drm),
+                environ={"SUDO_UID": "1000"},
+            )
+
+    def test_lockdown_messages_are_plain_english(self):
+        from edid_wizard import _lockdown
+        from edid_wizard._errors import LockdownActiveError
+
+        with pytest.raises(LockdownActiveError, match="Cannot verify") as unk:
+            _lockdown.require_debugfs_unlocked("unknown", "systemd")
+        assert "kernel_lockdown" not in str(unk.value)
+        assert "--method=firmware" not in str(unk.value)
+        assert "/sys/kernel/security/lockdown" not in str(unk.value)
+
+        with pytest.raises(LockdownActiveError, match="kernel lockdown is active") as act:
+            _lockdown.require_debugfs_unlocked("integrity", "udev")
+        assert "kernel_lockdown" not in str(act.value)
+        assert "--method=firmware" not in str(act.value)

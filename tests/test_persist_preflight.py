@@ -236,3 +236,75 @@ def test_cascade_propagates_permission_error(monkeypatch):
     monkeypatch.setattr(cascade, "_BOOTLOADER_BACKEND_CASCADE", (_DeniedBootloader,))
     with pytest.raises(PermissionError, match="boot entry denied"):
         persist.firmware_backends()
+
+
+def test_preflight_install_advisory_degrades_on_permission_error(monkeypatch):
+    from edid_wizard.persist import cascade
+
+    monkeypatch.setattr(persist, "detect_lockdown_mode", lambda: None)
+
+    def denied_debugfs(_path):
+        raise PermissionError("0700 debugfs")
+
+    monkeypatch.setattr(persist, "probe_debugfs_writable", denied_debugfs)
+    monkeypatch.setattr("edid_wizard.persist._state.installed_method", lambda _c: None)
+    advisory = cascade.preflight_install_advisory(PORT, "auto")
+    assert advisory.access_limited is True
+    assert advisory.method is None
+    assert f"sudo edid-wizard persist {PORT}" in advisory.access_note
+    assert "--dry-run" in advisory.access_note
+
+    with pytest.raises(PermissionError, match="sudo edid-wizard persist"):
+        persist.preflight_install(PORT, "systemd")
+
+
+def test_preflight_install_auto_respects_existing_installed_method(monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr("edid_wizard.persist._state.installed_method", lambda _c: "udev")
+    monkeypatch.setattr(persist, "detect_lockdown_mode", lambda: None)
+    monkeypatch.setattr(persist, "probe_debugfs_writable", lambda _path: True)
+    monkeypatch.setattr(persist, "_run", lambda cmd: subprocess.CompletedProcess(cmd, 0, "", ""))
+    assert persist.preflight_install(PORT, "auto") == ("udev", None, None, False)
+
+
+def test_firmware_backend_errors_omit_blocked_live_advice_and_fix_manual_syntax(monkeypatch):
+    from edid_wizard._errors import NoSupportedBootloaderError, NoSupportedInitramfsError
+    from edid_wizard.persist import cascade
+
+    monkeypatch.setattr(persist, "detect_lockdown_mode", lambda: "integrity")
+    monkeypatch.setattr(persist, "_run", lambda *_a, **_kw: pytest.fail("Should not probe live tools under lockdown"))
+
+    class _BadProbeBootloader:
+        @classmethod
+        def probe(cls) -> bool:
+            raise RuntimeError("efi unreadable")
+
+    monkeypatch.setattr(cascade, "_BOOTLOADER_BACKEND_CASCADE", (_BadProbeBootloader,))
+    with pytest.raises(NoSupportedBootloaderError) as bl_exc:
+        persist.auto_select_method(PORT)
+    msg = str(bl_exc.value)
+    assert "drm.edid_firmware=HDMI-A-1:edid/card0-HDMI-A-1.bin" in msg
+    assert "omit the cardN- prefix" in msg
+    assert "efi unreadable" in msg
+    assert "kernel lockdown is active" in msg
+    assert "--method systemd" not in msg and "--method udev" not in msg
+    assert "`" not in msg and "<conn>" not in msg
+
+    class _OkBootloader:
+        supports_recovery_entry = False
+
+        @classmethod
+        def probe(cls) -> bool:
+            return True
+
+        def __init__(self) -> None:
+            pass
+
+    monkeypatch.setattr(cascade, "_BOOTLOADER_BACKEND_CASCADE", (_OkBootloader,))
+    monkeypatch.setattr(cascade, "_INITRAMFS_BACKEND_CASCADE", ())
+    with pytest.raises(NoSupportedInitramfsError) as ir_exc:
+        persist.firmware_backends(connector=PORT)
+    ir_msg = str(ir_exc.value)
+    assert "mkinitcpio -P" in ir_msg
+    assert "--method systemd" not in ir_msg and "--method udev" not in ir_msg

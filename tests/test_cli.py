@@ -2831,31 +2831,53 @@ class TestPersistDryRunW8F:
         assert not lab.services.enabled and not lab.writes
         out = capsys.readouterr().out.replace(chr(92), "/")
         assert "Dry run" in out
-        assert "[Unit]" in out and "[Service]" in out
-        assert f"Description=EDID Wizard trial recovery for {PORT}" in out
-        assert f"-I -m edid_wizard grace-revert {PORT} --installation-id=preview" in out
         assert all(line.startswith("# ") for line in out.splitlines())
         assert str(persist._grace_unit_name(PORT)) in out
-        assert "pending-card0-HDMI-A-1" in out
-        assert "install-bootid-card0-HDMI-A-1" in out
+        assert "--installation-id=preview" not in out
+        assert "[Unit]" not in out
+        assert "--verbose" in out
+        # Verbose mode still renders the full unit for inspection without legacy scripts.
+        assert cli.main(["--verbose", "persist", PORT, LG_G4_BIN, "--method", "systemd", "--grace", "--dry-run"]) == 0
+        verbose_out = capsys.readouterr().out.replace(chr(92), "/")
+        assert "[Unit]" in verbose_out and "[Service]" in verbose_out
+        assert f"Description=EDID Wizard trial recovery for {PORT}" in verbose_out
+        assert f"-I -m edid_wizard grace-revert {PORT} --installation-id=preview" in verbose_out
+        assert all(line.startswith("# ") for line in verbose_out.splitlines())
+        assert "pending-card0-HDMI-A-1" in verbose_out
+        assert "install-bootid-card0-HDMI-A-1" in verbose_out
         # R-S25-1 regression bug-shape: the removed POSIX script path,
         # the shebang of the removed script body, and the hardcoded
         # grubby/dracut shell-outs the script used to carry — none of
         # these must reappear in the dry-run output.
-        for forbidden in (
-            "/usr/local/sbin/edid-wizard-grace-revert-",
-            "#!/bin/sh",
-            "grubby --update-kernel",
-            "dracut --regenerate-all",
-            "ExecStart=/usr/local/sbin/edid-wizard-grace-revert-",
-        ):
-            assert forbidden not in out, (
-                f"R-S25-1 removed the POSIX grace-revert script; "
-                f"{forbidden!r} must not appear in dry-run output"
-            )
-        for forbidden in ("StandardInput=tty", "TTYPath=", "/dev/tty1",
-                          "_grace-confirm"):
-            assert forbidden not in out
+        for output in (out, verbose_out):
+            for forbidden in (
+                "/usr/local/sbin/edid-wizard-grace-revert-",
+                "#!/bin/sh",
+                "grubby --update-kernel",
+                "dracut --regenerate-all",
+                "ExecStart=/usr/local/sbin/edid-wizard-grace-revert-",
+            ):
+                assert forbidden not in output, (
+                    f"R-S25-1 removed the POSIX grace-revert script; "
+                    f"{forbidden!r} must not appear in dry-run output"
+                )
+            for forbidden in ("StandardInput=tty", "TTYPath=", "/dev/tty1", "_grace-confirm"):
+                assert forbidden not in output
+
+    def test_firmware_dry_run_uses_human_backend_names(self, tmp_path, capsys, monkeypatch):
+        from functools import partial
+
+        from edid_wizard import cli, persist, system
+        from tests.persist_lab import DISPLAY, PORT, Lab
+
+        lab = Lab(tmp_path, monkeypatch)
+        monkeypatch.setattr(persist, "preflight_candidate", partial(persist.preflight_candidate, roots=lab.roots))
+        monkeypatch.setattr(system, "read_edid_from_drm", lambda c: DISPLAY)
+        assert cli.main(["persist", PORT, LG_G4_BIN, "--method", "firmware", "--dry-run"]) == 0
+        out = capsys.readouterr().out
+        assert "Bootloader:" in out and "Image builder:" in out
+        assert "GrubMkconfigBackend" not in out and "DracutBackend" not in out
+        assert "--installation-id=preview" not in out
 
 
 class TestNoTTYGraceRemoved:
@@ -3074,3 +3096,106 @@ class TestNoTracebackByDefault:
             "build_parser() epilog must document EDID_WIZARD_DEBUG so "
             "the env-var debug knob is discoverable from --help."
         )
+
+
+class TestStage2CliClarity:
+    def test_read_all_guides_raw_capture_on_empty_and_malformed_edid(self, monkeypatch, capsys):
+        from edid_wizard import cli
+
+        monkeypatch.setattr(cli, "read_all_edids", lambda **kw: {})
+        assert cmd_read_all(argparse.Namespace(format="summary", output_dir=None, drm_base="/mock")) == 0
+        empty_out = capsys.readouterr().out
+        assert "No connectors with EDID data found." in empty_out
+        assert "--raw" in empty_out
+
+        monkeypatch.setattr(cli, "read_all_edids", lambda **kw: {"card0-HDMI-A-1": b"bad"})
+        assert cmd_read_all(argparse.Namespace(format="summary", output_dir=None, drm_base="/mock")) == 0
+        bad_out = capsys.readouterr().out
+        assert "could not parse EDID" in bad_out
+        assert "edid-wizard read card0-HDMI-A-1 --raw" in bad_out
+
+    def test_cmd_status_reports_link_summary_error(self, monkeypatch, capsys):
+        from edid_wizard import cli
+        from edid_wizard.layout import encode_cta, encode_displayid
+        from tests.test_goals import _cta, _did, _document
+
+        with open(LG_G4_BIN, "rb") as f:
+            base = parse_edid(f.read())
+        legacy = encode_cta(3, bytes.fromhex("03 0c 00 10 00 00 2d"))
+        forum = encode_cta(3, bytes.fromhex("d8 5d c4 01 78 80 00"))
+        sink = encode_cta(7, bytes.fromhex("79 00 00 01 78 80 60 00 28 90 80"))
+        conflict = _document(base, _cta(legacy, forum), _did(encode_displayid(0x81, 0, sink)))
+        monkeypatch.setattr(cli, "read_all_edids", lambda **kw: {"card0-HDMI-A-1": conflict.raw})
+
+        assert cmd_status(argparse.Namespace(command="status", drm_base="/mock")) == 0
+        text_out = capsys.readouterr().out
+        assert "unavailable" in text_out
+        assert "Warning: card0-HDMI-A-1: link summary unavailable" in text_out
+        assert "Conflicting FORUM" in text_out
+
+        assert cmd_status(argparse.Namespace(command="status", drm_base="/mock", json=True)) == 0
+        row = json.loads(capsys.readouterr().out)["connectors"][0]
+        assert (row["HDMI"], row["FRL"], row["VRR"], row["DSC"]) == ("?", "?", "?", "?")
+        assert "Conflicting FORUM" in row["link_error"]
+
+    def test_lockdown_error_respects_steamos_and_handles_lockdown_active_error(self, monkeypatch, caplog):
+        import errno
+
+        from edid_wizard._cli_common import command
+        from edid_wizard._errors import LockdownActiveError
+        from edid_wizard._platform_contract import HostEnvironment
+
+        steamos = HostEnvironment(
+            kind="steamos",
+            ostree_booted=False,
+            steamos=True,
+            usr_readonly=True,
+            firmware_dir_readonly=True,
+            recommended_install_prefix="/var/opt/edid-wizard",
+            firmware_supported=False,
+            firmware_refusal_reason="SteamOS blocks firmware persistence.",
+        )
+
+        @command
+        def fail_active(args):
+            raise LockdownActiveError("systemd blocked by kernel_lockdown. Preview --method=firmware instead.")
+
+        @command
+        def fail_eperm(args):
+            raise PermissionError(errno.EPERM, "blocked", "/sys/kernel/debug/dri/0/HDMI-A-1/edid_override")
+
+        args = argparse.Namespace(connector="card0-HDMI-A-1", input="cand.bin", input_format="auto")
+        monkeypatch.setattr("edid_wizard._cli_common.detect_host_environment", lambda: steamos)
+        monkeypatch.setattr("edid_wizard._cli_common.detect_lockdown_mode", lambda: "integrity")
+        monkeypatch.setattr("edid_wizard._lockdown.detect_lockdown_mode", lambda: "integrity")
+
+        caplog.clear()
+        assert fail_active(args) == 1
+        active_msg = " ".join(r.getMessage() for r in caplog.records)
+        assert "SteamOS" in active_msg
+        assert "--method firmware" not in active_msg
+        assert "--method=firmware" not in active_msg
+
+        caplog.clear()
+        assert fail_eperm(args) == 1
+        eperm_msg = " ".join(r.getMessage() for r in caplog.records)
+        assert "SteamOS" in eperm_msg
+        assert "--method firmware" not in eperm_msg
+        assert "--method=firmware" not in eperm_msg
+
+        standard = HostEnvironment(
+            kind="standard",
+            ostree_booted=False,
+            steamos=False,
+            usr_readonly=False,
+            firmware_dir_readonly=False,
+            recommended_install_prefix="/opt/edid-wizard",
+            firmware_supported=True,
+            firmware_refusal_reason=None,
+        )
+        monkeypatch.setattr("edid_wizard._cli_common.detect_host_environment", lambda: standard)
+        caplog.clear()
+        assert fail_active(args) == 1
+        std_msg = " ".join(r.getMessage() for r in caplog.records)
+        assert "Kernel lockdown is active" in std_msg
+        assert "--method firmware --dry-run" in std_msg

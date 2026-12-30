@@ -15,6 +15,7 @@ from edid_wizard._signal import (
     diff_signals,
     format_signal_summary,
     format_signal_table,
+    merge_signal_readings,
     parse_amdgpu_debugfs,
     parse_drm_atomic_state,
     parse_gdctl_output,
@@ -299,6 +300,17 @@ def test_signal_reading_round_trip_and_diff_serialization():
     minimal = SignalReading(connector="card0-DP-1")
     assert SignalReading.from_dict(minimal.to_dict()) == minimal
 
+    extended = SignalReading(
+        connector="card1-DP-1",
+        max_bpc=12,
+        colorspace="BT2020_RGB",
+        framebuffer_format="XBGR16161616F",
+        vrr_mode="automatic",
+        preferred_mode="3840x2160",
+        debugfs_access_limited=True,
+    )
+    assert SignalReading.from_dict(json.loads(json.dumps(extended.to_dict()))) == extended
+
     change = SignalChange(
         field="bpc",
         label="Bit depth",
@@ -366,11 +378,12 @@ def test_sysfs_reading_connected_fallback_modes_and_driver(tmp_path):
     assert active.dpms == "On"
     assert active.link_status == "Good"
     assert active.driver == "amdgpu"
-    assert (active.width, active.height) == (3840, 2160)
+    assert active.width is None and active.height is None
+    assert active.preferred_mode == "3840x2160"
     assert active.refresh_hz is None
     assert active.sources == ("sysfs",)
     assert active.debugfs_enriched is False
-    assert "3840×2160" in active.summary
+    assert "3840×2160" not in active.summary
 
     unplugged = read_live_signal("card1-DP-1", drm_base=str(drm), allow_debugfs=False)
     assert unplugged.connected is False
@@ -406,7 +419,8 @@ def test_parse_gdctl_output():
     assert dp["vrr_capable"] is True
     assert dp["hdr_active"] is True
     assert dp["hdr_format"] == "HDR10"
-    assert dp["bpc"] == 10
+    assert "bpc" not in dp
+    assert dp["max_bpc"] == 10
     assert dp["scale"] == 1.5
 
     hdmi = parse_gdctl_output(GDCTL_FIXTURE, "HDMI-A-1")
@@ -435,9 +449,11 @@ def test_parse_kscreen_output():
     assert dp["refresh_hz"] == 144.0
     assert dp["scale"] == 1.5
     assert dp["vrr_capable"] is True
-    assert dp["vrr_active"] is True
+    assert "vrr_active" not in dp
+    assert dp["vrr_mode"] == "automatic"
     assert dp["hdr_active"] is True
-    assert dp["bpc"] == 10
+    assert "bpc" not in dp
+    assert dp["max_bpc"] == 10
 
     hdmi = parse_kscreen_output(KSCREEN_FIXTURE, "HDMI-A-1")
     assert hdmi["connected"] is False
@@ -445,8 +461,10 @@ def test_parse_kscreen_output():
     assert "width" not in hdmi
     assert hdmi["vrr_capable"] is True
     assert hdmi["vrr_active"] is False
+    assert hdmi["vrr_mode"] == "never"
     assert hdmi["hdr_active"] is False
-    assert hdmi["bpc"] == 8
+    assert "bpc" not in hdmi
+    assert hdmi["max_bpc"] == 8
 
     dp2 = parse_kscreen_output(KSCREEN_FIXTURE, "DP-2")
     assert dp2["width"] == 2560
@@ -454,6 +472,7 @@ def test_parse_kscreen_output():
     assert dp2["refresh_hz"] == 120.0
     assert dp2["vrr_capable"] is False
     assert dp2["vrr_active"] is False
+    assert dp2["vrr_mode"] == "incapable"
     assert dp2["hdr_active"] is False
 
 
@@ -491,18 +510,21 @@ def test_parse_hyprctl_monitors():
     assert dp["vrr_capable"] is True
     assert dp["hdr_active"] is True
     assert dp["hdr_format"] == "HDR10"
-    assert dp["bpc"] == 10
+    assert "bpc" not in dp
+    assert dp["framebuffer_format"] == "XRGB2101010"
 
     hdmi = parse_hyprctl_monitors(HYPRCTL_FIXTURE, "HDMI-A-1")
     assert hdmi["enabled"] is False
     assert hdmi["dpms"] == "Off"
     assert hdmi["vrr_active"] is False
     assert hdmi["hdr_active"] is False
-    assert hdmi["bpc"] == 8
+    assert "bpc" not in hdmi
+    assert hdmi["framebuffer_format"] == "XRGB8888"
 
     dp2 = parse_hyprctl_monitors(HYPRCTL_FIXTURE, "DP-2")
-    assert dp2["bpc"] == 10
-    assert dp2["hdr_active"] is True
+    assert "bpc" not in dp2
+    assert "hdr_active" not in dp2
+    assert dp2["framebuffer_format"] == "XBGR16161616F"
     assert parse_hyprctl_monitors("not-json", "DP-1") == {}
 
 
@@ -513,8 +535,10 @@ def test_parse_xrandr_output():
     assert hdmi["width"] == 3840
     assert hdmi["height"] == 2160
     assert hdmi["refresh_hz"] == 59.94
-    assert hdmi["bpc"] == 10
-    assert hdmi["pixel_format"] == "RGB"
+    assert "bpc" not in hdmi
+    assert hdmi["max_bpc"] == 10
+    assert "pixel_format" not in hdmi
+    assert hdmi["colorspace"] == "BT2020_RGB"
     assert hdmi["vrr_capable"] is True
     assert hdmi["link_status"] == "Good"
     assert hdmi["hdr_active"] is True
@@ -543,8 +567,10 @@ def test_parse_drm_atomic_state():
     assert hdmi["refresh_hz"] == 120.0
     assert hdmi["vrr_active"] is True
     assert hdmi["vrr_capable"] is True
-    assert hdmi["bpc"] == 10
-    assert hdmi["pixel_format"] == "RGB"
+    assert "bpc" not in hdmi
+    assert hdmi["max_bpc"] == 10
+    assert "pixel_format" not in hdmi
+    assert hdmi["colorspace"] == "BT2020_RGB"
     assert hdmi["hdr_active"] is True
     assert hdmi["hdr_format"] == "HDR10"
 
@@ -555,7 +581,8 @@ def test_parse_drm_atomic_state():
     assert dp_sdr["width"] == 1920
     assert dp_sdr["height"] == 1080
     assert dp_sdr["refresh_hz"] == 60.0
-    assert dp_sdr["bpc"] == 8
+    assert "bpc" not in dp_sdr
+    assert dp_sdr["max_bpc"] == 8
     assert dp_sdr["hdr_active"] is False
     assert dp_sdr["vrr_active"] is False
 
@@ -658,7 +685,8 @@ def test_read_live_signal_layering_and_privilege(tmp_path, monkeypatch):
     assert unpriv.sources == ("sysfs", "compositor")
     assert unpriv.compositor == "hyprland"
     assert unpriv.refresh_hz == 60.0
-    assert unpriv.bpc == 8
+    assert unpriv.bpc is None
+    assert unpriv.framebuffer_format == "XRGB8888"
     assert unpriv.hdr_active is False
     assert unpriv.vrr_active is False
     assert unpriv.link_rate is None
@@ -677,7 +705,9 @@ def test_read_live_signal_layering_and_privilege(tmp_path, monkeypatch):
     assert priv.sources == ("sysfs", "compositor", "debugfs")
     assert priv.refresh_hz == 120.0
     assert priv.bpc == 12
-    assert priv.pixel_format == "RGB"
+    assert priv.max_bpc == 10
+    assert priv.pixel_format is None
+    assert priv.colorspace == "BT2020_RGB"
     assert priv.hdr_active is True
     assert priv.hdr_format == "HDR10"
     assert priv.vrr_active is True
@@ -771,7 +801,8 @@ def test_read_live_signal_allow_compositor_false_skips_compositor_probing(tmp_pa
     assert runner_calls == []
     assert skipped.compositor is None
     assert skipped.sources == ("sysfs",)
-    assert (skipped.width, skipped.height) == (3840, 2160)
+    assert skipped.width is None and skipped.height is None
+    assert skipped.preferred_mode == "3840x2160"
     assert skipped.refresh_hz is None
 
     # Also verify allow_compositor=False prevents _probe_compositor on host drm_base without runner.
@@ -907,7 +938,7 @@ def test_format_signal_summary_and_table():
     assert format_signal_summary(disconnected) == "Disconnected"
 
     disabled = SignalReading(connector="card1-DP-2", connected=True, enabled=False)
-    assert format_signal_summary(disabled) == "No active signal"
+    assert format_signal_summary(disabled) == "Disabled"
 
     assert format_signal_table([]) == "No DRM connectors found."
     table = format_signal_table([rich, disconnected])
@@ -1022,3 +1053,446 @@ def test_run_cmd_executes_and_propagates_errors(monkeypatch):
     monkeypatch.setattr(subprocess, "run", raise_missing)
     with pytest.raises(FileNotFoundError):
         _signal._run_cmd(["nonexistent-compositor-bin"], 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 regression tests (E1.6, E1.9, E1.13, E1.14, E1.15, E1.18, E1.21, E1.22)
+# ---------------------------------------------------------------------------
+
+
+def test_sysfs_preferred_mode_reordering_produces_no_diff(tmp_path):
+    drm_a = tmp_path / "drm_a"
+    drm_b = tmp_path / "drm_b"
+    _make_sysfs_connector(drm_a, "card1-HDMI-A-1", dpms="Off", modes="3840x2160\n1920x1080\n")
+    _make_sysfs_connector(drm_b, "card1-HDMI-A-1", dpms="Off", modes="1920x1080\n3840x2160\n")
+
+    first = read_live_signal("card1-HDMI-A-1", drm_base=str(drm_a), allow_compositor=False, allow_debugfs=False)
+    second = read_live_signal("card1-HDMI-A-1", drm_base=str(drm_b), allow_compositor=False, allow_debugfs=False)
+
+    assert first.width is None and first.height is None
+    assert second.width is None and second.height is None
+    assert first.preferred_mode == "3840x2160"
+    assert second.preferred_mode == "1920x1080"
+    assert "3840×2160" not in first.summary
+    assert diff_signals(first, second).changed is False
+
+
+def test_e1_9_summary_labels_cap_colorspace_and_fb_distinctly():
+    cap_only = SignalReading(
+        connector="card1-HDMI-A-1",
+        connected=True,
+        enabled=True,
+        max_bpc=12,
+        colorspace="BT2020_RGB",
+    )
+    cap_summary = format_signal_summary(cap_only)
+    assert "max 12-bit" in cap_summary
+    assert "colorspace BT2020_RGB" in cap_summary
+    assert "12-bit RGB" not in cap_summary
+
+    fb_only = SignalReading(
+        connector="card1-DP-2",
+        connected=True,
+        enabled=True,
+        framebuffer_format="XBGR16161616F",
+    )
+    fb_summary = format_signal_summary(fb_only)
+    assert "fb XBGR16161616F" in fb_summary
+    assert "10-bit" not in fb_summary
+    assert "HDR" not in fb_summary
+
+    cs_changed = diff_signals(
+        cap_only,
+        SignalReading(
+            connector="card1-HDMI-A-1",
+            connected=True,
+            enabled=True,
+            max_bpc=8,
+            colorspace="BT2020_YCC",
+        ),
+    )
+    assert cs_changed.changed is False
+    assert cs_changed.downgrades == ()
+
+
+def test_amdgpu_dsc_fec_support_does_not_short_circuit_dsc_clock_en(tmp_path):
+    drm = tmp_path / "drm"
+    debug = tmp_path / "debug"
+    _make_sysfs_connector(drm, "card1-DP-1", driver="amdgpu")
+    conn_debug = debug / "1" / "DP-1"
+    conn_debug.mkdir(parents=True)
+    (conn_debug / "dsc_fec_support").write_text(
+        "FEC_Sink_Support: yes\nDSC_Sink_Support: yes\n",
+        encoding="utf-8",
+    )
+    (conn_debug / "dsc_clock_en").write_text("1\n", encoding="utf-8")
+
+    reading_on = read_live_signal(
+        "card1-DP-1",
+        drm_base=str(drm),
+        debug_base=str(debug),
+        allow_compositor=False,
+        allow_debugfs=True,
+    )
+    assert reading_on.debugfs_enriched is True
+    assert reading_on.dsc_active is True
+
+    (conn_debug / "dsc_clock_en").write_text("0\n", encoding="utf-8")
+    reading_off = read_live_signal(
+        "card1-DP-1",
+        drm_base=str(drm),
+        debug_base=str(debug),
+        allow_compositor=False,
+        allow_debugfs=True,
+    )
+    assert reading_off.dsc_active is False
+
+
+def test_parse_i915_display_info_modern_connector_header():
+    modern_fixture = """\
+CRTC info
+---------
+[CRTC:51:pipe A]:
+\tuapi: enable=yes, active=yes, mode="3840x2160": 120 1188000 3840 4016 4104 4400 2160 2168 2178 2250 0x48 0x5
+\t[CONNECTOR:236:DP-1]
+\tpipe bpp: 30, output format: RGB
+\tlink rate: 810000, lane count: 4
+
+Connector info
+--------------
+[CONNECTOR:236:DP-1]: status: connected
+\tmax bpc: 12
+[CONNECTOR:240:HDMI-A-1]: status: disconnected
+"""
+    dp = parse_i915_display_info(modern_fixture, "DP-1")
+    assert dp["connected"] is True
+    assert dp["enabled"] is True
+    assert dp["width"] == 3840
+    assert dp["height"] == 2160
+    assert dp["bpc"] == 10
+    assert dp["pixel_format"] == "RGB"
+    assert dp["link_rate"] == "HBR3 (4 lanes)"
+
+    hdmi = parse_i915_display_info(modern_fixture, "HDMI-A-1")
+    assert hdmi == {"connected": False}
+
+
+def test_multi_gpu_compositor_card_matching_and_ambiguity(tmp_path):
+    dup_gdctl = """\
+Monitors:
+├──Monitor HDMI-A-1 (GPU0 TV)
+│  └──Current mode: 3840x2160@120.00
+└──Monitor HDMI-A-1 (GPU1 TV)
+   └──Current mode: 1920x1080@60.00
+"""
+    assert parse_gdctl_output(dup_gdctl, "card1-HDMI-A-1") == {}
+
+    dup_kscreen = """\
+Output: 1 HDMI-A-1
+    connected
+    enabled
+    Modes:  1:3840x2160@120*!
+Output: 2 HDMI-A-1
+    connected
+    enabled
+    Modes:  1:1920x1080@60*!
+"""
+    assert parse_kscreen_output(dup_kscreen, "card1-HDMI-A-1") == {}
+
+    dup_sway = json.dumps([
+        {"name": "HDMI-A-1", "active": True, "current_mode": {"width": 3840, "height": 2160, "refresh": 120000}},
+        {"name": "HDMI-A-1", "active": True, "current_mode": {"width": 1920, "height": 1080, "refresh": 60000}},
+    ])
+    assert parse_sway_outputs(dup_sway, "card1-HDMI-A-1") == {}
+
+    dup_hypr = json.dumps([
+        {"name": "HDMI-A-1", "width": 3840, "height": 2160, "refreshRate": 120.0, "disabled": False},
+        {"name": "HDMI-A-1", "width": 1920, "height": 1080, "refreshRate": 60.0, "disabled": False},
+    ])
+    assert parse_hyprctl_monitors(dup_hypr, "card1-HDMI-A-1") == {}
+
+    dup_xrandr = """\
+Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384
+HDMI-A-1 connected 3840x2160+0+0
+   3840x2160    120.00*+
+HDMI-A-1 connected 1920x1080+0+0
+   1920x1080     60.00*+
+"""
+    assert parse_xrandr_output(dup_xrandr, "card1-HDMI-A-1") == {}
+
+    explicit_sway = json.dumps([
+        {"name": "card0-HDMI-A-1", "active": True, "current_mode": {"width": 1920, "height": 1080, "refresh": 60000}},
+        {"name": "card1-HDMI-A-1", "active": True, "current_mode": {"width": 3840, "height": 2160, "refresh": 120000}},
+    ])
+    assert parse_sway_outputs(explicit_sway, "card1-HDMI-A-1")["width"] == 3840
+    assert parse_sway_outputs(
+        json.dumps([{"name": "card0-HDMI-A-1", "active": True}]),
+        "card1-HDMI-A-1",
+    ) == {}
+
+    # Multi-GPU DRM sysfs: refuse bare suffix match across connected cards, accept explicit cardN-.
+    drm = tmp_path / "drm"
+    _make_sysfs_connector(drm, "card0-HDMI-A-1", status="connected", modes=None)
+    _make_sysfs_connector(drm, "card1-HDMI-A-1", status="connected", modes=None)
+
+    def bare_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "swaymsg":
+            body = json.dumps([
+                {
+                    "name": "HDMI-A-1",
+                    "active": True,
+                    "current_mode": {"width": 3840, "height": 2160, "refresh": 120000},
+                },
+            ])
+            return subprocess.CompletedProcess(cmd, 0, stdout=body, stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    ambiguous = read_live_signal(
+        "card1-HDMI-A-1",
+        drm_base=str(drm),
+        compositor_runner=bare_runner,
+        allow_debugfs=False,
+    )
+    assert ambiguous.compositor is None
+    assert ambiguous.width is None
+
+    def explicit_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "swaymsg":
+            return subprocess.CompletedProcess(cmd, 0, stdout=explicit_sway, stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    matched = read_live_signal(
+        "card1-HDMI-A-1",
+        drm_base=str(drm),
+        compositor_runner=explicit_runner,
+        allow_debugfs=False,
+    )
+    assert matched.compositor == "sway"
+    assert (matched.width, matched.height, matched.refresh_hz) == (3840, 2160, 120.0)
+
+
+def test_diff_signals_resolution_and_link_rate_drops():
+    before = _baseline_reading(width=3840, height=2160, link_rate="12G4L")
+    res_drop = diff_signals(before, _baseline_reading(width=1920, height=1080, link_rate="12G4L"))
+    assert res_drop.changed is True
+    assert res_drop.changes[0].severity == "warning"
+    assert res_drop.downgrades == (res_drop.changes[0].message,)
+
+    res_up = diff_signals(_baseline_reading(width=1920, height=1080), before)
+    assert res_up.changes[0].severity == "info"
+    assert res_up.downgrades == ()
+
+    rotated = diff_signals(before, _baseline_reading(width=2160, height=3840))
+    assert rotated.changes[0].severity == "info"
+    assert rotated.downgrades == ()
+
+    frl_drop = diff_signals(before, _baseline_reading(link_rate="6G4L"))
+    assert frl_drop.changes[0].field == "link_rate"
+    assert frl_drop.changes[0].severity == "warning"
+    assert frl_drop.downgrades == (frl_drop.changes[0].message,)
+
+    dp_drop = diff_signals(
+        _baseline_reading(link_rate="HBR3 (4 lanes)"),
+        _baseline_reading(link_rate="HBR2 (4 lanes)"),
+    )
+    assert dp_drop.changes[0].severity == "warning"
+    assert dp_drop.downgrades == (dp_drop.changes[0].message,)
+
+    lane_drop = diff_signals(
+        _baseline_reading(link_rate="HBR3 (4 lanes)"),
+        _baseline_reading(link_rate="HBR3 (2 lanes)"),
+    )
+    assert lane_drop.changes[0].severity == "warning"
+    assert lane_drop.downgrades == (lane_drop.changes[0].message,)
+
+    unmatched_lanes = diff_signals(
+        _baseline_reading(link_rate="HBR3 (4 lanes)"),
+        _baseline_reading(link_rate="HBR2"),
+    )
+    assert unmatched_lanes.changes[0].severity == "info"
+    assert unmatched_lanes.downgrades == ()
+
+
+def test_kscreen_vrr_automatic_summary_and_kernel_override():
+    auto_only = SignalReading(
+        connector="card1-DP-1",
+        connected=True,
+        enabled=True,
+        vrr_capable=True,
+        vrr_active=None,
+        vrr_mode="automatic",
+    )
+    summary = format_signal_summary(auto_only)
+    assert "VRR auto (fullscreen)" in summary
+    assert "VRR on" not in summary
+    assert "Active" not in summary
+
+    auto_inactive = SignalReading(
+        connector="card1-DP-1",
+        connected=True,
+        enabled=True,
+        vrr_capable=True,
+        vrr_active=False,
+        vrr_mode="automatic",
+    )
+    assert "VRR auto (fullscreen)" in format_signal_summary(auto_inactive)
+    assert "VRR on" not in format_signal_summary(auto_inactive)
+
+    auto_active = SignalReading(
+        connector="card1-DP-1",
+        connected=True,
+        enabled=True,
+        vrr_capable=True,
+        vrr_active=True,
+        vrr_mode="automatic",
+    )
+    assert "VRR on" in format_signal_summary(auto_active)
+
+    gdctl_auto = parse_gdctl_output(
+        "Monitors:\n└──Monitor DP-1\n   └──Variable refresh rate: automatic\n",
+        "DP-1",
+    )
+    assert gdctl_auto == {"vrr_capable": True, "vrr_mode": "automatic"}
+
+
+def test_format_signal_summary_disabled_dpms_link_and_no_mode():
+    dark = SignalReading(
+        connector="card1-HDMI-A-1",
+        connected=True,
+        enabled=False,
+        dpms="Off",
+        link_status="Bad",
+    )
+    summary = format_signal_summary(dark)
+    assert "Disabled" in summary
+    assert "DPMS Off" in summary
+    assert "Link Bad" in summary
+
+    no_mode = SignalReading(connector="card1-HDMI-A-1", connected=True, enabled=True)
+    assert format_signal_summary(no_mode) == "No mode reported"
+
+
+def test_merge_signal_readings_preserves_compositor_and_debugfs_flags():
+    assert "merge_signal_readings" in _signal.__all__
+    local = SignalReading(
+        connector="card1-HDMI-A-1",
+        connected=True,
+        enabled=True,
+        width=3840,
+        height=2160,
+        refresh_hz=120.0,
+        hdr_active=True,
+        hdr_format="HDR10",
+        vrr_capable=True,
+        vrr_mode="automatic",
+        scale=1.5,
+        framebuffer_format="XRGB2101010",
+        compositor="kde",
+        sources=("sysfs", "compositor"),
+        debugfs_enriched=False,
+        debugfs_access_limited=True,
+    )
+    root = SignalReading(
+        connector="card1-HDMI-A-1",
+        connected=True,
+        enabled=True,
+        bpc=10,
+        pixel_format="RGB",
+        link_rate="12G4L",
+        dsc_active=False,
+        sources=("sysfs", "debugfs"),
+        debugfs_enriched=True,
+        debugfs_access_limited=False,
+    )
+    merged = merge_signal_readings(local, root)
+    assert merged.scale == 1.5
+    assert merged.compositor == "kde"
+    assert merged.hdr_active is True
+    assert merged.hdr_format == "HDR10"
+    assert merged.vrr_mode == "automatic"
+    assert (merged.width, merged.height, merged.refresh_hz) == (3840, 2160, 120.0)
+    assert merged.framebuffer_format == "XRGB2101010"
+    assert merged.bpc == 10
+    assert merged.pixel_format == "RGB"
+    assert merged.link_rate == "12G4L"
+    assert merged.dsc_active is False
+    assert merged.sources == ("sysfs", "compositor", "debugfs")
+    assert merged.debugfs_enriched is True
+    assert merged.debugfs_access_limited is False
+    assert "3840×2160 @ 120.00 Hz" in merged.summary
+    assert "10-bit RGB" in merged.summary
+
+    # Two non-enriched readings preserve debugfs_access_limited=True.
+    partial = merge_signal_readings(
+        local,
+        SignalReading(connector="card1-HDMI-A-1", sources=("sysfs",), debugfs_access_limited=False),
+    )
+    assert partial.debugfs_enriched is False
+    assert partial.debugfs_access_limited is True
+
+    # Explicit hdr_active=False overlay clears stale hdr_format from base.
+    sdr_override = merge_signal_readings(
+        local,
+        SignalReading(connector="card1-HDMI-A-1", hdr_active=False, sources=("debugfs",), debugfs_enriched=True),
+    )
+    assert sdr_override.hdr_active is False
+    assert sdr_override.hdr_format is None
+    assert "SDR" in sdr_override.summary
+
+
+def test_read_live_signal_include_debugfs_and_permission_error(tmp_path, monkeypatch):
+    drm = tmp_path / "drm"
+    debug = tmp_path / "debug"
+    _make_sysfs_connector(drm, "card1-DP-1", driver="amdgpu")
+    conn_debug = debug / "1" / "DP-1"
+    conn_debug.mkdir(parents=True)
+    (conn_debug / "output_bpc").write_text("Current: 10\n", encoding="utf-8")
+
+    # include_debugfs=False skips debugfs even when allow_debugfs=True.
+    skipped = read_live_signal(
+        "card1-DP-1",
+        drm_base=str(drm),
+        debug_base=str(debug),
+        allow_compositor=False,
+        allow_debugfs=True,
+        include_debugfs=False,
+    )
+    assert skipped.debugfs_enriched is False
+    assert skipped.debugfs_access_limited is False
+    assert skipped.bpc is None
+
+    # PermissionError from debugfs sets debugfs_access_limited=True without raising.
+    def deny_debugfs(*args: object, **kwargs: object) -> tuple[dict[str, object], dict[str, object], bool]:
+        raise PermissionError("debugfs denied")
+
+    monkeypatch.setattr(_signal, "_read_debugfs_layers", deny_debugfs)
+    denied = read_live_signal(
+        "card1-DP-1",
+        drm_base=str(drm),
+        debug_base=str(debug),
+        allow_compositor=False,
+        include_debugfs=True,
+    )
+    assert denied.debugfs_enriched is False
+    assert denied.debugfs_access_limited is True
+    assert denied.sources == ("sysfs",)
+
+    # Also test PermissionError caught inside _read_debugfs_text.
+    monkeypatch.undo()
+    real_open = Path.open
+
+    def deny_open(self: Path, *args: object, **kwargs: object) -> object:
+        if "debug" in self.parts:
+            raise PermissionError("permission denied")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", deny_open)
+    denied_inner = read_live_signal(
+        "card1-DP-1",
+        drm_base=str(drm),
+        debug_base=str(debug),
+        allow_compositor=False,
+        include_debugfs=True,
+    )
+    assert denied_inner.debugfs_enriched is False
+    assert denied_inner.debugfs_access_limited is True

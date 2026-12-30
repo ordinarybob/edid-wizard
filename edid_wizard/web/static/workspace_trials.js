@@ -31,11 +31,23 @@
         const header = ui.node("div", null, "modal-header");
         header.append(title, close);
         const body = ui.node("div", null, "modal-body");
+        const syncErrorBox = ui.node("div", null, "trial-sync-error workspace-warning");
+        syncErrorBox.setAttribute("role", "alert");
+        syncErrorBox.hidden = true;
+        const syncErrorText = ui.node("p", "");
+        const syncRetryBtn = ui.button("Retry", () => {
+            retryAttempts = 0;
+            run(() => synchronize(false));
+        }, "mod-btn mod-btn-secondary");
+        syncErrorBox.append(syncErrorText, syncRetryBtn);
+        body.append(syncErrorBox);
         panel.append(header, body);
         let action = false;
-        let displayedBusy;
+        let displayedStateKey = "";
         let syncing = false;
         let unknown = true;
+        let lastSyncError = "";
+        let retryAttempts = 0;
         let timer = null;
         let generation = 0;
         let recent = [];
@@ -43,6 +55,12 @@
         const trialStates = new Map();
         const finishedSignalConnectors = new Set();
         let signalRefreshPending = false;
+        const revertReasons = {
+            undo: "Reverted by Undo button.",
+            shortcut_f8: "Reverted using F8 shortcut.",
+            timeout: "Countdown expired — automatically reverted.",
+            shutdown: "Reverted during server shutdown.",
+        };
 
         function isPolkitCancelled(error) {
             return error?.data?.code === "polkit_cancelled";
@@ -99,6 +117,42 @@
 
         function busy() {
             return action || unknown || recent.some(trial => running.has(trial.state));
+        }
+
+        function currentTrialStatus() {
+            const activeTrials = recent.filter(t => running.has(t.state));
+            const activeConnectors = [...new Set(
+                activeTrials.flatMap(t => targets(t).map(item => item?.connector).filter(Boolean))
+            )];
+            // Derive currently-kept temporary overrides from the newest trial per connector.
+            const latestByConnector = new Map();
+            for (const trial of recent) {
+                for (const item of targets(trial)) {
+                    if (item?.connector && !latestByConnector.has(item.connector)) {
+                        latestByConnector.set(item.connector, {state: trial.state, recovered: Boolean(item.recovery)});
+                    }
+                }
+            }
+            const keptConnectors = [...latestByConnector.entries()]
+                .filter(([, info]) => info.state === "kept" && !info.recovered)
+                .map(([connector]) => connector)
+                .sort();
+            return {
+                busy: busy(),
+                action,
+                unknown,
+                active: activeTrials.length > 0,
+                active_connectors: activeConnectors,
+                kept_connectors: keptConnectors,
+                sync_error: lastSyncError,
+            };
+        }
+
+        function renderSyncError() {
+            const show = unknown && Boolean(lastSyncError);
+            syncErrorBox.hidden = !show;
+            syncErrorText.textContent = show ? "Trial status unavailable: " + lastSyncError : "";
+            syncRetryBtn.disabled = syncing || action;
         }
 
         function awaitingDecision(trial) {
@@ -212,7 +266,24 @@
                     return;
                 }
                 if (submitted) error.message += " Check the picture and current state before making another change.";
-                if (error.data?.backup_path || error.data?.needs_sudo) throw error;
+                if (error.data?.backup_path || error.data?.needs_sudo) {
+                    const cli = api.workspace?.adminCli?.() ||
+                        document.querySelector('meta[name="admin-cli"]')?.content || "edid-wizard";
+                    const ctx = {
+                        action: bypass ? "bypass" : "restore",
+                        connector: item.connector,
+                        backup_path: item.backup_path,
+                        command: bypass
+                            ? `sudo ${cli} clear-override ${item.connector} --rescan --dry-run`
+                            : (item.recovery_preview_command || `sudo ${cli} restore-override ${item.backup_path} --dry-run`),
+                        allowExport: false,
+                    };
+                    if (typeof api.workspace?.reportError === "function") {
+                        api.workspace.reportError(error, ctx);
+                        return;
+                    }
+                    throw error;
+                }
                 await ui.dialog({title: submitted ? "Recovery unverified" : "Review unavailable",
                     message: error.message, error: true});
             } finally {
@@ -251,6 +322,16 @@
                 }
                 if (item.sha256) content.append(ui.node("p", "EDID SHA-256 " + item.sha256, "workspace-digest"));
                 if (item.backup_path) content.append(ui.node("p", "Recorded backup " + item.backup_path, "workspace-message"));
+                if (item.emergency_baseline_replayed === true || (trial.emergency_baseline_replayed === true && !trial.targets)) {
+                    const cli = api.workspace?.adminCli?.() ||
+                        document.querySelector('meta[name="admin-cli"]')?.content || "edid-wizard";
+                    content.append(ui.node(
+                        "p",
+                        `Baseline EDID remains in the override slot on ${item.connector} because clearing returned zero bytes. ` +
+                        `After DDC recovers and before installing permanently, run: sudo ${cli} clear-override ${item.connector} --dry-run`,
+                        "workspace-warning"
+                    ));
+                }
                 if (item.recovery) {
                     const bypassed = item.recovery.action === "bypass";
                     content.append(ui.node("p", (bypassed ? "Live override bypassed" : "Previous settings restored") +
@@ -353,6 +434,7 @@
         }
 
         function render() {
+            renderSyncError();
             const checkingDisabled = busy();
             if (checkingDisabled) clearObservations();
             const ids = new Set(recent.map(t => t.trial_id));
@@ -365,24 +447,47 @@
             const shortcut = shortcutTarget();
             for (const trial of [...recent].reverse()) {
                 const card = cardFor(trial.trial_id);
-                if (!card.container.isConnected) body.prepend(card.container);
+                if (!card.container.isConnected) {
+                    if (syncErrorBox.isConnected) syncErrorBox.after(card.container);
+                    else body.prepend(card.container);
+                }
                 const pending = awaitingDecision(trial);
                 const name = trial.targets ? `all ${trial.targets.length} displays` : trial.connector;
                 const check = trial.targets ? "Check every picture." : "Check the picture.";
-                const prompt = `${check} ${trial.seconds_remaining} seconds remain. Closing this window does not keep the change.` +
+                const prompt = `${check} ${trial.seconds_remaining} seconds remain. ` +
+                    "Leaving the countdown to expire automatically reverts to the previous settings. " +
+                    "Keep the server running until finished. Closing this window does not keep the change." +
                     (trial === shortcut ? " Press F8 in this tab to undo." : "");
                 if (trial === shortcut) card.undo.setAttribute("aria-keyshortcuts", "F8");
                 else card.undo.removeAttribute("aria-keyshortcuts");
                 card.name.textContent = trial.targets ? "Group trial for " + name : name;
                 const recovered = targets(trial).every(item => item.recovery);
-                card.state.textContent = unknown ? "Status unavailable. Waiting for server confirmation." :
-                    pending ? prompt : recovered ? "Recovery verified. Check the picture." :
-                    [messages[trial.state] || "Checking the outcome…", trial.error].filter(Boolean).join(" ");
+                const revertReasonText = trial.state === "reverted" && trial.revert_reason
+                    ? (revertReasons[trial.revert_reason] || ("Reason: " + String(trial.revert_reason)))
+                    : "";
+                const rollbackNote = ["failed", "rollback_failed"].includes(trial.state) && typeof trial.rolled_back === "boolean"
+                    ? (trial.rolled_back
+                        ? "Previous override settings were restored."
+                        : "Rollback was not confirmed. Check the display state before retrying.")
+                    : "";
+                const statusMessage = unknown
+                    ? (lastSyncError
+                        ? "Status unavailable: " + lastSyncError
+                        : "Status unavailable. Waiting for server confirmation.")
+                    : pending
+                        ? prompt
+                        : recovered
+                            ? "Recovery verified. Check the picture."
+                            : [messages[trial.state] || "Checking the outcome…", revertReasonText, rollbackNote, trial.error]
+                                .filter(Boolean).join(" ");
+                card.state.textContent = statusMessage;
                 card.state.classList.toggle("workspace-warning", !recovered && ["failed", "rollback_failed"].includes(trial.state));
                 card.observe.hidden = checkingDisabled;
                 const hasSignalRenderer = typeof window.EDIDWIZ?.signal?.renderTrialDiff === "function";
-                const key = JSON.stringify([trial.state, hasSignalRenderer, trial.targets ??
+                const key = JSON.stringify([trial.state, trial.revert_reason ?? null,
+                    trial.emergency_baseline_replayed ?? false, hasSignalRenderer, trial.targets ??
                     [trial.sha256, trial.backup_path, trial.recovery_preview_command, trial.recovery,
+                        trial.emergency_baseline_replayed ?? false,
                         trial.signal_before ?? null, trial.signal_after ?? null, trial.signal_diff ?? null]]);
                 if (card.key !== key) {
                     card.key = key;
@@ -401,23 +506,30 @@
             statusButton.textContent = unknown ? "Recheck trials" : recent.some(t => running.has(t.state))
                 ? "Display trial active" : "Trial history";
             updateControls();
-            const state = busy();
-            if (state !== displayedBusy) {
-                displayedBusy = state;
-                document.dispatchEvent(new CustomEvent("edid-trial-change", {detail: {busy: state}}));
+            const detail = currentTrialStatus();
+            const stateKey = JSON.stringify(detail);
+            if (stateKey !== displayedStateKey) {
+                displayedStateKey = stateKey;
+                document.dispatchEvent(new CustomEvent("edid-trial-change", {detail}));
             }
         }
 
         function schedule() {
             clearTimeout(timer);
-            if (!action && recent.some(t => running.has(t.state))) {
+            if (action) return;
+            if (recent.some(t => running.has(t.state))) {
                 timer = window.setTimeout(() => run(() => synchronize(false)), 900);
+            } else if (unknown && retryAttempts < 5) {
+                const delay = Math.min(15000, 1500 * (2 ** retryAttempts));
+                retryAttempts++;
+                timer = window.setTimeout(() => run(() => synchronize(false)), delay);
             }
         }
 
         async function synchronize(show = false) {
             if (syncing || action) return;
             syncing = true;
+            renderSyncError();
             const order = generation;
             try {
                 const result = await request("/api/trials");
@@ -427,6 +539,8 @@
                 }
                 recent = result.trials;
                 unknown = false;
+                lastSyncError = "";
+                retryAttempts = 0;
                 recordTrialStates(recent, false);
                 render();
                 flushSignalRefresh();
@@ -434,11 +548,13 @@
             } catch (error) {
                 if (order === generation) {
                     unknown = true;
+                    lastSyncError = error?.message || "Could not check trial status.";
                     render();
-                    notify(error.message, "error");
+                    notify(lastSyncError, "error");
                 }
             } finally {
                 syncing = false;
+                renderSyncError();
                 schedule();
             }
         }
@@ -447,6 +563,8 @@
             if (!valid(trial)) throw new Error("Missing trial identity. Check the last trial on the server.");
             recent = [trial, ...recent.filter(t => t.trial_id !== trial.trial_id)];
             unknown = false;
+            lastSyncError = "";
+            retryAttempts = 0;
             recordTrialStates(recent, true);
             render();
         }
@@ -473,6 +591,8 @@
             render();
             let lost = false;
             let cancelled = false;
+            let preOpRefusal = false;
+            let staleBinding = false;
             try {
                 const result = await post(route, payload);
                 if (!matches(result, payload, source)) {
@@ -481,11 +601,24 @@
                 accept(result);
                 if (!payload.trial_id) open();
             } catch (error) {
+                const isStartRoute = route === "/api/write" || route === "/api/write-group";
+                const definitivePreOp = isStartRoute &&
+                    !error?.data?.trial_id &&
+                    error?.data?.rollback_failed !== true &&
+                    !error?.data?.backup_path &&
+                    (error?.data?.needs_sudo === true ||
+                        error?.data?.code === "kernel_lockdown" ||
+                        error?.data?.code === "permission_denied" ||
+                        error?.data?.code === "invalid_request" ||
+                        [400, 401, 403, 409].includes(error?.status));
                 if (isPolkitCancelled(error)) {
                     cancelled = true;
                 } else if (matches(error.data, payload, source)) {
                     accept(error.data);
                     open();
+                } else if (definitivePreOp) {
+                    preOpRefusal = true;
+                    staleBinding = error?.status === 409 && /changed|read and review/i.test(error?.message || "");
                 } else {
                     lost = true;
                     unknown = true;
@@ -493,7 +626,9 @@
                 throw error;
             } finally {
                 action = false;
-                if (!cancelled && (payload.displays || (source && snapshot()?.origin === source.origin))) invalidate();
+                if (staleBinding || (!cancelled && !preOpRefusal && (payload.displays || (source && snapshot()?.origin === source.origin)))) {
+                    invalidate();
+                }
                 render();
                 flushSignalRefresh();
                 if (lost) await synchronize(true);
@@ -699,7 +834,17 @@
                     showPolkitCancelled();
                     return;
                 }
-                error.message += " Check every connector in Installations before trying again.";
+                if (!error.data?.needs_sudo) {
+                    error.message += " Check every connector in Installations before trying again.";
+                }
+                if (typeof api.workspace?.reportError === "function") {
+                    api.workspace.reportError(error, {
+                        action: "persist-group",
+                        connectors: displays.map(d => d.connector),
+                        allowExport: true,
+                    });
+                    return;
+                }
                 throw error;
             } finally {
                 action = false;
@@ -737,6 +882,25 @@
                     "Keep a trial only after checking the picture."});
         }
 
+        function appendReviewWarnings(content, data) {
+            const driverNote = data?.review?.driver_note || data?.driver_note || data?.review?.driver?.note || "";
+            if (typeof driverNote === "string" && driverNote.trim()) {
+                content.append(ui.node("p", driverNote.trim(), "workspace-warning"));
+            }
+            const stressWarnings = Array.isArray(data?.review?.stress_warnings)
+                ? data.review.stress_warnings
+                : (Array.isArray(data?.stress_warnings) ? data.stress_warnings : []);
+            const filtered = stressWarnings.map(item => String(item ?? "").trim()).filter(Boolean);
+            if (filtered.length) {
+                const box = ui.node("div", null, "workspace-warning");
+                box.append(ui.node("strong", "Signal stress warnings"));
+                const list = ui.node("ul", null, "guided-paths");
+                for (const warning of filtered) list.append(ui.node("li", warning));
+                box.append(list);
+                content.append(box);
+            }
+        }
+
         function overrideReview(review) {
             const slot = review.live_override;
             if (!slot) return ui.node("p", "Existing override unavailable. A live trial requires an empty slot.",
@@ -769,6 +933,7 @@
                 if (!diff.total_byte_changes) throw new Error("No changes to test on " + connector);
                 const block = ui.node("section", null, "trial-card");
                 block.append(ui.node("h3", connector), ui.comparison(data, diff));
+                appendReviewWarnings(block, data);
                 if (!removals.length && data.review.can_activate) block.append(overrideReview(data.review));
                 comparisons.append(block);
                 displays.push({connector, origin, original_hex, edid_hex, review_token});
@@ -795,6 +960,14 @@
                     showPolkitCancelled();
                     return;
                 }
+                if (typeof api.workspace?.reportError === "function") {
+                    api.workspace.reportError(error, {
+                        action: "write-group",
+                        connectors: displays.map(d => d.connector),
+                        allowExport: true,
+                    });
+                    return;
+                }
                 throw error;
             }
         }
@@ -807,7 +980,9 @@
             const connector = source.origin.connector;
             const content = ui.node("div");
             // Show the fresh server review bound to this one-time ticket.
-            content.append(ui.renderReview(data), overrideReview(data.review));
+            content.append(ui.renderReview(data));
+            appendReviewWarnings(content, data);
+            content.append(overrideReview(data.review));
             const blocked = data.review.live_override?.replayable === false;
             const durationSeconds = blocked ? null : duration(content, 15);
             const choice = await ui.dialog({
@@ -827,6 +1002,10 @@
                     showPolkitCancelled();
                     return;
                 }
+                if (typeof api.workspace?.reportError === "function") {
+                    api.workspace.reportError(error, {action: "write", connector, allowExport: true});
+                    return;
+                }
                 throw error;
             }
         }
@@ -838,18 +1017,30 @@
             document.addEventListener("keydown", undoWithKey);
             byId("mod-write-btn").addEventListener("click", () => run(start));
             statusButton.addEventListener("click", () => {
-                if (recent.length) open();
+                retryAttempts = 0;
+                if (recent.length || unknown) open();
                 run(() => synchronize(true));
             });
             document.addEventListener("visibilitychange", () => {
                 if (document.hidden) clearObservations();
-                else run(() => synchronize(false));
+                else {
+                    retryAttempts = 0;
+                    run(() => synchronize(false));
+                }
             });
             run(async () => {
                 await synchronize(false);
                 if (recent.some(t => running.has(t.state) || t.state === "rollback_failed")) open();
             });
         }
-        return {init, busy, start};
+        return {
+            init,
+            busy,
+            start,
+            status: currentTrialStatus,
+            isUnknown: () => unknown,
+            isActive: () => recent.some(t => running.has(t.state)),
+            isActing: () => action,
+        };
     };
 })();

@@ -6,12 +6,12 @@ import os
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .. import system
 from .._bootloader_backends import BootloaderBackend
-from .._errors import ConfirmGateError, PersistError
+from .._errors import ConfirmGateError, LockdownActiveError, PersistError
 from .._initramfs_backends import InitramfsBackend
 from .._lockdown import require_debugfs_unlocked
 from .._naming import validate_connector
@@ -126,8 +126,17 @@ def prepare_record(
     if expected_previous_installation_id is not None and actual_id != expected_previous_installation_id:
         raise ConfirmGateError("The prior installation changed. Review the current installation again.")
     reject_conflicts(connector, roots, previous)
-    if previous and (previous.method != method or previous.roots != roots or oneshot):
-        raise ValueError("Remove the prior installation before changing methods, directories or trial mode")
+    if previous:
+        same_dirs = (
+            replace(previous, roots=roots).files == previous.files
+            and (not previous.rehearsal or previous.roots.rehearsal == roots.rehearsal)
+        )
+        if previous.method != method or not same_dirs or oneshot:
+            raise ValueError(
+                f"Remove the prior installation on {connector} with "
+                f"sudo edid-wizard unpersist {connector} --confirm before changing methods, "
+                "directories or trial mode"
+            )
     baseline = validate_baseline(connector, data, expected_original, previous, method=method, grace=grace)
     record = Installation(
         connector, method, roots, digest(data), digest(baseline.original), grace=grace, oneshot=oneshot,
@@ -139,7 +148,10 @@ def prepare_record(
     # A confirmed one-shot uses the 91 rule. Its ordinary successor uses 90.
     # The shared helper and dispatcher must still have exactly the same paths.
     if previous and method == "udev" and previous.systemd_udev != record.systemd_udev:
-        raise ValueError("Service management changed. Remove the prior installation before replacing it.")
+        raise ValueError(
+            f"Service management changed on {connector}. Remove the prior installation with "
+            f"sudo edid-wizard unpersist {connector} --confirm before replacing it."
+        )
     if method == "firmware":
         check_firmware_selector(connector)
     python = boot_python() if method != "firmware" or grace else ""
@@ -192,7 +204,10 @@ def install(
     if method != "firmware":
         require_debugfs_unlocked(detect_lockdown_mode(), method)
         if not probe_debugfs_writable(_debugfs_path_for_connector(connector)):
-            raise ValueError("The selected connector has no available debugfs override endpoint")
+            raise ValueError(
+                f"No writable debugfs override endpoint is available for {connector}. "
+                f"Check driver support with sudo edid-wizard persist-status {connector}."
+            )
 
     with connector_lock(connector, roots):
         record, previous, baseline, python = prepare_record(
@@ -205,7 +220,10 @@ def install(
             files = [*record.files, record.backup]
             if previous and previous.oneshot:
                 if expected_previous_installation_id is None:
-                    raise ConfirmGateError("Replacing a confirmed one-shot requires its previous installation ID")
+                    raise ConfirmGateError(
+                        f"Replacing a confirmed one-shot on {connector} requires its previous installation ID. "
+                        f"Run sudo edid-wizard persist-status {connector} to check it."
+                    )
                 # Compensation unwinds in reverse, removing 90 before reinstating 91.
                 files = [*previous.files, *files]
             tx = Transaction(roots, connector, files, method)
@@ -373,7 +391,14 @@ def _prepare_group(
         assert edit.original is not None  # Checked for every edit by _group_request.
         name = edit.connector
         check_pending(name, roots)
-        preflight_install(name, "systemd")
+        try:
+            preflight_install(name, "systemd")
+        except LockdownActiveError as exc:
+            raise LockdownActiveError(
+                f"Group persistence on {name} requires systemd debugfs writes, which are blocked while "
+                "kernel lockdown is active or cannot be verified. Install connectors individually if "
+                "firmware persistence is supported, or disable Secure Boot/lockdown."
+            ) from exc
         identifier = previous_ids.get(name, "")
         record, previous, baseline, python = prepare_record(
             name, edit.candidate, "systemd", roots, grace=True, oneshot=False,
@@ -382,7 +407,10 @@ def _prepare_group(
         files = [*record.files, record.backup]
         if previous:
             if previous.activation not in ("enabled", "confirmed") or previous.rehearsal:
-                raise ConfirmGateError(f"Only a settled systemd installation can be replaced on {name}")
+                raise ConfirmGateError(
+                    "Only an active or confirmed systemd installation (not a pending trial or rehearsal) "
+                    f"can be replaced on {name}. Confirm or remove the pending trial first."
+                )
             if previous.artifacts.get(str(previous.backup)) is None:
                 raise ConfirmGateError(f"The prior installation has no verified backup for {name}")
             files.append(previous.backup)

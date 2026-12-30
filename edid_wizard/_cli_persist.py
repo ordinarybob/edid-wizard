@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import os
+import inspect
 import re
 import shlex
 import subprocess
@@ -23,6 +23,7 @@ from ._cli_common import (
     logger,
     preview,
     preview_exit,
+    read_drm_edid,
     review_hint,
     review_request,
 )
@@ -34,6 +35,56 @@ from .persist._paths import Paths
 from .persist._state import admin_cli, digest, validate_delivery
 
 _INSTALLATION_ID = re.compile("[0-9a-f]{32}")
+
+_BOOTLOADER_LABELS: dict[str, str] = {
+    "RpmOstreeBootBackend": "rpm-ostree",
+    "GrubbyBackend": "grubby",
+    "UkiBootBackend": "UKI (systemd-boot)",
+    "SystemdBootBackend": "systemd-boot",
+    "LimineBackend": "Limine",
+    "RefindBackend": "rEFInd",
+    "UpdateGrubBackend": "GRUB (update-grub)",
+    "GrubMkconfigBackend": "GRUB (grub-mkconfig)",
+}
+_INITRAMFS_LABELS: dict[str, str] = {
+    "RpmOstreeInitramfsBackend": "rpm-ostree",
+    "UkiInitramfsBackend": "UKI builder",
+    "DracutBackend": "dracut",
+    "UpdateInitramfsBackend": "initramfs-tools (update-initramfs)",
+    "MkinitcpioBackend": "mkinitcpio",
+    "BoosterBackend": "booster",
+}
+_STATE_LABELS: dict[str, str] = {
+    "none": "No saved installation",
+    "loaded_only": "Display copy loaded (no saved installation)",
+    "active_matches_persisted": "Active (matches saved installation)",
+    "persisted_pending_reboot": "Saved (pending next reboot)",
+    "persisted_drifted_from_loaded": "Saved installation differs from loaded copy",
+    "access_limited": "Access limited (run as administrator to verify)",
+    "mismatch_needs_investigation": "Needs attention (verification issues found)",
+    "oneshot_consumed": "One-shot trial already used (remove before retrying)",
+}
+_ACTIVATION_LABELS: dict[str, str] = {
+    "enabled": "enabled for next boot",
+    "rules_loaded": "udev rule loaded",
+    "image_verified": "boot image verified",
+    "applied": "applied on this boot",
+    "confirmed": "confirmed",
+    "incomplete": "incomplete",
+}
+_HOST_KIND_LABELS: dict[str, str] = {
+    "standard": "standard writable Linux",
+    "rpm-ostree": "rpm-ostree immutable Linux",
+    "steamos": "SteamOS (read-only A/B root)",
+    "immutable-other": "read-only immutable Linux",
+}
+
+
+def _backend_label(backend: object, labels: dict[str, str], fallback: str) -> str:
+    if backend is None:
+        return fallback
+    name = type(backend).__name__
+    return labels.get(name, name.removesuffix("Backend") or fallback)
 
 
 def _installation_id(args: argparse.Namespace) -> str:
@@ -105,14 +156,18 @@ def cmd_persist(args: argparse.Namespace) -> int:
         # Verification usually happens from a different directory after reboot.
         source = Path(args.edid_file).absolute()
         candidate = load_edid(source, getattr(args, "input_format", "auto"))
-        actual = system.read_edid_from_drm(connector)
+        actual = read_drm_edid(connector)
         owner = validate_delivery(connector, actual, candidate)
         method, loader, image, recovery = persist.preflight_install(connector, method)
         if not explicit_grace and not oneshot and not no_grace:
             if method == "udev" and not persist._paths.uses_systemd_udev():
-                oneshot, grace = True, False
-            else:
-                grace, oneshot = True, False
+                raise UsageError(
+                    "Next-boot trial recovery (--grace) requires systemd, which is not active on this host. "
+                    "Refusing to run an immediate live udev write without an explicit choice. "
+                    "Pass --oneshot for an immediate udev trial on this boot (no automatic countdown), "
+                    "or --no-grace to install permanently after confirming the edit live."
+                )
+            grace, oneshot = True, False
         _flags(method, grace, oneshot, rehearse, dry)
         if not grace and not oneshot:
             persist.require_permanent_persist_safety(
@@ -160,7 +215,9 @@ def cmd_persist(args: argparse.Namespace) -> int:
             for path in plan.paths:
                 _preview_line(f"  {path}")
             if method == "firmware":
-                _preview_line(f"Bootloader: {type(loader).__name__}. Image builder: {type(image).__name__}.")
+                loader_name = _backend_label(loader, _BOOTLOADER_LABELS, "not reported")
+                image_name = _backend_label(image, _INITRAMFS_LABELS, "not reported")
+                _preview_line(f"Bootloader: {loader_name}. Image builder: {image_name}.")
                 for selection in plan.boot_targets:
                     _preview_line(selection)
                 _preview_line(f"Add {plan.parameter} and rebuild the boot image.")
@@ -174,12 +231,24 @@ def cmd_persist(args: argparse.Namespace) -> int:
                 _preview_line("Only the separate confirm command on this boot keeps the rule for later boots.")
             if grace:
                 roots = Paths()
-                _preview_line(persist.render_grace_unit(
-                    connector, firmware_dir=roots.firmware, edid_dir=roots.overrides, rules_dir=roots.rules,
-                ))
+                unit_name = roots.grace_files(connector)[-1].name
+                deadline = getattr(persist, "GRACE_CONFIRM_DEADLINE_SECONDS", 300)
+                _preview_line(
+                    f"Recovery service: {unit_name} (tracks install and trial boot state under {roots.state})."
+                )
+                _preview_line(
+                    f"On the next boot, confirm within {deadline}s after verifying the picture "
+                    "or automatic recovery will reboot back to the prior state."
+                )
                 _preview_line("Enable recovery on the next boot after an unconfirmed test boot.")
                 if previous:
                     _preview_line("Recovery will try to restore the prior installation and its writer.")
+                if getattr(args, "verbose", False):
+                    _preview_line(persist.render_grace_unit(
+                        connector, firmware_dir=roots.firmware, edid_dir=roots.overrides, rules_dir=roots.rules,
+                    ))
+                else:
+                    _preview_line("Pass --verbose to inspect the full recovery systemd unit.")
             _preview_line(review_hint(plan.sha256))
             return preview_exit(args)
         if method == "firmware":
@@ -383,6 +452,24 @@ def cmd_confirm(args: argparse.Namespace) -> int:
     identifier = _installation_id(args)
     system.require_root("confirm")
     oneshot = persist.is_oneshot_install_pending(args.connector)
+    if not oneshot:
+        from .persist import _state
+
+        existing = _state.read_installation(args.connector, state_dir=Paths().state)
+        if (
+            existing is not None
+            and not existing.grace
+            and not existing.oneshot
+            and existing.method == "udev"
+            and existing.activation == "confirmed"
+            and existing.boot == ""
+            and (identifier is None or existing.installation_id == identifier)
+        ):
+            existing.verify_active()
+            existing.check_writer()
+            print(f"Confirmed {args.connector} installation {existing.installation_id}.")
+            print("The udev rule is confirmed and can apply the override again on later display events and boots.")
+            return EX_OK
     keep = persist.confirm_oneshot if oneshot else persist.confirm_grace
     if not keep(args.connector, confirm=True, expected_installation_id=identifier):
         raise PersistError(f"No pending trial for {args.connector}")
@@ -504,7 +591,7 @@ def cmd_unpersist(args: argparse.Namespace) -> int:
 def cmd_grace_revert(args: argparse.Namespace) -> int:
     validate_connector(args.connector)
     identifier = _installation_id(args)
-    emergency = bool(getattr(args, "emergency_fallback", False) or os.environ.get("INVOCATION_ID"))
+    emergency = bool(getattr(args, "emergency_fallback", False))
     result = persist.run_grace_revert(
         args.connector, installation_id=identifier, rehearse=getattr(args, "rehearse", False),
         state_dir=getattr(args, "state_dir", None) or persist.GRACE_STATE_DIR,
@@ -605,10 +692,238 @@ def _public_status(connector: str) -> dict[str, Any]:
         )
     else:
         try:
-            entry["recommended_method"] = persist.preflight_install(connector)[0]
+            pf_params = inspect.signature(persist.preflight_install).parameters
+            if "prefer_existing" in pf_params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in pf_params.values()
+            ):
+                entry["recommended_method"] = persist.preflight_install(connector, prefer_existing=False)[0]
+            else:
+                entry["recommended_method"] = persist.preflight_install(connector)[0]
         except (OSError, PersistError, ValueError, subprocess.SubprocessError) as error:
             entry["recommendation_error"] = str(error)
     return entry
+
+
+def _short_sha256(value: Any) -> str:
+    if isinstance(value, str) and len(value) >= 12:
+        return value[:12]
+    return str(value) if value else "not reported"
+
+
+def _yes_no_not_checked(value: Any) -> str:
+    if value is True:
+        return "yes"
+    if value is False:
+        return "no"
+    return "not checked"
+
+
+def _format_host_environment(value: Any) -> str:
+    if value is None:
+        return "not checked"
+    if not isinstance(value, dict):
+        return str(value)
+    kind = value.get("kind")
+    label = _HOST_KIND_LABELS.get(kind, "not reported") if isinstance(kind, str) else "not reported"
+    parts = [label]
+    fw_supported = value.get("firmware_supported")
+    if fw_supported is True:
+        parts.append("firmware persistence supported")
+    elif fw_supported is False:
+        parts.append("firmware persistence not supported")
+    prefix = value.get("recommended_install_prefix")
+    if isinstance(prefix, str) and prefix:
+        parts.append(f"install prefix {prefix}")
+    reason = value.get("firmware_refusal_reason")
+    if fw_supported is False and isinstance(reason, str) and reason.strip():
+        parts.append(reason.strip())
+    return "; ".join(parts)
+
+
+def _format_secure_boot(value: Any) -> str:
+    if value is None:
+        return "not checked"
+    if not isinstance(value, dict):
+        return str(value)
+    enabled = value.get("enabled")
+    if enabled is True:
+        state = "enabled"
+    elif enabled is False:
+        state = "disabled"
+    else:
+        state = "not reported"
+    parts = [state]
+    signer = value.get("uki_signer")
+    if isinstance(signer, str) and signer:
+        parts.append(f"UKI signer {signer}")
+    can_rebuild = value.get("can_rebuild_uki")
+    if enabled is True and can_rebuild is False:
+        parts.append("cannot rebuild signed UKIs")
+    elif enabled is True and can_rebuild is True:
+        parts.append("can rebuild signed UKIs")
+    reason = value.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        parts.append(reason.strip())
+    return "; ".join(parts)
+
+
+def _format_record_item(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    if not isinstance(item, dict):
+        return str(item)
+    parts: list[str] = []
+    kind = item.get("kind") or item.get("type")
+    if isinstance(kind, str) and kind:
+        parts.append(kind.replace("_", " "))
+    installation_id = item.get("installation_id")
+    if isinstance(installation_id, str) and installation_id:
+        parts.append(f"installation {installation_id}")
+    reason = item.get("reason") or item.get("summary") or item.get("message")
+    if isinstance(reason, str) and reason.strip():
+        parts.append(reason.strip())
+    path = item.get("path")
+    if isinstance(path, str) and path:
+        parts.append(f"({path})")
+    if parts:
+        return " ".join(parts)
+    safe = [
+        f"{k.replace('_', ' ')}: {v}"
+        for k, v in item.items()
+        if v is not None and not isinstance(v, (dict, list))
+    ]
+    return "; ".join(safe) if safe else "recorded"
+
+
+def _print_event_items(label: str, plural_label: str, value: Any) -> None:
+    if value is None:
+        print(f"  {plural_label}: not checked")
+    elif isinstance(value, list):
+        for item in value:
+            print(f"  {label}: {_format_record_item(item)}")
+    elif value:
+        print(f"  {label}: {_format_record_item(value)}")
+
+
+def _print_persist_host_header(first: dict[str, Any]) -> None:
+    desktop = first.get("desktop_environment")
+    print(f"Desktop environment: {desktop or 'not reported'}")
+    if "host_environment" in first:
+        print(f"Host environment: {_format_host_environment(first['host_environment'])}")
+    if "secure_boot" in first:
+        print(f"Secure Boot: {_format_secure_boot(first['secure_boot'])}")
+
+
+def _print_firmware_status_lines(entry: dict[str, Any]) -> None:
+    if entry.get("firmware_edid_path"):
+        print(f"  Firmware file: {entry['firmware_edid_path']}")
+    print(f"  Boot argument active now: {_yes_no_not_checked(entry.get('firmware_kernel_arg_current_boot'))}")
+    print(f"  Boot argument next boot: {_yes_no_not_checked(entry.get('firmware_kernel_arg_next_boot'))}")
+    print(f"  Initramfs registered: {_yes_no_not_checked(entry.get('firmware_initramfs_snippet'))}")
+    print(f"  Boot image verified: {_yes_no_not_checked(entry.get('firmware_image_verified'))}")
+    print(f"  Kernel firmware support: {_yes_no_not_checked(entry.get('firmware_kernel_supported'))}")
+    print(f"  Recovery boot entry: {_yes_no_not_checked(entry.get('firmware_recovery_entry'))}")
+
+
+def _print_persist_status_entry(entry: dict[str, Any]) -> None:
+    display_label = entry.get("display_state_label")
+    if isinstance(display_label, str) and display_label.strip():
+        state_text = display_label.strip()
+    else:
+        raw_state = entry.get("state_label")
+        state_text = _STATE_LABELS.get(raw_state, "not reported") if isinstance(raw_state, str) else "not reported"
+    print(f"{entry['connector']}:")
+    print(f"  Status: {state_text}")
+    inst_id = entry.get("installation_id")
+    method = entry.get("installed_method")
+    if inst_id or method:
+        print(f"  Installed: {method or 'not reported'} (ID {inst_id or 'not reported'})")
+    elif entry.get("state_label") == "access_limited":
+        print("  Installed: not checked (administrator access required)")
+    else:
+        print("  Installed: none")
+    activation = entry.get("activation")
+    if isinstance(activation, str) and activation and activation != "none":
+        print(f"  Activation: {_ACTIVATION_LABELS.get(activation, activation.replace('_', ' '))}")
+    if entry.get("pending_confirmation"):
+        deadline = entry.get("grace_deadline_seconds")
+        if isinstance(deadline, int) and deadline > 0:
+            print(f"  Confirmation: pending (confirm within {deadline}s after boot)")
+        else:
+            print("  Confirmation: pending")
+    if entry.get("apply_verified") is True:
+        print("  Active EDID check: verified")
+    elif inst_id:
+        print("  Active EDID check: not yet verified")
+    eff = entry.get("effective_sha256")
+    persisted = entry.get("persisted_sha256")
+    loaded = entry.get("loaded_sha256")
+    edid_read_error = entry.get("edid_read_error")
+    if eff:
+        print(f"  Active EDID SHA-256: {_short_sha256(eff)}")
+        if edid_read_error:
+            print(f"  EDID read error: {edid_read_error}")
+    elif edid_read_error:
+        print(f"  Active EDID: unavailable ({edid_read_error})")
+    else:
+        print("  Active EDID: not reported")
+    if persisted:
+        match_note = ""
+        if eff:
+            match_note = " (matches active)" if eff == persisted else " (differs from active)"
+        print(f"  Saved EDID SHA-256: {_short_sha256(persisted)}{match_note}")
+    if loaded:
+        print(f"  Loaded EDID SHA-256: {_short_sha256(loaded)}")
+    if entry.get("backup_path"):
+        backup_verified = entry.get("backup_verified")
+        if backup_verified is True:
+            suffix = " (verified)"
+        elif backup_verified is False:
+            suffix = " (verification failed)"
+        else:
+            suffix = " (not checked)"
+        print(f"  Backup: {entry['backup_path']}{suffix}")
+    if "temporary_override_active" in entry:
+        temp_active = entry.get("temporary_override_active")
+        if temp_active is True:
+            temp_sha = entry.get("temporary_override_sha256")
+            if temp_sha:
+                print(
+                    f"  Temporary override: active (SHA-256 {_short_sha256(temp_sha)}; "
+                    "clears on reboot or unplug)"
+                )
+            else:
+                print("  Temporary override: active (clears on reboot or unplug)")
+        elif temp_active is False:
+            print("  Temporary override: none")
+        else:
+            print("  Temporary override: not checked")
+    if entry.get("service_reload_id"):
+        print(f"  Service reload ID: {entry['service_reload_id']}")
+    if entry.get("transaction_pending"):
+        group_path = entry.get("group_recovery_path")
+        suffix = f" ({group_path})" if group_path else ""
+        print(f"  Pending transaction: yes{suffix}")
+    if method == "firmware" or entry.get("firmware_edid"):
+        _print_firmware_status_lines(entry)
+    if method == "systemd" or entry.get("systemd_service"):
+        enabled = entry.get("systemd_service_enabled")
+        enabled_text = "enabled" if enabled is True else "disabled" if enabled is False else "not checked"
+        print(f"  Systemd service: {enabled_text}")
+    if method == "udev" or entry.get("udev_rule"):
+        kind = "one-shot rule" if entry.get("udev_oneshot") else "rule"
+        print(f"  Udev {kind}: present")
+    if "quarantined_trials" in entry:
+        _print_event_items("Quarantined trial", "Quarantined trials", entry["quarantined_trials"])
+    if "reboot_witnesses" in entry:
+        _print_event_items("Reboot recovery event", "Reboot recovery events", entry["reboot_witnesses"])
+    for note in entry.get("access_notes") or ():
+        print(f"  Note: {note}")
+    for issue in entry.get("issues") or ():
+        print(f"  Warning: {issue}")
+    print(f"  Suggested method for new installations: {entry['recommended_method'] or 'unavailable'}")
+    if entry.get("recommendation_error"):
+        print(f"  {entry['recommendation_error']}")
 
 
 @command
@@ -639,18 +954,9 @@ def cmd_persist_status(args: argparse.Namespace) -> int:
         if not discovery_error:
             print("No connectors found.")
     else:
+        _print_persist_host_header(entries[0])
         for entry in entries:
-            print(f"{entry['connector']}:")
-            for key, value in entry.items():
-                if key in ("connector", "issues", "recommended_method", "recommendation_error"):
-                    continue
-                label = key.replace("_", " ").capitalize()
-                print(f"  {label}: {'unknown' if value is None else value}")
-            for issue in entry["issues"]:
-                print(f"  Warning: {issue}")
-            print(f"  Suggested method for new installations: {entry['recommended_method'] or 'unavailable'}")
-            if entry["recommendation_error"]:
-                print(f"  {entry['recommendation_error']}")
+            _print_persist_status_entry(entry)
     if discovery_error:
         if not json_requested(args):
             logger.error("%s", discovery_error)

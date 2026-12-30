@@ -1407,7 +1407,7 @@ def test_write_preview_refuses_a_changed_display_or_unrestorable_override(single
 def test_persist_binds_resolved_method_paths_flags_and_edids(lab, capsys, monkeypatch):
     args = ["persist", PORT, str(lab.file)]
     key = approval(args, capsys)
-    assert approval([*args, "--method", "udev"], capsys) == key
+    assert approval([*args, "--method", "systemd"], capsys) == key
     for extra in (
         ["--no-grace", "--allow-untested", "--allow-single-display-unsupervised"],
         ["--oneshot"],
@@ -1415,10 +1415,10 @@ def test_persist_binds_resolved_method_paths_flags_and_edids(lab, capsys, monkey
     ):
         assert main([*args, *extra, *key]) == 64
     with monkeypatch.context() as changed:
-        changed.setattr(persist, "auto_select_method", lambda connector: ("systemd", None, None, False))
+        changed.setattr(persist, "auto_select_method", lambda connector: ("udev", None, None, False))
         assert main([*args, *key]) == 64
         changed.setattr(persist, "planned_paths", lambda *a, **kw: [Path("/different")])
-        assert main([*args, "--method", "udev", *key]) == 64
+        assert main([*args, "--method", "systemd", *key]) == 64
     lab.active = display_variant(4)
     assert main([*args, *key]) == 64
     lab.active = DISPLAY
@@ -1430,7 +1430,7 @@ def test_persist_binds_resolved_method_paths_flags_and_edids(lab, capsys, monkey
     monkeypatch.setattr(_cli_persist, "load_edid", read)
     assert main([*args, *key]) == 0
     read.assert_called_once_with(lab.file, "auto")
-    assert persist.installed_method(PORT) == "udev"
+    assert persist.installed_method(PORT) == "systemd"
 
 
 @pytest.mark.parametrize("method", test_cli_persist.METHODS)

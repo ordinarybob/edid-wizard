@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ._atomic import atomic_write
 from ._logging import get_logger
-from ._naming import extract_card_number, validate_connector
+from ._naming import extract_card_number, extract_connector_suffix, validate_connector
 from .backup import _read_file
 
 logger = get_logger(__name__)
@@ -74,6 +74,7 @@ def render_live_guard_rule(
 ) -> str:
     validate_connector(connector)
     card = extract_card_number(connector)
+    suffix = extract_connector_suffix(connector)
     pkg_root = _validate_udev_token("pkg_root", str(Path(__file__).resolve().parents[1]))
     safe_python = _validate_udev_token("python_path", python_path)
     safe_runtime_dir = _validate_udev_token("runtime_dir", os.path.abspath(runtime_dir))
@@ -85,7 +86,20 @@ def render_live_guard_rule(
     )
     return (
         "# Volatile EDID Wizard live override disconnect/swap guard (auto-cleared on reboot)\n"
-        f'ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card{card}", ENV{{HOTPLUG}}=="1", RUN+="{cmd}"\n'
+        f'SUBSYSTEM=="drm", ACTION=="add|change", KERNEL=="{connector}", RUN+="{cmd}"\n'
+        f'SUBSYSTEM=="drm", ACTION=="change", KERNEL=="card{card}", ENV{{HOTPLUG}}=="1", '
+        f'ENV{{PROPERTY}}=="", ENV{{CONNECTOR}}=="", RUN+="{cmd}"\n'
+        f'SUBSYSTEM=="drm", ACTION=="change", KERNEL=="card{card}", ENV{{HOTPLUG}}=="1", '
+        'ENV{PROPERTY}=="", ENV{CONNECTOR}=="[1-9]*", ENV{CONNECTOR}!="*[!0-9]*", '
+        f'TEST=="/sys/class/drm/{connector}/connector_id", '
+        f'PROGRAM=="/usr/bin/test $env{{CONNECTOR}} = $attr{{{connector}/connector_id}}", '
+        f'RUN+="{cmd}"\n'
+        f'SUBSYSTEM=="drm", ACTION=="change", KERNEL=="card{card}", ENV{{HOTPLUG}}=="1", '
+        'ENV{PROPERTY}=="", ENV{CONNECTOR}=="[1-9]*", ENV{CONNECTOR}!="*[!0-9]*", '
+        f'TEST!="/sys/class/drm/{connector}/connector_id", '
+        f'PROGRAM=="/bin/grep -Fxq \'connector[$env{{CONNECTOR}}]: {suffix}\' '
+        f'/sys/kernel/debug/dri/{card}/state", '
+        f'RUN+="{cmd}"\n'
     )
 
 

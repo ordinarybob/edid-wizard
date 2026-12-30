@@ -8,10 +8,13 @@ from pathlib import Path
 
 from .. import system
 from .._atomic import atomic_write
+from .._logging import get_logger
 from .._naming import validate_connector
 from ._io import encode_json, regular_file
 from ._paths import GRACE_STATE_DIR
 from ._state import digest, valid_boot_id
+
+logger = get_logger(__name__)
 
 
 def witness_path(connector: str, *, state_dir: str = GRACE_STATE_DIR) -> Path:
@@ -40,9 +43,18 @@ def record_live_trial_witness(
     validate_connector(connector)
     boot = _boot_token(current_boot)
     if not valid_boot_id(boot):
+        logger.warning(
+            "Could not record live-trial proof for %s: invalid or unreadable boot ID.",
+            connector,
+        )
         return False
     root = Path(os.path.abspath(state_dir))
     if root.is_symlink():
+        logger.warning(
+            "Could not record live-trial proof for %s: state directory %s is a symlink.",
+            connector,
+            root,
+        )
         return False
     try:
         root.mkdir(parents=True, exist_ok=True)
@@ -53,7 +65,13 @@ def record_live_trial_witness(
             "boot_id": boot,
         })
         atomic_write(witness_path(connector, state_dir=str(root)), payload, mode=0o600)
-    except OSError:
+    except OSError as exc:
+        logger.warning(
+            "Could not record live-trial proof for %s under %s: %s",
+            connector,
+            root,
+            exc,
+        )
         return False
     return True
 
@@ -105,8 +123,9 @@ def require_permanent_persist_safety(
     if not allow_untested:
         raise ValueError(
             f"Refusing permanent persistence on {connector} without a confirmed live display trial on this boot. "
-            "Use default next-boot trial recovery (--grace / --oneshot), confirm this candidate live first with "
-            f"`edid-wizard write {connector} <file> --confirm`, or pass --allow-untested explicitly."
+            "Use default next-boot trial recovery (--grace or --oneshot), preview and confirm this candidate live "
+            f"first with sudo edid-wizard write {connector} your-edid.bin --dry-run (then --confirm), "
+            "or pass --no-grace --allow-untested explicitly."
         )
     system.check_unsupervised_single_display(
         connector,

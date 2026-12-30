@@ -23,10 +23,197 @@
     let bound = false;
     let loading = false;
     let connectors = [];
+    let connectorStatuses = new Map();
     let identities = new Map();
+    let userSelectedConnector = false;
+    let capabilities = null;
+    let capabilitiesPromise = null;
     let listing = 0;
     let reviewOpen = false;
     let catalogPromise;
+    const polkitCancelledMessage = "Authentication was cancelled. No changes were made.";
+
+    function adminCli() {
+        return (typeof capabilities?.admin_cli === "string" && capabilities.admin_cli.trim()) ||
+            document.querySelector('meta[name="admin-cli"]')?.content || "edid-wizard";
+    }
+
+    function polkitReasonText(reason, detail = "") {
+        const cli = adminCli();
+        const code = typeof reason === "string" ? reason.trim() : "";
+        let text;
+        switch (code) {
+            case "pkexec_missing":
+                text = "Desktop authentication (Polkit) cannot run because pkexec is not installed on this system. Install polkit/pkexec or use the terminal command below.";
+                break;
+            case "pkexec_not_setuid":
+                text = "Desktop authentication (Polkit) cannot run because pkexec is missing its setuid permission. Check your polkit package or use the terminal command below.";
+                break;
+            case "policy_missing":
+                text = `Desktop authentication (Polkit) policy is missing for this installation. Run sudo ${cli} install-polkit --dry-run to review setup, or use the terminal command below.`;
+                break;
+            case "policy_mismatch":
+                text = `Desktop authentication (Polkit) policy does not match this installation. Run sudo ${cli} install-polkit --dry-run to review repairing it, or use the terminal command below.`;
+                break;
+            case "policy_untrusted":
+                text = `Desktop authentication (Polkit) policy failed root-ownership or permission checks. Run sudo ${cli} install-polkit --dry-run to inspect it, or reinstall EDID Wizard.`;
+                break;
+            case "helpers_missing":
+                text = `Desktop authentication (Polkit) helper programs are missing. Run sudo ${cli} install-polkit --dry-run to review installing them, or reinstall EDID Wizard.`;
+                break;
+            case "helpers_in_system_prefix":
+                text = `Desktop authentication (Polkit) helpers are installed in the system prefix rather than this installation's prefix. Use the system-installed EDID Wizard or run sudo ${cli} install-polkit --dry-run to review.`;
+                break;
+            case "helpers_untrusted":
+                text = `Desktop authentication (Polkit) helper programs failed root-ownership or permission checks. Reinstall EDID Wizard or run sudo ${cli} install-polkit --dry-run.`;
+                break;
+            case "helpers_unreadable":
+                text = `Desktop authentication (Polkit) helper programs could not be read. Check file permissions or run sudo ${cli} install-polkit --dry-run.`;
+                break;
+            case "helpers_not_executable":
+                text = `Desktop authentication (Polkit) helper programs are not executable. Run sudo ${cli} install-polkit --dry-run or reinstall EDID Wizard.`;
+                break;
+            case "invalid_paths":
+                text = "Desktop authentication (Polkit) could not resolve trusted helper paths for this installation. Reinstall EDID Wizard or use the terminal command below.";
+                break;
+            case "unsupported_platform":
+                text = "Desktop authentication (Polkit) is not supported on this platform. Use the terminal command below.";
+                break;
+            case "already_root":
+                text = "EDID Wizard is already running as root; desktop authentication is not required.";
+                break;
+            default:
+                text = code
+                    ? `Desktop authentication (Polkit) is unavailable (${code}). Run sudo ${cli} install-polkit --dry-run to inspect setup, or use the terminal command below.`
+                    : `Desktop authentication (Polkit) is not configured for this installation. Run sudo ${cli} install-polkit --dry-run to inspect setup, or use the terminal command below.`;
+        }
+        const extra = typeof detail === "string" ? detail.trim() : "";
+        if (extra && !text.includes(extra)) text += " " + extra;
+        return text;
+    }
+
+    function needsSudoCommands(context = {}) {
+        const cli = adminCli();
+        const conn = context?.connector || selector.value || "<connector>";
+        const commands = [];
+        let exportNote = "";
+        const action = context?.action || "";
+        if (context?.command) commands.push(String(context.command));
+        switch (action) {
+            case "write":
+                commands.push(`sudo ${cli} write ${conn} edid-modified.bin --dry-run`);
+                if (context?.allowExport !== false) {
+                    exportNote = "Export a reviewed binary file first (edid-modified.bin), then preview it in a terminal:";
+                }
+                break;
+            case "write-group": {
+                const list = Array.isArray(context?.connectors) && context.connectors.length
+                    ? context.connectors.map(name => `${name} <file.bin>`).join(" ")
+                    : "<connector> <file.bin> ...";
+                commands.push(`sudo ${cli} write-group ${list} --dry-run`);
+                if (context?.allowExport !== false) {
+                    exportNote = "Export each reviewed binary file first, then preview the group trial in a terminal:";
+                }
+                break;
+            }
+            case "restore":
+                if (!commands.length) {
+                    commands.push(context?.backup_path
+                        ? `sudo ${cli} restore-override ${context.backup_path} --dry-run`
+                        : `sudo ${cli} persist-status ${conn}`);
+                }
+                break;
+            case "bypass":
+                if (!commands.length) commands.push(`sudo ${cli} clear-override ${conn} --rescan --dry-run`);
+                break;
+            case "persist": {
+                const method = context?.method || "auto";
+                if (!commands.length) {
+                    commands.push(`sudo ${cli} persist ${conn} edid-modified.bin --method ${method} --dry-run`);
+                }
+                if (context?.allowExport !== false) {
+                    exportNote = "Export a reviewed binary file first (edid-modified.bin), then preview installation in a terminal:";
+                }
+                break;
+            }
+            case "persist-group":
+                if (!commands.length) commands.push(`sudo ${cli} persist-group --dry-run`);
+                if (context?.allowExport !== false) {
+                    exportNote = "Export each reviewed binary file first, then preview the group installation in a terminal:";
+                }
+                break;
+            case "confirm":
+                if (!commands.length && context?.installation_id) {
+                    commands.push(`sudo ${cli} confirm ${conn} --installation-id ${context.installation_id} --confirm`);
+                }
+                break;
+            case "unpersist":
+                if (!commands.length && context?.installation_id) {
+                    commands.push(`sudo ${cli} unpersist ${conn} --installation-id ${context.installation_id} --dry-run`);
+                }
+                break;
+            case "unpersist-group":
+                if (!commands.length) {
+                    const pairs = Array.isArray(context?.installations) && context.installations.length
+                        ? context.installations.map(row => `--installation ${row.connector} ${row.installation_id}`).join(" ")
+                        : "<connector> <installation-id> ...";
+                    commands.push(`sudo ${cli} unpersist-group ${pairs} --dry-run`);
+                }
+                break;
+            case "reset-all":
+                if (!commands.length) commands.push(`sudo ${cli} reset-all --dry-run`);
+                break;
+            case "retry-service-reload":
+                if (!commands.length && context?.recovery_id) {
+                    commands.push(`sudo ${cli} retry-service-reload ${conn} --recovery-id ${context.recovery_id} --dry-run`);
+                }
+                break;
+            case "signal":
+                if (!commands.length) commands.push(`sudo ${cli} signal ${conn}`);
+                break;
+            case "override-status":
+                if (!commands.length) commands.push(`sudo ${cli} override-status ${conn}`);
+                break;
+            default:
+                if (!commands.length) {
+                    commands.push(`sudo ${cli} install-polkit --dry-run`);
+                    commands.push(conn && conn !== "<connector>"
+                        ? `sudo ${cli} persist-status ${conn}`
+                        : `sudo ${cli} persist-status`);
+                }
+                break;
+        }
+        return {commands: [...new Set(commands)], exportNote};
+    }
+
+    function needsSudoContent(error, context = {}, {open = true} = {}) {
+        const detail = error?.data || {};
+        const reason = detail.polkit_reason ?? capabilities?.polkit_reason ?? "";
+        const polkitDetail = detail.polkit_detail ?? capabilities?.polkit_detail ?? "";
+        const box = ui.node("div", null, "guided-install-review");
+        box.append(ui.node("p", polkitReasonText(reason, polkitDetail)));
+        const {commands, exportNote} = needsSudoCommands(context);
+        if (exportNote) box.append(ui.node("p", exportNote));
+        if (commands.length) {
+            const details = ui.node("details", null, "guided-command");
+            details.open = Boolean(open);
+            details.append(ui.node("summary", "Terminal command"));
+            for (const cmd of commands) details.append(ui.node("code", cmd));
+            box.append(details);
+        }
+        return box;
+    }
+
+    function loadCapabilities() {
+        capabilitiesPromise ??= request("/api/capabilities").then(data => {
+            if (data && typeof data === "object") {
+                capabilities = freeze(data);
+                announce("edid-capabilities-change");
+            }
+            return capabilities;
+        }).catch(() => null);
+        return capabilitiesPromise;
+    }
 
     function freeze(data) {
         if (data && typeof data === "object" && !Object.isFrozen(data)) {
@@ -64,27 +251,55 @@
         return error;
     }
 
-    function run(fn) {
-        Promise.resolve().then(fn).catch(error => {
-            if (error?.name === "StaleReview") return;
-            const detail = error?.data;
-            const message = error?.message || "This operation could not be completed.";
-            notify(message, "error");
-            if (detail?.committed === false && Array.isArray(detail.applied_before_error)) {
-                const prior = detail.applied_before_error.map(name => name.replaceAll("_", " ")).join(", ");
-                const text = prior ? `${message}\nEarlier steps discarded: ${prior}.` : message;
-                ui.dialog({title: "Review failed", message: text, error: true}).catch(() => notify(text, "error"));
-                return;
+    function reportError(error, context = {}) {
+        if (error?.name === "StaleReview") return;
+        const detail = error?.data;
+        if (detail?.code === "polkit_cancelled") {
+            notify(polkitCancelledMessage);
+            return;
+        }
+        const message = error?.message || "This operation could not be completed.";
+        notify(message, "error");
+        if (detail?.committed === false && Array.isArray(detail.applied_before_error)) {
+            const prior = detail.applied_before_error.map(name => name.replaceAll("_", " ")).join(", ");
+            const text = prior ? `${message}\nEarlier steps discarded: ${prior}.` : message;
+            ui.dialog({title: "Review failed", message: text, error: true}).catch(() => notify(text, "error"));
+            return;
+        }
+        const hasErrors = Array.isArray(detail?.errors) && detail.errors.some(item => String(item ?? "").trim());
+        if (!detail?.needs_sudo && !detail?.rollback_failed && !detail?.backup_path && !hasErrors) return;
+        const content = ui.node("div", null, "guided-install-review");
+        if (detail.needs_sudo) {
+            content.append(needsSudoContent(error, context, {open: true}));
+        } else if (detail.rollback_failed) {
+            content.append(ui.node("p", "Check the reported display state before attempting another change.", "workspace-warning"));
+        }
+        if (detail.rolled_back === true) {
+            content.append(ui.node("p", "Rollback reported that previous settings were restored. Verify status before retrying."));
+        } else if (detail.rolled_back === false) {
+            content.append(ui.node("p", "Rollback was not confirmed. Check status before making further changes.", "workspace-warning"));
+        } else if (Array.isArray(detail.rolled_back) && detail.rolled_back.length) {
+            content.append(ui.node("p", "Rolled back: " + detail.rolled_back.map(item => String(item)).join(", ")));
+        }
+        if (hasErrors) {
+            content.append(ui.node("h3", "Reported errors"));
+            const list = ui.node("ul", null, "guided-paths");
+            for (const item of detail.errors) {
+                const text = String(item ?? "").trim();
+                if (text) list.append(ui.node("li", text));
             }
-            if (!detail?.needs_sudo && !detail?.rollback_failed && !detail?.backup_path) return;
-            const backup = detail.backup_path ? `\nRecovery backup: ${detail.backup_path}` : "";
-            const action = detail.needs_sudo
-                ? "Administrator access is needed, and desktop authentication (Polkit) is not configured for this installation. Export a reviewed file first, or run the preview command with sudo in a terminal."
-                : "Check the reported display state before attempting another change.";
-            const text = `${message}\n${action}${backup}`;
-            ui.dialog({title: detail.rollback_failed ? "Recovery needs attention" : "Display change unavailable",
-                message: text, error: true}).catch(() => notify(text, "error"));
-        });
+            content.append(list);
+        }
+        if (detail.backup_path) {
+            content.append(ui.node("p", `Recovery backup: ${detail.backup_path}`, "workspace-command"));
+        }
+        const title = detail.rollback_failed ? "Recovery needs attention" :
+            detail.needs_sudo ? "Administrator access required" : "Operation failed";
+        ui.dialog({title, message, content, error: true}).catch(() => notify(message, "error"));
+    }
+
+    function run(fn, context = {}) {
+        Promise.resolve().then(fn).catch(error => reportError(error, context));
     }
 
     async function exchange(path, options = {}, binary = false) {
@@ -96,7 +311,9 @@
         const headers = new Headers(options.headers);
         if (method === "POST") {
             const csrf = document.querySelector('meta[name="csrf-token"]')?.content;
-            if (!csrf) throw new Error("The session is incomplete. Open the editor again.");
+            if (!csrf) throw new Error(
+                "The EDID Wizard session is incomplete. Reload this page; if that fails, click Stop server in any open EDID Wizard tab before re-launching."
+            );
             headers.set("X-CSRF-Token", csrf);
             if (options.body instanceof FormData) headers.delete("Content-Type");
             else if (options.body != null) headers.set("Content-Type", "application/json");
@@ -107,7 +324,10 @@
                 credentials: "same-origin", mode: "same-origin", cache: "no-store", referrerPolicy: "same-origin"});
         } catch (error) {
             if (error?.name === "AbortError") throw error;
-            throw failure("The local server did not respond. Check the current state before trying again.", null, 0);
+            throw failure(
+                "The EDID Wizard server did not respond (it may have stopped). Check the current state before trying again. To restart, click Stop server in any open EDID Wizard tab if still reachable, then re-launch EDID Wizard.",
+                null, 0
+            );
         } finally {
             window.__edidRecorder?.request(method, url.pathname, response?.status || 0);
         }
@@ -121,9 +341,11 @@
             try { data = await response.json(); } catch (_) { /* Handle an incomplete response below. */ }
         }
         if (!response.ok || !data || typeof data !== "object") {
-            const fallback = response.status === 401 ? "Session expired. Re-launch EDID Wizard from your application menu or open the current launch link from your terminal." :
-                response.status === 403 ? "Access denied. Verify the local session and permissions." :
-                    "Incomplete response from the local editor.";
+            const fallback = response.status === 401
+                ? "EDID Wizard session expired. Click Stop server in any existing EDID Wizard tab before re-launching from your application menu (a new launch starts a fresh session without this tab's drafts or trial history), or open the current launch link from your terminal."
+                : response.status === 403
+                    ? "EDID Wizard denied access. Check your browser's local origin/privacy settings and file permissions; reload this tab to refresh your security token."
+                    : "EDID Wizard returned an incomplete response. Check the current state before trying again.";
             const message = typeof data?.error === "string" ? data.error : fallback;
             throw failure(message, data, response.status);
         }
@@ -263,6 +485,18 @@
         return !!current && (!sameCopy(current, original) || hasPending());
     }
 
+    function readyReason() {
+        if (!current) return "no_source";
+        if (loading) return "loading";
+        if (!original?.origin?.connector) return "offline";
+        if (!bound || selector.value !== original.origin.connector) return "unbound";
+        if (api.statusBar?.isMarked(selector.value)) return "marked";
+        if (trials.isUnknown?.()) return "trial_unknown";
+        if (trials.isActive?.()) return "trial_active";
+        if (trials.isActing?.()) return "trial_action";
+        return "";
+    }
+
     function readyForDevice() {
         return !!(current && bound && !loading && original.origin.connector &&
             selector.value === original.origin.connector && !api.statusBar?.isMarked(selector.value) && !trials.busy());
@@ -290,8 +524,12 @@
         $("workspace-source").textContent = !current ? "" : !original.origin.connector ? "Offline file · " + sourceName :
             readyForDevice() ? original.origin.connector : `${original.origin.connector} · offline`;
         $("mod-reset-btn").disabled = !hasEdits();
+        const trialBlock = trials.isUnknown?.() ? "Trial status could not be checked. Use Recheck trials in the bottom bar." :
+            trials.isActive?.() ? "A display trial is active. Open Display trial active in the bottom bar." :
+            trials.isActing?.() ? "Wait for the current display trial action to finish." : "";
         const reason = !current ? "" : api.statusBar?.isMarked(original.origin.connector) ?
             "Undo the removal mark in Drafts before testing this display." :
+            trialBlock ? trialBlock :
             !readyForDevice() ? "Read the intended connector before a display trial." :
             hasPending() ? "Review and apply pending edits first." :
                 !current.review.changed ? "Make a change before starting a trial." :
@@ -341,11 +579,23 @@
         }
     }
 
-    function selectConnector(name) {
+    function selectConnector(name, {user = true} = {}) {
         if (name && !connectors.includes(name)) throw new Error("Select an available connector.");
+        if (user) userSelectedConnector = true;
         if (selector.value === name) return;
         selector.value = name || "";
         selected();
+    }
+
+    const validConnectorStatus = value =>
+        ["connected", "disconnected", "unknown", "unreadable"].includes(value);
+
+    function statusSortRank(status) {
+        if (status === "connected") return 0;
+        if (status === "unreadable") return 1;
+        if (status === "unknown") return 2;
+        if (status === "disconnected") return 3;
+        return 2;
     }
 
     function identifiedDisplays(result) {
@@ -354,16 +604,34 @@
         const valid = api.statusBar.validConnector;
         if (!Array.isArray(result.connected_displays) || !result.read_errors ||
             typeof result.read_errors !== "object" || Array.isArray(result.read_errors)) throw invalid;
+        const statusesObj = result.statuses && typeof result.statuses === "object" && !Array.isArray(result.statuses)
+            ? result.statuses : null;
+        const errStatusesObj = result.read_error_statuses && typeof result.read_error_statuses === "object" &&
+            !Array.isArray(result.read_error_statuses) ? result.read_error_statuses : null;
         for (const display of result.connected_displays) {
             if (!valid(display?.connector) || labels.has(display.connector) || !validDigest(display.edid_sha256) ||
                 typeof display.monitor_name !== "string" || typeof display.display_id !== "string") throw invalid;
-            const label = [display.connector, display.display_id, display.monitor_name, "connected"].filter(Boolean).join(" · ");
-            labels.set(display.connector, {label, digest: display.edid_sha256});
+            const st = validConnectorStatus(display.status) ? display.status : "connected";
+            const label = [display.connector, display.display_id, display.monitor_name, st].filter(Boolean).join(" · ");
+            labels.set(display.connector, {label, digest: display.edid_sha256, status: st, rank: 0, edidError: ""});
         }
         // An unreadable EDID might be a permission error, an empty property or a disconnected port.
-        for (const name of Object.keys(result.read_errors)) {
+        for (const [name, entry] of Object.entries(result.read_errors)) {
             if (!valid(name) || labels.has(name)) throw invalid;
-            labels.set(name, {label: name + " · EDID unavailable"});
+            const entryStatus = entry && typeof entry === "object" ? entry.status : null;
+            const rawStatus = validConnectorStatus(entryStatus) ? entryStatus :
+                validConnectorStatus(statusesObj?.[name]) ? statusesObj[name] :
+                validConnectorStatus(errStatusesObj?.[name]) ? errStatusesObj[name] : null;
+            const edidError = typeof entry === "string" ? entry :
+                (entry && typeof entry === "object" && typeof (entry.edid_error || entry.error) === "string"
+                    ? (entry.edid_error || entry.error) : "");
+            let label = name + " · EDID unavailable";
+            if (rawStatus === "connected") label = name + " · connected · EDID unavailable";
+            else if (rawStatus === "unreadable") label = name + " · unreadable · EDID unavailable";
+            else if (rawStatus === "unknown") label = name + " · status unknown · EDID unavailable";
+            else if (rawStatus === "disconnected") label = name + " · disconnected · EDID unavailable";
+            const rank = rawStatus ? (rawStatus === "connected" ? 1 : statusSortRank(rawStatus) + 1) : 2;
+            labels.set(name, {label, status: rawStatus || "unknown", rank, edidError});
         }
         if (labels.size !== result.connector_count) throw invalid;
         return labels;
@@ -378,18 +646,57 @@
         if (!Array.isArray(names) || !names.every(name => typeof name === "string")) {
             throw new Error("The connector inventory is unavailable.");
         }
+        const statusesMap = new Map();
+        if (!identify) {
+            const rawStatuses = result.statuses && typeof result.statuses === "object" && !Array.isArray(result.statuses)
+                ? result.statuses : null;
+            if (rawStatuses) {
+                for (const [name, st] of Object.entries(rawStatuses)) {
+                    if (typeof name === "string" && validConnectorStatus(st)) statusesMap.set(name, st);
+                }
+            }
+            if (Array.isArray(result.connected)) {
+                for (const name of result.connected) {
+                    if (typeof name === "string" && !statusesMap.has(name)) statusesMap.set(name, "connected");
+                }
+            }
+        } else {
+            for (const [name, info] of displays.entries()) {
+                if (info.status) statusesMap.set(name, info.status);
+            }
+        }
+        const hasStatusDict = !identify && result.statuses && typeof result.statuses === "object" && !Array.isArray(result.statuses);
         const connectedSet = !identify && Array.isArray(result.connected)
             ? new Set(result.connected.filter(name => typeof name === "string"))
             : new Set();
         const previous = selector.value;
+        const prevStatus = connectorStatuses.get(previous);
         identities = displays;
+        connectorStatuses = statusesMap;
         const uniqueNames = [...new Set(names)];
-        connectors = !identify && connectedSet.size > 0
-            ? [...uniqueNames.filter(name => connectedSet.has(name)),
-                ...uniqueNames.filter(name => !connectedSet.has(name))]
-            : uniqueNames;
+        if (identify) {
+            connectors = uniqueNames.slice().sort((a, b) => (displays.get(a)?.rank ?? 2) - (displays.get(b)?.rank ?? 2));
+        } else if (hasStatusDict) {
+            connectors = uniqueNames.slice().sort((a, b) =>
+                statusSortRank(statusesMap.get(a)) - statusSortRank(statusesMap.get(b)));
+        } else if (connectedSet.size > 0) {
+            connectors = [...uniqueNames.filter(name => connectedSet.has(name)),
+                ...uniqueNames.filter(name => !connectedSet.has(name))];
+        } else {
+            connectors = uniqueNames;
+        }
         const options = connectors.map(name => {
-            if (identify) return new Option(displays.get(name)?.label || name, name);
+            if (identify) {
+                const info = displays.get(name);
+                const opt = new Option(info?.label || name, name);
+                if (info?.edidError) opt.title = info.edidError;
+                return opt;
+            }
+            if (hasStatusDict && statusesMap.has(name)) {
+                const st = statusesMap.get(name);
+                const suffix = st === "unknown" ? "status unknown" : st;
+                return new Option(`${name} · ${suffix}`, name);
+            }
             const label = connectedSet.size > 0
                 ? `${name} · ${connectedSet.has(name) ? "connected" : "disconnected"}`
                 : name;
@@ -397,8 +704,15 @@
         });
         if (!options.length) options.push(new Option("No connectors found", ""));
         selector.replaceChildren(...options);
-        if (identify && !original && !loading && !displays.get(previous)?.digest && result.connected_displays.length > 0) {
+        const prevInfo = displays.get(previous);
+        const shouldAutoSelect = identify && !original && !loading && !userSelectedConnector &&
+            (!previous || (prevInfo?.status === "disconnected" || (!prevInfo && prevStatus === "disconnected"))) &&
+            result.connected_displays.length > 0;
+        if (shouldAutoSelect) {
             selector.value = result.connected_displays[0].connector;
+            if (selector.value !== previous) {
+                notify(`Selected connected display ${selector.value}.`);
+            }
         } else if (connectors.includes(previous)) {
             selector.value = previous;
         }
@@ -423,7 +737,11 @@
         const currentSource = () => connector === selector.value && order === revision &&
             inventory === listing && !loading;
         const [slot, saved] = await Promise.all([
-            post("/api/override-status", {connector}).catch(error => ({error: error.message})),
+            post("/api/override-status", {connector}).catch(error => ({
+                error: error.message,
+                status: error.status || 0,
+                data: error.data || null,
+            })),
             api.statusBar.statusFor(connector),
         ]);
         if (!currentSource()) return;
@@ -439,12 +757,22 @@
         };
         const live = saved.effective_hex ? (await hashEdid(saved.effective_hex)).digest : null;
         const changed = !slot.error && !saved.error && live !== slot.edid_sha256;
+        const cachedStatus = connectorStatuses.get(connector);
+        const slotConnected = !slot.error ? slot.connected :
+            (typeof slot.data?.connected === "boolean" ? slot.data.connected :
+                typeof saved.connected === "boolean" ? saved.connected :
+                live ? true :
+                cachedStatus === "connected" || cachedStatus === "unreadable" ? true :
+                cachedStatus === "disconnected" ? false : null);
         const state = changed ? "The display changed during the check. Check again." :
-            slot.connected === false ? "Disconnected" : slot.connected === null ? "Connection unknown" :
+            slotConnected === false ? "Disconnected" : slotConnected === null ? "Connection unknown" :
             slot.edid_sha256 || live ? "Connected · Linux may already be using an override." :
-            slot.connected ? "Connected · no readable EDID" : "Connection unknown";
+            slotConnected ? "Connected · no readable EDID (empty or unreadable)" : "Connection unknown";
         item("Current DRM EDID", state, changed ? null : slot.edid_sha256 || live);
-        item("Temporary override", slot.error ? "Unavailable. " + slot.error :
+        const slotErrorNote = slot.error && (slot.data?.needs_sudo || slot.status === 403)
+            ? `${slot.error} Read-only status checks do not trigger a Polkit prompt unless elevated.`
+            : slot.error;
+        item("Temporary override", slot.error ? "Unavailable. " + slotErrorNote :
             !slot.override_sha256 ? "No override in the slot." :
             changed || slot.activation_issue || slot.active === null ? "Staged · activation unverified" :
             slot.active ? "Matches the current DRM EDID. Check the picture separately." : "Staged · inactive",
@@ -455,21 +783,34 @@
         const drift = validDigest(saved.installation_sha256) && stored?.digest !== saved.installation_sha256;
         const issues = saved.error || saved.issues?.join(" ") ||
             (drift ? "The installed EDID differs from its record or could not be read." : "");
+        const pendingReboot = saved.display_state_label === "pending_reboot" ||
+            (saved.pending_confirmation && !saved.trial_boot_id && !saved.udev_oneshot && !api.statusBar.verified(saved));
         item("Startup installation", issues ? "Unverified. " + issues :
             saved.transaction_pending || saved.service_reload_id ? "Recovery pending" :
             !saved.installation_id ? "No managed installation found." :
             saved.installed_method + (saved.pending_confirmation ? " · trial pending" : "") +
-                (api.statusBar.verified(saved) && !changed ? " · active" : " · activation unverified"),
+                (api.statusBar.verified(saved) && !changed ? " · active" :
+                    pendingReboot ? " · pending next reboot (not active yet)" : " · activation unverified"),
             stored?.digest);
         if (drift) item("Installation record", "Expected digest when the installation was saved.", saved.installation_sha256);
         if (!issues && validDigest(saved.pre_install_sha256)) {
             item("Before installation", "Open this backup offline from Installations. It may already contain an override.",
                 saved.pre_install_sha256);
         }
-        if (!slot.error && !changed && slot.connected) {
+        const cli = adminCli();
+        if (slot.error && (slot.data?.needs_sudo || slot.status === 403 || slotConnected === true)) {
+            const details = ui.node("details", null, "guided-command");
+            details.open = true;
+            details.append(ui.node("summary", "Inspect this display in an administrator terminal"));
+            details.append(ui.node("code", `sudo ${cli} override-status ${connector}`));
+            if (slotConnected === true) {
+                details.append(ui.node("code", `sudo ${cli} reprobe ${connector} --dry-run`));
+            }
+            details.append(ui.node("p", "These read-only/preview commands leave the display unchanged."));
+            content.append(details);
+        } else if (!slot.error && !changed && slot.connected) {
             const details = ui.node("details", null, "guided-command");
             details.append(ui.node("summary", "Preview a display scan or temporary override change in a terminal"));
-            const cli = document.querySelector('meta[name="admin-cli"]').content;
             const preview = (command, option = "") => details.append(ui.node("code",
                 "sudo " + cli + " " + command + " " + connector + option + " --dry-run"));
             if (slot.override_sha256) {
@@ -703,6 +1044,7 @@
             return api.recovery.reviewMarked(choice.removals);
         }
         if (action === "review") {
+            if (trials.isUnknown?.()) throw new Error("Recheck trials in the bottom bar before reviewing other displays.");
             if (trials.busy()) throw new Error("Check the current trial before reviewing other displays.");
             return reviewSelection(selection, choice.removals);
         }
@@ -1452,14 +1794,17 @@
         readyForDevice, hasPending, invalidate, updateControls});
 
     api.workspace = Object.freeze({
-        snapshot, readyForDevice, hasPending, hasEdits, prepare, preparePlan, showPreview, commit, delivery, request,
+        snapshot, readyForDevice, readyReason, hasPending, hasEdits, prepare, preparePlan, showPreview, commit, delivery, request,
         prepareDefaults: file => prepareOverride("resolve_defaults", file),
         prepareExtensions: file => prepareOverride("copy_extensions", file), checkedRelinks,
         prepareReplacement: file => prepareOverride("replace_extensions", file),
         reviewCruFile: (reference, file, options) => run(() => reviewCruFile(reference, file, options)),
         reviewCruBlock: (reference, block) => run(() => reviewCruFile(reference, null, {block})),
         loadConnector, loadFile, readDocumentFile, replaceSource, verifiedBytes, exportFile, reset,
-        notify, setMode, dialog: ui.dialog,
+        notify, reportError, needsSudoContent, polkitReasonText, adminCli,
+        getCapabilities: () => capabilities,
+        trialStatus: () => trials.status?.() || {busy: trials.busy(), unknown: false, active: false, active_connectors: [], kept_connectors: [], sync_error: ""},
+        setMode, dialog: ui.dialog,
         displayDrafts: () => drafts.displays(revision),
         getConnectors: () => connectors.slice(), refreshConnectors, inspectSources, selectConnector, catalog,
         originalDocument: () => original?.document ?? null,
@@ -1501,7 +1846,10 @@
         event.target.value = "";
         if (file) run(() => replaceSource(() => loadFile(file)));
     });
-    selector.addEventListener("change", selected);
+    selector.addEventListener("change", () => {
+        userSelectedConnector = true;
+        selected();
+    });
     for (const button of document.querySelectorAll("#mode-toggle [data-mode]")) {
         button.addEventListener("click", () => setMode(button.dataset.mode));
     }
@@ -1511,5 +1859,6 @@
     setMode(mode);
     refresh();
     window.__edidRecorder?.init({notify, download: ui.download});
+    loadCapabilities();
     run(refreshConnectors);
 })();

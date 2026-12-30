@@ -59,9 +59,15 @@ def _check_no_other_grace_pending(
     roots = Paths(state=state_dir)
     with connector_lock(connector, roots):
         if any(regular_file(p) is not None for p in roots.grace_files(connector)[:3]):
-            raise ValueError(f"grace install pending for {connector}")
+            raise ValueError(
+                f"grace install pending for {connector}. Confirm it after rebooting into the trial boot "
+                f"or remove it with sudo edid-wizard unpersist {connector} --confirm."
+            )
         if any(regular_file(p) is not None for p in roots.trial_files(connector)):
-            raise ValueError(f"udev oneshot install pending for {connector}")
+            raise ValueError(
+                f"udev oneshot install pending for {connector}. Run "
+                f"sudo edid-wizard persist-status {connector} to inspect or remove it."
+            )
         yield
 
 
@@ -208,7 +214,10 @@ def require_trial(record: Installation) -> None:
     trial_boot = _verify_marker(record)
     recovery = record.roots.grace_files(record.connector)[-1]
     if trial_boot != boot_id():
-        raise ConfirmGateError("Confirmation requires the recorded trial boot, after the installation boot")
+        raise ConfirmGateError(
+            "Confirmation requires the recorded trial boot, after the installation boot. "
+            "Reboot into the trial boot first, then run confirm again."
+        )
     if not service_enabled(recovery.name, strict=True):
         raise ConfirmGateError("Trial recovery is not enabled")
     _require_writer_enabled(record)
@@ -381,6 +390,11 @@ def _arm_grace_deadline_timer(
         return False
     systemd_run = shutil.which("systemd-run") if runner is None else "systemd-run"
     if systemd_run is None:
+        logger.warning(
+            "Could not arm Boot-1 deadline timer for %s (%s): systemd-run is unavailable.",
+            connector,
+            installation_id,
+        )
         return False
     interpreter = python or os.path.abspath(sys.executable)
     effective_warn = 60 if seconds > 60 else 0
@@ -407,9 +421,25 @@ def _arm_grace_deadline_timer(
             if runner is not None
             else subprocess.run(cmd, capture_output=True, text=True, timeout=10.0, check=False)
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning(
+            "Could not arm Boot-1 deadline timer for %s (%s): %s",
+            connector,
+            installation_id,
+            exc,
+        )
         return False
-    return completed.returncode == 0
+    if completed.returncode != 0:
+        detail = (completed.stderr or "").strip()
+        logger.warning(
+            "Could not arm Boot-1 deadline timer for %s (%s): systemd-run exited %d%s",
+            connector,
+            installation_id,
+            completed.returncode,
+            f" ({detail})" if detail else "",
+        )
+        return False
+    return True
 
 
 def _cancel_grace_deadline_timer(
@@ -433,9 +463,19 @@ def _cancel_grace_deadline_timer(
             if runner is not None
             else subprocess.run(cmd, capture_output=True, text=True, timeout=10.0, check=False)
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Could not cancel Boot-1 deadline timer for %s: %s", connector, exc)
         return False
-    return completed.returncode == 0
+    if completed.returncode != 0:
+        detail = (completed.stderr or "").strip()
+        logger.warning(
+            "Could not cancel Boot-1 deadline timer for %s: systemctl stop exited %d%s",
+            connector,
+            completed.returncode,
+            f" ({detail})" if detail else "",
+        )
+        return False
+    return True
 
 
 def _send_deadline_warning(connector: str, installation_id: str, seconds_left: int) -> None:
@@ -536,6 +576,12 @@ def unwind_interrupted_journal(connector: str, roots: Paths) -> bool:
                 ):
                     parsed_entries.append((target, (bytes.fromhex(entry["data"]), entry["mode"] & 0o777)))
                 else:
+                    logger.warning(
+                        "Cannot unwind interrupted journal %s for %s: malformed entry for %s.",
+                        journal,
+                        connector,
+                        path_str,
+                    )
                     return False
             for target, payload in parsed_entries:
                 if target.is_symlink():
@@ -548,7 +594,8 @@ def unwind_interrupted_journal(connector: str, roots: Paths) -> bool:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     atomic_write(target, data, mode=mode)
         journal.unlink(missing_ok=True)
-    except (OSError, UnicodeDecodeError, ValueError, KeyError):
+    except (OSError, UnicodeDecodeError, ValueError, KeyError) as exc:
+        logger.warning("Cannot unwind interrupted journal %s for %s: %s", journal, connector, exc)
         return False
     return True
 
@@ -841,7 +888,13 @@ def run_grace_revert(
             return "reverted-rehearse"
         safe_firmware_edid = _extract_safe_firmware_baseline(record) if record.method == "firmware" else None
         if emergency_fallback:
+            journal_present = regular_file(record.roots.journal(connector)) is not None
             unwound = unwind_interrupted_journal(connector, record.roots)
+            if journal_present and not unwound:
+                logger.warning(
+                    "Proceeding with emergency recovery for %s after journal unwind failed.",
+                    connector,
+                )
             if unwound:
                 refreshed = read_installation(connector, state_dir)
                 if refreshed is None or not refreshed.grace or refreshed.installation_id != record.installation_id:

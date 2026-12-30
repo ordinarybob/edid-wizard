@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 from ._errors import PersistError
@@ -24,15 +25,44 @@ _OSTREE_INSTALL_PREFIX = "/usr"
 
 _STEAMOS_FIRMWARE_REFUSAL = (
     "SteamOS uses an A/B read-only root filesystem that overwrites /lib/firmware and GRUB on OS updates. "
-    "Use --method systemd or --method udev with an installation under /var/opt/edid-wizard so overrides "
-    "survive updates without disabling steamos-readonly."
+    "Install under /var/opt/edid-wizard so overrides can survive updates without disabling steamos-readonly."
 )
 _IMMUTABLE_OTHER_FIRMWARE_REFUSAL = (
-    "This system mounts /usr or /lib/firmware read-only without rpm-ostree. "
-    "Use --method systemd or --method udev instead of firmware persistence."
+    "This system mounts /usr or /lib/firmware read-only without rpm-ostree, so firmware persistence is unavailable."
 )
 
 _OS_RELEASE_UNESCAPE_RE = re.compile(r'\\([\\"$`])')
+
+
+def _standard_install_prefix() -> str:
+    """Derive the active install prefix on standard hosts when invoked as edid-wizard."""
+    try:
+        candidate = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else None
+        if candidate is not None and candidate.name == "edid-wizard" and candidate.is_file():
+            for prefix in (STEAMOS_INSTALL_PREFIX, _STANDARD_INSTALL_PREFIX, "/usr/local", "/usr"):
+                if candidate.is_relative_to(Path(prefix)):
+                    return prefix
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return _STANDARD_INSTALL_PREFIX
+
+
+def _with_lockdown_context(base_reason: str) -> str:
+    from ._lockdown import detect_lockdown_mode
+
+    mode = detect_lockdown_mode()
+    if mode == "unknown":
+        return (
+            f"{base_reason} Live methods (systemd/udev) also require debugfs access, "
+            "and kernel lockdown status could not be verified at /sys/kernel/security/lockdown."
+        )
+    if mode is not None:
+        return (
+            f"{base_reason} Live methods (systemd/udev) are also blocked while kernel lockdown "
+            f"(mode: {mode}) restricts debugfs writes. Disable Secure Boot/lockdown or use a writable "
+            "supported host to persist an EDID override."
+        )
+    return base_reason
 
 
 def is_path_readonly(path: str | Path) -> bool:
@@ -129,7 +159,7 @@ def detect_host_environment(
         kind: HostKind = "steamos"
         recommended_prefix = STEAMOS_INSTALL_PREFIX
         firmware_supported = False
-        refusal_reason: str | None = _STEAMOS_FIRMWARE_REFUSAL
+        refusal_reason: str | None = _with_lockdown_context(_STEAMOS_FIRMWARE_REFUSAL)
     elif ostree_booted and has_rpm_ostree:
         kind = "rpm-ostree"
         recommended_prefix = _OSTREE_INSTALL_PREFIX
@@ -139,10 +169,10 @@ def detect_host_environment(
         kind = "immutable-other"
         recommended_prefix = STEAMOS_INSTALL_PREFIX
         firmware_supported = False
-        refusal_reason = _IMMUTABLE_OTHER_FIRMWARE_REFUSAL
+        refusal_reason = _with_lockdown_context(_IMMUTABLE_OTHER_FIRMWARE_REFUSAL)
     else:
         kind = "standard"
-        recommended_prefix = _STANDARD_INSTALL_PREFIX
+        recommended_prefix = _standard_install_prefix()
         firmware_supported = True
         refusal_reason = None
 
@@ -162,9 +192,14 @@ def check_firmware_host_allowed(env: HostEnvironment | None = None) -> HostEnvir
     """Ensure firmware persistence is supported on the current host, else raise PersistError."""
     resolved = env if env is not None else detect_host_environment()
     if not resolved.firmware_supported:
-        raise PersistError(
-            resolved.firmware_refusal_reason or "Firmware persistence is not supported on this read-only host."
-        )
+        base = resolved.firmware_refusal_reason or "Firmware persistence is not supported on this read-only host."
+        if "Live methods (systemd/udev)" not in base:
+            from .persist.cascade import format_live_alternatives_advice
+
+            advice = format_live_alternatives_advice()
+            if advice:
+                base = f"{base} {advice}"
+        raise PersistError(base)
     return resolved
 
 

@@ -66,6 +66,7 @@ __all__ = [
     "PolkitScope",
     "PolkitStatus",
     "default_libexec_dir",
+    "describe_polkit_reason",
     "install_polkit",
     "invoke_installation_original_helper",
     "invoke_list_installations_helper",
@@ -74,6 +75,8 @@ __all__ = [
     "invoke_persist_helper",
     "invoke_persist_status_helper",
     "invoke_preflight_removal_helper",
+    "invoke_preflight_reset_all_helper",
+    "invoke_reset_all_helper",
     "invoke_signal_helper",
     "invoke_validate_delivery_helper",
     "is_polkit_available",
@@ -97,6 +100,7 @@ _LIVE_RECOVERY_OPERATIONS: frozenset[str] = frozenset({
     "override_status",
     "validate_delivery",
     "preflight_removal",
+    "preflight_reset_all",
 })
 _EXPECTED_POLICY_DEFAULTS: dict[str, tuple[str, str, str]] = {
     ACTION_LIVE: ("no", "no", "auth_admin_keep"),
@@ -107,13 +111,79 @@ _SYSTEM_LIBEXEC_DIR = Path("/usr/libexec/edid-wizard")
 _HEX_32_RE = re.compile(r"\A[0-9a-f]{32}\Z")
 _HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _MAX_STDERR_SNIPPET = 240
+_SECRET_STDERR_RE = re.compile(
+    r"(?i)\b(password|passwd|passphrase|secret|token|cookie|authorization|api[_-]?key|private[_-]?key|csrf)"
+    r"\s*([:=])\s*(?:(?:Bearer|Basic|Digest)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
 _CANCELLED_MESSAGE = "Authentication was cancelled. No changes were made."
 _AUTH_FAILED_HINT = (
     "Polkit authentication failed or the helper could not be executed (exit 127). "
     "Ensure a Polkit authentication agent is running and the helper is installed "
     "(sudo edid-wizard install-polkit --dry-run), or run the command with sudo in a terminal."
 )
+_POLKIT_REASON_MESSAGES: dict[str, str] = {
+    "ready": "Polkit desktop authentication is configured and ready.",
+    "pkexec_missing": (
+        "pkexec is not installed on this system. Install the polkit/pkexec package "
+        "or run the command with sudo in a terminal."
+    ),
+    "pkexec_not_setuid": (
+        "pkexec is missing the setuid permission required for desktop authentication. "
+        "Reinstall the polkit package or run the command with sudo in a terminal."
+    ),
+    "policy_missing": (
+        "The EDID Wizard Polkit policy is not installed. Run "
+        "`sudo edid-wizard install-polkit --dry-run` to inspect and install it."
+    ),
+    "policy_unreadable": (
+        "The EDID Wizard Polkit policy could not be read. Check file permissions or run "
+        "`sudo edid-wizard install-polkit --dry-run`."
+    ),
+    "policy_mismatch": (
+        "The installed Polkit policy does not match this EDID Wizard installation. Run "
+        "`sudo edid-wizard install-polkit --dry-run` to update it."
+    ),
+    "policy_untrusted": (
+        "The installed Polkit policy is not safely owned by root with restricted write permissions. "
+        "Reinstall it with `sudo edid-wizard install-polkit --dry-run`."
+    ),
+    "helpers_missing": (
+        "The EDID Wizard Polkit helper scripts are missing. Run "
+        "`sudo edid-wizard install-polkit --dry-run` to install them."
+    ),
+    "helpers_unreadable": (
+        "The EDID Wizard Polkit helper scripts could not be read. Check permissions or run "
+        "`sudo edid-wizard install-polkit --dry-run`."
+    ),
+    "helpers_untrusted": (
+        "The EDID Wizard Polkit helper scripts are not safely owned by root with restricted write permissions. "
+        "Reinstall them with `sudo edid-wizard install-polkit --dry-run`."
+    ),
+    "helpers_not_executable": (
+        "The EDID Wizard Polkit helper scripts are not executable. Run "
+        "`sudo edid-wizard install-polkit --dry-run` to repair permissions."
+    ),
+    "helpers_in_system_prefix": (
+        "Polkit helpers were found in the system prefix rather than this Python environment. "
+        "Launch the system-installed EDID Wizard or run `sudo edid-wizard install-polkit --dry-run`."
+    ),
+    "already_root": "Already running with administrator privileges; Polkit elevation is not needed.",
+    "unsupported_platform": "Desktop Polkit authentication is only supported on Linux/POSIX hosts.",
+    "invalid_paths": (
+        "The Polkit policy or helper paths could not be resolved safely. "
+        "Check installation settings or run the command with sudo in a terminal."
+    ),
+}
 _VENDOR_URL = "https://github.com/ordinarybob/edid-wizard"
+
+
+def describe_polkit_reason(reason: str) -> str:
+    """Return a clear, path-free human explanation for any polkit_status() reason code."""
+    return _POLKIT_REASON_MESSAGES.get(
+        reason,
+        "Polkit desktop authentication is unavailable for this installation. "
+        "Check `sudo edid-wizard install-polkit --dry-run` or run the command with sudo in a terminal.",
+    )
 
 
 def default_libexec_dir(python_path: str | None = None) -> Path:
@@ -747,9 +817,38 @@ def _sanitize_stderr(raw: bytes | str | None, *, max_chars: int = _MAX_STDERR_SN
         return ""
     text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
     cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+    cleaned = _SECRET_STDERR_RE.sub(r"\1\2[redacted]", cleaned)
     if len(cleaned) > max_chars:
         return cleaned[: max_chars - 3].rstrip() + "..."
     return cleaned
+
+
+def _auth_failed_error(
+    helper: str,
+    stderr_detail: str,
+    *,
+    after_pending: bool = False,
+) -> PolkitHelperError:
+    helper_ok = True
+    helper_reason = "ok"
+    if helper:
+        helper_ok, helper_reason = _check_helper_file(Path(helper))
+    if after_pending:
+        base = (
+            "Polkit helper exited with status 127 after the live trial started. "
+            "The display may have changed; check override-status before retrying."
+        )
+        code = "polkit_helper_failed"
+    else:
+        base = _AUTH_FAILED_HINT
+        if not helper_ok:
+            base = f"{base} Helper check: {describe_polkit_reason(helper_reason)}"
+        code = "polkit_auth_failed"
+    message = f"{base} Details: {stderr_detail}" if stderr_detail else base
+    payload_err: dict[str, Any] = {"exit_code": 127}
+    if stderr_detail:
+        payload_err["stderr"] = stderr_detail
+    return PolkitHelperError(message, status_code=500, code=code, payload=payload_err)
 
 
 def _resolve_pkexec(pkexec_path: str | None) -> str:
@@ -880,23 +979,14 @@ def _invoke_oneshot_helper(
     lines = [line.strip() for line in stdout_text.splitlines() if line.strip()]
     if not lines:
         if returncode == 127:
-            message = f"{_AUTH_FAILED_HINT} Details: {stderr_detail}" if stderr_detail else _AUTH_FAILED_HINT
-            payload_err: dict[str, Any] = {"exit_code": returncode}
-            if stderr_detail:
-                payload_err["stderr"] = stderr_detail
-            raise PolkitHelperError(
-                message,
-                status_code=500,
-                code="polkit_auth_failed",
-                payload=payload_err,
-            )
+            raise _auth_failed_error(helper, stderr_detail)
         if returncode != 0:
             message = (
                 f"Polkit helper exited with status {returncode}. "
                 "Check Polkit setup (sudo edid-wizard install-polkit --dry-run) and "
                 "inspect the current state (override-status / persist-status) before retrying."
             )
-            payload_err = {"exit_code": returncode}
+            payload_err: dict[str, Any] = {"exit_code": returncode}
             if stderr_detail:
                 message = f"{message} Details: {stderr_detail}"
                 payload_err["stderr"] = stderr_detail
@@ -922,16 +1012,7 @@ def _invoke_oneshot_helper(
             code="polkit_protocol_error",
         )
     if returncode == 127:
-        message = f"{_AUTH_FAILED_HINT} Details: {stderr_detail}" if stderr_detail else _AUTH_FAILED_HINT
-        payload_err = {"exit_code": returncode}
-        if stderr_detail:
-            payload_err["stderr"] = stderr_detail
-        raise PolkitHelperError(
-            message,
-            status_code=500,
-            code="polkit_auth_failed",
-            payload=payload_err,
-        )
+        raise _auth_failed_error(helper, stderr_detail)
     if returncode != 0:
         message = (
             f"Polkit helper exited with status {returncode}. "
@@ -1148,6 +1229,41 @@ def invoke_preflight_removal_helper(
     )
 
 
+def invoke_preflight_reset_all_helper(
+    *,
+    timeout: float = 30.0,
+    helper_path: str | None = None,
+    pkexec_path: str | None = None,
+) -> dict[str, Any]:
+    """Review all saved installations for removal via the live Polkit helper."""
+    return invoke_live_recovery_helper(
+        "preflight_reset_all",
+        {},
+        timeout=timeout,
+        helper_path=helper_path,
+        pkexec_path=pkexec_path,
+    )
+
+
+def invoke_reset_all_helper(
+    review_sha256: str,
+    *,
+    timeout: float = 180.0,
+    helper_path: str | None = None,
+    pkexec_path: str | None = None,
+) -> dict[str, Any]:
+    """Remove all reviewed installations via the persist Polkit helper."""
+    if not isinstance(review_sha256, str) or not _HEX_64_RE.match(review_sha256):
+        raise ValueError("Expected a valid 64-character lowercase hex review_sha256 digest.")
+    return invoke_persist_helper(
+        "reset_all",
+        {"review_sha256": review_sha256, "confirm": True},
+        timeout=timeout,
+        helper_path=helper_path,
+        pkexec_path=pkexec_path,
+    )
+
+
 class PolkitLiveTrialSession:
     """Interactive pkexec session keeping a single root helper alive across a timed display trial."""
 
@@ -1170,6 +1286,7 @@ class PolkitLiveTrialSession:
         self._pending = False
         self._started = False
         self._auth_prompt_may_be_open = False
+        self._helper_path_resolved: str | None = None
 
     def __enter__(self) -> PolkitLiveTrialSession:
         return self
@@ -1307,7 +1424,7 @@ class PolkitLiveTrialSession:
                 with suppress(OSError):
                     os.set_blocking(orig_stdin_fd, True)
 
-    def _finish_and_check_exit(self, *, expect_zero: bool) -> int | None:
+    def _finish_and_check_exit(self, *, expect_zero: bool, after_pending: bool = False) -> int | None:
         proc = self._proc
         if proc is None:
             return None
@@ -1322,14 +1439,17 @@ class PolkitLiveTrialSession:
             ) from None
         self.close()
         if returncode in PKEXEC_CANCELLED_EXIT_CODES:
+            if after_pending:
+                raise PolkitHelperError(
+                    f"Live Polkit helper exited with status {returncode} after the trial started. "
+                    "Check override-status before retrying.",
+                    status_code=500,
+                    code="polkit_helper_failed",
+                    payload={"exit_code": returncode},
+                )
             raise PolkitCancelledError(_CANCELLED_MESSAGE)
         if expect_zero and returncode == 127:
-            raise PolkitHelperError(
-                _AUTH_FAILED_HINT,
-                status_code=500,
-                code="polkit_auth_failed",
-                payload={"exit_code": returncode},
-            )
+            raise _auth_failed_error(self._helper_path_resolved or "", "", after_pending=after_pending)
         if expect_zero and returncode != 0:
             raise PolkitHelperError(
                 f"Live Polkit helper exited with status {returncode}. "
@@ -1377,6 +1497,7 @@ class PolkitLiveTrialSession:
         encoded = _encode_request(op, payload)
         pkexec = _resolve_pkexec(self._pkexec_path)
         helper = self._helper_path if self._helper_path is not None else str(default_libexec_dir() / LIVE_HELPER_NAME)
+        self._helper_path_resolved = helper
 
         self._started = True
         try:
@@ -1413,12 +1534,7 @@ class PolkitLiveTrialSession:
                 if line is None:
                     returncode = self._finish_and_check_exit(expect_zero=False)
                     if returncode == 127:
-                        raise PolkitHelperError(
-                            _AUTH_FAILED_HINT,
-                            status_code=500,
-                            code="polkit_auth_failed",
-                            payload={"exit_code": returncode},
-                        )
+                        raise _auth_failed_error(helper, "")
                     raise PolkitHelperError(
                         f"Live Polkit helper exited before entering trial state (exit {returncode}). "
                         "Check Polkit setup (sudo edid-wizard install-polkit --dry-run) and "
@@ -1487,9 +1603,10 @@ class PolkitLiveTrialSession:
                     timeout_message="Timed out waiting for the live trial decision to complete.",
                 )
                 if line is None:
-                    returncode = self._finish_and_check_exit(expect_zero=False)
+                    returncode = self._finish_and_check_exit(expect_zero=False, after_pending=True)
                     raise PolkitHelperError(
-                        f"Live Polkit helper exited without confirming outcome (exit {returncode}).",
+                        f"Live Polkit helper exited without confirming outcome (exit {returncode}). "
+                        "Check override-status before retrying.",
                         status_code=500,
                         code="polkit_helper_failed",
                         payload={"exit_code": returncode},
@@ -1508,7 +1625,7 @@ class PolkitLiveTrialSession:
                             status_code=502,
                             code="polkit_protocol_error",
                         )
-                    self._finish_and_check_exit(expect_zero=True)
+                    self._finish_and_check_exit(expect_zero=True, after_pending=True)
                     return data
         finally:
             self._pending = False

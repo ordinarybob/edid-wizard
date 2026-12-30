@@ -35,6 +35,7 @@ from ._errors import (
     NoSupportedInitramfsError,
     PersistenceRollbackError,
     PersistError,
+    format_empty_edid_error,
 )
 from ._lockdown import is_lockdown_permission_error
 from ._naming import validate_connector
@@ -47,6 +48,7 @@ from ._polkit_contract import (
 from ._signal_contract import SignalDiff, SignalReading
 from .layout import MAX_EDID
 from .persist._state import digest, validate_delivery
+from .persist.reset import ResetReport
 
 __all__ = [
     "handle_live_session",
@@ -57,6 +59,7 @@ __all__ = [
 _MAX_DECISION_LINE_BYTES = 4096
 _MAX_ERROR_DETAIL_CHARS = 360
 _MAX_SESSION_ENV_VALUE_CHARS = 4096
+_DECISION_GRACE_SECONDS = 1.5
 _CANONICAL_BACKUP_DIR = "/var/lib/edid-wizard/backups"
 _HEX_32_RE = re.compile(r"\A[0-9a-f]{32}\Z")
 _HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -234,6 +237,34 @@ def _serialize_snapshot(snapshot: system.OverrideSnapshot) -> dict[str, Any]:
     }
 
 
+_HELPER_PATH_RE = re.compile(
+    r"/(?:home|root|tmp|var/tmp|var/lib|private|mnt|media|opt|srv|run)/[^\s'\",;:)\]]+"
+)
+_HELPER_SECRET_RE = re.compile(
+    r"(?i)\b(?:password|passwd|passphrase|secret|token|cookie|authorization|api[_-]?key|private[_-]?key|csrf)\b"
+)
+
+
+def _sanitize_helper_text(text: str | None, exc: BaseException | None = None) -> str | None:
+    if not text:
+        return None
+    line = text.splitlines()[0].strip()
+    if not line or _HELPER_SECRET_RE.search(line):
+        return None
+    if exc is not None:
+        for attr in ("filename", "filename2"):
+            raw_fn = getattr(exc, attr, None)
+            if isinstance(raw_fn, (str, bytes)):
+                fn_text = os.fsdecode(raw_fn)
+                if fn_text:
+                    line = line.replace(fn_text, "<path>")
+    return _HELPER_PATH_RE.sub("<path>", line)
+
+
+def _failure_detail(exc: BaseException) -> str | None:
+    return _sanitize_helper_text(_clean_error_detail(exc), exc)
+
+
 def _failure_details(exc: BaseException) -> tuple[int, str, str, dict[str, Any]]:
     """Map application and system exceptions to structured helper errors without Flask."""
     if isinstance(exc, _HelperStatusError):
@@ -275,7 +306,7 @@ def _failure_details(exc: BaseException) -> tuple[int, str, str, dict[str, Any]]
     if isinstance(exc, (BlockingIOError, TimeoutError)):
         return 409, "busy", "This operation is busy or timed out. Check its status.", {}
     if isinstance(exc, BootloaderInvocationError):
-        detail = _clean_error_detail(exc)
+        detail = _failure_detail(exc)
         msg = (
             f"The bootloader operation failed: {detail}"
             if detail
@@ -283,7 +314,7 @@ def _failure_details(exc: BaseException) -> tuple[int, str, str, dict[str, Any]]
         )
         return 500, "bootloader_error", msg, {}
     if isinstance(exc, InitramfsRegenerateError):
-        detail = _clean_error_detail(exc)
+        detail = _failure_detail(exc)
         msg = (
             f"The boot image operation failed: {detail}"
             if detail
@@ -296,7 +327,7 @@ def _failure_details(exc: BaseException) -> tuple[int, str, str, dict[str, Any]]
         extra = {"exit_code": exc.returncode} if isinstance(exc, subprocess.CalledProcessError) else {}
         return 500, "backend_failed", "A system command failed. Check installation and recovery status.", extra
     if isinstance(exc, OSError):
-        detail = _clean_error_detail(exc)
+        detail = _failure_detail(exc)
         msg = (
             f"A system operation failed: {detail}"
             if detail
@@ -354,6 +385,25 @@ def _removal_entries(rows: Any, *, minimum: int = 2) -> list[tuple[str, str]]:
     return installations
 
 
+def _read_connector_edid(connector: str) -> bytes:
+    try:
+        return system.read_edid_from_drm(connector)
+    except system._EmptyEdid as exc:
+        try:
+            connected: bool | None = system.connector_connected(connector)
+        except (OSError, ValueError):
+            connected = None
+        raise ValueError(format_empty_edid_error(connector, connected=connected)) from exc
+
+
+def _check_helper_mode(resolved: str, *, explicit_mode: bool) -> None:
+    if not explicit_mode and resolved == "udev" and not persist._paths.uses_systemd_udev():
+        raise ValueError(
+            "Next-boot trial recovery requires systemd, which is not active on this host. "
+            "Choose an explicit one-shot udev trial (immediate, no countdown) or permanent installation."
+        )
+
+
 def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
     data = _fields(
         payload,
@@ -406,7 +456,7 @@ def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
             "Review the active installation again before replacing it.",
         )
 
-    if system.read_edid_from_drm(connector) != original:
+    if _read_connector_edid(connector) != original:
         raise _HelperStatusError(
             409,
             "confirmation_refused",
@@ -415,10 +465,8 @@ def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
 
     resolved, loader, image, recovery = persist.preflight_install(connector, method)
     if not explicit_mode:
-        if resolved == "udev" and not persist._paths.uses_systemd_udev():
-            once, grace = True, False
-        else:
-            grace, once = True, False
+        _check_helper_mode(resolved, explicit_mode=False)
+        grace, once = True, False
 
     if not grace and not once:
         persist.require_permanent_persist_safety(
@@ -563,7 +611,7 @@ def _persist_group(payload: dict[str, Any]) -> dict[str, Any]:
         review_sha256 = _sha256_hex(data["review_sha256"])
 
     for edit in edits:
-        if system.read_edid_from_drm(edit.connector) != edit.original:
+        if _read_connector_edid(edit.connector) != edit.original:
             raise _HelperStatusError(
                 409,
                 "confirmation_refused",
@@ -737,6 +785,43 @@ def _retry_service_reload(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _serialize_reset_report(report: ResetReport, *, dry_run: bool) -> dict[str, Any]:
+    installations = [
+        {
+            "connector": item.connector,
+            "outcome": item.outcome,
+            "method": item.method,
+            "installation_id": item.installation_id,
+            "mode": item.mode,
+            "backups": list(item.backups),
+            "issue": _sanitize_helper_text(item.issue),
+            "recovery_record": item.recovery_record,
+            "kernel_parameter": item.kernel_parameter,
+            "boot_targets": list(item.boot_targets),
+            "plan_sha256": item.plan_sha256,
+        }
+        for item in report.installations
+    ]
+    removed = sum(1 for item in report.installations if item.outcome == "removed")
+    return {
+        "installations": installations,
+        "review_sha256": report.review_sha256,
+        "issue": _sanitize_helper_text(report.issue),
+        "ok": report.ok,
+        "dry_run": dry_run,
+        "removed": removed,
+    }
+
+
+def _handle_reset_all(payload: dict[str, Any]) -> dict[str, Any]:
+    data = _fields(payload, ("confirm", "review_sha256"))
+    if not _flag(data, "confirm", default=False):
+        raise ConfirmGateError("Reset requires explicit confirmation and the digest from reset-all --dry-run")
+    review_sha256 = _sha256_hex(data["review_sha256"])
+    report = persist.reset_all(confirm=True, review_sha256=review_sha256)
+    return _serialize_reset_report(report, dry_run=False)
+
+
 def handle_persist_request(op: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Validate and dispatch one persistence operation in the root persist helper."""
     if op not in PERSIST_OPERATIONS:
@@ -757,6 +842,8 @@ def handle_persist_request(op: str, payload: dict[str, Any]) -> dict[str, Any]:
         return _confirm_installation(payload)
     if op == "retry_service_reload":
         return _retry_service_reload(payload)
+    if op == "reset_all":
+        return _handle_reset_all(payload)
     raise _HelperStatusError(403, "scope_violation", f"Unsupported persist operation: {op!r}")
 
 
@@ -972,7 +1059,7 @@ def _handle_preflight_persist(payload: dict[str, Any]) -> dict[str, Any]:
             "The active installation changed. Read the connector again.",
         )
 
-    if system.read_edid_from_drm(connector) != original:
+    if _read_connector_edid(connector) != original:
         raise _HelperStatusError(
             409,
             "confirmation_refused",
@@ -981,10 +1068,8 @@ def _handle_preflight_persist(payload: dict[str, Any]) -> dict[str, Any]:
 
     resolved, loader, image, recovery = persist.preflight_install(connector, method)
     if not explicit_mode:
-        if resolved == "udev" and not persist._paths.uses_systemd_udev():
-            once, grace = True, False
-        else:
-            grace, once = True, False
+        _check_helper_mode(resolved, explicit_mode=False)
+        grace, once = True, False
 
     if not grace and not once:
         persist.require_permanent_persist_safety(
@@ -1077,7 +1162,7 @@ def _handle_preflight_group(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Each replacement and removal needs a distinct installation ID")
 
     for edit in edits:
-        if system.read_edid_from_drm(edit.connector) != edit.original:
+        if _read_connector_edid(edit.connector) != edit.original:
             raise _HelperStatusError(
                 409,
                 "confirmation_refused",
@@ -1180,6 +1265,13 @@ def _handle_validate_delivery(payload: dict[str, Any]) -> dict[str, Any]:
     return {"replacement_id": validate_delivery(connector, active, candidate)}
 
 
+def _handle_signal_read(payload: dict[str, Any]) -> dict[str, Any]:
+    data = _fields(payload, ("connector",))
+    connector = data["connector"]
+    validate_connector(connector)
+    return _read_live_signal(connector).to_dict()
+
+
 def _handle_preflight_removal(payload: dict[str, Any]) -> dict[str, Any]:
     data = _fields(payload, ("removals",))
     entries = _removal_entries(data["removals"], minimum=2)
@@ -1188,6 +1280,12 @@ def _handle_preflight_removal(payload: dict[str, Any]) -> dict[str, Any]:
         "review_sha256": review_sha256,
         "removals": [{"connector": name, "installation_id": ident} for name, ident in entries],
     }
+
+
+def _handle_preflight_reset_all(payload: dict[str, Any]) -> dict[str, Any]:
+    _fields(payload, ())
+    report = persist.preflight_reset_all()
+    return _serialize_reset_report(report, dry_run=True)
 
 
 def _verify_recovery_hashes(
@@ -1498,9 +1596,13 @@ def _read_fd_line(fd: int, *, max_bytes: int, deadline: float | None = None) -> 
                 os.set_blocking(fd, True)
 
 
-def _wait_for_trial_decision(stdin_stream: TextIO, timeout_seconds: int) -> str:
-    """Wait bounded by timeout_seconds for {'command': 'keep'|'undo'}; anything else reverts."""
-    deadline = time.monotonic() + float(timeout_seconds)
+def _decision_grace_seconds(timeout_seconds: int) -> float:
+    return min(_DECISION_GRACE_SECONDS, float(timeout_seconds) * 0.2)
+
+
+def _wait_for_trial_decision(stdin_stream: TextIO, timeout_seconds: int, *, grace_seconds: float = 0.0) -> str:
+    """Wait bounded by timeout_seconds + grace_seconds for {'command': 'keep'|'undo'}; else revert."""
+    deadline = time.monotonic() + float(timeout_seconds) + grace_seconds
     try:
         fd: int | None = stdin_stream.fileno() if os.name == "posix" else None
     except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
@@ -1557,11 +1659,8 @@ def handle_live_session(
 
     try:
         if op == "signal_read":
-            data = _fields(payload, ("connector",))
-            connector = data["connector"]
-            validate_connector(connector)
-            reading = _read_live_signal(connector)
-            _emit(stdout_stream, {"ok": True, "event": "result", "data": reading.to_dict()})
+            result = _handle_signal_read(payload)
+            _emit(stdout_stream, {"ok": True, "event": "result", "data": result})
             return 0
 
         if op == "restore_override":
@@ -1619,6 +1718,11 @@ def handle_live_session(
             _emit(stdout_stream, {"ok": True, "event": "result", "data": result})
             return 0
 
+        if op == "preflight_reset_all":
+            result = _handle_preflight_reset_all(payload)
+            _emit(stdout_stream, {"ok": True, "event": "result", "data": result})
+            return 0
+
         edits, timeout_seconds = _parse_trial_edits(op, payload)
         session_context, clear_quarantine = _parse_trial_options(payload)
         signals_before = {edit.connector: _safe_read_live_signal(edit.connector) for edit in edits}
@@ -1641,6 +1745,8 @@ def handle_live_session(
                     "after": after.to_dict() if after is not None else None,
                     "diff": diff.to_dict() if diff is not None else None,
                 }
+            grace_seconds = _decision_grace_seconds(timeout_seconds)
+            emitted_monotonic = time.monotonic()
             _emit(
                 stdout_stream,
                 {
@@ -1649,10 +1755,14 @@ def handle_live_session(
                     "data": {
                         "snapshots": [_serialize_snapshot(snap) for snap in snapshots],
                         "signals": signals_payload,
+                        "timeout_seconds": timeout_seconds,
+                        "decision_grace_seconds": grace_seconds,
+                        "emitted_monotonic": emitted_monotonic,
+                        "deadline_monotonic": emitted_monotonic + float(timeout_seconds),
                     },
                 },
             )
-            if _wait_for_trial_decision(stdin_stream, timeout_seconds) == "keep":
+            if _wait_for_trial_decision(stdin_stream, timeout_seconds, grace_seconds=grace_seconds) == "keep":
                 keep()
                 retain = True
 
@@ -1663,8 +1773,13 @@ def handle_live_session(
             with suppress(BrokenPipeError):
                 _emit(stdout_stream, {"ok": True, "event": "finished", "data": {"state": "kept"}})
         else:
+            replayed = [snap.connector for snap in snapshots if getattr(snap, "emergency_baseline_replayed", False)]
+            finished_data: dict[str, Any] = {"state": "reverted"}
+            if replayed:
+                finished_data["emergency_baseline_replayed"] = replayed
+                finished_data["warning"] = system.format_baseline_replay_warning(replayed)
             with suppress(BrokenPipeError):
-                _emit(stdout_stream, {"ok": True, "event": "finished", "data": {"state": "reverted"}})
+                _emit(stdout_stream, {"ok": True, "event": "finished", "data": finished_data})
         return 0
     except BaseException as exc:
         with suppress(BrokenPipeError):

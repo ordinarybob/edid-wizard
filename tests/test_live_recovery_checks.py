@@ -52,7 +52,10 @@ def test_udev_disconnect_releases_owned_slot_and_rechecks_native_display(deliver
         assert persist.confirm_oneshot(
             PORT, confirm=True, state_dir=lab.roots.state, expected_installation_id=owner.installation_id,
         )
-    saved = {p: p.read_bytes() for p in [*owner.paths, owner.backup_path, lab.roots.record(PORT)]}
+    saved_paths = (
+        lab.roots.primary(PORT, "udev") if mode == "confirmed" else owner.paths
+    )
+    saved = {p: p.read_bytes() for p in [*saved_paths, owner.backup_path, lab.roots.record(PORT)]}
     assert device.commands == [payload] and live.notices == [PORT]
 
     # HPD may precede the client refresh, or the cached property may already be gone.

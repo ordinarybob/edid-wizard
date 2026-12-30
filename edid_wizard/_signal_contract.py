@@ -21,18 +21,24 @@ class SignalReading:
     height: int | None = None
     refresh_hz: float | None = None
     bpc: int | None = None
+    max_bpc: int | None = None
     pixel_format: str | None = None
+    colorspace: str | None = None
+    framebuffer_format: str | None = None
     hdr_active: bool | None = None
     hdr_format: str | None = None
     vrr_capable: bool | None = None
     vrr_active: bool | None = None
+    vrr_mode: str | None = None
     link_status: str | None = None
     link_rate: str | None = None
     dsc_active: bool | None = None
     scale: float | None = None
+    preferred_mode: str | None = None
     compositor: str | None = None
     sources: tuple[str, ...] = ()
     debugfs_enriched: bool = False
+    debugfs_access_limited: bool = False
     summary: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -46,18 +52,24 @@ class SignalReading:
             "height": self.height,
             "refresh_hz": self.refresh_hz,
             "bpc": self.bpc,
+            "max_bpc": self.max_bpc,
             "pixel_format": self.pixel_format,
+            "colorspace": self.colorspace,
+            "framebuffer_format": self.framebuffer_format,
             "hdr_active": self.hdr_active,
             "hdr_format": self.hdr_format,
             "vrr_capable": self.vrr_capable,
             "vrr_active": self.vrr_active,
+            "vrr_mode": self.vrr_mode,
             "link_status": self.link_status,
             "link_rate": self.link_rate,
             "dsc_active": self.dsc_active,
             "scale": self.scale,
+            "preferred_mode": self.preferred_mode,
             "compositor": self.compositor,
             "sources": list(self.sources),
             "debugfs_enriched": self.debugfs_enriched,
+            "debugfs_access_limited": self.debugfs_access_limited,
             "summary": self.summary,
         }
 
@@ -75,18 +87,24 @@ class SignalReading:
             height=data.get("height"),
             refresh_hz=data.get("refresh_hz"),
             bpc=data.get("bpc"),
+            max_bpc=data.get("max_bpc"),
             pixel_format=data.get("pixel_format"),
+            colorspace=data.get("colorspace"),
+            framebuffer_format=data.get("framebuffer_format"),
             hdr_active=data.get("hdr_active"),
             hdr_format=data.get("hdr_format"),
             vrr_capable=data.get("vrr_capable"),
             vrr_active=data.get("vrr_active"),
+            vrr_mode=data.get("vrr_mode"),
             link_status=data.get("link_status"),
             link_rate=data.get("link_rate"),
             dsc_active=data.get("dsc_active"),
             scale=data.get("scale"),
+            preferred_mode=data.get("preferred_mode"),
             compositor=data.get("compositor"),
             sources=sources,
             debugfs_enriched=bool(data.get("debugfs_enriched", False)),
+            debugfs_access_limited=bool(data.get("debugfs_access_limited", False)),
             summary=str(data.get("summary", "")),
         )
 

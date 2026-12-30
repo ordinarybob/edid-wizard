@@ -48,6 +48,7 @@ from edid_wizard._polkit_contract import (
 )
 from edid_wizard._signal_contract import SignalReading
 from edid_wizard.persist._state import digest
+from edid_wizard.persist.reset import ResetEntry, ResetReport
 from tests.persist_lab import DISPLAY, PORT, display_variant
 
 
@@ -2238,3 +2239,226 @@ def test_helper_trial_session_context_and_clear_quarantine_validation(tmp_path, 
 
     with pytest.raises(ValueError, match="session_env"):
         _polkit_helper._parse_trial_options({"session_env": {"DISPLAY": ":0\x00bad"}})
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 Lane 2B — reasons, reset-all RPC, exit 127, deadline & replay
+# ---------------------------------------------------------------------------
+
+
+def test_describe_polkit_reason_covers_all_reasons():
+    reasons = (
+        "ready",
+        "pkexec_missing",
+        "pkexec_not_setuid",
+        "policy_missing",
+        "policy_unreadable",
+        "policy_mismatch",
+        "policy_untrusted",
+        "helpers_missing",
+        "helpers_unreadable",
+        "helpers_untrusted",
+        "helpers_not_executable",
+        "helpers_in_system_prefix",
+        "already_root",
+        "unsupported_platform",
+        "invalid_paths",
+        "unknown_future_reason",
+    )
+    for reason in reasons:
+        text = _polkit.describe_polkit_reason(reason)
+        assert isinstance(text, str) and len(text) > 15
+        assert "/usr/" not in text and "/opt/" not in text and "/home/" not in text
+    assert "pkexec" in _polkit.describe_polkit_reason("pkexec_missing").lower()
+    assert "setuid" in _polkit.describe_polkit_reason("pkexec_not_setuid").lower()
+    assert "install-polkit --dry-run" in _polkit.describe_polkit_reason("policy_missing")
+    assert "install-polkit --dry-run" in _polkit.describe_polkit_reason("helpers_missing")
+    assert "not needed" in _polkit.describe_polkit_reason("already_root").lower()
+
+
+def test_invoke_and_handle_preflight_reset_all_and_reset_all(monkeypatch):
+    digest_hex = "ab" * 32
+    entry = ResetEntry(
+        connector=PORT,
+        outcome="reviewed",
+        method="systemd",
+        installation_id="11" * 16,
+        mode="ordinary",
+        backups=("/var/lib/edid-wizard/backups/a.bin",),
+    )
+    preview_report = ResetReport(installations=(entry,), review_sha256=digest_hex)
+    removed_entry = ResetEntry(
+        connector=PORT,
+        outcome="removed",
+        method="systemd",
+        installation_id="11" * 16,
+        mode="ordinary",
+        backups=("/var/lib/edid-wizard/backups/a.bin",),
+    )
+    removed_report = ResetReport(installations=(removed_entry,), review_sha256=digest_hex)
+
+    monkeypatch.setattr(persist, "preflight_reset_all", lambda: preview_report)
+    reset_calls: list[tuple[bool, str]] = []
+
+    def fake_reset_all(*, confirm: bool = False, review_sha256: str) -> ResetReport:
+        reset_calls.append((confirm, review_sha256))
+        return removed_report
+
+    monkeypatch.setattr(persist, "reset_all", fake_reset_all)
+
+    # Helper handlers reject extra fields (no arbitrary paths from stdin) and unconfirmed reset.
+    with pytest.raises(ValueError, match="Unexpected field"):
+        _polkit_helper._handle_preflight_reset_all({"roots": "/tmp/evil"})
+    out_extra = io.StringIO()
+    assert _polkit_helper.handle_live_session(
+        "preflight_reset_all",
+        {"roots": "/tmp/evil"},
+        stdin_stream=io.StringIO(""),
+        stdout_stream=out_extra,
+    ) == 1
+    assert json.loads(out_extra.getvalue().strip())["code"] == "invalid_request"
+
+    out_pre = io.StringIO()
+    assert _polkit_helper.handle_live_session(
+        "preflight_reset_all",
+        {},
+        stdin_stream=io.StringIO(""),
+        stdout_stream=out_pre,
+    ) == 0
+    pre_data = json.loads(out_pre.getvalue().strip())["data"]
+    assert pre_data["ok"] is True and pre_data["dry_run"] is True and pre_data["removed"] == 0
+    assert pre_data["review_sha256"] == digest_hex
+    assert pre_data["installations"][0]["connector"] == PORT
+
+    with pytest.raises(ConfirmGateError):
+        _polkit_helper.handle_persist_request("reset_all", {"confirm": False, "review_sha256": digest_hex})
+    with pytest.raises(ValueError, match="Unexpected field"):
+        _polkit_helper.handle_persist_request(
+            "reset_all",
+            {"confirm": True, "review_sha256": digest_hex, "roots": "/tmp/evil"},
+        )
+    res = _polkit_helper.handle_persist_request("reset_all", {"confirm": True, "review_sha256": digest_hex})
+    assert res["ok"] is True and res["dry_run"] is False and res["removed"] == 1
+    assert res["installations"][0]["outcome"] == "removed"
+    assert reset_calls == [(True, digest_hex)]
+
+    # RPC client wrappers validate digest and send exact allowlisted payloads.
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> _FakeOneshotPopen:
+        proc = _FakeOneshotPopen(cmd, stdout=b"", returncode=0)
+
+        def record_comm(input: bytes | None = None, timeout: float | None = None) -> tuple[bytes, bytes]:
+            assert input is not None
+            parsed = json.loads(input.decode("utf-8"))
+            captured.append((parsed["op"], parsed["payload"]))
+            body = json.dumps({"ok": True, "event": "result", "data": {"ok": True}}) + "\n"
+            return body.encode("utf-8"), b""
+
+        proc.communicate = record_comm  # type: ignore[method-assign]
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    assert _polkit.invoke_preflight_reset_all_helper(helper_path="/h", pkexec_path="/p") == {"ok": True}
+    assert _polkit.invoke_reset_all_helper(digest_hex, helper_path="/h", pkexec_path="/p") == {"ok": True}
+    assert captured == [
+        ("preflight_reset_all", {}),
+        ("reset_all", {"review_sha256": digest_hex, "confirm": True}),
+    ]
+    with pytest.raises(ValueError, match="review_sha256"):
+        _polkit.invoke_reset_all_helper("short", helper_path="/h", pkexec_path="/p")
+
+
+def test_polkit_exit_127_helper_health_secret_redaction_and_after_pending(tmp_path, monkeypatch):
+    missing_helper = str(tmp_path / "missing-helper")
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, **kw: _FakeOneshotPopen(
+            cmd,
+            stdout=b"",
+            stderr=b"auth failed password=supersecret token:abc123",
+            returncode=127,
+        ),
+    )
+    with pytest.raises(PolkitHelperError) as exc_info:
+        invoke_persist_helper("confirm", {"connector": PORT}, helper_path=missing_helper, pkexec_path="/p")
+    err_msg = str(exc_info.value)
+    assert exc_info.value.code == "polkit_auth_failed"
+    assert "supersecret" not in err_msg and "abc123" not in err_msg
+    assert "[redacted]" in err_msg
+    assert "missing" in err_msg.lower()
+    assert "supersecret" not in exc_info.value.payload["stderr"]
+
+    # After pending, exit 126 or 127 during decide() must never claim "No changes were made."
+    edit = {"connector": PORT, "original_hex": DISPLAY.hex(), "candidate_hex": DISPLAY.hex()}
+    pending_line = (
+        json.dumps({"ok": True, "event": "pending", "data": {"snapshots": [], "signals": {}}}) + "\n"
+    ).encode("utf-8")
+    finished_line = (
+        json.dumps({"ok": True, "event": "finished", "data": {"state": "reverted"}}) + "\n"
+    ).encode("utf-8")
+    for code in (126, 127):
+        proc = _FakePopen([pending_line, finished_line], returncode=code)
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, p=proc, **kw: p)
+        with (
+            pytest.raises(PolkitHelperError) as after_err,
+            PolkitLiveTrialSession(helper_path=missing_helper, pkexec_path="/p") as sess,
+        ):
+            sess.start([edit], 15)
+            sess.decide("undo")
+        assert after_err.value.code == "polkit_helper_failed"
+        assert "No changes were made" not in str(after_err.value)
+        assert "override-status" in str(after_err.value)
+
+
+def test_helper_pending_deadline_metadata_and_baseline_replay_warning(tmp_path, monkeypatch):
+    candidate = display_variant(130)
+    snapshot = system.OverrideSnapshot(
+        connector=PORT,
+        original=DISPLAY,
+        previous=None,
+        backup_path=tmp_path / "replay.bin",
+        applied=candidate,
+        activate=True,
+    )
+
+    @contextmanager
+    def fake_write_trial(
+        connector: str,
+        data: bytes,
+        *,
+        confirm: bool,
+        activate: bool,
+        expected_original: bytes,
+        expected_override: bytes | None = None,
+        trial_timeout: float | None = None,
+    ):
+        try:
+            yield snapshot, lambda: None
+        finally:
+            object.__setattr__(snapshot, "emergency_baseline_replayed", True)
+
+    monkeypatch.setattr(system, "write_trial", fake_write_trial)
+    monkeypatch.setattr(_polkit_helper, "_read_live_signal", lambda _conn: None)
+
+    out = io.StringIO()
+    rc = _polkit_helper.handle_live_session(
+        "write_trial",
+        {
+            "edits": [{"connector": PORT, "original_hex": DISPLAY.hex(), "candidate_hex": candidate.hex()}],
+            "timeout_seconds": 15,
+        },
+        stdin_stream=io.StringIO('{"command":"undo"}\n'),
+        stdout_stream=out,
+    )
+    assert rc == 0
+    pending, finished = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+    pdata = pending["data"]
+    assert pdata["timeout_seconds"] == 15
+    assert pdata["decision_grace_seconds"] == 1.5
+    assert pdata["deadline_monotonic"] == pytest.approx(pdata["emitted_monotonic"] + 15.0)
+    assert finished["data"]["state"] == "reverted"
+    assert finished["data"]["emergency_baseline_replayed"] == [PORT]
+    assert "clear-override" in finished["data"]["warning"]
+    assert _polkit_helper._decision_grace_seconds(1) == pytest.approx(0.2)

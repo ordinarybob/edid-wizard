@@ -55,9 +55,11 @@ __all__ = [
     "connected_drm_connectors",
     "connector_connected",
     "direct_trial",
+    "format_baseline_replay_warning",
     "has_independent_control_session",
     "inspect_connector_driver",
     "is_single_active_display",
+    "is_ssh_session",
     "list_drm_connectors",
     "load_override_snapshot",
     "override_status",
@@ -90,7 +92,9 @@ _DEBUG = "/sys/kernel/debug/dri/"
 # the modeset copy. DRM can expose the property before either driver
 # checks its buffer. See standards/linux for the driver sources.
 _DRIVER_MAX_EDID = 2048
-_REPROBE_TIMEOUT = 1.0
+_REPROBE_TIMEOUT = 3.0
+_REPROBE_TIMEOUT_ENV = "EDID_WIZARD_REPROBE_TIMEOUT"
+_MAX_REPROBE_TIMEOUT = 30.0
 _LINK_STATUS_RECHECK_DELAY = 0.25
 _DEFAULT_BACKUP_DIR = "/var/lib/edid-wizard/backups"
 _NON_DDC_REPROBE_DRIVERS = frozenset({
@@ -98,7 +102,42 @@ _NON_DDC_REPROBE_DRIVERS = frozenset({
     "efidrm", "vesadrm", "offb", "hyperv_drm", "vkms",
 })
 _SERIAL_TTY_PREFIXES = ("/dev/ttyS", "/dev/ttyAMA", "/dev/ttyUSB", "/dev/hvc", "/dev/ttyACM")
+_SSH_ENV_VARS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+_PRIVILEGE_WRAPPER_ENV_VARS = ("SUDO_UID", "SUDO_USER", "PKEXEC_UID")
+_SSH_DAEMON_NAMES = frozenset({"sshd", "sshd-session"})
+_TRUSTED_SSHD_DIRS = frozenset({
+    "/usr/sbin",
+    "/sbin",
+    "/usr/lib/ssh",
+    "/usr/lib/openssh",
+    "/usr/libexec/openssh",
+})
+_MAX_ANCESTOR_DEPTH = 64
 logger = get_logger(__name__)
+
+
+def _reprobe_timeout() -> float:
+    raw = os.environ.get(_REPROBE_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return float(_REPROBE_TIMEOUT)
+    try:
+        value = float(raw)
+    except ValueError:
+        return float(_REPROBE_TIMEOUT)
+    if not math.isfinite(value) or value < 0.1:
+        return float(_REPROBE_TIMEOUT)
+    return min(value, _MAX_REPROBE_TIMEOUT)
+
+
+def format_baseline_replay_warning(connectors: list[str] | tuple[str, ...]) -> str:
+    """Return a plain-English warning when emergency baseline replay left the slot occupied."""
+    joined = ", ".join(connectors)
+    first = connectors[0] if connectors else "<connector>"
+    return (
+        f"Native EDID did not return after reset on {joined}; the captured baseline EDID remains in the "
+        f"override slot to keep the display active. Run `sudo edid-wizard clear-override {first} --dry-run` "
+        "after physical DDC recovers and before installing permanently or running `restore-override`."
+    )
 
 
 @dataclass(frozen=True)
@@ -140,6 +179,7 @@ class OverrideSnapshot:
     endpoint: tuple[int, int] = (0, 0)
     activate: bool = False
     baseline: bytes | None = None
+    emergency_baseline_replayed: bool = field(default=False, compare=False, repr=False)
 
     @property
     def metadata_sha256(self) -> str:
@@ -309,10 +349,12 @@ def read_edid_from_drm(
 
 def connected_drm_connectors(*, drm_base: str = _DRM) -> list[str]:
     """Return sorted connector names that currently report status == connected."""
+    connectors = list_drm_connectors() if drm_base == _DRM else list_drm_connectors(drm_base=drm_base)
     connected: list[str] = []
-    for name in list_drm_connectors(drm_base=drm_base):
+    for name in connectors:
         try:
-            if connector_connected(name, drm_base=drm_base):
+            is_conn = connector_connected(name) if drm_base == _DRM else connector_connected(name, drm_base=drm_base)
+            if is_conn:
                 connected.append(name)
         except (OSError, ValueError):
             continue
@@ -326,10 +368,71 @@ def is_single_active_display(connector: str, *, drm_base: str = _DRM) -> bool:
     return active == [connector]
 
 
+def _is_verified_sshd_process(proc_dir: Path) -> bool:
+    """Confirm a candidate sshd ancestor is a root-owned system binary, not a spoofed comm."""
+    try:
+        if proc_dir.stat().st_uid != 0:
+            return False
+        exe_target = os.readlink(proc_dir / "exe")
+        if exe_target.endswith(" (deleted)"):
+            exe_target = exe_target.removesuffix(" (deleted)")
+        resolved = Path(os.path.realpath(exe_target))
+        if resolved.name not in _SSH_DAEMON_NAMES:
+            return False
+        parent = str(resolved.parent)
+        if parent not in _TRUSTED_SSHD_DIRS:
+            return False
+        exe_stat = resolved.stat()
+        return stat.S_ISREG(exe_stat.st_mode) and exe_stat.st_uid == 0 and (exe_stat.st_mode & 0o022) == 0
+    except OSError:
+        return False
+
+
+def _has_ssh_ancestor(*, start_pid: int | None = None, proc_root: str = "/proc") -> bool:
+    """Walk Linux process ancestors to detect sshd behind sudo/pkexec env_reset."""
+    if os.name != "posix":
+        return False
+    pid = os.getpid() if start_pid is None else start_pid
+    seen: set[int] = set()
+    root = Path(proc_root)
+    for _ in range(_MAX_ANCESTOR_DEPTH):
+        if pid <= 1 or pid in seen:
+            return False
+        seen.add(pid)
+        proc_dir = root / str(pid)
+        try:
+            comm = (proc_dir / "comm").read_text(encoding="ascii", errors="replace").strip()
+        except OSError:
+            return False
+        if comm in _SSH_DAEMON_NAMES and _is_verified_sshd_process(proc_dir):
+            return True
+        try:
+            stat_text = (proc_dir / "stat").read_text(encoding="ascii", errors="replace")
+        except OSError:
+            return False
+        _, sep, tail = stat_text.rpartition(")")
+        if not sep:
+            return False
+        parts = tail.split()
+        if len(parts) < 2 or not parts[1].isdigit():
+            return False
+        pid = int(parts[1])
+    return False
+
+
+def is_ssh_session(*, environ: Mapping[str, str] | None = None) -> bool:
+    """Return True when invoked from an SSH session, including behind sudo/pkexec env stripping."""
+    env = os.environ if environ is None else environ
+    if any(env.get(name, "").strip() for name in _SSH_ENV_VARS):
+        return True
+    if environ is None or any(env.get(name, "").strip() for name in _PRIVILEGE_WRAPPER_ENV_VARS):
+        return _has_ssh_ancestor()
+    return False
+
+
 def has_independent_control_session(*, environ: Mapping[str, str] | None = None) -> bool:
     """Return True when running from SSH or a serial console independent of local display output."""
-    env = os.environ if environ is None else environ
-    if any(env.get(name, "").strip() for name in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+    if is_ssh_session(environ=environ):
         return True
     if os.name == "posix":
         for fd in (0, 1):
@@ -354,10 +457,19 @@ def check_unsupervised_single_display(
     if allow_override:
         return
     if is_single_active_display(connector, drm_base=drm_base) and not has_independent_control_session(environ=environ):
+        env = os.environ if environ is None else environ
+        sudo_hint = ""
+        if (env.get("SUDO_UID", "").strip() or env.get("SUDO_USER", "").strip()) and not any(
+            env.get(name, "").strip() for name in _SSH_ENV_VARS
+        ):
+            sudo_hint = (
+                " Note: if you are connected over SSH, sudo may have stripped SSH_* environment variables; "
+                "retry with `sudo --preserve-env=SSH_CONNECTION` (or `sudo -E`)."
+            )
         raise ValueError(
             f"Refusing {action} on {connector}: it is the only connected active display and no SSH or serial "
             "recovery session was detected. Keep timed trial recovery enabled (default), connect a second display "
-            "or SSH session, or pass --allow-single-display-unsupervised explicitly."
+            f"or SSH session, or pass --allow-single-display-unsupervised explicitly.{sudo_hint}"
         )
 
 
@@ -933,6 +1045,13 @@ def _check_restore_slot(
             f"The override slot is empty on {snapshot.connector}. Cannot verify ownership to replay the previous "
             "override. Keep the backup and check the connector."
         )
+    if snapshot.previous is None and current == snapshot.original:
+        raise ValueError(
+            f"Refusing to overwrite a newer override for {snapshot.connector}: the override slot "
+            "currently holds the baseline EDID (possibly from emergency baseline replay after reset "
+            f"left an empty EDID). Run `sudo edid-wizard clear-override {snapshot.connector} --dry-run` "
+            "after physical DDC recovers and before running `persist` or `restore-override`."
+        )
     raise ValueError(f"Refusing to overwrite a newer override for {snapshot.connector}")
 
 
@@ -1137,7 +1256,7 @@ class _Endpoint:
         else:
             expected_current = (active or b"", desired)
         self.detect(override, expected_current=expected_current)
-        deadline = time.monotonic() + _REPROBE_TIMEOUT
+        deadline = time.monotonic() + _reprobe_timeout()
         while True:
             active = self._observed(cleared=override is None, allow_empty=allow_empty)
             if active == desired:
@@ -1428,7 +1547,10 @@ class _Endpoint:
                         self.emergency_baseline_replayed = True
                         logger.warning(
                             "Native EDID did not return after reset on %s; replayed captured baseline EDID "
-                            "to keep the display active.",
+                            "to keep the display active. The baseline EDID remains in the override slot; "
+                            "run `sudo edid-wizard clear-override %s --dry-run` after physical DDC recovers "
+                            "and before running `persist` or `restore-override`.",
+                            self.connector,
                             self.connector,
                         )
                     else:
@@ -1622,6 +1744,8 @@ def _protected(
                             require_active=trial and bool(prior.applied),
                             restage=restage,
                         )
+                        if target.emergency_baseline_replayed:
+                            object.__setattr__(prior, "emergency_baseline_replayed", True)
                     elif prior.connector in peers and extract_card_number(prior.connector) in scanned_cards:
                         target.restore_scan_peer(prior, peers[prior.connector], restage)
                 except BaseException as exc:
@@ -1972,7 +2096,7 @@ def _scan_empty(target: _Endpoint, debug_base: str, expected: bytes) -> Override
     """Detect once while holding the override lock, then require stable independent readbacks."""
     connector = target.connector
     target.detect(None, expected_current=(expected,))
-    deadline = time.monotonic() + _REPROBE_TIMEOUT
+    deadline = time.monotonic() + _reprobe_timeout()
     while target._observed(cleared=True) is None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:

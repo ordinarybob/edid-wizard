@@ -8,10 +8,12 @@
     let activeConnector = null;
     let requestSeq = 0;
     let inFlight = null;
+    let hardwareInFlight = false;
     let stopping = false;
     let stopped = false;
     let trialBusy = false;
     let initialized = false;
+    const polkitCancelledMessage = "Authentication was cancelled. No changes were made.";
 
     function node(tag, text, className) {
         const el = document.createElement(tag);
@@ -71,7 +73,22 @@
     }
 
     function formatVrr(reading) {
-        if (reading.vrr_active === true) return "Active";
+        const mode = reading.vrr_mode ? String(reading.vrr_mode).trim() : "";
+        const modeLower = mode.toLowerCase();
+        if (reading.vrr_active === true) {
+            return mode && !["active", "on", "true", "enabled"].includes(modeLower)
+                ? "Active (" + mode + ")"
+                : "Active";
+        }
+        if (mode) {
+            if (modeLower === "auto" || modeLower === "automatic") {
+                return "Auto (fullscreen)";
+            }
+            if (reading.vrr_active === false && reading.vrr_capable === true && modeLower === "off") {
+                return "Off (capable)";
+            }
+            return mode;
+        }
         if (reading.vrr_active === false) {
             if (reading.vrr_capable === true) return "Off (capable)";
             if (reading.vrr_capable === false) return "Off (not capable)";
@@ -105,6 +122,9 @@
         if (reading.debugfs_enriched === true && !sources.some(s => s.toLowerCase().includes("debugfs"))) {
             parts.push("debugfs");
         }
+        if (reading.debugfs_access_limited === true && !reading.debugfs_enriched) {
+            parts.push("hardware link details restricted");
+        }
         return parts.length ? parts.join(" \u00b7 ") : "Not reported";
     }
 
@@ -125,6 +145,20 @@
             ["Scale", formatScale(reading)],
             ["Driver & sources", formatDriverAndSources(reading)],
         ];
+        // Keep requested caps, colorimetry, buffer formats, and EDID preferred modes
+        // distinctly labeled apart from negotiated wire bit depth / pixel format.
+        if (reading.max_bpc != null) {
+            entries.push(["Requested max depth", reading.max_bpc + "-bit cap (not confirmed wire depth)"]);
+        }
+        if (reading.colorspace) {
+            entries.push(["DRM colorspace", String(reading.colorspace) + " (colorimetry, not chroma)"]);
+        }
+        if (reading.framebuffer_format) {
+            entries.push(["Framebuffer format", String(reading.framebuffer_format) + " (buffer, not wire format)"]);
+        }
+        if (reading.preferred_mode) {
+            entries.push(["Advertised preferred mode", String(reading.preferred_mode) + " (EDID preferred, not active)"]);
+        }
         const list = node("dl", null, "signal-details-grid");
         for (const [label, value] of entries) {
             const item = node("div", null, "signal-detail-item");
@@ -134,6 +168,14 @@
             list.append(item);
         }
         return list;
+    }
+
+    function setHardwareButton(reading) {
+        const hardwareBtn = byId("signal-hardware-btn");
+        if (!hardwareBtn) return;
+        const limited = Boolean(reading && reading.debugfs_access_limited === true);
+        hardwareBtn.hidden = !limited;
+        hardwareBtn.disabled = stopped || hardwareInFlight || !limited;
     }
 
     function setDetailsExpanded(expanded) {
@@ -149,6 +191,7 @@
         const summary = byId("signal-summary-text");
         if (strip) strip.hidden = true;
         setDetailsExpanded(false);
+        setHardwareButton(null);
         if (panel) panel.replaceChildren();
         if (summary) summary.textContent = "Checking active signal\u2026";
     }
@@ -204,6 +247,7 @@
         const panel = byId("signal-details-panel");
         if (summary) summary.textContent = reading.summary || "Not reported";
         if (panel) panel.replaceChildren(buildDetails(reading));
+        setHardwareButton(reading);
         if (strip) strip.hidden = false;
     }
 
@@ -213,7 +257,61 @@
         const panel = byId("signal-details-panel");
         if (summary) summary.textContent = "Active signal unavailable";
         if (panel) panel.replaceChildren(node("p", message || "Active display signal could not be read.", "signal-unavailable"));
+        setHardwareButton(null);
         if (strip) strip.hidden = false;
+    }
+
+    async function readHardwareDetails(connector) {
+        const target = connector || activeConnector || boundConnector();
+        if (!target || stopped || hardwareInFlight) return null;
+        const seq = requestSeq;
+        const hardwareBtn = byId("signal-hardware-btn");
+        hardwareInFlight = true;
+        if (hardwareBtn) hardwareBtn.disabled = true;
+        try {
+            const reading = await fetchJson("/api/signal/" + encodeURIComponent(target) + "/hardware", {
+                method: "POST",
+                body: "{}",
+            });
+            if (seq !== requestSeq || target !== activeConnector) return null;
+            if (!reading || typeof reading !== "object") {
+                api.workspace?.notify?.("The server returned an unexpected hardware signal reading.", "error");
+                return null;
+            }
+            lastReadings.set(target, reading);
+            renderReading(reading);
+            if (reading.debugfs_enriched === true) {
+                api.workspace?.notify?.("Hardware link details updated for " + target + ".");
+            }
+            return reading;
+        } catch (error) {
+            if (seq !== requestSeq || target !== activeConnector) return null;
+            if (error?.data?.code === "polkit_cancelled") {
+                api.workspace?.notify?.(polkitCancelledMessage);
+                return null;
+            }
+            const context = {action: "signal", connector: target, allowExport: false};
+            if (error?.data?.needs_sudo) {
+                if (typeof api.workspace?.reportError === "function") {
+                    api.workspace.reportError(error, context);
+                } else {
+                    const cli = api.workspace?.adminCli?.() ||
+                        document.querySelector('meta[name="admin-cli"]')?.content || "edid-wizard";
+                    const message = (error?.message || "Administrator access is required.") +
+                        "\nRun: sudo " + cli + " signal " + target;
+                    openDialog({title: "Hardware link details unavailable", message, error: true}).catch(() => {
+                        api.workspace?.notify?.(message, "error");
+                    });
+                }
+                return null;
+            }
+            api.workspace?.notify?.(error?.message || "Could not read hardware link details.", "error");
+            return null;
+        } finally {
+            hardwareInFlight = false;
+            const current = lastReadings.get(activeConnector) || null;
+            setHardwareButton(current);
+        }
     }
 
     function refresh(connector, options = {}) {
@@ -290,6 +388,14 @@
             card.append(badge);
         }
 
+        const changes = Array.isArray(diff?.changes) ? diff.changes.filter(Boolean) : [];
+        const hasAnySummary = Boolean(before?.summary || after?.summary);
+        if (!hasAnySummary && !changes.length && !downgrades.length) {
+            card.append(node("p", "Active signal comparison unavailable", "signal-unavailable"));
+            container.append(card);
+            return card;
+        }
+
         const summary = node("dl", null, "signal-diff-summary");
         for (const [label, text] of [
             ["Before", before?.summary || "Not captured"],
@@ -304,7 +410,24 @@
         }
         card.append(summary);
 
-        const changes = Array.isArray(diff?.changes) ? diff.changes.filter(Boolean) : [];
+        if (before && after) {
+            const watched = [
+                ["refresh_hz", "refresh rate"],
+                ["bpc", "bit depth"],
+                ["pixel_format", "pixel format"],
+                ["hdr_active", "HDR"],
+                ["vrr_active", "VRR"],
+                ["link_rate", "link rate"],
+                ["dsc_active", "DSC"],
+            ];
+            const dropped = watched
+                .filter(([field]) => before[field] != null && after[field] == null)
+                .map(([, label]) => label);
+            if (dropped.length) {
+                card.append(node("p", "Partial comparison: " + dropped.join(", ") + " not reported.", "signal-unavailable"));
+            }
+        }
+
         if (changes.length) {
             const list = node("ul", null, "signal-diff-changes");
             for (const change of changes) {
@@ -520,6 +643,14 @@
             });
         }
 
+        const hardwareBtn = byId("signal-hardware-btn");
+        if (hardwareBtn) {
+            hardwareBtn.addEventListener("click", () => {
+                if (stopped) return;
+                readHardwareDetails(activeConnector || boundConnector());
+            });
+        }
+
         const refreshBtn = byId("signal-refresh-btn");
         if (refreshBtn) {
             refreshBtn.addEventListener("click", () => {
@@ -543,6 +674,7 @@
 
     api.signal = Object.freeze({
         refresh,
+        readHardwareDetails,
         getLast,
         renderTrialDiff,
     });

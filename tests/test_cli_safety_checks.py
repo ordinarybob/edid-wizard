@@ -311,6 +311,12 @@ def test_reprobe_single_and_group_forward_grace_to_trial_timeout(monitor, tmp_pa
 
     monkeypatch.setattr(system, "write_trial", fake_write_trial)
     monkeypatch.setattr(system, "reprobe_group", fake_reprobe_group)
+    witnesses: list[tuple[str, bytes, bytes]] = []
+    monkeypatch.setattr(
+        persist,
+        "record_live_trial_witness",
+        lambda conn, orig, cand: witnesses.append((conn, orig, cand)) or True,
+    )
 
     backup_dir = str(tmp_path / "backups")
     assert cli.main(["reprobe", A, "--grace", "120", "--backup-dir", backup_dir, "--dry-run", "--json"]) == 0
@@ -328,6 +334,54 @@ def test_reprobe_single_and_group_forward_grace_to_trial_timeout(monitor, tmp_pa
         "--review-sha256", group_review, "--confirm", "--json",
     ]) == 0
     assert seen == [("single", 120.0), ("group", 120.0)]
+    assert witnesses == [(A, raw, staged), (A, raw, staged), (B, raw, staged)]
+
+    # Cancelled reprobe trials must not record live-trial witnesses.
+    witnesses.clear()
+    monkeypatch.setattr(system, "await_confirmation", lambda seconds, word: False)
+    assert cli.main([
+        "reprobe", A, "--grace", "120", "--backup-dir", backup_dir,
+        "--review-sha256", single_review, "--confirm", "--json",
+    ]) == 1
+    assert cli.main([
+        "reprobe", A, B, "--grace", "120", "--backup-dir", backup_dir,
+        "--review-sha256", group_review, "--confirm", "--json",
+    ]) == 1
+    assert witnesses == []
+
+
+def test_cli_read_and_write_format_empty_edid_errors(tmp_path, monkeypatch, caplog):
+    candidate = tmp_path / "cand.bin"
+    candidate.write_bytes(document())
+    monkeypatch.setattr(
+        system,
+        "read_edid_from_drm",
+        lambda c, **kw: (_ for _ in ()).throw(system._EmptyEdid(f"EDID file is empty for connector: {c}")),
+    )
+    monkeypatch.setattr(system, "connector_connected", lambda c: True)
+    monkeypatch.setattr(
+        system,
+        "inspect_connector_driver",
+        lambda c: system.ConnectorDriverInfo(c, "amdgpu", None, False),
+    )
+
+    caplog.clear()
+    assert cli.main(["read", A, "-o", str(tmp_path / "out.bin"), "--confirm"]) == 1
+    assert f"Linux reports {A} as connected (driver: amdgpu)" in caplog.text
+    assert "EDID file is empty" not in caplog.text
+
+    caplog.clear()
+    assert cli.main(["write", A, str(candidate), "--dry-run"]) == 1
+    assert f"Linux reports {A} as connected (driver: amdgpu)" in caplog.text
+    assert "EDID file is empty" not in caplog.text
+
+    caplog.clear()
+    assert cli.main([
+        "write-group", "--display", A, str(candidate), str(candidate),
+        "--display", B, str(candidate), str(candidate), "--dry-run",
+    ]) == 1
+    assert f"Linux reports {A} as connected (driver: amdgpu)" in caplog.text
+    assert "EDID file is empty" not in caplog.text
 
 
 def test_cmd_gui_notifies_desktop_without_tty_and_hides_launch_token(monkeypatch):

@@ -229,6 +229,7 @@ def test_rehearsal_logs_in_override_directory(lab, keep):
 
 def test_persist_dry_run_prints_unit_content(tmp_path, capsys, lab):
     args = _persist_args(tmp_path, dry_run=True, confirm=False, grace=True)
+    args.verbose = True
     assert cli_mod.cmd_persist(args) == 0
     out = capsys.readouterr().out
     assert "Dry run" in out and "ExecStart=" in out
@@ -245,6 +246,7 @@ def test_persist_dry_run_writes_no_files(tmp_path, monkeypatch, lab):
     ):
         monkeypatch.setattr(_persist, name, forbid_install)
     args = _persist_args(tmp_path, dry_run=True, confirm=False, grace=True)
+    args.verbose = True
     assert cli_mod.cmd_persist(args) == 0
     assert list(tmp_path.iterdir()) == [tmp_path / "edid.bin"]
     assert not lab.writes
@@ -449,3 +451,28 @@ def test_finish_boot2_firmware_recovery_fails_safe_on_probe_error(lab, monkeypat
         )
     assert reboots == ["reboot"]
     assert any("assuming mapping is still active" in rec.getMessage() for rec in caplog.records)
+
+
+def test_deadline_timer_and_unwind_log_warnings_on_failure(lab, caplog):
+    from edid_wizard.persist import grace
+
+    def fail_runner(cmd):
+        return subprocess.CompletedProcess(cmd, 1, "", "unit busy")
+
+    with caplog.at_level("WARNING"):
+        assert not grace._arm_grace_deadline_timer(
+            PORT, "a" * 32, lab.roots.state, runner=fail_runner,
+        )
+        assert not grace._cancel_grace_deadline_timer(
+            PORT, state_dir=lab.roots.state, runner=fail_runner,
+        )
+        journal = lab.roots.journal(PORT)
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_text("{corrupt", encoding="utf-8")
+        assert not grace.unwind_interrupted_journal(PORT, lab.roots)
+
+    messages = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "unit busy" in messages
+    assert "systemd-run exited 1" in messages
+    assert "systemctl stop exited 1" in messages
+    assert "Cannot unwind interrupted journal" in messages

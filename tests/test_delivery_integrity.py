@@ -1162,7 +1162,7 @@ def test_status_does_not_recommend_a_refused_first_installation(delivery, monkey
     assert "Reboot without this mapping" in issue
     param.write_bytes(b"DP-2:other\n")
     # The status reader still sees the boot mapping even when the live selection changed.
-    assert any("The running kernel has a mapping" in issue for issue in lab.status()["issues"])
+    assert any("The running kernel has " in issue for issue in lab.status()["issues"])
     lab.loader.args.clear()
     param.write_bytes(b"DP-2:other,shared.bin\n")
     assert main(["persist-status", PORT, "--json"]) == 0

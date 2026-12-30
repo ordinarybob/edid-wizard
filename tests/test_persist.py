@@ -917,7 +917,7 @@ class TestPersistenceEvidence:
         changed = lab.status()
         assert changed["installation_sha256"] == status["installation_sha256"]
         assert changed["persisted_hex"] == DISPLAY.hex()
-        assert "The saved EDID differs from the installation record" in changed["issues"]
+        assert any("differs from the installation record" in issue for issue in changed["issues"])
         assert changed["state_label"] == "mismatch_needs_investigation"
 
     def test_unreadable_file_cannot_be_verified(self, lab, monkeypatch):
@@ -1115,17 +1115,36 @@ class TestRemoveUdevOverride:
 
 
 class TestAutoSelectMethod:
-    def test_prefers_udev(self, monkeypatch):
+    def test_prefers_systemd_over_udev(self, monkeypatch):
+        from edid_wizard.persist import _paths
+
+        monkeypatch.setattr(_paths, "uses_systemd_udev", lambda: True)
         mock = MagicMock(
             return_value=subprocess.CompletedProcess([], 0, b"", b""),
         )
         monkeypatch.setattr(subprocess, "run", mock)
-        # W9a: return is now a 4-tuple. Lockdown-off + udevadm OK → udev.
+        # E3.11: prefer systemd on systemd desktops while keeping udev selectable.
+        result = auto_select_method()
+        assert result[0] == "systemd"
+        assert result[1:] == (None, None, False)
+
+    def test_falls_back_to_udev_when_systemd_inactive(self, monkeypatch):
+        from edid_wizard.persist import _paths
+
+        monkeypatch.setattr(_paths, "uses_systemd_udev", lambda: False)
+        mock = MagicMock(
+            return_value=subprocess.CompletedProcess([], 0, b"", b""),
+        )
+        monkeypatch.setattr(subprocess, "run", mock)
         result = auto_select_method()
         assert result[0] == "udev"
         assert result[1:] == (None, None, False)
 
     def test_falls_back_to_systemd(self, monkeypatch):
+        from edid_wizard.persist import _paths
+
+        monkeypatch.setattr(_paths, "uses_systemd_udev", lambda: False)
+
         def side_effect(cmd, **kwargs):
             if "udevadm" in cmd:
                 raise FileNotFoundError("udevadm")
@@ -1291,19 +1310,22 @@ class TestW8HBug1AutoSelectLockdown:
     def test_auto_select_keeps_existing_logic_when_no_lockdown(
         self, monkeypatch,
     ):
-        """When lockdown is inactive, the udev > systemd > firmware
-        precedence is preserved."""
+        """When lockdown is inactive, systemd > udev > firmware precedence applies."""
+        from edid_wizard.persist import _paths
+
         monkeypatch.setattr(
             "edid_wizard.persist.detect_lockdown_mode",
             lambda: None,
         )
+        monkeypatch.setattr(_paths, "uses_systemd_udev", lambda: True)
         monkeypatch.setattr(
             subprocess, "run",
             lambda *a, **k: subprocess.CompletedProcess([], 0, b"", b""),
         )
-        # udevadm responds OK → method is 'udev'.
         result = auto_select_method()
-        assert result[0] == "udev"
+        assert result[0] == "systemd"
+        monkeypatch.setattr(_paths, "uses_systemd_udev", lambda: False)
+        assert auto_select_method()[0] == "udev"
 
 
 class TestW8HBug2UdevRefusesUnderLockdown:
@@ -1318,14 +1340,14 @@ class TestW8HBug2UdevRefusesUnderLockdown:
         )
         # SEC-C-MAJOR (R-S23-3): exception-type symmetry — both lockdown
         # gates now raise LockdownActiveError (a ValueError subclass).
-        with pytest.raises(LockdownActiveError, match="kernel_lockdown"):
+        with pytest.raises(LockdownActiveError, match="kernel lockdown"):
             install_udev_override(
                 "card0-HDMI-A-1", VALID_EDID, confirm=True,
                 edid_dir=str(tmp_path / "edid"),
                 rules_dir=str(tmp_path / "rules"),
             )
         # The error must point the user at the working alternative.
-        with pytest.raises(LockdownActiveError, match=r"--method=firmware"):
+        with pytest.raises(LockdownActiveError, match="firmware installation"):
             install_udev_override(
                 "card0-HDMI-A-1", VALID_EDID, confirm=True,
                 edid_dir=str(tmp_path / "edid"),
@@ -1732,11 +1754,12 @@ class TestUdevApplyScriptRender:
     def test_permanent_apply_does_not_consume_marker(self, lab):
         result = lab.install("udev", display_variant(), oneshot=True)
         assert _persist.confirm_oneshot(PORT, confirm=True, state_dir=lab.roots.state)
-        permanent = lab.roots.trial_files(PORT)[3]
-        before = permanent.read_bytes()
+        permanent_rule = lab.roots.primary(PORT, "udev")[1]
+        before = permanent_rule.read_bytes()
+        assert not lab.roots.trial_files(PORT)[3].exists()
         lab.active = DISPLAY
         assert apply_installed(PORT, result.installation_id, state_dir=lab.roots.state)
-        assert permanent.read_bytes() == before and len(lab.writes) == 2
+        assert permanent_rule.read_bytes() == before and len(lab.writes) == 2
 
     def test_pending_consumed_and_application_witness_names_exact_generation(self, lab):
         result = lab.install("udev", display_variant(), oneshot=True)
@@ -1809,7 +1832,7 @@ class TestInstallUdevOverrideOneshot:
         result = lab.install("udev", display_variant(), oneshot=True)
         before = {p: p.read_bytes() for p in result.paths}
         lab.services.run.reset_mock()
-        with pytest.raises(ValueError, match="oneshot install pending.*Confirm or remove"):
+        with pytest.raises(ValueError, match="oneshot install pending.*Confirm.*remove"):
             lab.install(method, install_grace=grace)
         assert {p: p.read_bytes() for p in result.paths} == before
         assert not lab.services.run.called and len(lab.writes) == 1
@@ -1868,17 +1891,37 @@ class TestConfirmOneshotGate:
         return _persist.confirm_oneshot(PORT, confirm=True, state_dir=lab.roots.state, **kwargs)
 
     def test_accept_writes_permanent_marker_and_is_idempotent(self, lab):
+        from edid_wizard.persist import _state
+
         result = lab.install("udev", display_variant(), oneshot=True)
         assert self.keep(lab, expected_installation_id=result.installation_id)
-        _, installed, applied, permanent, _ = lab.roots.trial_files(PORT)
-        assert permanent.read_bytes() == applied.read_bytes() == installed.read_bytes()
-        assert self.keep(lab)
+        permanent_rule = lab.roots.primary(PORT, "udev")[1]
+        assert permanent_rule.exists()
+        assert all(not p.exists() for p in lab.roots.trial_files(PORT))
+        record = _state.read_installation(PORT, lab.roots.state)
+        assert record is not None and not record.oneshot
         assert not lab.status()["pending_confirmation"]
+
+    @staticmethod
+    def _legacy_kept_oneshot(lab):
+        from edid_wizard.persist import _io, _state, oneshot
+
+        result = lab.install("udev", display_variant(), oneshot=True)
+        roots = lab.roots
+        record = _state.read_installation(PORT, roots.state)
+        assert record is not None
+        permanent = roots.trial_files(PORT)[3]
+        backup_digest = record.artifacts.get(str(record.backup))
+        with _io.Transaction(roots, PORT, record.files, "udev").protect() as tx:
+            tx.retain_backup(PORT, record.installation_id)
+            tx.publish(permanent, oneshot.witness(record, record.boot))
+            record.activation = "confirmed"
+            record.publish(tx, backup_digest=backup_digest)
+        return result
 
     @pytest.mark.parametrize("marker", range(5))
     def test_replacement_requires_intact_confirmed_witnesses_and_no_claims(self, lab, marker):
-        result = lab.install("udev", display_variant(), oneshot=True)
-        assert self.keep(lab, expected_installation_id=result.installation_id)
+        result = self._legacy_kept_oneshot(lab)
         trial = lab.roots.trial_files(PORT)
         trial[marker].write_bytes(b"old")
         before = {p: p.read_bytes() for p in (*result.paths, *trial, result.backup_path, lab.roots.record(PORT))
@@ -1891,8 +1934,7 @@ class TestConfirmOneshotGate:
         assert not lab.services.run.called and len(lab.writes) == 1
 
     def test_confirmed_oneshot_replacement_requires_the_reviewed_id_and_same_dispatcher(self, lab, monkeypatch):
-        result = lab.install("udev", display_variant(), oneshot=True)
-        assert self.keep(lab, expected_installation_id=result.installation_id)
+        result = self._legacy_kept_oneshot(lab)
         options = dict(expected_previous_installation_id=result.installation_id)
         lab.services.run.reset_mock()
         with pytest.raises(ConfirmGateError, match="previous installation ID"):
@@ -1932,7 +1974,7 @@ class TestConfirmOneshotGate:
         lab.install("udev", oneshot=True)
         trial = lab.roots.trial_files(PORT)
         trial[marker].write_bytes(trial[2].read_bytes())
-        with pytest.raises(ConfirmGateError, match="pending"):
+        with pytest.raises(ConfirmGateError, match="pending|interrupted"):
             self.keep(lab)
         with pytest.raises(ValueError, match="Prior recovery state is incomplete"):
             lab.install("udev")

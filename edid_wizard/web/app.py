@@ -10,7 +10,7 @@ from typing import Any
 from flask import Flask, Response, abort, g, jsonify, render_template, request, session
 
 from .. import _extra_bootloaders, _immutable, _polkit, _signal, editor, interchange, persist, system
-from .._errors import PersistError
+from .._errors import PersistError, format_empty_edid_error
 from .._logging import get_logger
 from .._naming import validate_connector
 from ..diff import compare_documents
@@ -28,6 +28,7 @@ from ._http import (
     Reviews,
     body,
     confirmed,
+    describe_polkit_reason_safe,
     fields,
     flag,
     group_entries,
@@ -36,12 +37,18 @@ from ._http import (
     owner,
     privilege_or_polkit,
     protect,
+    sudo_remediation,
     use_polkit,
 )
 from ._http import LocalRequestHandler as LocalRequestHandler
 from ._http import privilege as privilege
 from ._persistence import _installation_id, register_persistence
-from ._trials import Trial, Trials
+from ._trials import (
+    Trial,
+    Trials,
+    merge_signal_readings_safe,
+    read_local_compositor_signal,
+)
 
 
 def edid_to_dict(edid: EdidData) -> dict[str, Any]:
@@ -453,6 +460,21 @@ def _secure_boot_info() -> dict[str, Any] | None:
         return None
 
 
+def _connector_status_code(connector: str) -> str:
+    try:
+        return "connected" if system.connector_connected(connector) else "disconnected"
+    except PermissionError:
+        return "unreadable"
+    except (OSError, ValueError):
+        return "unknown"
+
+
+def _empty_edid_message(connector: str) -> str:
+    state = _connector_status_code(connector)
+    connected: bool | None = True if state == "connected" else (False if state == "disconnected" else None)
+    return format_empty_edid_error(connector, connected=connected)
+
+
 def create_app() -> Flask:
     """Create a new authenticated editor with its own review and trial state."""
     app = Flask(__name__)
@@ -567,13 +589,13 @@ def create_app() -> Flask:
     def api_connectors() -> Response:
         connectors = list_drm_connectors()
         connected: list[str] = []
+        statuses: dict[str, str] = {}
         for name in connectors:
-            try:
-                if system.connector_connected(name):
-                    connected.append(name)
-            except (OSError, ValueError):
-                continue
-        return jsonify(connectors=connectors, connected=connected)
+            status = _connector_status_code(name)
+            statuses[name] = status
+            if status == "connected":
+                connected.append(name)
+        return jsonify(connectors=connectors, connected=connected, statuses=statuses)
 
     @app.get("/api/signal")
     def api_signal_all() -> Response:
@@ -584,12 +606,49 @@ def create_app() -> Flask:
         validate_connector(connector)
         return jsonify(_signal.read_live_signal(connector).to_dict())
 
+    @app.post("/api/signal/<connector>/hardware")
+    def api_signal_hardware(connector: str) -> tuple[Response, int]:
+        validate_connector(connector)
+        if request.content_length or request.get_data():
+            body()
+        reading = _signal.read_live_signal(connector)
+        is_root = bool(hasattr(os, "geteuid") and os.geteuid() == 0)
+        if reading.debugfs_enriched or is_root:
+            return jsonify(reading.to_dict()), 200
+        if use_polkit():
+            helper_data = _polkit.invoke_signal_helper(connector)
+            try:
+                root_reading = _signal.SignalReading.from_dict(helper_data)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise _polkit.PolkitHelperError(
+                    "Polkit helper returned invalid signal telemetry.",
+                    status_code=502,
+                    code="polkit_protocol_error",
+                ) from exc
+            local_reading = read_local_compositor_signal(connector) or reading
+            merged = merge_signal_readings_safe(root_reading, local_reading)
+            return jsonify(merged.to_dict()), 200
+        cmd = f"sudo {admin_cli()} status {connector}"
+        g.needs_sudo = True
+        g.sudo_command = cmd
+        remediation = sudo_remediation(cmd)
+        return jsonify(
+            error=f"Reading hardware link details for {connector} requires administrator access.",
+            code="permission_denied",
+            status=403,
+            success=False,
+            request_id=getattr(g, "request_id", None),
+            **remediation,
+        ), 403
+
     @app.get("/api/capabilities")
     def api_capabilities() -> Response:
         polkit_info = _polkit.polkit_status()
         return jsonify(
             polkit_available=_polkit.is_polkit_available(),
             polkit_reason=polkit_info.reason,
+            polkit_detail=describe_polkit_reason_safe(polkit_info.reason),
+            admin_cli=admin_cli(),
             is_root=bool(hasattr(os, "geteuid") and os.geteuid() == 0),
             can_shutdown=callable(app.config.get("EDID_WIZARD_SHUTDOWN")),
             host_environment=_host_environment_info(),
@@ -613,7 +672,10 @@ def create_app() -> Flask:
     @app.get("/api/status")
     def api_status() -> Response:
         connectors = list_drm_connectors()
-        connected, errors = [], {}
+        connected: list[dict[str, Any]] = []
+        errors: dict[str, str] = {}
+        statuses: dict[str, str] = {}
+        connector_entries: list[dict[str, Any]] = []
         for connector in connectors:
             try:
                 display = parse_edid(read_edid_from_drm(connector))
@@ -622,10 +684,31 @@ def create_app() -> Flask:
                     "connector": connector, "manufacturer": base.manufacturer_id,
                     "model_code": str(base.model_code), "monitor_name": display.display_name or "",
                     "display_id": f"{base.manufacturer_id}{base.model_code:04X}", "edid_sha256": digest(display.raw),
+                    "status": "connected", "edid_error": None,
                 })
-            except (OSError, ValueError):
-                errors[connector] = "No readable EDID on this connector"
-        return jsonify(connector_count=len(connectors), connected_displays=connected, read_errors=errors)
+                statuses[connector] = "connected"
+                connector_entries.append({"connector": connector, "status": "connected", "edid_error": None})
+            except (OSError, ValueError) as exc:
+                conn_status = _connector_status_code(connector)
+                if isinstance(exc, system._EmptyEdid):
+                    conn_bool: bool | None = (
+                        True if conn_status == "connected" else (False if conn_status == "disconnected" else None)
+                    )
+                    err_msg = format_empty_edid_error(connector, connected=conn_bool)
+                elif isinstance(exc, PermissionError):
+                    err_msg = "Permission denied reading EDID on this connector"
+                else:
+                    err_msg = "No readable EDID on this connector"
+                errors[connector] = err_msg
+                statuses[connector] = conn_status
+                connector_entries.append({"connector": connector, "status": conn_status, "edid_error": err_msg})
+        return jsonify(
+            connector_count=len(connectors),
+            connected_displays=connected,
+            read_errors=errors,
+            statuses=statuses,
+            connectors=connector_entries,
+        )
 
     def source_request(*, installation: bool = False) -> dict[str, Any]:
         if installation:
@@ -648,7 +731,16 @@ def create_app() -> Flask:
         except PermissionError:
             if use_polkit():
                 return jsonify(**_polkit.invoke_override_status_helper(connector, sha256=data.get("sha256")))
+            conn_status = _connector_status_code(connector)
             g.needs_sudo = True
+            g.sudo_command = f"sudo {admin_cli()} override-status {connector}"
+            g.error_extra = {
+                "connector": connector,
+                "connected": (
+                    True if conn_status == "connected" else (False if conn_status == "disconnected" else None)
+                ),
+                "connection_status": conn_status,
+            }
             raise
         result = current.summary(connector)
         if "sha256" in data:
@@ -675,6 +767,7 @@ def create_app() -> Flask:
                     )
                 )
             g.needs_sudo = True
+            g.sudo_command = f"sudo {admin_cli()} persist-status {connector}"
             if isinstance(exc, PermissionError):
                 raise
             raise PermissionError("Administrator access is required to read the saved backup.") from exc
@@ -690,6 +783,7 @@ def create_app() -> Flask:
                     )
                 )
             g.needs_sudo = True
+            g.sudo_command = f"sudo {admin_cli()} persist-status {connector}"
             raise PermissionError("Administrator access is required to read the saved backup.")
         if (not state.get("pre_install_hex") or state["installation_id"] != data["installation_id"]
                 or state["pre_install_sha256"] != data["sha256"]):
@@ -705,19 +799,11 @@ def create_app() -> Flask:
         try:
             raw = read_edid_from_drm(connector)
         except system._EmptyEdid as exc:
-            try:
-                is_connected = system.connector_connected(connector)
-            except (OSError, ValueError):
-                is_connected = False
-            if not is_connected:
-                raise ValueError(
-                    f"{connector} has no connected display (empty EDID). "
-                    "Select a connected display or click Identify displays."
-                ) from exc
-            raise ValueError(
-                f"{connector} is connected, but Linux reported an empty EDID. "
-                "Open Display sources to inspect it, or open an EDID file offline."
-            ) from exc
+            raise ValueError(_empty_edid_message(connector)) from exc
+        except PermissionError:
+            g.needs_sudo = True
+            g.sudo_command = f"sudo {admin_cli()} read {connector}"
+            raise
         return jsonify(document(parse_edid(raw), connector=connector))
 
     @app.post("/api/import/recovery")
@@ -815,6 +901,12 @@ def create_app() -> Flask:
                 raw = interchange.import_edid(data, fmt)
                 try:
                     current = read_edid_from_drm(connector)
+                except system._EmptyEdid:
+                    abort(409, _empty_edid_message(connector))
+                except PermissionError:
+                    g.needs_sudo = True
+                    g.sudo_command = f"sudo {admin_cli()} read {connector}"
+                    raise
                 except (OSError, ValueError):
                     abort(409, f"Cannot verify {connector}. Check the connection and read the display again.")
                 if current != original:
