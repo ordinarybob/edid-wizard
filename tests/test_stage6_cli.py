@@ -432,6 +432,8 @@ def test_rehearse_confirm_word_lockdown_and_non_systemd_udev(
         ),
     )
     monkeypatch.setattr(_cli_common, "detect_lockdown_mode", lambda: "confidentiality")
+    monkeypatch.setattr("edid_wizard._lockdown.detect_lockdown_mode", lambda: "confidentiality")
+    monkeypatch.setattr(_cli_common, "_safe_host_environment", lambda: None)
     err_code = cli.main(["persist", PORT, src, "--dry-run"])
     assert err_code == EX_NOPERM
     assert "--method firmware" in capsys.readouterr().err

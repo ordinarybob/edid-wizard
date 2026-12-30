@@ -1175,6 +1175,22 @@ class TestAutoSelectMethod:
             "edid_wizard._bootloader_backends._active_loader_is_systemd_boot",
             lambda *a, **k: False,
         )
+        monkeypatch.setattr(
+            "edid_wizard.persist.detect_lockdown_mode",
+            lambda: None,
+        )
+        monkeypatch.setattr(
+            "edid_wizard._extra_bootloaders._active_loader_product",
+            lambda *a, **k: None,
+        )
+        monkeypatch.setattr(
+            "edid_wizard._extra_bootloaders.LIMINE_CONF_CANDIDATES",
+            (),
+        )
+        monkeypatch.setattr(
+            "edid_wizard._extra_bootloaders._is_readable_regular_file",
+            lambda *a, **k: False,
+        )
         from edid_wizard._errors import NoSupportedBootloaderError
 
         with pytest.raises(NoSupportedBootloaderError):
