@@ -121,9 +121,7 @@ def test_single_trial_displays_the_fresh_review_instead_of_the_saved_draft(group
     page, device = group.page, live.device
     page.locator("#mode-toggle-expert").click()
     _source(page, DP, 2.3)
-    page.locator('#organizer button[data-area="fields"]').click()
     device.node().write_bytes(device.previous)
-    page.locator("#mod-write-debugfs-details summary").click()
     page.locator("#mod-write-btn").click()
     page.locator("#start-display-trial").wait_for()
     assert hashlib.sha256(device.previous).hexdigest() in page.locator("#modal-body").inner_text()

@@ -370,8 +370,12 @@ def test_model_profile_mode_rejects_ambiguous_inputs_or_unreviewed_changes(room,
     profile.write_text(json.dumps(_profile(_panel(), _panel(reduced=True))))
     option = ["--profile", str(profile)]
     for command in ("persist-model", "unpersist-model"):
-        for flags in ([], [str(room.original), *option], [*option, *option]):
+        for flags in ([], [str(room.original), *option]):
             assert main([command, *flags, "--dry-run"]) == 64
+        with pytest.raises(SystemExit) as exc:
+            main([command, *option, *option, "--dry-run"])
+        assert exc.value.code == 2
+        assert "Supply a single --profile value" in capsys.readouterr().err
         for flags in ([], ["--confirm"], ["--dry-run", "--confirm"], ["--review-sha256", "a" * 64]):
             assert main([command, *option, *flags]) == 64
     for mixed in (["--default-extension", "1"], ["--input-format", "auto"], ["--input-format", "bin"]):

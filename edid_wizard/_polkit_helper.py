@@ -404,6 +404,13 @@ def _check_helper_mode(resolved: str, *, explicit_mode: bool) -> None:
         )
 
 
+def _preflight_install(connector: str, method: str, *, grace: bool = False) -> tuple[str, Any, Any, bool]:
+    pf_params = inspect.signature(persist.preflight_install).parameters
+    if "grace" in pf_params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in pf_params.values()):
+        return persist.preflight_install(connector, method, grace=grace)
+    return persist.preflight_install(connector, method)
+
+
 def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
     data = _fields(
         payload,
@@ -429,9 +436,9 @@ def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(method, str) or method not in ("auto", "systemd", "udev", "firmware"):
         raise ValueError("method must be auto, systemd, udev or firmware")
 
-    explicit_mode = "grace" in data or "oneshot" in data
     grace = _flag(data, "grace")
     once = _flag(data, "oneshot")
+    explicit_mode = "grace" in data or once
     if once and (grace or method not in ("auto", "udev")):
         raise ValueError("One-shot requires udev and cannot be combined with grace")
 
@@ -463,7 +470,7 @@ def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
             "The display changed since preview. Read the connector again.",
         )
 
-    resolved, loader, image, recovery = persist.preflight_install(connector, method)
+    resolved, loader, image, recovery = _preflight_install(connector, method, grace=grace)
     if not explicit_mode:
         _check_helper_mode(resolved, explicit_mode=False)
         grace, once = True, False
@@ -1036,9 +1043,9 @@ def _handle_preflight_persist(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(method, str) or method not in ("auto", "systemd", "udev", "firmware"):
         raise ValueError("method must be auto, systemd, udev or firmware")
 
-    explicit_mode = _flag(data, "explicit_mode", default=("grace" in data or "oneshot" in data))
     grace = _flag(data, "grace")
     once = _flag(data, "oneshot")
+    explicit_mode = _flag(data, "explicit_mode", default=("grace" in data or once))
     if once and (grace or method not in ("auto", "udev")):
         raise ValueError("One-shot requires udev and cannot be combined with grace")
 
@@ -1066,7 +1073,7 @@ def _handle_preflight_persist(payload: dict[str, Any]) -> dict[str, Any]:
             "The display changed since preview. Read the connector again.",
         )
 
-    resolved, loader, image, recovery = persist.preflight_install(connector, method)
+    resolved, loader, image, recovery = _preflight_install(connector, method, grace=grace)
     if not explicit_mode:
         _check_helper_mode(resolved, explicit_mode=False)
         grace, once = True, False

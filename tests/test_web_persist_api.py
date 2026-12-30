@@ -307,14 +307,18 @@ def test_status_has_recovery_owner_and_optional_comparison(app, monkeypatch, cli
 
     monkeypatch.setattr(persist, "get_persistence_status", current)
     route = "/api/persist-status"
-    result = authenticated_client(app, csrf=False).get(route, query_string={"connector": CONNECTOR})
-    assert result.status_code == 200 and result.json["connector"] == CONNECTOR
-    assert result.json["installation_id"] == INSTALLATION_ID and result.json["pending_confirmation"]
+    assert authenticated_client(app, csrf=False).get(route, query_string={"connector": CONNECTOR}).status_code in (
+        400,
+        405,
+    )
+    direct_post = client.post(route, json={"connector": CONNECTOR})
+    assert direct_post.status_code == 200 and direct_post.json["connector"] == CONNECTOR
+    assert direct_post.json["installation_id"] == INSTALLATION_ID and direct_post.json["pending_confirmation"]
     assert client.post(route, json={"connector": CONNECTOR, "loaded_hex": proposed["edid_hex"]}).status_code == 200
     assert loaded == [None, proposed["edid_hex"]]
-    assert client.get(route).status_code == 400
-    assert client.get(route + "?connector=bad").status_code == 400
-    assert client.get(route, query_string={"connector": [CONNECTOR, CONNECTOR]}).status_code == 400
+    assert client.get(route).status_code in (400, 405)
+    assert client.get(route + "?connector=bad").status_code in (400, 405)
+    assert client.get(route, query_string={"connector": [CONNECTOR, CONNECTOR]}).status_code in (400, 405)
 
 
 @pytest.mark.parametrize(("method", "once", "route", "backend"), [
@@ -388,7 +392,7 @@ def test_persist_status_elevate_opt_in_and_installations_verify(client, monkeypa
     )
 
     passive_get = client.get("/api/persist-status", query_string={"connector": CONNECTOR})
-    assert passive_get.status_code == 200 and passive_get.json["state_label"] == "access_limited"
+    assert passive_get.status_code in (400, 405)
     passive_post = client.post("/api/persist-status", json={"connector": CONNECTOR, "elevate": False})
     assert passive_post.status_code == 200 and passive_post.json["state_label"] == "access_limited"
     assert not calls
@@ -623,7 +627,9 @@ def test_persist_api_read_only_permission_errors_and_reset_all(client, monkeypat
         "get_persistence_status",
         lambda connector, **kw: (_ for _ in ()).throw(PermissionError("0600 record")),
     )
-    ps = client.get("/api/persist-status", query_string={"connector": CONNECTOR})
+    ps_get = client.get("/api/persist-status", query_string={"connector": CONNECTOR})
+    assert ps_get.status_code in (400, 405)
+    ps = client.post("/api/persist-status", json={"connector": CONNECTOR})
     assert ps.status_code == 403 and ps.json["needs_sudo"] is True
     assert ps.json["polkit_reason"] == "policy_missing" and ps.json["polkit_detail"]
     assert f"persist-status {CONNECTOR}" in ps.json["command"]

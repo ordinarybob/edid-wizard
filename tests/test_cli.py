@@ -9,7 +9,6 @@ import pytest
 from edid_wizard.cli import (
     _apply_or_die,
     _build_change_summary,
-    _extract_monitor_name,
     _format_dtd_line,
     _format_frl_rate,
     _format_vrr,
@@ -111,7 +110,7 @@ class TestCliRestoreSubcommand:
         assert args.confirm is True
 
     def test_restore_without_confirm_errors(self):
-        """restore subcommand without --confirm should return error code 1."""
+        """restore subcommand without --confirm should return EX_USAGE (64)."""
 
         parser = build_parser()
         args = parser.parse_args(
@@ -122,7 +121,7 @@ class TestCliRestoreSubcommand:
         from edid_wizard.cli import cmd_restore
 
         result = cmd_restore(args)
-        assert result == 1
+        assert result == 64
 
     def test_restore_no_output_fails(self):
         parser = build_parser()
@@ -563,7 +562,7 @@ class TestModifyVrr:
         source, output = tmp_path / "input.bin", tmp_path / "draft.bin"
         args = ["modify", str(source), "-o", str(output), "--vrr-max", "100", "--draft", "--confirm", "--json"]
         source.write_bytes(unknown.raw)
-        assert cli.main(args) == 1
+        assert cli.main(args) == 65
         assert "Unsupported HDMI Forum version 2" in json.loads(capsys.readouterr().out)["error"]
         assert not output.exists() and source.read_bytes() == unknown.raw
 
@@ -692,7 +691,7 @@ def test_cru_copy_refuses_to_rebuild_reserved_range_formula(tmp_path, capsys, op
     source.write_bytes(_doc())
     donor.write_bytes(_doc(slots=[_DTD, limits, _NAME, _SERIAL], donor=True))
     assert main(["modify", str(source), "--copy-resolutions", str(donor), *options,
-                 "-o", str(output), "--json", "--confirm"]) == 1
+                 "-o", str(output), "--json", "--confirm"]) == 65
     assert "Reserved display range formula 0x03" in json.loads(capsys.readouterr().out)["error"]
     assert not output.exists()
     assert source.read_bytes() == _doc()
@@ -767,7 +766,7 @@ class TestModifyManufacturerId:
     def test_manufacturer_id_invalid(self, tmp_path, capsys):
         args = _modify_args(tmp_path, manufacturer_id="ab", dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
 
 class TestModifyModelCode:
@@ -830,7 +829,7 @@ class TestModifyMonitorName:
     def test_monitor_name_too_long(self, tmp_path, capsys):
         args = _modify_args(tmp_path, monitor_name="A" * 14, dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
 
 class TestModifyScreenSize:
@@ -865,7 +864,7 @@ class TestModifyGamma:
     def test_gamma_invalid(self, tmp_path, capsys):
         args = _modify_args(tmp_path, gamma=5.0, dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
 
 class TestModifyAllm:
@@ -904,7 +903,7 @@ class TestModifyDscMaxSlices:
     def test_dsc_max_slices_invalid(self, tmp_path, capsys):
         args = _modify_args(tmp_path, dsc_max_slices=99, dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
 
 class TestModifyDscMaxChunk:
@@ -916,7 +915,7 @@ class TestModifyDscMaxChunk:
     def test_dsc_max_chunk_invalid(self, tmp_path, capsys):
         args = _modify_args(tmp_path, dsc_max_chunk=100, dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
 
 class TestModifyDscFrlRate:
@@ -930,8 +929,8 @@ class TestModifyDscFrlRate:
         capsys.readouterr()
         assert cmd_inspect(parser.parse_args(["inspect", str(output)])) == 0
         text = " ".join(capsys.readouterr().out.split())
-        assert "Max FRL Rate: 9 (96 Gbit/s)" in text
-        assert "DSC FRL Rate: 8 (80 Gbit/s)" in text
+        assert "Max FRL Rate: 9 (96 Gbit/s (24G4L))" in text
+        assert "DSC FRL Rate: 8 (80 Gbit/s (20G4L))" in text
 
     def test_dsc_frl_rate_dry_run(self, tmp_path, capsys):
         args = _modify_args(tmp_path, dsc_frl_rate=3, dry_run=True)
@@ -941,7 +940,7 @@ class TestModifyDscFrlRate:
     def test_dsc_frl_rate_invalid(self, tmp_path, capsys):
         args = _modify_args(tmp_path, dsc_frl_rate=10, dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
 
 class TestModifyHdmiAddress:
@@ -953,7 +952,7 @@ class TestModifyHdmiAddress:
     def test_hdmi_address_invalid(self, tmp_path, capsys):
         args = _modify_args(tmp_path, hdmi_address="1.2.3", dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
 
 class TestModifyHdmiDeepColor:
@@ -972,7 +971,7 @@ class TestModifyHdmiTmdsClock:
     def test_hdmi_tmds_clock_invalid(self, tmp_path, capsys):
         args = _modify_args(tmp_path, hdmi_tmds_clock=7, dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
 
 class TestModifyHdmiContentType:
@@ -987,14 +986,14 @@ class TestModifyAddAudio:
         """LG G4 CTA block is full; adding audio should fail gracefully."""
         args = _modify_args(tmp_path, add_audio=["1", "2", "48"], bit_depths="16,20", dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
         err = capsys.readouterr().err
-        assert "Error" in err
+        assert "edid-wizard:" in err and "Not enough space" in err
 
     def test_add_audio_invalid_format(self, tmp_path, capsys):
         args = _modify_args(tmp_path, add_audio=["99", "2", "48"], dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
 
 class TestModifyRemoveAudio:
@@ -1011,7 +1010,7 @@ class TestModifyRemoveAudio:
     def test_remove_audio_invalid_index(self, tmp_path, capsys):
         args = _modify_args(tmp_path, remove_audio=99, dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
 
 class TestModifyVideoCapability:
@@ -1077,9 +1076,9 @@ class TestCliW7CPlumbing:
         args = _modify_args(
             tmp_path, hdr_min_luminance=0.05, dry_run=True,
         )
-        assert cmd_modify(args) == 1
+        assert cmd_modify(args) == 65
         err = capsys.readouterr().err
-        assert "Error" in err
+        assert "edid-wizard:" in err and "Minimum luminance requires Peak luminance" in err
 
 
 class TestModifyColorimetry:
@@ -1096,7 +1095,7 @@ class TestModifyColorimetry:
     @pytest.mark.parametrize("reserved", ["md1", "md2", "md3"])
     def test_reserved_colorimetry_flags_are_unavailable(self, tmp_path, capsys, reserved):
         args = _modify_args(tmp_path, colorimetry=[f"{reserved}=on"], dry_run=True)
-        assert cmd_modify(args) == 1
+        assert cmd_modify(args) == 65
         assert f"Unknown key '{reserved}'" in capsys.readouterr().err
 
 
@@ -1119,38 +1118,40 @@ class TestModifyAddResolution:
         returned slot 2 (Range Limits) and the new DTD overwrote it
         — the literal bug shape that wiped the user's monitor_name in
         S25 GUI testing."""
-        args = _modify_args(tmp_path, add_resolution="1920x1080@60", dry_run=True)
+        args = _modify_args(tmp_path, add_resolution="1920x1080@60", target="base", dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
         err = capsys.readouterr().err
-        assert "No empty descriptor slot" in err or "Error" in err
+        assert "No empty descriptor slot" in err
 
     def test_add_resolution_with_method_base_no_room_pinned(self, tmp_path, capsys):
         """Same as above for the cvt-rb2 method path — base full, must
         fail rather than overwrite."""
-        args = _modify_args(tmp_path, add_resolution="2560x1440@144", method="cvt-rb2", dry_run=True)
+        args = _modify_args(
+            tmp_path, add_resolution="2560x1440@144", method="cvt-rb2", target="base", dry_run=True,
+        )
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
     def test_add_resolution_cta_no_room(self, tmp_path, capsys):
         """LG G4 CTA block is full; adding resolution to CTA should fail gracefully."""
         args = _modify_args(tmp_path, add_resolution="1920x1080@60", target="cta", dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
         err = capsys.readouterr().err
-        assert "Error" in err
+        assert "edid-wizard:" in err and "No room for another DTD" in err
 
     def test_add_resolution_invalid_format(self, tmp_path, capsys):
         args = _modify_args(tmp_path, add_resolution="notvalid", dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
     def test_add_resolution_gtf_method_base_no_room_pinned(self, tmp_path, capsys):
         """GTF-method path on LG G4 — base full, must fail rather
         than overwrite a non-DTD descriptor (see slot-finder fix)."""
-        args = _modify_args(tmp_path, add_resolution="1024x768@60", method="gtf", dry_run=True)
+        args = _modify_args(tmp_path, add_resolution="1024x768@60", method="gtf", target="base", dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
 
 class TestModifyRemoveDtd:
@@ -1163,14 +1164,14 @@ class TestModifyRemoveDtd:
         """LG G4 has no CTA DTDs; removing should fail gracefully."""
         args = _modify_args(tmp_path, remove_dtd=0, target="cta", dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
         err = capsys.readouterr().err
-        assert "Error" in err
+        assert "edid-wizard:" in err and "DTD index 0 out of range" in err
 
     def test_remove_dtd_invalid_index(self, tmp_path, capsys):
         args = _modify_args(tmp_path, remove_dtd=99, target="base", dry_run=True)
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
 
 
 class TestGuiSubcommand:
@@ -1423,7 +1424,7 @@ class TestTypoAcceptanceBugFixed:
             tmp_path, hdmi_deep_color=["dc_3O=on"], dry_run=True,
         )
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
         err = capsys.readouterr().err
         assert "Unknown key 'dc_3O'" in err
 
@@ -1433,7 +1434,7 @@ class TestTypoAcceptanceBugFixed:
             tmp_path, speaker=["fl-fr=on"], dry_run=True,
         )
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
         err = capsys.readouterr().err
         assert "Unknown key 'fl-fr'" in err
 
@@ -1443,7 +1444,7 @@ class TestTypoAcceptanceBugFixed:
             tmp_path, video_capability=["rats=on"], dry_run=True,
         )
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
         err = capsys.readouterr().err
         assert "Unknown key 'rats'" in err
 
@@ -1452,7 +1453,7 @@ class TestTypoAcceptanceBugFixed:
             tmp_path, hdr_eotf=["pqq=on"], dry_run=True,
         )
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
         err = capsys.readouterr().err
         assert "Unknown key 'pqq'" in err
 
@@ -1461,7 +1462,7 @@ class TestTypoAcceptanceBugFixed:
             tmp_path, colorimetry=["bt2020rgb=on"], dry_run=True,
         )
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
         err = capsys.readouterr().err
         assert "Unknown key 'bt2020rgb'" in err
 
@@ -1470,7 +1471,7 @@ class TestTypoAcceptanceBugFixed:
             tmp_path, hdmi_content_type=["gaming=on"], dry_run=True,
         )
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 65
         err = capsys.readouterr().err
         assert "Unknown key 'gaming'" in err
 
@@ -1519,7 +1520,7 @@ class TestCmdPrivilegeGate:
             "write", "card0-HDMI-A-1", str(edid_file), "--confirm",
         ])
         result = cmd_write(args)
-        assert result == 1
+        assert result == 77
         err = capsys.readouterr().err
         assert "requires root" in err
         assert "sudo" in err
@@ -1536,7 +1537,7 @@ class TestCmdPrivilegeGate:
             "--method", "firmware", "--confirm",
         ])
         result = cmd_persist(args)
-        assert result == 1
+        assert result == 77
         err = capsys.readouterr().err
         assert "requires root" in err
         assert "sudo" in err
@@ -1549,7 +1550,7 @@ class TestCmdPrivilegeGate:
             "unpersist", "card0-HDMI-A-1", "--method", "firmware", "--confirm",
         ])
         result = cmd_unpersist(args)
-        assert result == 1
+        assert result == 77
         err = capsys.readouterr().err
         assert "requires root" in err
         assert "sudo" in err
@@ -1963,78 +1964,79 @@ class TestExtractMonitorNameExact:
 
     @staticmethod
     def _edid_with_base_raw(base_raw):
-        import dataclasses
-        e = _lg_edid()
-        new_base = dataclasses.replace(e.base, raw=bytes(base_raw))
-        return dataclasses.replace(e, base=new_base)
+        b = bytearray(base_raw)
+        b[0:8] = b"\x00\xff\xff\xff\xff\xff\xff\x00"
+        b[18:20] = b"\x01\x04"
+        b[127] = (-sum(b[:127])) & 0xFF
+        return parse_edid(bytes(b))
 
     def test_lg_fixture_name(self):
         # Real fixture value pinned for regression.
-        assert _extract_monitor_name(_lg_edid()) == "LG TV SSCR2"
+        assert _lg_edid().display_name == "LG TV SSCR2"
 
     def test_name_in_first_descriptor_slot(self):
         b = bytearray(128)
         off = 54  # slot 0
         b[off + 3] = 0xFC
         b[off + 5 : off + 5 + 13] = b"FIRST\n       "
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) == "FIRST"
+        assert self._edid_with_base_raw(b).base.monitor_name == "FIRST"
 
     def test_name_in_second_descriptor_slot(self):
         b = bytearray(128)
         off = 54 + 1 * 18  # slot 1
         b[off + 3] = 0xFC
         b[off + 5 : off + 5 + 13] = b"SECOND\n      "
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) == "SECOND"
+        assert self._edid_with_base_raw(b).base.monitor_name == "SECOND"
 
     def test_name_in_third_descriptor_slot(self):
         b = bytearray(128)
         off = 54 + 2 * 18
         b[off + 3] = 0xFC
         b[off + 5 : off + 5 + 13] = b"THIRD\n       "
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) == "THIRD"
+        assert self._edid_with_base_raw(b).base.monitor_name == "THIRD"
 
     def test_name_in_fourth_descriptor_slot(self):
         b = bytearray(128)
         off = 54 + 3 * 18  # slot 3 (final)
         b[off + 3] = 0xFC
         b[off + 5 : off + 5 + 13] = b"FOURTH\n      "
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) == "FOURTH"
+        assert self._edid_with_base_raw(b).base.monitor_name == "FOURTH"
 
     def test_full_13_chars_no_newline(self):
         b = bytearray(128)
         off = 54
         b[off + 3] = 0xFC
         b[off + 5 : off + 5 + 13] = b"FULL13CHARNAM"
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) == "FULL13CHARNAM"
+        assert self._edid_with_base_raw(b).base.monitor_name == "FULL13CHARNAM"
 
     def test_name_stripped_of_trailing_whitespace(self):
         b = bytearray(128)
         off = 54
         b[off + 3] = 0xFC
         b[off + 5 : off + 5 + 13] = b"PADDED\n      "
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) == "PADDED"
+        assert self._edid_with_base_raw(b).base.monitor_name == "PADDED"
 
     def test_name_truncated_at_newline(self):
         b = bytearray(128)
         off = 54
         b[off + 3] = 0xFC
         b[off + 5 : off + 5 + 13] = b"AB\nCD        "
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) == "AB"
+        assert self._edid_with_base_raw(b).base.monitor_name == "AB"
 
     def test_non_ascii_bytes_replaced(self):
         b = bytearray(128)
         off = 54
         b[off + 3] = 0xFC
-        b[off + 5 : off + 5 + 13] = b"NA\xffME\n        "
+        b[off + 5 : off + 5 + 13] = b"NA\xffME\n       "
         # 0xFF decodes to U+FFFD with errors=replace.
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) == "NA�ME"
+        assert self._edid_with_base_raw(b).base.monitor_name == "NA�ME"
 
     def test_wrong_tag_returns_none(self):
         b = bytearray(128)
         off = 54
         b[off + 3] = 0xFE  # serial-number descriptor, not name
         b[off + 5 : off + 5 + 13] = b"NOT_A_NAME   "
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) is None
+        assert self._edid_with_base_raw(b).base.monitor_name is None
 
     def test_byte0_nonzero_skips_descriptor(self):
         b = bytearray(128)
@@ -2042,7 +2044,7 @@ class TestExtractMonitorNameExact:
         b[off + 0] = 1  # signals real DTD, not display descriptor
         b[off + 3] = 0xFC
         b[off + 5 : off + 5 + 13] = b"SKIPPED      "
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) is None
+        assert self._edid_with_base_raw(b).base.monitor_name is None
 
     def test_byte1_nonzero_skips_descriptor(self):
         b = bytearray(128)
@@ -2050,12 +2052,12 @@ class TestExtractMonitorNameExact:
         b[off + 1] = 1
         b[off + 3] = 0xFC
         b[off + 5 : off + 5 + 13] = b"SKIPPED      "
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) is None
+        assert self._edid_with_base_raw(b).base.monitor_name is None
 
     def test_all_zero_descriptor_block_returns_none(self):
         b = bytearray(128)
         # No 0xFC tag anywhere -> no match.
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) is None
+        assert self._edid_with_base_raw(b).base.monitor_name is None
 
     def test_first_match_wins_when_multiple_name_descriptors(self):
         # If two name descriptors exist, the first (lowest slot) is returned.
@@ -2066,7 +2068,7 @@ class TestExtractMonitorNameExact:
         off2 = 54 + 2 * 18
         b[off2 + 3] = 0xFC
         b[off2 + 5 : off2 + 5 + 13] = b"LOSER\n       "
-        assert _extract_monitor_name(self._edid_with_base_raw(b)) == "WINNER"
+        assert self._edid_with_base_raw(b).base.monitor_name == "WINNER"
 
 
 class TestFormatVrrExact:
@@ -2527,7 +2529,7 @@ class TestKill5BModifyVrrNoHfVsdb:
         source = tmp_path / "no-forum.bin"
         source.write_bytes(altered)
         args = _modify_args(tmp_path, file=str(source), vrr_min=48, vrr_max=120, dry_run=True)
-        assert cmd_modify(args) == 1
+        assert cmd_modify(args) == 65
         assert "VRR requires HF-VSDB" in capsys.readouterr().err
 
 
@@ -2548,7 +2550,7 @@ class TestKill5BModifyWriteOsError:
             tmp_path, frl_rate=3, confirm=True, output=str(out_dir)
         )
         result = cmd_modify(args)
-        assert result == 1
+        assert result == 74
         err = capsys.readouterr().err
         assert "Destination already exists" in err
 
@@ -2573,9 +2575,9 @@ class TestKill5BPersistInstallValueError:
         ])
         from edid_wizard.cli import cmd_persist as _cmd_persist
         result = _cmd_persist(args)
-        assert result == 1
+        assert result == 77
         err = capsys.readouterr().err
-        assert "Error" in err
+        assert "edid-wizard:" in err and "requires root" in err
 
 
 class TestKill5BReadAllFormatBinary:
@@ -2687,10 +2689,15 @@ class TestKill5BMainDispatch:
         monkeypatch.setattr("edid_wizard.persist.get_persistence_status", lambda c: {"installation_id": "c" * 32})
         from edid_wizard.cli import main as _main
         rc = _main()
-        # unpersist without --confirm is a dry-run that returns 1.
-        assert rc == 1
+        # unpersist without --dry-run or --confirm exits EX_USAGE (64).
+        assert rc == 64
+        err = capsys.readouterr().err
+        assert "Specify --dry-run to preview or --confirm to apply." in err
+        monkeypatch.setattr("sys.argv", [*argv, "--dry-run"])
+        rc = _main()
+        assert rc == 0
         out = capsys.readouterr().out
-        assert "# Remove firmware installation" in out
+        assert "Remove firmware installation" in out
 
 
 # L1710 main() ``==`` → ``is`` on "modify": OBSERVATIONALLY EQUIVALENT.
@@ -2831,7 +2838,7 @@ class TestPersistDryRunW8F:
         assert not lab.services.enabled and not lab.writes
         out = capsys.readouterr().out.replace(chr(92), "/")
         assert "Dry run" in out
-        assert all(line.startswith("# ") for line in out.splitlines())
+        assert out and all(not line.startswith("# ") for line in out.splitlines())
         assert str(persist._grace_unit_name(PORT)) in out
         assert "--installation-id=preview" not in out
         assert "[Unit]" not in out
@@ -2842,7 +2849,7 @@ class TestPersistDryRunW8F:
         assert "[Unit]" in verbose_out and "[Service]" in verbose_out
         assert f"Description=EDID Wizard trial recovery for {PORT}" in verbose_out
         assert f"-I -m edid_wizard grace-revert {PORT} --installation-id=preview" in verbose_out
-        assert all(line.startswith("# ") for line in verbose_out.splitlines())
+        assert not verbose_out.startswith("# ")
         assert "pending-card0-HDMI-A-1" in verbose_out
         assert "install-bootid-card0-HDMI-A-1" in verbose_out
         # R-S25-1 regression bug-shape: the removed POSIX script path,
@@ -3032,11 +3039,11 @@ class TestNoTracebackByDefault:
 
         args = argparse.Namespace(file=str(tmp_path / "nonexistent.bin"))
         rc = cli.cmd_inspect(args)
-        assert rc == 1
+        assert rc == 74
 
         err = capsys.readouterr().err
         # Friendly error line MUST survive.
-        assert "Error" in err
+        assert "edid-wizard:" in err and "No such file or directory" in err
         # But the Python traceback header MUST NOT.
         assert "Traceback (most recent call last)" not in err, (
             "cmd_inspect leaked a Python traceback on a missing-file "
@@ -3056,7 +3063,7 @@ class TestNoTracebackByDefault:
 
         args = argparse.Namespace(file=str(tmp_path / "nonexistent.bin"))
         rc = cli.cmd_inspect(args)
-        assert rc == 1
+        assert rc == 74
 
         err = capsys.readouterr().err
         assert "Error" in err
@@ -3079,10 +3086,10 @@ class TestNoTracebackByDefault:
             json=False,
         )
         rc = cli.cmd_diff(args)
-        assert rc == 1
+        assert rc == 74
 
         err = capsys.readouterr().err
-        assert "Error" in err
+        assert "edid-wizard:" in err and "No such file or directory" in err
         assert "Traceback (most recent call last)" not in err, (
             "cmd_diff leaked a Python traceback on a missing-file "
             "error with EDID_WIZARD_DEBUG off — exc_info gate regression."
@@ -3170,14 +3177,14 @@ class TestStage2CliClarity:
         monkeypatch.setattr("edid_wizard._lockdown.detect_lockdown_mode", lambda: "integrity")
 
         caplog.clear()
-        assert fail_active(args) == 1
+        assert fail_active(args) == 77
         active_msg = " ".join(r.getMessage() for r in caplog.records)
         assert "SteamOS" in active_msg
         assert "--method firmware" not in active_msg
         assert "--method=firmware" not in active_msg
 
         caplog.clear()
-        assert fail_eperm(args) == 1
+        assert fail_eperm(args) == 77
         eperm_msg = " ".join(r.getMessage() for r in caplog.records)
         assert "SteamOS" in eperm_msg
         assert "--method firmware" not in eperm_msg
@@ -3195,7 +3202,7 @@ class TestStage2CliClarity:
         )
         monkeypatch.setattr("edid_wizard._cli_common.detect_host_environment", lambda: standard)
         caplog.clear()
-        assert fail_active(args) == 1
+        assert fail_active(args) == 77
         std_msg = " ".join(r.getMessage() for r in caplog.records)
         assert "Kernel lockdown is active" in std_msg
         assert "--method firmware --dry-run" in std_msg

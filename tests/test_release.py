@@ -257,7 +257,7 @@ def test_published_commands_and_local_links():
                         assert prior in (None, "$previous"), (file, line)
                         installations.add((file, parsed.method, prior))
             if parsed.command in {"persist-model", "unpersist-model"} and parsed.profile:
-                assert parsed.original is None and parsed.profile == ["$HOME/model.json"]
+                assert parsed.original is None and parsed.profile == "$HOME/model.json"
                 profiles.add(parsed.command)
             if parsed.command in {"verify", "confirm", "unpersist"}:
                 assert parsed.installation_id == "$id"

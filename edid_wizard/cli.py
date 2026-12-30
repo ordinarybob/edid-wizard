@@ -10,25 +10,29 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO, cast
 from urllib.parse import quote
 
 from . import _live_guard, _watchdog, editor, validation
+from . import system as _system
 from ._atomic import atomic_write
 from ._cli_args import build_parser
 from ._cli_common import EX_DATAERR as EX_DATAERR
-from ._cli_common import EX_GENERIC, EX_OK, UsageError, command, emit, json_requested, logger
+from ._cli_common import EX_GENERIC, EX_OK, UsageError, _emit_cli_error, command, emit, json_requested, logger
 from ._cli_common import EX_IOERR as EX_IOERR
 from ._cli_common import EX_NOPERM as EX_NOPERM
 from ._cli_common import EX_USAGE as EX_USAGE
 from ._cli_files import _build_change_summary as _build_change_summary
 from ._cli_files import (
+    cmd_backups,
     cmd_catalog,
+    cmd_convert,
     cmd_diff,
     cmd_modify,
+    cmd_repair,
     cmd_restore,
     cmd_validate,
     load_document,
@@ -55,6 +59,7 @@ from ._cli_persist import (
     cmd_persist,
     cmd_persist_group,
     cmd_persist_status,
+    cmd_rehearse_recovery,
     cmd_reset_all,
     cmd_retry_service_reload,
     cmd_unpersist,
@@ -62,7 +67,7 @@ from ._cli_persist import (
     cmd_verify,
 )
 from ._logging import apply_log_format
-from ._naming import validate_connector
+from ._naming import extract_connector_suffix, validate_connector
 from ._subprocess import find_executable
 from .format import (
     cta_record_summary,
@@ -70,9 +75,11 @@ from .format import (
     format_all_fields,
     format_audio_block,
     format_colorimetry,
-    format_displayid,
     format_dtd_line,
+    format_frl_summary,
     format_hdr,
+    format_mode_line,
+    format_model_code,
     format_speaker_allocation,
     format_warnings,
 )
@@ -83,14 +90,65 @@ from .modifier.hdmi import _is_forum
 from .parser import DisplayIdBlock, EdidData, HfVsdb, parse_edid
 from .parser.cta import HF_FLAGS, _parse_hf_vsdb, resolve_vic
 from .signals import inventory
-from .system import list_drm_connectors, read_all_edids
+from .system import connector_connected, list_drm_connectors, read_all_edids, read_edid_from_drm, scan_all_edids
 
 _format_dtd_line = format_dtd_line
+_NO_JSON_COMMANDS = frozenset({
+    "gui", "grace-revert", "_trial-watchdog", "_live-udev-guard", "_grace-deadline",
+})
+_ASCII_TRANSLITERATIONS = str.maketrans({
+    "×": "x",
+    "·": "|",
+    "→": "->",
+    "—": "--",
+    "µ": "u",
+    "²": "^2",
+})
+
+
+class _TransliteratingStream:
+    """Transliterate common Unicode punctuation/units on non-UTF-8 stdout streams."""
+
+    def __init__(self, wrapped: io.TextIOWrapper) -> None:
+        self._wrapped = wrapped
+
+    def write(self, text: str) -> int:
+        return self._wrapped.write(text.translate(_ASCII_TRANSLITERATIONS))
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        self._wrapped.writelines(line.translate(_ASCII_TRANSLITERATIONS) for line in lines)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+
+def _extract_section_fields(
+    fields: list[tuple[str, str]],
+    ext_index: int | None,
+    fallback_title: str,
+) -> dict[str, str]:
+    """Extract one section's key/value entries from format_all_fields output."""
+    result: dict[str, str] = {}
+    prefix = f"Extension {ext_index} · " if ext_index is not None else ""
+    exact_header = f"— {fallback_title} —"
+    sub_prefix = f"— Extension {ext_index} · " if ext_index is not None else f"— {fallback_title} · "
+    in_section = False
+    for label, value in fields:
+        if label.startswith("— ") and label.endswith(" —"):
+            in_section = label.startswith(sub_prefix) if ext_index is not None else (
+                label == exact_header or label.startswith(sub_prefix)
+            )
+            continue
+        if in_section:
+            result[label.removeprefix(prefix) if prefix else label] = value
+    return result
 
 
 @command
 def cmd_inspect(args: argparse.Namespace) -> int:
     """Keep the original text labels. JSON also includes all physical records and modes."""
+    if getattr(args, "format", None) == "text" and getattr(args, "json", False):
+        raise UsageError("Cannot combine --format text with --json.")
     if getattr(args, "recovery", False):
         from ._cli_files import inspect_recovery
 
@@ -112,56 +170,58 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
     print_profiles(profiles)
     b = edid.base
-    print(f"Manufacturer:    {b.manufacturer_id}")
+    base_fields = _extract_section_fields(fields, None, "Base Block")
+    print(f"Manufacturer:    {base_fields['Manufacturer ID']}")
     product = edid.product_information
     if product and product.identifier:
-        print(f"CTA IEEE ID:     {product.identifier}")
+        print(f"CTA IEEE ID:     {base_fields['CTA Manufacturer ID']}")
         if product.name:
             print(f"Product name:    {edid.display_name} (CTA)")
     print(f"Model code:      {b.model_code} (0x{b.model_code:04X})")
-    print(f"Serial number:   {b.serial_number}")
-    print(f"EDID version:    {b.edid_version}.{b.edid_revision}")
-    print(f"Extension count: {b.extension_count}")
-    print(f"Checksum:        0x{b.checksum:02X}")
+    print(f"Serial number:   {base_fields['Serial Number']}")
+    print(f"EDID version:    {base_fields['EDID Version']}")
+    print(f"Extension count: {base_fields['Extension Count']}")
+    print(f"Checksum:        {base_fields['Checksum']}")
     if document["effective_extension_count"] != b.extension_count:
         print(f"Effective extension count (HF-EEODB): {document['effective_extension_count']}")
 
     # Base block features
     if b.features is not None:
         feat = b.features
-        labels = dict(fields)
-        print(f"Video input:     {labels['Video Input']}")
+        print(f"Video input:     {base_fields['Video Input']}")
         if feat.aspect_ratio is not None:
-            print(f"Screen aspect:   {labels['Screen Aspect Ratio']}")
+            print(f"Screen aspect:   {base_fields['Screen Aspect Ratio']}")
         else:
-            print(f"Screen size:     {labels['Screen Size']}")
-        print(f"Gamma:           {labels['Gamma']}")
+            print(f"Screen size:     {base_fields['Screen Size']}")
+        print(f"Gamma:           {base_fields['Gamma']}")
         if feat.model_year is not None:
             print(f"Model year:      {feat.model_year}")
         elif feat.manufacture_year is not None:
-            print(f"Manufacture date: {labels['Manufacture Date']}")
+            print(f"Manufacture date: {base_fields['Manufacture Date']}")
 
-    for label, value in fields:
+    for label, value in base_fields.items():
         if label.startswith("Display Color Management "):
             print(f"{label}: {value}")
 
     # Base block detailed timings
     if b.detailed_timings:
         print("Detailed timings:")
-        for dt in b.detailed_timings:
-            print(f"  {format_dtd_line(dt)}")
+        base_timings = _extract_section_fields(fields, None, "Base Timings")
+        for index, dt in enumerate(b.detailed_timings, 1):
+            print(f"  {base_timings.get(f'DTD {index}', format_dtd_line(dt))}")
 
     # CTA-861 extension
     if edid.cta is not None:
         cta = edid.cta
-        print(f"\nCTA-861 revision: {cta.revision}")
+        cta_fields = _extract_section_fields(fields, edid.cta_index, "CTA-861")
+        print(f"\nCTA-861 revision: {cta_fields.get('CTA Revision', cta.revision)}")
 
         if cta.hf_vsdb is not None:
             hf = cta.hf_vsdb
             record = "HF-SCDB" if hf.is_scdb else "HF-VSDB"
-            print(f"  {record} version:        {hf.version}")
+            print(f"  {record} version:        {cta_fields.get('HDMI Forum Version', hf.version)}")
             for name, code in (("Max FRL Rate", hf.max_frl_rate), ("DSC FRL Rate", hf.dsc_frl_rate)):
-                speed = f"{validation.FRL_GBPS[code]} Gbit/s" if code < len(validation.FRL_GBPS) else "reserved"
+                speed = "0 Gbit/s" if code == 0 else format_frl_summary(code)
                 print(f"  {name}:           {code} ({speed})")
             if hf.version == 1 and 0 < hf.max_frl_rate < len(validation.FRL_GBPS):
                 print("  FRL training:           EDID does not report the negotiated rate or lane lock.")
@@ -175,7 +235,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             print(f"  SCDC Present:           {'yes' if hf.scdc_present else 'no'}")
         if cta.hdmi_vsdb is not None:
             hdmi = cta.hdmi_vsdb
-            print(f"  HDMI VSDB Max TMDS:     {hdmi.max_tmds_clock_mhz} MHz")
+            tmds = cta_fields.get("HDMI Max TMDS Clock (MHz)", hdmi.max_tmds_clock_mhz)
+            print(f"  HDMI VSDB Max TMDS:     {tmds} MHz")
 
         # Video modes
         if cta.video_data_block:
@@ -203,13 +264,17 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
         # Speaker allocation
         if cta.speaker_allocation is not None:
-            print(f"  Speaker allocation: {format_speaker_allocation(edid).get('Speakers', 'none declared')}")
+            speakers = cta_fields.get("Speakers") or format_speaker_allocation(edid).get("Speakers", "none declared")
+            print(f"  Speaker allocation: {speakers}")
 
         # Keep the established labels and distinguish codes from cd/m².
         if cta.hdr_static is not None:
             hdr = format_hdr(edid)
-            print(f"  HDR Static EOTF: {hdr['HDR Static EOTF']}")
-            print(f"  HDR Static Metadata Type 1: {hdr['HDR Static Metadata Type 1']}")
+            print(f"  HDR Static EOTF: {cta_fields.get('HDR Static EOTF', hdr['HDR Static EOTF'])}")
+            print(
+                "  HDR Static Metadata Type 1: "
+                f"{cta_fields.get('HDR Static Metadata Type 1', hdr['HDR Static Metadata Type 1'])}"
+            )
             if "Max Luminance Code" in hdr:
                 print("  Desired content luminance from EDID")
             for label, key in (("Max luminance", "Max Luminance"), ("Max frame avg", "Max Frame Avg Luminance"),
@@ -224,25 +289,25 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         for index, row in enumerate(cta.records):
             if not row.error and (summary := cta_record_summary(row.tag, row.payload)):
                 print(f"  CTA record {index}: {summary}")
-        if colors := format_colorimetry(edid):
-            print(f"  Colorimetry: {colors['Colorimetry']}")
+        if color_text := cta_fields.get("Colorimetry") or format_colorimetry(edid).get("Colorimetry"):
+            print(f"  Colorimetry: {color_text}")
 
         # CTA DTDs
         if cta.detailed_timings:
             print("  CTA detailed timings:")
-            for dt in cta.detailed_timings:
-                print(f"    {format_dtd_line(dt)}")
+            for index, dt in enumerate(cta.detailed_timings, 1):
+                print(f"    {cta_fields.get(f'CTA DTD {index}', format_dtd_line(dt))}")
 
     # DisplayID extension
     if edid.displayid is not None:
         did = edid.displayid
-        did_fields = format_displayid(edid, calculated_rates=calculated_rates)
-        print(f"\nDisplayID v{did.version_major}.{did.version_minor}")
+        did_fields = _extract_section_fields(fields, edid.displayid_index, "DisplayID")
+        print(f"\nDisplayID v{did_fields.get('DisplayID Version', f'{did.version_major}.{did.version_minor}')}")
 
         if did.product_identity is not None:
             pid = did.product_identity
-            print(f"  Manufacturer:  {pid.manufacturer}")
-            print(f"  Product code:  {pid.product_code}")
+            print(f"  Manufacturer:  {did_fields.get('DID Manufacturer', pid.manufacturer)}")
+            print(f"  Product code:  {did_fields.get('DID Product Code', pid.product_code)}")
             print(f"  Model string:  {did_fields['DID Model']}")
 
         if did.display_params is not None:
@@ -250,15 +315,16 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             h_mm = dp.h_image_size_um / 1000
             v_mm = dp.v_image_size_um / 1000
             print(f"  Image size:    {h_mm:.1f}x{v_mm:.1f} mm")
-            print(f"  Pixel count:   {dp.h_pixel_count}x{dp.v_pixel_count}")
+            print(f"  Pixel count:   {did_fields.get('DID Pixels', f'{dp.h_pixel_count}x{dp.v_pixel_count}')}")
             if dp.gamma is not None:
-                print(f"  Gamma:         {dp.gamma}")
+                print(f"  Gamma:         {did_fields.get('DID Gamma', dp.gamma)}")
             if dp.color_depth is not None:
                 print(f"  Color depth:   {dp.color_depth}-bit")
 
         prefixes = (
             "DID Native Color Depth", "DID Color Coordinates", "DID Chromaticity",
             "DID Color and EOTF", "DID CTA Record", "DID Adaptive Sync", "DID Transfer Curves",
+            "DID Record ",
         )
         for label, value in did_fields.items():
             if label.startswith(prefixes) or label.endswith("Luminance (cd/m²)"):
@@ -269,13 +335,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             for did_t in did.timings:
                 total_h = did_t.h_active + did_t.h_blank
                 total_v = did_t.v_active + did_t.v_blank
-                refresh = (
-                    did_t.refresh_rate
-                    if total_h and total_v
-                    else 0
-                )
-                suffix = "i" if did_t.interlaced else ""
-                print(f"    {did_t.h_active}x{did_t.v_active}{suffix} @ {refresh:.2f} Hz")
+                refresh = did_t.refresh_rate if total_h and total_v else 0.0
+                print(f"    {format_mode_line(did_t.h_active, did_t.v_active, did_t.interlaced, refresh)}")
     # Expose additional physical records outside the legacy CTA and DisplayID summaries.
     extras = {ext.index for ext in edid.extensions if ext.index not in (edid.cta_index, edid.displayid_index)}
     extra = False
@@ -294,18 +355,6 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     for warning in warnings:
         print(f"Warning: {warning}")
     return EX_OK
-
-
-def _extract_monitor_name(edid: EdidData) -> str | None:
-    """Extract monitor name from base block descriptor."""
-    raw = edid.base.raw
-    for i in range(4):
-        offset = 54 + i * 18
-        if raw[offset] == 0 and raw[offset + 1] == 0 and raw[offset + 3] == 0xFC:
-            name_bytes = raw[offset + 5 : offset + 18]
-            name = name_bytes.split(b"\n")[0].decode("ascii", errors="replace").strip()
-            return name
-    return None
 
 
 class _ModifyAbort(Exception):
@@ -387,113 +436,281 @@ def _link_summary(edid: EdidData, *, raw: bool = False) -> tuple[str, str, str, 
     except ValueError:
         ranges.append("DP range ?")
     vrr = ", ".join(dict.fromkeys(ranges)) or "-"
-    return " + ".join(hdmi) or "-", _format_frl_rate(limits.frl), vrr, dsc
+    return " + ".join(hdmi) or "-", format_frl_summary(limits.frl), vrr, dsc
+
+
+def _scan_displays(drm_base: str) -> tuple[dict[str, bytes], dict[str, str]]:
+    if read_all_edids is not _system.read_all_edids:
+        return read_all_edids(drm_base=drm_base), {}
+    return scan_all_edids(drm_base=drm_base)
+
+
+def _scan_raw_edids(drm_base: str) -> tuple[dict[str, bytes], dict[str, str]]:
+    """Read connected connector EDIDs without validation for diagnostic --raw captures."""
+    readable: dict[str, bytes] = {}
+    errors: dict[str, str] = {}
+    for connector in list_drm_connectors(drm_base=drm_base):
+        if extract_connector_suffix(connector).startswith("Writeback-"):
+            continue
+        try:
+            if not connector_connected(connector, drm_base=drm_base):
+                continue
+        except (OSError, ValueError):
+            continue
+        try:
+            readable[connector] = read_edid_from_drm(connector, drm_base=drm_base, raw=True)
+        except (OSError, ValueError) as exc:
+            errors[connector] = " ".join(str(exc).split()) or type(exc).__name__
+    return readable, errors
+
+
+def _summarize_edid_record(connector: str, data: bytes, *, as_json: bool) -> dict[str, Any]:
+    """Decode one connector EDID into display fields and link capabilities."""
+    entry: dict[str, Any] = {
+        "connector": connector,
+        "bytes": len(data),
+        "display_name": None,
+        "manufacturer": "?",
+        "model_code": None,
+        "model_hex": None,
+        "hdmi": "?",
+        "frl": "?",
+        "vrr": "?",
+        "dsc": "?",
+    }
+    try:
+        edid = parse_edid(data)
+    except ValueError as exc:
+        reason = " ".join(str(exc).split()) or "could not parse EDID"
+        entry["error"] = reason
+        return entry
+    entry["display_name"] = edid.display_name
+    entry["manufacturer"] = edid.base.manufacturer_id
+    entry["model_code"] = edid.base.model_code
+    entry["model_hex"] = f"0x{edid.base.model_code:04X}"
+    try:
+        hdmi, frl, vrr, dsc = _link_summary(edid, raw=as_json)
+    except ValueError as exc:
+        reason = " ".join(str(exc).split()) or "could not summarize link capabilities"
+        entry["link_error"] = reason
+        if as_json:
+            hdmi = frl = vrr = dsc = "?"
+        else:
+            hdmi = frl = vrr = dsc = "unavailable"
+    entry["hdmi"] = hdmi
+    entry["frl"] = frl
+    entry["vrr"] = vrr
+    entry["dsc"] = dsc
+    return entry
 
 
 @command
 def cmd_read_all(args: argparse.Namespace) -> int:
     """Read EDID from all connected displays."""
     fmt = getattr(args, "format", "summary")
+    as_json = json_requested(args)
+    raw = bool(getattr(args, "raw", False))
     if fmt == "binary" and not getattr(args, "output_dir", None):
         raise UsageError("Binary read-all requires an explicit --output-dir")
     drm_base = getattr(args, "drm_base", "/sys/class/drm/")
-    edids = read_all_edids(drm_base=drm_base)
+    edids, conn_errors = _scan_raw_edids(drm_base) if raw else _scan_displays(drm_base)
 
-    if not edids:
+    if not edids and not conn_errors:
+        if as_json:
+            emit({"saved": [], "failed": {}} if fmt == "binary" else {"connectors": [], "errors": {}})
+            return EX_OK
         print("No connectors with EDID data found.")
         if fmt == "summary":
             print(
                 "If a connected display has an empty or corrupt EDID, capture its raw bytes with: "
                 "edid-wizard read <connector> --raw -o capture.bin --confirm"
             )
-        return 0
+        return EX_OK
 
     if fmt == "binary":
         output_dir = Path(args.output_dir)
-        targets = []
+        targets: list[tuple[Path, bytes]] = []
+        failed = dict(conn_errors)
         for connector, data in sorted(edids.items()):
             validate_connector(connector)
-            validation.validate_draft(data)
+            if not raw:
+                try:
+                    validation.validate_draft(data)
+                except ValueError as exc:
+                    failed[connector] = " ".join(str(exc).split()) or type(exc).__name__
+                    continue
             targets.append((new_path(output_dir / f"{connector}.bin"), data))
-        output_dir.mkdir(parents=True, exist_ok=True)
-        for out_file, data in targets:
-            atomic_write(out_file, data, exclusive=True)
-            print(f"Saved {len(data)} bytes to {out_file}")
-        return 0
+        saved: list[dict[str, object]] = []
+        if targets:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            for out_file, data in targets:
+                atomic_write(out_file, data, exclusive=True)
+                saved.append({"path": str(out_file), "bytes": len(data)})
+        if as_json:
+            emit({"saved": saved, "failed": failed})
+        else:
+            for item in saved:
+                print(f"Saved {item['bytes']} bytes to {item['path']}")
+            for connector, reason in sorted(failed.items()):
+                print(f"Failed {connector}: {reason}", file=sys.stderr)
+        return EX_DATAERR if failed else EX_OK
+
+    if as_json:
+        items: list[dict[str, Any]] = []
+        for connector in sorted(set(edids) | set(conn_errors)):
+            if connector in edids:
+                data = edids[connector]
+                entry = _summarize_edid_record(connector, data, as_json=True)
+                if fmt == "hex":
+                    entry["hex"] = data.hex()
+            else:
+                entry = {
+                    "connector": connector,
+                    "bytes": 0,
+                    "error": conn_errors[connector],
+                }
+            items.append(entry)
+        emit({"connectors": items, "errors": conn_errors})
+        return EX_OK
 
     if fmt == "hex":
         for connector, data in sorted(edids.items()):
             print(f"--- {connector} ({len(data)} bytes) ---")
             print(data.hex())
-        return 0
+        for connector, reason in sorted(conn_errors.items()):
+            print(f"Failed {connector}: {reason}", file=sys.stderr)
+        return EX_DATAERR if conn_errors else EX_OK
 
     # summary (default)
-    for connector, data in sorted(edids.items()):
+    for connector in sorted(set(edids) | set(conn_errors)):
         print(f"--- {connector} ---")
-        try:
-            edid = parse_edid(data)
-        except ValueError as e:
-            print(f"  (could not parse EDID: {e})")
+        if connector not in edids:
+            print(f"  (could not read EDID: {conn_errors[connector]})")
             print(
                 "  To save the raw bytes for inspection, run: "
                 f"edid-wizard read {connector} --raw -o {connector}.bin --confirm"
             )
             continue
-        print(f"  Manufacturer: {edid.base.manufacturer_id}")
-        print(f"  Model:        {edid.base.model_code}")
-        try:
-            link_items = _link_summary(edid)
-        except ValueError as e:
-            print(f"  (could not summarize link capabilities: {e})")
+        record = _summarize_edid_record(connector, edids[connector], as_json=False)
+        if "error" in record:
+            print(f"  (could not parse EDID: {record['error']})")
             print(
                 "  To save the raw bytes for inspection, run: "
                 f"edid-wizard read {connector} --raw -o {connector}.bin --confirm"
             )
             continue
-        for label, value in zip(("HDMI", "FRL", "VRR", "DSC"), link_items, strict=True):
+        if record["display_name"] is not None:
+            print(f"  Name:         {record['display_name']}")
+        print(f"  Manufacturer: {record['manufacturer']}")
+        model_code = record["model_code"]
+        assert isinstance(model_code, int)
+        print(f"  Model:        {format_model_code(model_code)}")
+        if "link_error" in record:
+            print(f"  (could not summarize link capabilities: {record['link_error']})")
+            print(
+                "  To save the raw bytes for inspection, run: "
+                f"edid-wizard read {connector} --raw -o {connector}.bin --confirm"
+            )
+            continue
+        for label, key in (("HDMI", "hdmi"), ("FRL", "frl"), ("VRR", "vrr"), ("DSC", "dsc")):
+            value = record[key]
             if value != "-":
                 print(f"  {label + ':':14}{value}")
-    return 0
+    return EX_OK
 
 
 @command
 def cmd_status(args: argparse.Namespace) -> int:
-    """Show a status table of all connectors with key EDID info."""
+    """Show a status table of connected displays with key EDID info."""
+    target = getattr(args, "connector", None)
+    if target is not None:
+        validate_connector(target)
     drm_base = getattr(args, "drm_base", "/sys/class/drm/")
-    edids = read_all_edids(drm_base=drm_base)
+    edids, conn_errors = _scan_displays(drm_base)
+    if target is not None:
+        edids = {k: v for k, v in edids.items() if k == target}
+        conn_errors = {k: v for k, v in conn_errors.items() if k == target}
     as_json = json_requested(args)
 
-    if not edids and not as_json:
-        print("No connectors with EDID data found.")
-        return 0
+    if not edids and not conn_errors:
+        if as_json:
+            emit({"connectors": []})
+        elif target is not None:
+            print(f"No readable EDID data found for {target}.")
+        else:
+            print("No connectors with EDID data found.")
+        return EX_OK
 
-    # Build rows
-    headers = ["Connector", "Manufacturer", "Model", "HDMI", "FRL", "VRR", "DSC"]
+    headers = ["Connector", "Name", "Manufacturer", "Model", "HDMI", "FRL", "VRR", "DSC"]
     rows: list[list[str]] = []
+    json_rows: list[dict[str, Any]] = []
+    conn_row_errors: dict[str, str] = {}
     link_errors: dict[str, str] = {}
-    for connector, data in sorted(edids.items()):
-        try:
-            edid = parse_edid(data)
-        except ValueError:
-            rows.append([connector, "?", "?", "?", "?", "?", "?"])
+    for connector in sorted(set(edids) | set(conn_errors)):
+        if connector in conn_errors:
+            reason = conn_errors[connector]
+            conn_row_errors[connector] = reason
+            row = [connector, "ERROR", "?", "?", "?", "?", "?", "?"]
+            rows.append(row)
+            item: dict[str, Any] = dict(zip(headers, row, strict=True))
+            item.update({
+                "connector": connector,
+                "display_name": None,
+                "manufacturer": "?",
+                "model_code": None,
+                "model_hex": None,
+                "hdmi": "?",
+                "frl": "?",
+                "vrr": "?",
+                "dsc": "?",
+                "error": reason,
+                "link_error": reason,
+            })
+            json_rows.append(item)
             continue
-        try:
-            link = _link_summary(edid, raw=as_json)
-        except ValueError as err:
-            reason = " ".join(str(err).split()) or "could not summarize link capabilities"
-            link_errors[connector] = reason
-            link = ("?", "?", "?", "?") if as_json else ("unavailable", "unavailable", "unavailable", "unavailable")
-        rows.append([connector, edid.base.manufacturer_id, str(edid.base.model_code), *link])
+        record = _summarize_edid_record(connector, edids[connector], as_json=as_json)
+        if "error" in record:
+            reason = str(record["error"])
+            conn_row_errors[connector] = reason
+            row = [connector, "ERROR", "?", "?", "?", "?", "?", "?"]
+        else:
+            model_code = record["model_code"]
+            assert isinstance(model_code, int)
+            row = [
+                connector,
+                record["display_name"] or "-",
+                str(record["manufacturer"]),
+                format_model_code(model_code),
+                str(record["hdmi"]),
+                str(record["frl"]),
+                str(record["vrr"]),
+                str(record["dsc"]),
+            ]
+            if "link_error" in record:
+                link_errors[connector] = str(record["link_error"])
+        rows.append(row)
+        item = dict(zip(headers, row, strict=True))
+        item.update({
+            "connector": connector,
+            "display_name": record["display_name"],
+            "manufacturer": record["manufacturer"],
+            "model_code": record["model_code"],
+            "model_hex": record["model_hex"],
+            "hdmi": record["hdmi"],
+            "frl": record["frl"],
+            "vrr": record["vrr"],
+            "dsc": record["dsc"],
+        })
+        if "error" in record:
+            item["error"] = record["error"]
+            item["link_error"] = record["error"]
+        elif "link_error" in record:
+            item["link_error"] = record["link_error"]
+        json_rows.append(item)
 
     if as_json:
-        json_rows = []
-        for row in rows:
-            item = dict(zip(headers, row, strict=True))
-            if row[0] in link_errors:
-                item["link_error"] = link_errors[row[0]]
-            json_rows.append(item)
         emit({"connectors": json_rows})
-        return 0
+        return EX_OK
 
     # Calculate column widths
     widths = [len(h) for h in headers]
@@ -508,6 +725,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(sep_line)
     for row in rows:
         print(" | ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+    for connector, reason in conn_row_errors.items():
+        print(f"Error: {connector}: {reason}")
     for connector, reason in link_errors.items():
         print(f"Warning: {connector}: link summary unavailable ({reason})")
     return EX_OK
@@ -662,13 +881,15 @@ def main(argv: list[str] | None = None) -> int:
     output = sys.stdout
     if (
         argv is None and output is sys.__stdout__ and isinstance(output, io.TextIOWrapper)
-        and output.encoding.lower() not in ("utf-8", "utf8")
+        and (output.encoding or "").lower() not in ("utf-8", "utf8")
     ):
         errors = output.errors
         output.reconfigure(errors="backslashreplace")
+        sys.stdout = cast(TextIO, _TransliteratingStream(output))
         try:
             return _run_cli(argv)
         finally:
+            sys.stdout = output
             output.reconfigure(errors=errors)
     return _run_cli(argv)
 
@@ -694,11 +915,18 @@ def _run_cli(argv: list[str] | None) -> int:
     args = build_parser().parse_args(argv)
     apply_log_format(args.log_format)
     _apply_global_log_level(args)
+    if args.command in _NO_JSON_COMMANDS and json_requested(args):
+        _emit_cli_error(args, f"Command '{args.command}' does not support --json output.")
+        return EX_USAGE
     handlers = {
         "catalog": cmd_catalog,
+        "convert": cmd_convert,
         "inspect": cmd_inspect,
         "modify": cmd_modify,
+        "repair": cmd_repair,
         "restore": cmd_restore,
+        "backups": cmd_backups,
+        "list-backups": cmd_backups,
         "diff": cmd_diff,
         "validate": cmd_validate,
         "list": cmd_list,
@@ -719,6 +947,7 @@ def _run_cli(argv: list[str] | None) -> int:
         "persist-group": cmd_persist_group,
         "unpersist": cmd_unpersist,
         "unpersist-group": cmd_unpersist_group,
+        "rehearse-recovery": cmd_rehearse_recovery,
         "reset-all": cmd_reset_all,
         "export-model": cmd_export_model,
         "persist-model": cmd_model,

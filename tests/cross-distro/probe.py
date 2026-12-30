@@ -63,7 +63,7 @@ def preview(fixture: Path) -> tuple[int, str, str]:
 
 
 def check_unsupported(status: int, stdout: str, stderr: str) -> None:
-    assert status == 1 and not stdout and "Error: " + MISSING in stderr, (status, stdout, stderr)
+    assert status == 1 and not stdout and "edid-wizard: " + MISSING in stderr, (status, stdout, stderr)
 
 
 def kernel_release(requested: str | None) -> str:

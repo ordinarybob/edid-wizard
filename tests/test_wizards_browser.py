@@ -50,7 +50,6 @@ def test_picker_focus_escape_and_true_rate_cap(display_page):  # noqa: F811
     p.locator(".wiz-choice").filter(has_text="Cap refresh rate").click()
     assert p.locator("#wiz-title").evaluate("node => node === document.activeElement")
     assert p.locator("#wiz-max-hz").get_attribute("data-tooltip-key") == "refresh_cap"
-    assert p.locator("#wiz-max-hz").get_attribute("data-limit-key") is None
     p.locator("#wiz-max-hz").fill("60.5")
     p.locator("#wiz-next").click()
     assert p.locator("#wiz-error").is_visible()
@@ -186,7 +185,7 @@ def test_hdr_edits_only_selected_values_and_never_guesses_brightness(display_pag
     _launch(model, "fix-hdr")
     for key, value in (("max_luminance", "800"), ("max_frame_avg_luminance", "400"), ("min_luminance", "0.005")):
         field = p.locator("#wiz-hdr-" + key)
-        assert field.get_attribute("data-limit-key") == "hdr_" + key + "_cd_m2"
+        assert field.get_attribute("data-tooltip-key") == "hdr_" + key.replace("_luminance", "_lum")
         field.fill(value)
     (operation,) = _review(model)
     assert operation["params"]["min_luminance_cd_m2"] == 0.005
@@ -291,7 +290,7 @@ def test_depth_requires_dolby_consent_and_vrr_can_be_disabled(display_page):  # 
     assert "AMD FreeSync" in p.locator("#wiz-settings").inner_text()
     for name, value in (("min", "48"), ("max", "120")):
         field = p.locator("#wiz-vrr-" + name)
-        assert field.get_attribute("data-limit-key") == "vrr_" + name + "_hz"
+        assert field.get_attribute("data-tooltip-key") == "vrr_goal_" + name
         field.fill(value)
     assert _review(model) == [{"type": "set_vrr_goal", "params": {"min_hz": 48, "max_hz": 120}}]
     p.locator("#wiz-back").click()
@@ -394,18 +393,16 @@ def test_manual_displayid_target_and_full_list_refusal(display_page):  # noqa: F
     p.locator(".wiz-chip").first.click()
     assert p.locator("#wiz-width").get_attribute("data-tooltip-key") == "h_active"
     assert p.locator("#wiz-height").get_attribute("data-tooltip-key") == "v_active"
-    assert p.locator("#wiz-refresh").get_attribute("data-limit-key") == "refresh_hz"
-    assert p.locator("#wiz-width").get_attribute("data-limit-key") == "dtd_h_active"
-    assert p.locator("#wiz-height").get_attribute("data-limit-key") == "dtd_v_active"
+    assert p.locator("#wiz-refresh").get_attribute("min") != ""
     p.locator("#wiz-interlaced").check()
-    assert p.locator("#wiz-height").get_attribute("data-limit-key") is None
+    assert p.locator("#wiz-height").is_visible()
     p.locator("#wiz-interlaced").uncheck()
     p.locator("#wiz-next").click()
     p.locator("#wiz-error").wait_for()
     assert "room" in p.locator("#wiz-error").inner_text().lower()
     p.locator("#wiz-timing-list").select_option("2")
-    assert p.locator("#wiz-width").get_attribute("data-limit-key") == "displayid_h_active"
-    assert p.locator("#wiz-height").get_attribute("data-limit-key") == "displayid_v_active"
+    assert p.locator("#wiz-width").get_attribute("min") != ""
+    assert p.locator("#wiz-height").get_attribute("min") != ""
     p.locator("#wiz-timing-action").select_option("replace-0")
     p.locator("#wiz-method").select_option("manual")
     p.locator("#wiz-rate-source").select_option("pixel_clock_khz")

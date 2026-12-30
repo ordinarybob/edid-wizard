@@ -3,18 +3,103 @@
 from __future__ import annotations
 
 import argparse
-from typing import Any
+import re
+import sys
+from collections.abc import Iterable, Sequence
+from typing import Any, TypeVar, overload
 
 from . import __version__
 from .interchange import EXPORT_FORMATS, IMPORT_FORMATS
+from .parser._common import AUDIO_FORMAT_NAMES, SPEAKER_LAYOUTS, SPEAKERS
+from .parser.cta import DSC_SLICES
 from .timing import PRESET_METHODS
 from .validation import FRL_GBPS
+
+_N = TypeVar("_N")
+
+_KV_FLAGS: frozenset[str] = frozenset({
+    "--hdmi-deep-color",
+    "--hdmi-content-type",
+    "--video-capability",
+    "--hdr-eotf",
+    "--colorimetry",
+    "--speaker",
+})
+
+
+_KV_TOKEN = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_]+(?:,[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_]+)*"
+)
+
+
+def _expand_kv_args(args: Sequence[str], kv_flags: frozenset[str]) -> list[str]:
+    """Expand space-separated KEY=VAL tokens after KV flags without swallowing positional files."""
+    out: list[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        token = args[i]
+        if token == "--":
+            out.extend(args[i:])
+            break
+        out.append(token)
+        if token in kv_flags and i + 1 < n and not args[i + 1].startswith("-"):
+            first = args[i + 1]
+            out.append(first)
+            i += 2
+            if _KV_TOKEN.fullmatch(first):
+                while i < n and not args[i].startswith("-") and _KV_TOKEN.fullmatch(args[i]):
+                    out.append(token)
+                    out.append(args[i])
+                    i += 1
+            continue
+        i += 1
+    return out
 
 
 class _Parser(argparse.ArgumentParser):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         kwargs["allow_abbrev"] = False
         super().__init__(*args, **kwargs)
+
+    @overload
+    def parse_known_args(
+        self, args: Iterable[str] | None = None, namespace: None = None,
+    ) -> tuple[argparse.Namespace, list[str]]: ...
+
+    @overload
+    def parse_known_args(
+        self, args: Iterable[str] | None, namespace: _N,
+    ) -> tuple[_N, list[str]]: ...
+
+    @overload
+    def parse_known_args(
+        self, *, namespace: _N,
+    ) -> tuple[_N, list[str]]: ...
+
+    def parse_known_args(
+        self, args: Iterable[str] | None = None, namespace: _N | None = None,
+    ) -> tuple[argparse.Namespace | _N, list[str]]:
+        active_kv = _KV_FLAGS.intersection(self._option_string_actions)
+        if active_kv:
+            raw = sys.argv[1:] if args is None else list(args)
+            args = _expand_kv_args(raw, active_kv)
+        if namespace is None:
+            return super().parse_known_args(args, None)
+        return super().parse_known_args(args, namespace)
+
+
+class _SingleValue(argparse.Action):
+    """Reject repeated single-value options at parse time."""
+
+    def __call__(
+        self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+        values: object, option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            flag = option_string or self.dest
+            raise argparse.ArgumentError(self, f"Supply a single {flag} value")
+        setattr(namespace, self.dest, values)
 
 
 class _ReviewDigest(argparse.Action):
@@ -53,6 +138,12 @@ def _json(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _no_json(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS,
+    )
+
+
 def _input(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--input-format", default="auto", choices=IMPORT_FORMATS, help="Input encoding (default auto)")
 
@@ -72,7 +163,109 @@ def _identifier(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--installation-id", metavar="ID", help="Installation ID shown by persist-status")
 
 
+def _logging_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--debug", action="store_true", default=argparse.SUPPRESS,
+        help="Include diagnostic tracebacks",
+    )
+    parser.add_argument(
+        "--verbose", "-v", action="store_true", default=argparse.SUPPRESS,
+        help="Show informational logs",
+    )
+    parser.add_argument(
+        "--quiet", "-q", action="store_true", default=argparse.SUPPRESS,
+        help="Suppress warnings in the log",
+    )
+    parser.add_argument(
+        "--log-format", choices=("text", "json"), default=argparse.SUPPRESS,
+        help="Override EDID_WIZARD_LOG_FORMAT",
+    )
+
+
+def _cru_flags(parser: argparse.ArgumentParser | argparse._ArgumentGroup) -> None:
+    parser.add_argument(
+        "--default-extension", action="append", metavar="N",
+        help="Use the original for physical extension N. Checked exports require unchanged slots. "
+             "Requires --output-format cru-bin, dat, txt, csv or inf. Produces a partial file for offline transfer.",
+    )
+    parser.add_argument(
+        "--cru-template", action="store_true",
+        help="Use --draft and repeat --default-extension N to omit existing blocks, including edited ones, "
+             "or reserve consecutive new positions through 7. Resolve against the matching original before use.",
+    )
+    parser.add_argument(
+        "--resolve-defaults", action=_SingleValue, metavar="FILE",
+        help="Complete a partial CRU override in FILE using the matching original display file. "
+             "Use this separately from other edits.",
+    )
+    parser.add_argument(
+        "--copy-extensions", action=_SingleValue, metavar="FILE",
+        help="Copy all indexed rows from an extension-only INF or DAT into matching blocks. "
+             "Use separately from other edits. With --json, copied_blocks lists supplied blocks and "
+             "relinked_blocks lists retained blocks with updated timing references.",
+    )
+    parser.add_argument(
+        "--replace-extensions", action=_SingleValue, metavar="FILE",
+        help="Replace the extension list from indexed INF or DAT rows. Gaps come from the original "
+             "unless --cru-file-layout leaves them for later resolution.",
+    )
+    parser.add_argument(
+        "--import-complete", action=_SingleValue, metavar="FILE",
+        help="Review a complete file against the original, including all identity, timing and extension data",
+    )
+    parser.add_argument(
+        "--repair-checksums", action="store_true",
+        help="With --draft, correct only outer EDID checksums in a new offline binary. Inspect with --recovery first.",
+    )
+    parser.add_argument(
+        "--repair-speakers", action="store_true",
+        help="With --draft, trim oversized CTA speaker allocations to three bytes and clear bits 20–23 "
+             "in those records. Review discarded bytes with inspect --recovery.",
+    )
+    parser.add_argument(
+        "--recover-copy", action="store_true",
+        help="With --draft, extract one matching copy or append a missing final extension checksum. "
+             "Review with inspect --recovery.",
+    )
+    parser.add_argument(
+        "--copy-inf-extension", action=_SingleValue, nargs=2, metavar=("FILE", "BLOCK"),
+        help="Copy one extension-only INF row into its matching physical block. Use separately from other edits. "
+             "With --json, copied_blocks lists that block and relinked_blocks lists other blocks "
+             "with updated timing references.",
+    )
+    parser.add_argument(
+        "--copy-resolutions", action=_SingleValue, metavar="FILE",
+        help="Copy timings, ranges and extensions from one donor EDID before applying the other edits",
+    )
+    parser.add_argument(
+        "--match-descriptors", action="store_true",
+        help="With --copy-resolutions, omit the local name or serial text if the source omits that field",
+    )
+    parser.add_argument(
+        "--cru-file-layout", action="store_true",
+        help="With --draft, use --copy-resolutions for a complete or partial file with a base, or "
+             "--replace-extensions for indexed DAT/INF blocks alone. Retains donor extension bytes including "
+             "HDMI addresses. For unresolved slots choose --output-format cru-bin, dat, txt, csv or inf.",
+    )
+    parser.add_argument(
+        "--cru-mask", action="store_true",
+        help="With --copy-resolutions, match CRU 1.5.3 text inclusion, descriptor order and established modes. "
+             "Copy the five frequency limits without custom GTF or CVT parameters. "
+             "Mark the first detailed timing as native on EDID 1.4.",
+    )
+    parser.add_argument(
+        "--resolve-copy-defaults", action="store_true",
+        help="With --copy-resolutions, fill default extensions from the matching original before copying",
+    )
+
+
 def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
+    dsc_slices_help = ", ".join(
+        f"{idx}=unspecified" if not slices else f"{idx}={slices}@{clock}MHz"
+        for idx, (slices, clock) in enumerate(DSC_SLICES)
+    )
+    audio_codes_help = ", ".join(f"{code}={name}" for code, name in AUDIO_FORMAT_NAMES.items())
+
     # --- Base block group ---
     base_g = modify_p.add_argument_group(
         "Base block (EDID 1.4 header)",
@@ -83,12 +276,12 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
         help="Set manufacturer ID (3 uppercase letters, e.g. SAM)",
     )
     base_g.add_argument(
-        "--model-code", type=int, default=None, metavar="N",
-        help="Set model code (0-65535)",
+        "--model-code", type=_number, default=None, metavar="N",
+        help="Set model code (0-65535; decimal or 0x hex)",
     )
     base_g.add_argument(
-        "--serial", type=int, default=None, metavar="N",
-        help="Set only the numeric EDID serial (0-4294967295). "
+        "--serial", type=_number, default=None, metavar="N",
+        help="Set only the numeric EDID serial (0-4294967295; decimal or 0x hex). "
              "Serial text descriptors and extension identifiers stay unchanged.",
     )
     base_g.add_argument(
@@ -109,7 +302,38 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
     )
     base_g.add_argument(
         "--digital-bit-depth", type=int, default=None, metavar="N",
-        help="Set digital-input per-channel bit depth code (0-6 for EDID 1.4)",
+        help="Set digital-input bit depth code for EDID 1.4 "
+             "(0=undefined, 1=6bpc, 2=8bpc, 3=10bpc, 4=12bpc, 5=14bpc, 6=16bpc)",
+    )
+
+    # --- High-level goal edits ---
+    goals_g = modify_p.add_argument_group(
+        "Goal edits",
+        "Whole-document refresh, VRR, and color-depth goals.",
+    )
+    goals_g.add_argument(
+        "--cap-refresh", type=int, default=None, metavar="HZ",
+        help="Remove fixed modes above HZ and restrict variable/continuous rates",
+    )
+    goals_g.add_argument(
+        "--cap-refresh-strict", action="store_true", default=False,
+        help="With --cap-refresh, require exact upper-bound matching instead of nominal rounding",
+    )
+    goals_g.add_argument(
+        "--vrr-goal", nargs=2, type=int, default=None, metavar=("MIN", "MAX"),
+        help="Set every enabled adaptive refresh range to MIN MAX Hz (0 0 to disable VRR)",
+    )
+    goals_g.add_argument(
+        "--vrr-goal-cap-refresh", action="store_true", default=False,
+        help="With --vrr-goal, remove higher fixed modes above MAX first",
+    )
+    goals_g.add_argument(
+        "--limit-color-depth", type=int, default=None, choices=(6, 8, 10, 12, 14, 16), metavar="BPC",
+        help="Restrict advertised digital input color depth (6, 8, 10, 12, 14, or 16 bpc)",
+    )
+    goals_g.add_argument(
+        "--remove-dolby-vision", action="store_true", default=False,
+        help="With --limit-color-depth, remove Dolby Vision blocks that exceed BPC",
     )
 
     # --- HDMI Forum link capabilities ---
@@ -129,12 +353,12 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
         help="Set Max TMDS Character Rate (zero or 345-600 MHz in steps of 5)",
     )
     frl_g.add_argument(
-        "--allm", choices=["on", "off"], default=None,
+        "--allm", type=str.lower, choices=["on", "off"], default=None,
         help="Enable or disable Auto Low Latency Mode (ALLM)",
     )
     frl_g.add_argument(
-        "--fapa", choices=["on", "off"], default=None,
-        help="Enable or disable Fixed Audio Port Allocation (FAPA)",
+        "--fapa", type=str.lower, choices=["on", "off"], default=None,
+        help="Enable or disable FAPA start location (packet area after first active video line)",
     )
 
     # --- VRR group ---
@@ -157,12 +381,12 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
         "DSC 1.2 enable + parameters in HF-VSDB.",
     )
     dsc_g.add_argument(
-        "--dsc", choices=["on", "off"], default=None,
+        "--dsc", type=str.lower, choices=["on", "off"], default=None,
         help="Enable or disable DSC 1.2 support",
     )
     dsc_g.add_argument(
         "--dsc-max-slices", type=int, default=None, metavar="N",
-        help="Set the DSC maximum slice code",
+        help=f"Set the DSC maximum slice code ({dsc_slices_help})",
     )
     dsc_g.add_argument(
         "--dsc-max-chunk", type=int, default=None, metavar="N",
@@ -183,16 +407,18 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
         help="Set HDMI physical address (e.g. 1.0.0.0)",
     )
     hdmi_g.add_argument(
-        "--hdmi-deep-color", nargs="+", default=None, metavar="KEY=VAL",
-        help="Set HDMI deep color flags (dc_30=on, dc_36=off, dc_48=on, dc_y444=off)",
+        "--hdmi-deep-color", action="append", default=None, metavar="KEY=VAL",
+        help="Set HDMI deep color flags (dc_30=on, dc_36=off, dc_48=on, dc_y444=off); "
+             "accepts comma- or space-separated KEY=VAL pairs",
     )
     hdmi_g.add_argument(
         "--hdmi-tmds-clock", type=int, default=None, metavar="MHZ",
         help="Set HDMI VSDB max TMDS clock (0-340 MHz in steps of 5)",
     )
     hdmi_g.add_argument(
-        "--hdmi-content-type", nargs="+", default=None, metavar="KEY=VAL",
-        help="Set HDMI content type flags (graphics=on, photo=off, cinema=on, game=off)",
+        "--hdmi-content-type", action="append", default=None, metavar="KEY=VAL",
+        help="Set HDMI content type flags (graphics=on, photo=off, cinema=on, game=off); "
+             "accepts comma- or space-separated KEY=VAL pairs",
     )
 
     # --- CTA-861 group ---
@@ -202,7 +428,8 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
     )
     cta_g.add_argument(
         "--add-audio", nargs=3, default=None, metavar=("FORMAT", "CHANNELS", "RATES"),
-        help="Add audio FORMAT, CHANNELS (use none where defined), and comma-separated sample rates in kHz",
+        help=f"Add audio FORMAT (code 1-15 or name: {audio_codes_help}; aliases: ac3, eac3, dtshd, truehd), "
+             "CHANNELS (use none where defined), and comma-separated sample rates in kHz",
     )
     cta_g.add_argument(
         "--bitrate", type=int, default=None, metavar="KBPS",
@@ -213,23 +440,27 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
         help="Bit depths for LPCM (comma-separated: 16,20,24; used with --add-audio)",
     )
     cta_g.add_argument("--format-flags", type=_number, help="Codec-specific bits for --add-audio")
-    cta_g.add_argument("--profile", type=int, help="Audio codec profile")
-    cta_g.add_argument("--level", type=int, help="Audio codec level")
-    cta_g.add_argument("--format-code-extension", type=int, help="Extension code for audio format 15")
+    cta_g.add_argument("--profile", type=_number, help="Audio codec profile (decimal or 0x hex)")
+    cta_g.add_argument("--level", type=_number, help="Audio codec level (decimal or 0x hex)")
+    cta_g.add_argument(
+        "--format-code-extension", type=_number, help="Extension code for audio format 15 (decimal or 0x hex)",
+    )
     cta_g.add_argument(
         "--remove-audio", type=int, default=None, metavar="INDEX",
         help="Remove audio format at index from Audio Data Block",
     )
     cta_g.add_argument(
-        "--video-capability", nargs="+", default=None, metavar="KEY=VAL",
-        help="Set video capability (ce=0, it=1, pt=2, qs=on, qy=off)",
+        "--video-capability", action="append", default=None, metavar="KEY=VAL",
+        help="Set video capability (ce/it/pt: 0=no data, 1=always overscanned, 2=always underscanned, "
+             "3=supports both; qs/qy=on|off); accepts comma- or space-separated KEY=VAL pairs",
     )
     cta_g.add_argument(
-        "--hdr-eotf", nargs="+", default=None, metavar="KEY=VAL",
-        help="Set HDR EOTF flags (sdr=on, hdr=off, pq=on, hlg=off)",
+        "--hdr-eotf", action="append", default=None, metavar="KEY=VAL",
+        help="Set HDR EOTF flags (sdr=on, hdr=off, pq=on, hlg=off); "
+             "accepts comma- or space-separated KEY=VAL pairs",
     )
     cta_g.add_argument(
-        "--hdr-metadata-type1", choices=["on", "off"], default=None,
+        "--hdr-metadata-type1", type=str.lower, choices=["on", "off"], default=None,
         help="Set HDR Static Metadata Type 1 supported flag",
     )
     cta_g.add_argument(
@@ -245,14 +476,19 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
         help="Set HDR desired minimum luminance in cd/m² (requires a peak, frame average is optional)",
     )
     cta_g.add_argument(
-        "--colorimetry", nargs="+", default=None, metavar="KEY=VAL",
+        "--colorimetry", action="append", default=None, metavar="KEY=VAL",
         help="Set colorimetry flags to on or off (e.g. bt2020_rgb=on). Keys include xvycc601, xvycc709, "
              "sycc601, opycc601, oprgb, bt2020_cycc, bt2020_ycc, bt2020_rgb, md0, default_rgb, srgb, "
              "ictcp (requires PQ or HLG) and dci_p3 (P3D65 and P3DCI).",
     )
     cta_g.add_argument(
-        "--speaker", nargs="+", default=None, metavar="KEY=VAL",
-        help="Set speaker allocation (fl_fr=on, lfe=on, fc=off, bl_br=on, bc=off, flc_frc=off, rlc_rrc=off)",
+        "--speaker", action="append", default=None, metavar="KEY=VAL",
+        help=f"Set speaker allocation flags ({', '.join(SPEAKERS)}); "
+             "accepts comma- or space-separated KEY=VAL pairs",
+    )
+    cta_g.add_argument(
+        "--speaker-layout", choices=tuple(SPEAKER_LAYOUTS), default=None, metavar="LAYOUT",
+        help="Set speaker allocation from a named layout preset instead of individual --speaker flags",
     )
 
     # --- DTD group ---
@@ -265,8 +501,8 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
         help="Add resolution preset (e.g. 1920x1080@60)",
     )
     dtd_g.add_argument(
-        "--method", default=argparse.SUPPRESS, choices=PRESET_METHODS,
-        help="Timing calculation method for --add-resolution (default: cvt-rb2)",
+        "--method", default=argparse.SUPPRESS, choices=("auto", *PRESET_METHODS),
+        help="Timing calculation method for --add-resolution (default: auto)",
     )
     dtd_g.add_argument(
         "--remove-dtd", type=int, default=None, metavar="INDEX",
@@ -274,8 +510,9 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
              "Use --plan to edit different lists.",
     )
     dtd_g.add_argument(
-        "--target", action=_SharedLocation, default=argparse.SUPPRESS, choices=("base", "cta", "vtb", "displayid"),
-        help="Target block for --add-resolution / --remove-dtd (default: base)",
+        "--target", action=_SharedLocation, default=argparse.SUPPRESS,
+        choices=("auto", "base", "cta", "vtb", "displayid"),
+        help="Target block for --add-resolution (default: auto) or --remove-dtd (default: base)",
     )
 
     dtd_g.add_argument(
@@ -318,10 +555,22 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "Commands by task:\n"
+        "  Inspect & compare:  list, status, signal, inspect, diff, validate, catalog, backups\n"
+        "  Read & edit files:  read, read-all, modify, convert, repair, restore\n"
+        "  Live DRM overrides: write, write-group, clear-override, reprobe, restore-override, override-status\n"
+        "  Boot persistence:   persist, persist-group, unpersist, unpersist-group, reset-all, confirm,\n"
+        "                      persist-status, retry-service-reload, rehearse-recovery, verify\n"
+        "  Model profiles:     export-model, persist-model, unpersist-model\n"
+        "  Desktop & Polkit:   gui, install-polkit, uninstall-polkit\n\n"
+        "Use catalog --json for the edit-plan schema. Use --debug or EDID_WIZARD_DEBUG=1 for diagnostics."
+    )
     p = _Parser(
         prog="edid-wizard",
         description="Inspect displays, edit EDIDs and manage Linux overrides.",
-        epilog="Use catalog --json for the edit-plan schema. Use --debug or EDID_WIZARD_DEBUG=1 for diagnostics.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--version", action="version", version=__version__)
     p.add_argument("--debug", action="store_true", help="Include diagnostic tracebacks")
@@ -329,12 +578,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--quiet", "-q", action="store_true", help="Suppress warnings in the log")
     p.add_argument("--log-format", choices=("text", "json"), help="Override EDID_WIZARD_LOG_FORMAT")
     p.add_argument("--json", action="store_true", help="Write a single JSON document to stdout")
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="command", required=True, metavar="<command>")
 
     _json(sub.add_parser("catalog", help="List available edit operations and timing methods"))
     inspect = sub.add_parser("inspect", help="Inspect all EDID blocks, modes and warnings")
     inspect.add_argument("file")
-    inspect.add_argument("--format", choices=("text", "json"), default="text")
+    inspect.add_argument("--format", choices=("text", "json"), default=None)
     inspect.add_argument(
         "--recovery", action="store_true",
         help="Review checksum changes, discarded speaker bytes or repeated copies before offline recovery",
@@ -345,89 +594,68 @@ def build_parser() -> argparse.ArgumentParser:
     modify = sub.add_parser("modify", help="Edit or convert a file without overwriting the source")
     modify.add_argument("file")
     modify.add_argument("--plan", help="Ordered JSON operation array from a file or - for stdin")
-    modify.add_argument(
-        "--default-extension", action="append", metavar="N",
-        help="Use the original for physical extension N. Checked exports require unchanged slots. "
-             "Requires --output-format cru-bin, dat, txt, csv or inf. Produces a partial file for offline transfer.",
+    cru_g = modify.add_argument_group(
+        "CRU, interchange, and offline recovery",
+        "Standalone import/export, template, and recovery workflows.",
     )
-    modify.add_argument(
-        "--cru-template", action="store_true",
-        help="Use --draft and repeat --default-extension N to omit existing blocks, including edited ones, "
-             "or reserve consecutive new positions through 7. Resolve against the matching original before use.",
-    )
-    modify.add_argument(
-        "--resolve-defaults", metavar="FILE", action="append",
-        help="Complete a partial CRU override in FILE using the matching original display file. "
-             "Use this separately from other edits.",
-    )
-    modify.add_argument(
-        "--copy-extensions", metavar="FILE", action="append",
-        help="Copy all indexed rows from an extension-only INF or DAT into matching blocks. "
-             "Use separately from other edits. With --json, copied_blocks lists supplied blocks and "
-             "relinked_blocks lists retained blocks with updated timing references.",
-    )
-    modify.add_argument(
-        "--replace-extensions", metavar="FILE", action="append",
-        help="Replace the extension list from indexed INF or DAT rows. Gaps come from the original "
-             "unless --cru-file-layout leaves them for later resolution.",
-    )
-    modify.add_argument(
-        "--import-complete", metavar="FILE", action="append",
-        help="Review a complete file against the original, including all identity, timing and extension data",
-    )
-    modify.add_argument(
-        "--repair-checksums", action="store_true",
-        help="With --draft, correct only outer EDID checksums in a new offline binary. Inspect with --recovery first.",
-    )
-    modify.add_argument(
-        "--repair-speakers", action="store_true",
-        help="With --draft, trim oversized CTA speaker allocations to three bytes and clear bits 20–23 "
-             "in those records. Review discarded bytes with inspect --recovery.",
-    )
-    modify.add_argument(
-        "--recover-copy", action="store_true",
-        help="With --draft, extract one matching copy or append a missing final extension checksum. "
-             "Review with inspect --recovery.",
-    )
-    modify.add_argument(
-        "--copy-inf-extension", action="append", nargs=2, metavar=("FILE", "BLOCK"),
-        help="Copy one extension-only INF row into its matching physical block. Use separately from other edits. "
-             "With --json, copied_blocks lists that block and relinked_blocks lists other blocks "
-             "with updated timing references.",
-    )
-    modify.add_argument(
-        "--copy-resolutions", metavar="FILE", action="append",
-        help="Copy timings, ranges and extensions from one donor EDID before applying the other edits",
-    )
-    modify.add_argument(
-        "--match-descriptors", action="store_true",
-        help="With --copy-resolutions, omit the local name or serial text if the source omits that field",
-    )
-    modify.add_argument(
-        "--cru-file-layout", action="store_true",
-        help="With --draft, use --copy-resolutions for a complete or partial file with a base, or "
-             "--replace-extensions for indexed DAT/INF blocks alone. Retains donor extension bytes including "
-             "HDMI addresses. For unresolved slots choose --output-format cru-bin, dat, txt, csv or inf.",
-    )
-    modify.add_argument(
-        "--cru-mask", action="store_true",
-        help="With --copy-resolutions, match CRU 1.5.3 text inclusion, descriptor order and established modes. "
-             "Copy the five frequency limits without custom GTF or CVT parameters. "
-             "Mark the first detailed timing as native on EDID 1.4.",
-    )
-    modify.add_argument(
-        "--resolve-copy-defaults", action="store_true",
-        help="With --copy-resolutions, fill default extensions from the matching original before copying",
-    )
+    _cru_flags(cru_g)
     _input(modify)
     _output(modify, formats=(*EXPORT_FORMATS, "cru-bin"))
     _json(modify)
     _legacy_flags(modify)
 
+    convert = sub.add_parser("convert", help="Convert EDID formats or run CRU interchange workflows")
+    convert.add_argument("file")
+    _input(convert)
+    _output(convert, formats=(*EXPORT_FORMATS, "cru-bin"))
+    _cru_flags(convert)
+    convert.add_argument(
+        "--draft", action="store_true",
+        help="Save an offline draft. The result is ineligible for activation even if ordinary export would pass.",
+    )
+    convert.add_argument(
+        "--backup", action="store_true", default=False,
+        help="Back up input EDID before writing (requires --confirm)",
+    )
+    convert.add_argument("--backup-dir", help="Destination directory for --backup")
+    _confirm(convert, preview=True)
+    _json(convert)
+
+    repair = sub.add_parser("repair", help="Create an offline draft repair for a damaged EDID file")
+    repair.add_argument("file")
+    _input(repair)
+    _output(repair, formats=("bin",))
+    repair.add_argument(
+        "--repair-checksums", action="store_true",
+        help="Correct only outer EDID checksums in a new offline binary draft",
+    )
+    repair.add_argument(
+        "--repair-speakers", action="store_true",
+        help="Trim oversized CTA speaker allocations to three bytes and clear bits 20–23",
+    )
+    repair.add_argument(
+        "--recover-copy", action="store_true",
+        help="Extract one matching copy or append a missing final extension checksum",
+    )
+    repair.add_argument(
+        "--draft", action="store_true",
+        help="Save as an offline draft (always enabled for repair)",
+    )
+    _confirm(repair, preview=True)
+    _json(repair)
+
+    backups = sub.add_parser(
+        "backups", aliases=("list-backups",), help="List saved EDID backups",
+    )
+    backups.add_argument("--backup-dir", default=None, help="Directory containing EDID backups")
+    backups.add_argument("--connector", default=None, help="Filter backups to one connector or filename stem")
+    _json(backups)
+
     restore = sub.add_parser("restore", help="Copy a validated EDID backup to a new file")
     restore.add_argument("backup_file")
     _output(restore)
-    _confirm(restore)
+    _confirm(restore, preview=True)
+    _json(restore)
 
     diff = sub.add_parser("diff", help="Compare physical records, decoded fields and bytes")
     diff.add_argument("file1")
@@ -449,7 +677,9 @@ def build_parser() -> argparse.ArgumentParser:
     _json(validate)
 
     _json(sub.add_parser("list", help="List DRM connectors"))
-    _json(sub.add_parser("status", help="Summarize connected displays"))
+    status_cmd = sub.add_parser("status", help="Summarize connected displays")
+    status_cmd.add_argument("connector", nargs="?", default=None, help="Optional DRM connector name")
+    _json(status_cmd)
     live_signal = sub.add_parser("signal", help="Show live negotiated display signal telemetry")
     live_signal.add_argument("connector", nargs="?", default=None, help="Optional DRM connector name")
     _json(live_signal)
@@ -458,9 +688,15 @@ def build_parser() -> argparse.ArgumentParser:
     read.add_argument("--raw", action="store_true", help="Save exact binary bytes for inspection, even on EDID errors")
     _output(read)
     _confirm(read)
+    _json(read)
     all_edids = sub.add_parser("read-all", help="Read available display EDIDs")
     all_edids.add_argument("--output-dir", "-o", help="New files for each display, required for binary output")
-    all_edids.add_argument("--format", choices=("binary", "hex", "summary"), default="summary")
+    all_edids.add_argument("--format", choices=("binary", "hex", "summary", "json"), default="summary")
+    all_edids.add_argument(
+        "--raw", action="store_true",
+        help="Save exact binary bytes for inspection even on EDID errors (binary output only)",
+    )
+    _json(all_edids)
 
     write = sub.add_parser(
         "write", help="Back up and apply one verified DRM override",
@@ -471,7 +707,8 @@ def build_parser() -> argparse.ArgumentParser:
     write.add_argument("input")
     _input(write)
     _confirm(write, preview=True)
-    write.add_argument("--backup", action="store_true", help="Backups are always created before writing")
+    _json(write)
+    write.add_argument("--backup", action="store_true", help=argparse.SUPPRESS)
     write.add_argument("--backup-dir", help="Directory for the backup and override snapshot")
     write.add_argument(
         "--stage", action="store_true",
@@ -482,7 +719,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Seconds to confirm the live display trial before undo (default 15s unless --no-trial or --stage)",
     )
     write.add_argument(
-        "--confirm-word", default=None, help="Trial confirmation word (default KEEP). Implies a 30s trial",
+        "--confirm-word", default=None, help="Trial confirmation word (default KEEP)",
     )
     write.add_argument(
         "--no-trial", action="store_true",
@@ -511,24 +748,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for batch in (group, boot_group):
         batch.add_argument(
-            "--display", action="append", required=True, nargs=3, metavar=("CONNECTOR", "ORIGINAL", "CANDIDATE"),
-            help="Repeat for each display with its current active EDID and edited EDID files",
+            "--display", action="append", required=True, nargs="+", metavar="ARG",
+            help="Repeat for each display: CONNECTOR CANDIDATE or CONNECTOR ORIGINAL CANDIDATE",
         )
         _confirm(batch, preview=True)
+        _json(batch)
     remove_group = sub.add_parser("unpersist-group", help="Remove reviewed systemd overrides for the next boot")
     remove_group.add_argument(
         "--installation", action="append", required=True, nargs=2, metavar=("CONNECTOR", "INSTALLATION_ID"),
         help="Repeat for 2 to 16 distinct managed systemd installations shown by persist-status",
     )
     remove_group.add_argument("--dry-run", action="store_true", help="Review the installations and print their digest")
-    remove_group.add_argument("--confirm", action="store_true", help="Remove the reviewed installations together")
+    remove_group.add_argument(
+        "--confirm", "--yes", action="store_true", help="Remove the reviewed installations together",
+    )
+    _json(remove_group)
     for reviewed in (boot_group, remove_group):
         reviewed.add_argument(
             "--review-sha256", metavar="DIGEST", action=_ReviewDigest, help="Required group digest from the dry run",
         )
     reset = sub.add_parser("reset-all", help="Remove reviewed installations, including disconnected displays")
     reset.add_argument("--dry-run", action="store_true", help="List the exact installations and their review digest")
-    reset.add_argument("--confirm", action="store_true", help="Remove each installation in a separate transaction")
+    reset.add_argument(
+        "--confirm", "--yes", action="store_true", help="Remove each installation in a separate transaction",
+    )
     reset.add_argument("--review-sha256", metavar="DIGEST", action=_ReviewDigest, help="Digest from the dry run")
     _json(reset)
     group.add_argument("--grace", type=int, default=30, metavar="SECONDS", help="Time to confirm all displays (30s)")
@@ -605,7 +848,7 @@ def build_parser() -> argparse.ArgumentParser:
             help="Preview Polkit paths and changes without modifying files",
         )
         polkit_cmd.add_argument(
-            "--confirm", action="store_true",
+            "--confirm", "--yes", action="store_true",
             help="Authorize modifying the Polkit helper and policy files",
         )
         polkit_cmd.add_argument(
@@ -626,11 +869,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gui.add_argument("--auth-token", help="Optional private launch token. By default one is generated per launch")
     gui.add_argument("--insecure-no-auth", action="store_true", help=argparse.SUPPRESS)
+    _no_json(gui)
 
     methods = ("auto", "firmware", "systemd", "udev")
     install = sub.add_parser("persist", help="Install an override or preview its Linux configuration")
     install.add_argument("connector")
-    install.add_argument("edid_file")
+    install.add_argument("edid_file", nargs="?", default=None)
     install.add_argument("--method", default="auto", choices=methods)
     install.add_argument(
         "--previous-installation-id", metavar="ID",
@@ -640,7 +884,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--grace", action="store_true", default=None,
         help="Arm automatic trial recovery for the next boot (default when systemd is available)",
     )
-    install.add_argument("--rehearse", action="store_true", help="Exercise recovery without installing EDID bytes")
+    install.add_argument("--rehearse", action="store_true", help=argparse.SUPPRESS)
     install.add_argument(
         "--oneshot", action="store_true",
         help="Start a udev trial now (default for udev when systemd is unavailable). "
@@ -661,11 +905,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _input(install)
     _confirm(install, preview=True)
+    _json(install)
     for target in (write, group, install):
         target.add_argument(
             "--review-sha256", metavar="DIGEST", action=_ReviewDigest,
             help="With --confirm, require the same connectors, decoded EDIDs and delivery options as the dry run",
         )
+
+    rehearse = sub.add_parser(
+        "rehearse-recovery", help="Exercise boot-time recovery without installing EDID bytes",
+    )
+    rehearse.add_argument("connector")
+    rehearse.add_argument("--method", default="auto", choices=("auto", "systemd", "udev"))
+    _confirm(rehearse, preview=True)
+    _json(rehearse)
 
     keep = sub.add_parser(
         "confirm", help="Keep a verified one-shot or trial boot by its installation ID",
@@ -675,12 +928,14 @@ def build_parser() -> argparse.ArgumentParser:
     keep.add_argument("connector")
     _identifier(keep)
     _confirm(keep)
+    _json(keep)
 
     remove = sub.add_parser("unpersist", help="Remove the recorded installation by its ID")
     remove.add_argument("connector")
     remove.add_argument("--method", default="auto", choices=methods, help="Check the installed method")
     _identifier(remove)
     _confirm(remove, preview=True)
+    _json(remove)
 
     model_help = (
         "EDID Wizard matches the manufacturer and product code in the original EDID. A CID model such as "
@@ -694,7 +949,9 @@ def build_parser() -> argparse.ArgumentParser:
     model_export.add_argument("candidate", help="Complete EDID with the proposed changes")
     model_export.add_argument("--output", "-o", required=True, help="New profile file, must not exist")
     model_export.add_argument("--dry-run", action="store_true", help="Preview the model and profile without saving")
-    model_export.add_argument("--confirm", action="store_true", help="Write a new profile without installing it")
+    model_export.add_argument(
+        "--confirm", "--yes", action="store_true", help="Write a new profile without installing it",
+    )
     _json(model_export)
     model_install = sub.add_parser(
         "persist-model", help="Stage boot trials on matching connected displays", description=model_help,
@@ -704,14 +961,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for model in (model_install, model_remove):
         model.add_argument("original", nargs="?", help="Separate, unedited binary EDID selecting the display model")
-        model.add_argument("--profile", action="append", metavar="FILE",
-                           help="Use one profile from export-model instead of separate EDID files")
+        model.add_argument(
+            "--profile", action=_SingleValue, metavar="FILE",
+            help="Use one profile from export-model instead of separate EDID files",
+        )
         model.add_argument(
             "--dry-run", action="store_true",
             help="Show every recipient. Only a verified plan with changes supplies a review digest.",
         )
         model.add_argument(
-            "--confirm", action="store_true",
+            "--confirm", "--yes", action="store_true",
             help="Apply the exact reviewed model plan. On failure, check each result and repeat --dry-run.",
         )
         model.add_argument("--review-sha256", metavar="DIGEST", action=_ReviewDigest, help="Digest from the dry run")
@@ -737,8 +996,9 @@ def build_parser() -> argparse.ArgumentParser:
     _json(status)
     reload_service = sub.add_parser("retry-service-reload", help="Retry a failed rollback reload of systemd units")
     reload_service.add_argument("connector")
-    reload_service.add_argument("--recovery-id", required=True, help="Service reload ID from persist-status")
+    reload_service.add_argument("--recovery-id", default=None, help="Service reload ID from persist-status")
     _confirm(reload_service, preview=True)
+    _json(reload_service)
     verify = sub.add_parser("verify", help="Compare every active byte with an installation and its expected file")
     verify.add_argument("connector")
     verify.add_argument("expected")
@@ -746,7 +1006,7 @@ def build_parser() -> argparse.ArgumentParser:
     _input(verify)
     _json(verify)
 
-    revert = sub.add_parser("grace-revert", help="Run boot-time recovery for a specific installation")
+    revert = sub.add_parser("grace-revert")
     revert.add_argument("connector")
     revert.add_argument("--rehearse", action="store_true")
     revert.add_argument(
@@ -756,17 +1016,27 @@ def build_parser() -> argparse.ArgumentParser:
     _identifier(revert)
     for directory in ("state", "service", "rehearsal-marker", "firmware", "edid", "rules"):
         revert.add_argument(f"--{directory}-dir")
+    _no_json(revert)
 
     watchdog = sub.add_parser("_trial-watchdog")
     watchdog.add_argument("state_file")
+    _no_json(watchdog)
 
     live_guard = sub.add_parser("_live-udev-guard")
     live_guard.add_argument("connector")
     live_guard.add_argument("--runtime-dir")
     live_guard.add_argument("--volatile-rules-dir")
+    _no_json(live_guard)
 
     deadline = sub.add_parser("_grace-deadline")
     deadline.add_argument("connector")
     _identifier(deadline)
     deadline.add_argument("--state-dir")
+    _no_json(deadline)
+
+    seen_parsers: set[int] = set()
+    for subparser in sub.choices.values():
+        if id(subparser) not in seen_parsers:
+            seen_parsers.add(id(subparser))
+            _logging_flags(subparser)
     return p

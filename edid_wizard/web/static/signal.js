@@ -595,6 +595,14 @@
         return fallbackDialog(options);
     }
 
+    function cachedCapabilities() {
+        const ws = api.workspace;
+        if (!ws) return null;
+        if (typeof ws.capabilities === "function") return ws.capabilities();
+        if (typeof ws.getCapabilities === "function") return ws.getCapabilities();
+        return null;
+    }
+
     function applyCapabilities(caps) {
         const stopBtn = byId("stop-server-btn");
         if (!stopBtn) return;
@@ -602,10 +610,13 @@
         if (caps && caps.can_shutdown === false) {
             stopBtn.hidden = true;
             stopBtn.disabled = true;
+            stopBtn.setAttribute("aria-disabled", "true");
             stopBtn.title = disabledTitle;
         } else {
             stopBtn.hidden = false;
             stopBtn.disabled = stopped || stopping;
+            if (stopBtn.disabled) stopBtn.setAttribute("aria-disabled", "true");
+            else stopBtn.removeAttribute("aria-disabled");
             if (!stopBtn.title || stopBtn.title === disabledTitle) {
                 stopBtn.title = "Stop the local EDID Wizard server";
             }
@@ -655,7 +666,7 @@
 
     async function handleStopServer() {
         if (stopping || stopped) return;
-        if (api.workspace?.getCapabilities?.()?.can_shutdown === false) return;
+        if (cachedCapabilities()?.can_shutdown === false) return;
         const stopBtn = byId("stop-server-btn");
         const moreMenu = byId("header-more-menu");
         if (moreMenu && stopBtn && moreMenu.contains(stopBtn)) moreMenu.open = false;
@@ -760,7 +771,7 @@
 
     function onCapabilitiesChange() {
         if (stopped) return;
-        applyCapabilities(api.workspace?.getCapabilities?.() || null);
+        applyCapabilities(cachedCapabilities());
     }
 
     function onDocumentKeydown(event) {
@@ -822,8 +833,8 @@
         }
 
         const ws = api.workspace;
-        if (ws && typeof ws.getCapabilities === "function") {
-            const initialCaps = ws.getCapabilities();
+        if (ws && (typeof ws.capabilities === "function" || typeof ws.getCapabilities === "function")) {
+            const initialCaps = cachedCapabilities();
             if (initialCaps) applyCapabilities(initialCaps);
         } else {
             fetchJson("/api/capabilities").then(caps => {

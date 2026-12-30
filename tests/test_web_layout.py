@@ -14,7 +14,7 @@ display_page = browser_workspace.display_page
 def assert_fits(page):
     outside = page.evaluate("""() => {
         const selectors = ['html','body','#main','#header','#organizer','#center-panel','#left-panel',
-            '#right-panel','#mod-panels','#status-bar','#persist-status-bar','#guided-home','dialog[open]',
+            '#right-panel','#mod-actions','#status-bar','#persist-status-bar','#guided-home','dialog[open]',
             'dialog[open] .ew-fields', 'dialog[open] footer', '.ew-axes', '.ew-dialog[open] .ew-error'];
         const nodes = Array.from(document.querySelectorAll(selectors.join(',')));
         return nodes.filter(e=>e.clientWidth>0 && e.scrollWidth>e.clientWidth+2)
@@ -58,7 +58,7 @@ def test_every_main_panel_and_dialog_fits(display_page):
         assert_fits(page)
         page.locator("#mode-toggle-expert").click()
         assert not page.locator("#guided-home").is_visible()
-        for area in ("extensions", "modes", "fields", "timings"):
+        for area in ("extensions", "modes", "timings"):
             page.locator(f'#organizer [data-area="{area}"]').click()
             assert_fits(page)
         page.locator('#organizer [data-operation="program_timing"]').first.click()
@@ -78,34 +78,37 @@ def test_keyboard_outline_and_accordion_state(display_page):
         keyboard_focus(page, item)
     to_expert(display_page)
     keyboard_focus(page, "#organizer .ew-nav button")
-    page.locator('#organizer [data-area="fields"]').click()
-    selector = "#mod-base-identity .mod-section-header"
-    header = page.locator(selector)
-    arrow = header.locator(".arrow")
-    keyboard_focus(page, selector)
-    body = page.locator("#" + header.get_attribute("aria-controls"))
-    assert body.is_visible() and header.get_attribute("aria-expanded") == "true"
-    initial = arrow.evaluate("e=>getComputedStyle(e).transform")
+    page.locator('#organizer [data-area="timings"]').click()
+    slots = page.locator('#organizer details[data-sec="descriptors"] > summary')
+    keyboard_focus(page, '#organizer details[data-sec="descriptors"] > summary')
+    parent = slots.locator("..")
+    assert not parent.evaluate("el => el.open")
     page.keyboard.press("Enter")
-    assert body.is_hidden() and header.get_attribute("aria-expanded") == "false"
-    page.wait_for_function("v=>getComputedStyle(document.querySelector('#mod-base-identity .arrow')).transform!==v",
-                           arg=initial)
+    assert parent.evaluate("el => el.open")
     page.keyboard.press("Space")
-    assert body.is_visible()
-    for item in ("#mod-model-code", "#mod-preview-btn", "#mod-manufacturer-id"):
+    assert not parent.evaluate("el => el.open")
+    for item in (
+        '#organizer [data-operation="set_base_features"]',
+        '#organizer [data-operation="set_monitor_name"]',
+        "#mode-toggle-quick",
+    ):
         keyboard_focus(page, item)
-    page.locator("#mod-write-debugfs-details summary").click()
     assert "Make a change" in page.locator("#mod-write-reason").inner_text()
 
 
 def test_field_errors_remain_distinct_during_keyboard_focus(display_page):
     page = to_expert(display_page)
-    page.locator('#organizer [data-area="fields"]').click()
-    field = page.locator("#mod-dsc-chunk-bytes")
+    page.locator('#organizer [data-area="extensions"]').click()
+    page.locator("#organizer .ew-block-link", has_text="CTA").first.click()
+    page.locator("#organizer .ew-record").filter(has_text="HDMI Forum").first.get_by_role(
+        "button", name="Edit", exact=True
+    ).click()
+    dlg = page.locator(".ew-dialog[open]")
+    field = dlg.locator('[data-field="dsc_max_chunk_kb"]')
     field.fill("999")
-    page.locator("#mod-preview-btn").click()
-    page.locator('#mod-dsc-chunk-bytes[aria-invalid="true"]').wait_for()
-    keyboard_focus(page, "#mod-dsc-chunk-bytes")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator('[data-field="dsc_max_chunk_kb"][aria-invalid="true"]').wait_for()
+    keyboard_focus(page, '.ew-dialog[open] [data-field="dsc_max_chunk_kb"]')
     assert field.evaluate("""e => {
         const token = getComputedStyle(e).getPropertyValue('--error').trim();
         const rgb = token.match(/[0-9a-f]{2}/gi).map(v=>parseInt(v,16)).join(', ');

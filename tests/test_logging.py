@@ -121,17 +121,28 @@ class TestCliErrorLoggingRegression:
         assert "Error doing the thing: bad input" in err
 
     def test_cmd_inspect_missing_file_logs_to_stderr(
-        self, tmp_path, capsys: pytest.CaptureFixture[str]
+        self,
+        tmp_path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         import argparse
 
+        from edid_wizard._cli_common import EX_IOERR
         from edid_wizard.cli import cmd_inspect
 
+        monkeypatch.delenv("EDID_WIZARD_LOG_FORMAT", raising=False)
         args = argparse.Namespace(file=str(tmp_path / "nonexistent.bin"))
-        rc = cmd_inspect(args)
-        assert rc == 1
+        with caplog.at_level(logging.ERROR, logger="edid_wizard.cli"):
+            rc = cmd_inspect(args)
+        assert rc == EX_IOERR
         err = capsys.readouterr().err
-        assert "Error" in err
+        assert "edid-wizard:" in err
+        assert any(
+            rec.levelno == logging.ERROR and "nonexistent.bin" in rec.message
+            for rec in caplog.records
+        )
 
 
 # ---------------------------------------------------------------------------

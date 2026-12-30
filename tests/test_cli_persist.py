@@ -160,7 +160,7 @@ def boot_group(lab, monkeypatch, tmp_path):
 def _group_approval(args, capsys):
     assert main([*args, "--dry-run"]) == 0
     output = capsys.readouterr().out
-    assert output and all(line.startswith("# ") for line in output.splitlines())
+    assert output and all(not line.startswith("# ") for line in output.splitlines())
     words = output.split()
     pos = words.index("--review-sha256")
     key = words[pos + 1]
@@ -234,8 +234,9 @@ def test_unpersist_group_rejects_incomplete_or_ambiguous_review_before_access(mo
     two = ["--installation", "card1-DP-2", "2" * 32]
     pair = [*one, *two]
     key = ["--review-sha256", "a" * 64]
+    assert build_parser().parse_args(["unpersist-group", *pair, *key, "--yes"]).confirm is True
     with pytest.raises(SystemExit) as caught:
-        build_parser().parse_args(["unpersist-group", *pair, *key, "--yes"])
+        build_parser().parse_args(["unpersist-group", *pair, *key, "--force"])
     assert caught.value.code == 2
     for tail in (
         [], ["--confirm"], key, [*key, "--dry-run"], [*key, "--confirm", "--dry-run"],
@@ -247,7 +248,7 @@ def test_unpersist_group_rejects_incomplete_or_ambiguous_review_before_access(mo
         [*one, *two[:2], "g" * 32], [*one, *two[:2], "a" * 31],
     ):
         assert main(["unpersist-group", *items, "--dry-run"]) == 64
-    assert main(["unpersist-group", *one, "--installation", "invalid", two[2], "--dry-run"]) == 1
+    assert main(["unpersist-group", *one, "--installation", "invalid", two[2], "--dry-run"]) == 65
 
 
 def test_unpersist_group_limits_and_review_handoff(monkeypatch, capsys):
@@ -280,7 +281,7 @@ def test_unpersist_group_limits_and_review_handoff(monkeypatch, capsys):
 
 def test_boot_group_preview_is_repeatable_and_read_only(boot_group, lab, monkeypatch, capsys):
     monkeypatch.setattr(persist, "install_group", forbid)
-    assert main(boot_group) == 1
+    assert main(boot_group) == 64
     capsys.readouterr()
     approval = _review_boot_group(boot_group, capsys)
     assert _review_boot_group(boot_group, capsys) == approval
@@ -307,7 +308,7 @@ def test_boot_group_rejects_incomplete_or_changed_review(boot_group, lab, monkey
     Path(boot_group[8]).write_bytes(display_variant(3))
     assert main([*boot_group, *approval]) == 64
     lab.active = display_variant(4)
-    assert main([*boot_group, *approval]) == 1
+    assert main([*boot_group, *approval]) == 65
     assert not Path(lab.roots.state).exists()
     assert not lab.services.enabled and not lab.writes
 
@@ -436,7 +437,7 @@ def test_boot_group_checks_owned_replacements_against_the_saved_original(boot_gr
     for port in reversed(ports):
         args.extend(["--replace", port, owners[port]])
     # The file supplied for each target must describe its active bytes.
-    assert main([*args, "--dry-run"]) == 1
+    assert main([*args, "--dry-run"]) == 65
     capsys.readouterr()
     Path(boot_group[3]).write_bytes(reduced)  # Both targets use the same input in this fixture.
     output, approval = _group_approval(args, capsys)
@@ -524,24 +525,25 @@ def test_preview_is_comment_only_and_never_mutates(lab, capsys, method, explicit
         args.append("--dry-run")
     if grace:
         args.append("--grace")
-    assert main(args) == (0 if explicit else 1)
+    assert main(args) == (0 if explicit else 64)
     captured = capsys.readouterr()
-    assert captured.out and all(line.startswith("# ") for line in captured.out.splitlines())
-    if not explicit:
-        assert "--confirm" in captured.err
-    resolved = "systemd" if method == "auto" else method
-    assert f"Method: {resolved}" in captured.out
-    for file in persist.planned_paths(PORT, resolved, grace=grace):
-        assert str(file) in captured.out
-    if method == "firmware":
-        assert persist.get_firmware_kernel_param(PORT) in captured.out
-        assert lab.loader.preflights and "Recovery entry supported: True" in captured.out
-    if grace:
-        assert "grace-revert" in captured.out and "--installation-id=preview" not in captured.out
-        assert "--verbose" in captured.out
-        if explicit:
+    if explicit:
+        assert captured.out and all(not line.startswith("# ") for line in captured.out.splitlines())
+        resolved = "systemd" if method == "auto" else method
+        assert f"Method: {resolved}" in captured.out
+        for file in persist.planned_paths(PORT, resolved, grace=grace):
+            assert str(file) in captured.out
+        if method == "firmware":
+            assert persist.get_firmware_kernel_param(PORT) in captured.out
+            assert lab.loader.preflights and "Recovery entry supported: True" in captured.out
+        if grace:
+            assert "grace-revert" in captured.out and "--installation-id=preview" not in captured.out
+            assert "--verbose" in captured.out
             assert main(["--verbose", *args]) == 0
             assert "--installation-id=preview" in capsys.readouterr().out
+    else:
+        assert not captured.out
+        assert "--dry-run" in captured.err and "--confirm" in captured.err
     assert not lab.writes and not lab.loader.args and not lab.services.enabled
     assert not Path(lab.roots.state).exists()
 
@@ -573,7 +575,7 @@ def test_persist_check_identity_verify_all_bytes_and_remove(lab, method, monkeyp
     lab.file.write_bytes(lab.active)
     monkeypatch.setattr(persist, "auto_select_method", forbid)
     remove = ["unpersist", PORT, "--installation-id", identifier]
-    assert main(remove) == 1
+    assert main(remove) == 64
     assert main([*remove, "--dry-run"]) == 0
     assert main([*remove, "--method", "firmware" if method != "firmware" else "udev", "--confirm"]) != 0
     assert main([*remove[:-1], "0" * 32, "--confirm"]) != 0
@@ -671,7 +673,7 @@ def test_grace_service_and_confirm_share_bound_generation(lab, method, capsys, m
     identifier = install(lab, method, "--grace")
     keep = ["confirm", PORT, "--installation-id", identifier, "--confirm"]
     verify = ["verify", PORT, str(lab.file), "--installation-id", identifier]
-    assert main(keep) == 64
+    assert main(keep) == 1
     assert main(verify) != 0
     unit = lab.roots.grace_files(PORT)[-1].read_text()
     program = next(line.removeprefix("ExecStart=") for line in unit.splitlines() if line.startswith("ExecStart="))
@@ -683,14 +685,14 @@ def test_grace_service_and_confirm_share_bound_generation(lab, method, capsys, m
     lab.boot = str(uuid.uuid4())
     assert main(service) == 0
     assert "record-test-boot" in capsys.readouterr().out
-    assert main(keep) == 64
+    assert main(keep) == 1
     if method == "firmware":
         lab.active = display_variant()
     else:
         assert apply_installed(PORT, identifier, state_dir=lab.roots.state)
     monkeypatch.setattr(persist, "confirm_oneshot", forbid)
     assert main(verify) == 0
-    assert main([*keep[:3], "0" * 32, "--confirm"]) == 64
+    assert main([*keep[:3], "0" * 32, "--confirm"]) == 1
     assert main(keep) == 0
     assert not any(file.exists() for file in lab.roots.grace_files(PORT))
     assert "Confirmed" in capsys.readouterr().out
@@ -702,10 +704,10 @@ def test_grace_service_and_confirm_share_bound_generation(lab, method, capsys, m
 def test_recovery_command_rejects_other_generation_and_directories(lab, tmp_path):
     identifier = install(lab, "systemd", "--grace")
     command = ["grace-revert", PORT, "--state-dir", lab.roots.state, "--installation-id"]
-    assert main([*command, "0" * 32]) == 64
+    assert main([*command, "0" * 32]) == 1
     for directory in ("service", "firmware", "edid", "rules", "rehearsal-marker"):
-        assert main([*command, identifier, f"--{directory}-dir", str(tmp_path / "different")]) == 64
-    assert main([*command, identifier, "--rehearse"]) == 64
+        assert main([*command, identifier, f"--{directory}-dir", str(tmp_path / "different")]) == 1
+    assert main([*command, identifier, "--rehearse"]) == 1
     assert persist.installed_method(PORT) == "systemd"
 
 
@@ -725,9 +727,9 @@ def test_one_shot_requires_active_evidence_and_same_generation(lab, capsys, monk
     assert persist.get_persistence_status(PORT)["pending_confirmation"]
     monkeypatch.setattr(persist, "confirm_grace", forbid)
     keep = ["confirm", PORT, "--installation-id", identifier, "--confirm"]
-    assert main([*keep[:3], "0" * 32, "--confirm"]) == 64
+    assert main([*keep[:3], "0" * 32, "--confirm"]) == 1
     lab.active = DISPLAY
-    assert main(keep) == 64
+    assert main(keep) == 1
     lab.active = display_variant()
     assert main(keep) == 0
     assert not persist.get_persistence_status(PORT)["pending_confirmation"]
@@ -774,7 +776,7 @@ def test_one_shot_owner_boot_must_match_both_witnesses_and_current_boot(lab, cap
     assert not report["apply_verified"] and report["pending_confirmation"]
     assert main(["verify", PORT, str(lab.file), "--installation-id", identifier, "--json"]) == 1
     assert not json.loads(capsys.readouterr().out)["ok"]
-    assert main(["confirm", PORT, "--installation-id", identifier, "--confirm"]) == 64
+    assert main(["confirm", PORT, "--installation-id", identifier, "--confirm"]) == 1
     assert not lab.roots.trial_files(PORT)[3].exists()
 
 
@@ -828,7 +830,7 @@ def test_one_shot_no_verified_readback_unwinds_without_success_message(lab, caps
 
 def test_all_flag_conflicts_reported_together(monkeypatch, capsys):
     monkeypatch.setattr(system, "read_edid_from_drm", forbid)
-    cmd = ["persist", PORT, "missing", "--method", "firmware", "--oneshot", "--rehearse", "--grace"]
+    cmd = ["persist", PORT, "missing", "--method", "firmware", "--oneshot", "--rehearse", "--grace", "--dry-run"]
     assert main(cmd) == 64
     text = capsys.readouterr().err
     for phrase in ("--oneshot and --grace", "--oneshot and --rehearse", "--oneshot requires --method=udev"):
@@ -847,11 +849,11 @@ def test_oneshot_requires_udev(lab, method, monkeypatch):
 def test_lockdown_and_missing_debugfs_block_explicit_preview(lab, method, monkeypatch, capsys):
     args = ["persist", PORT, str(lab.file), "--method", method, "--dry-run"]
     monkeypatch.setattr(persist, "detect_lockdown_mode", lambda: "integrity")
-    assert main(args) == 1
+    assert main(args) == 77
     assert "firmware installation" in capsys.readouterr().err
     monkeypatch.setattr(persist, "detect_lockdown_mode", lambda: None)
     monkeypatch.setattr(persist, "probe_debugfs_writable", lambda path: False)
-    assert main(args) == 1
+    assert main(args) == 65
     assert "debugfs" in capsys.readouterr().err
     assert not lab.writes
 
@@ -872,8 +874,8 @@ def test_bad_input_and_missing_files_never_reach_selection(lab, monkeypatch, cap
             lab.file.write_bytes(bad)
         else:
             lab.file.unlink()
-        assert main(["persist", PORT, str(lab.file), "--confirm"]) == 1
-        assert "Error" in capsys.readouterr().err
+        assert main(["persist", PORT, str(lab.file), "--confirm"]) == (74 if bad is None else 65)
+        assert "edid-wizard:" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("command", [
@@ -885,7 +887,7 @@ def test_commands_validate_connector_before_access(command, monkeypatch, capsys)
     monkeypatch.setattr(persist, "installed_method", forbid)
     monkeypatch.setattr(persist, "is_oneshot_install_pending", forbid)
     monkeypatch.setattr(system, "read_edid_from_drm", forbid)
-    assert main(command) == 1
+    assert main(command) == 65
     assert "connector" in capsys.readouterr().err.lower()
 
 
@@ -897,7 +899,7 @@ def test_confirmation_guard_errors_are_distinct(lab, condition, monkeypatch, cap
     monkeypatch.setattr(persist, "is_oneshot_install_pending", lambda c: True)
     monkeypatch.setattr(persist, "confirm_oneshot", fail)
     assert main(["confirm", PORT, "--installation-id", "f" * 32, "--confirm"]) == (
-        64 if isinstance(condition, persist.ConfirmGateError) else 1
+        1 if isinstance(condition, persist.ConfirmGateError) else 65
     )
     assert str(condition) in capsys.readouterr().err
 
@@ -923,7 +925,7 @@ def test_mixed_boot_group_replaces_installs_and_removes_a_pending_owner(boot_gro
     args = [*boot_group, "--replace", PORT, replace.installation_id, "--remove", dropped, pending.installation_id]
     output, approval = _group_approval(args, capsys)
     assert f"Replaces installation {replace.installation_id}." in output
-    assert f"# {dropped}  {pending.installation_id}" in output.splitlines()
+    assert f"{dropped}  {pending.installation_id}" in output.splitlines()
     assert "First installation." in output and lab.services.enabled == initial
     assert main([*args[:-3], *approval]) == 64
     assert lab.services.enabled == initial
@@ -1006,7 +1008,7 @@ def test_mixed_boot_group_preserves_locked_review_refusal(boot_group, lab, monke
         return install(*args, **kwargs)
 
     monkeypatch.setattr(persist, "install_group", changed_after_preflight)
-    assert main(command) == 64
+    assert main(command) == 1
     report = capsys.readouterr()
     assert not report.out and "The reviewed group changed" in report.err
     assert PORT in report.err and dropped in report.err and prior.installation_id in report.err
@@ -1058,7 +1060,7 @@ def test_mixed_boot_group_checks_selection_and_combined_limit_before_access(boot
             [*one, "--replace", PORT, one[2]], [*one, "--replace", one[1], "a" * 32], flags,
         ):
             assert main([*add, *invalid, "--dry-run"]) == 64
-        assert main([*add, "--remove", "invalid", one[2], "--dry-run"]) == 1
+        assert main([*add, "--remove", "invalid", one[2], "--dry-run"]) == 65
         assert main([*add, *one]) == 64
         assert main([*add, *one, "--confirm"]) == 64
         assert main([*add, *one, "--confirm", "--review-sha256", "A" * 64]) == 64
@@ -1181,7 +1183,7 @@ def test_persist_formats_empty_edid_error(tmp_path, monkeypatch, caplog):
         system._EmptyEdid(f"EDID file is empty for connector: {c}"),
     ))
     monkeypatch.setattr(system, "connector_connected", lambda c: False)
-    assert main(["persist", PORT, str(candidate), "--dry-run"]) == 1
+    assert main(["persist", PORT, str(candidate), "--dry-run"]) == 65
     message = " ".join(r.getMessage() for r in caplog.records)
     assert f"No display is currently detected on {PORT}" in message
     assert "EDID file is empty" not in message

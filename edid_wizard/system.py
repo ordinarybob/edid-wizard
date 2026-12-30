@@ -77,6 +77,7 @@ __all__ = [
     "review_group_bypass",
     "review_reprobe",
     "review_restore_override",
+    "scan_all_edids",
     "validate_confirmation",
     "validate_connector_candidate",
     "validate_driver_capacity",
@@ -796,27 +797,52 @@ def validate_connector_candidate(
     check_signal_stress_activation(original, candidate)
 
 
+def scan_all_edids(
+    *,
+    drm_base: str = _DRM,
+) -> tuple[dict[str, bytes], dict[str, str]]:
+    """Scan DRM connectors and separate readable EDIDs from connected-display errors.
+
+    Disconnected connectors, empty EDIDs on disconnected ports, and virtual
+    ``Writeback-*`` connectors are logged at DEBUG and omitted from both dicts.
+    WARNING is reserved for connected displays whose EDID cannot be read or fails
+    validation.
+    """
+    readable: dict[str, bytes] = {}
+    errors: dict[str, str] = {}
+    for connector in list_drm_connectors(drm_base=drm_base):
+        if extract_connector_suffix(connector).startswith("Writeback-"):
+            logger.debug("Skipping virtual connector %s", connector)
+            continue
+        try:
+            connected = connector_connected(connector, drm_base=drm_base)
+        except (OSError, ValueError) as exc:
+            logger.debug("Skipping connector %s (status unreadable): %s", connector, exc)
+            continue
+        if not connected:
+            logger.debug("Skipping disconnected connector %s", connector)
+            continue
+        try:
+            data = read_edid_from_drm(connector, drm_base=drm_base)
+            validate_complete_edid(data)
+            readable[connector] = data
+        except (OSError, ValueError) as exc:
+            reason = " ".join(str(exc).split()) or type(exc).__name__
+            logger.warning("Skipping connected connector %s: %s", connector, exc)
+            errors[connector] = reason
+    return readable, errors
+
+
 def read_all_edids(
     *,
     drm_base: str = _DRM,
 ) -> dict[str, bytes]:
-    """
-    Read EDIDs from all connected DRM connectors.
+    """Read EDIDs from all connected DRM connectors.
 
-    Skips connectors that have no EDID file or invalid EDID data
-    (logs a warning for each). Returns a dict mapping connector name
-    to raw EDID bytes.
+    Logs WARNING only for connected displays with unreadable or invalid EDIDs,
+    and returns a dict mapping connector name to raw EDID bytes.
     """
-    connectors = list_drm_connectors(drm_base=drm_base)
-    result: dict[str, bytes] = {}
-    for connector in connectors:
-        try:
-            data = read_edid_from_drm(connector, drm_base=drm_base)
-            validate_complete_edid(data)
-            result[connector] = data
-        except (OSError, ValueError) as e:
-            logger.warning("Skipping connector %s: %s", connector, e)
-    return result
+    return scan_all_edids(drm_base=drm_base)[0]
 
 
 def _override_path(connector: str, debug_base: str) -> Path:

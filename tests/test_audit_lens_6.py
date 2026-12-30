@@ -85,7 +85,7 @@ def test_web_launcher_only_offers_a_private_fallback_after_binding(monkeypatch, 
     monkeypatch.delenv("EDID_WIZARD_NO_AUTH", raising=False)
     with pytest.raises(SystemExit) as outcome:
         app.main()
-    assert outcome.value.code == (0 if bind else 1)
+    assert outcome.value.code == (0 if bind else 74)
     make_server.assert_called_once()
     token = web_app.config["EDID_WIZARD_AUTH_TOKEN"]
     if not bind:
@@ -156,7 +156,8 @@ def test_backend_failure_is_reported_by_cli_and_http(tmp_path, monkeypatch, caps
     monkeypatch.setattr(persist, "planned_paths", lambda *a, **kw: [])
     install = Mock(side_effect=exc)
     monkeypatch.setattr(persist, "install_firmware_edid", install)
-    assert cli.main(["persist", PORT, str(source), "--method", "firmware", "--confirm"]) == 1
+    expected_cli = 74 if isinstance(exc, OSError) else 1
+    assert cli.main(["persist", PORT, str(source), "--method", "firmware", "--confirm"]) == expected_cli
     message = capsys.readouterr().err
     assert "private-message" in message and "Traceback" not in message
     caplog.clear()
@@ -175,7 +176,7 @@ def test_unreadable_input_stops_before_display_or_backend_access(monkeypatch, ca
     monkeypatch.setattr("edid_wizard._cli_persist.load_edid", Mock(side_effect=PermissionError("read denied")))
     monkeypatch.setattr(system, "read_edid_from_drm", _forbid)
     monkeypatch.setattr(persist, "preflight_install", _forbid)
-    assert cli.main(["persist", PORT, "unreadable.bin", "--dry-run"]) == 1
+    assert cli.main(["persist", PORT, "unreadable.bin", "--dry-run"]) == 77
     diagnostic = capsys.readouterr().err
     assert "read denied" in diagnostic and "Traceback" not in diagnostic
 
@@ -343,7 +344,7 @@ def test_generated_recovery_command_reverts_only_its_own_files(tmp_path, monkeyp
     assert trial.read_text().strip() == lab.boot
     lab.boot = str(uuid.uuid4())
     wrong = [f"--{directory}-dir={decoy}" if arg == expected else arg for arg in args]
-    assert cli.main(wrong) == 64 and "directory differs" in capsys.readouterr().err
+    assert cli.main(wrong) == 1 and "directory differs" in capsys.readouterr().err
     assert marker.exists() and installed.path.exists() and unit.name in lab.services.enabled
     assert cli.main(args) == 0 and "reverted" in capsys.readouterr().out
     assert not installed.path.exists() and not any(p.exists() for p in installed.paths)

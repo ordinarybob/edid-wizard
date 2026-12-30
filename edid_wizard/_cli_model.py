@@ -11,7 +11,18 @@ from typing import Any
 
 from . import persist, system
 from ._atomic import atomic_write
-from ._cli_common import EX_GENERIC, EX_OK, UsageError, command, emit, json_requested, preview, review_request
+from ._cli_common import (
+    EX_GENERIC,
+    EX_OK,
+    UsageError,
+    command,
+    confirm_interactive,
+    emit,
+    is_interactive_tty,
+    json_requested,
+    require_action_mode,
+    review_request,
+)
 from ._cli_files import default_extension_numbers, new_path
 from ._cli_persist import _check_installations
 from ._errors import PersistError
@@ -407,18 +418,60 @@ _PROFILE_NOTICE = (
 )
 
 
+def _single_profile(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], str):
+        return value[0]
+    raise UsageError(
+        "Supply one --profile FILE instead of EDID paths, --default-extension or --input-format"
+    )
+
+
+def _model_hint_details(
+    report: dict[str, Any],
+    *,
+    expected: str,
+    supplied: str,
+    group: str | None,
+    boot: str | None,
+) -> str:
+    displays = ", ".join(
+        f"{row['connector']}:{row.get('action', row['outcome'])}:{row.get('method', '')}"
+        f":{str(row.get('original_sha256', ''))[:12]}->{str(row.get('candidate_sha256', ''))[:12]}"
+        for row in report["displays"]
+    ) or "none"
+    parts = [
+        f"expected={expected}",
+        f"supplied={supplied}",
+        f"model={report['model']}",
+        f"mode={report['mode']}",
+        f"method={report['method']}",
+        f"displays={displays}",
+    ]
+    if report.get("default_extensions"):
+        parts.append(f"default_extensions={','.join(map(str, report['default_extensions']))}")
+    if group is not None:
+        parts.append(f"group={group[:12]}")
+    if boot is not None:
+        parts.append(f"boot_id={boot}")
+    return "; ".join(parts)
+
+
 def _sources(args: argparse.Namespace, *, installing: bool) -> tuple[str, bytes, bytes | None, tuple[int, ...]]:
     """Use the same model, candidate and default checks for standalone files and profiles."""
-    profile = getattr(args, "profile", None)
+    profile = _single_profile(getattr(args, "profile", None))
     try:
         if profile is not None:
-            if (len(profile) != 1 or args.original is not None or installing and (
+            if args.original is not None or installing and (
                 args.candidate is not None or args.default_extension is not None or args.input_format is not None
-            )):
+            ):
                 raise UsageError(
                     "Supply one --profile FILE instead of EDID paths, --default-extension or --input-format"
                 )
-            with Path(profile[0]).open("rb") as stream:
+            with Path(profile).open("rb") as stream:
                 model, original, candidate, defaults = decode_model_profile(stream.read(_PROFILE_LIMIT + 1))
             # Removal uses only the verified selector after validating the entire profile.
             return (model, original, candidate, defaults) if installing else (model, original, None, ())
@@ -438,9 +491,7 @@ def _sources(args: argparse.Namespace, *, installing: bool) -> tuple[str, bytes,
 @command
 def cmd_export_model(args: argparse.Namespace) -> int:
     """Write one data-only profile without consulting displays or making a boot plan."""
-    dry = preview(args)
-    if dry and not args.dry_run:
-        raise UsageError("Use --dry-run to preview or --confirm to write a new model profile")
+    dry = require_action_mode(args)
     target = new_path(args.output)
     model, original, candidate, defaults = _sources(args, installing=True)
     assert candidate is not None
@@ -484,9 +535,8 @@ def _default_roots() -> Paths:
 @command
 def cmd_model(args: argparse.Namespace) -> int:
     """The original selects a model. It never substitutes for a live read or a verified backup."""
-    dry, supplied = review_request(args, required=True)
-    if dry and not args.dry_run:
-        raise UsageError("Use --dry-run first and confirm with the resulting --review-sha256")
+    require_action_mode(args)
+    dry, supplied = review_request(args, required=True, interactive_allowed=True)
     if not dry:
         system.require_root(args.command)
     installing = args.command == "persist-model"
@@ -529,11 +579,42 @@ def cmd_model(args: argparse.Namespace) -> int:
         # Explicit default positions remain part of approval even when the bytes happen to match.
         report["default_extensions"] = list(defaults)
     key = None
+    boot: str | None = None
     if not issue and actions:
-        key = digest(encode_json(["model-plan-v1", report, group, boot_id() if installing else None]))
+        boot = boot_id() if installing else None
+        key = digest(encode_json(["model-plan-v1", report, group, boot]))
     if not dry:
-        if not key or supplied != key:
+        if not key:
             raise UsageError("The model plan or its recipients changed. Repeat the dry run. No changes made.")
+        if supplied is None:
+            if not is_interactive_tty(args):
+                raise UsageError("Supply the --review-sha256 from the dry run")
+            _show({**report, "ok": True, "dry_run": False, "issue": "", "review_sha256": key})
+            summary_lines = [
+                f"Operation: {args.command} ({report['mode']})",
+                f"Model: {report['model']}",
+                f"Original SHA-256: {report['original_sha256']}",
+                *(
+                    [f"Input override SHA-256: {report['source_sha256']}"]
+                    if report["source_sha256"] else []
+                ),
+                *(
+                    f"  {row['connector']}: {row.get('action', row['outcome'])} ({row.get('method', '')})".rstrip()
+                    for row in report["displays"]
+                ),
+                f"Review SHA-256: {key}",
+            ]
+            if not confirm_interactive(summary_lines, prompt_word="CONFIRM", action_label=args.command):
+                print("Cancelled. No changes made.")
+                return EX_GENERIC
+        elif supplied != key:
+            hint_details = _model_hint_details(
+                report, expected=key, supplied=supplied, group=group, boot=boot,
+            )
+            raise UsageError(
+                "The model plan or its recipients changed. Repeat the dry run. No changes made. "
+                f"Current plan: {hint_details}"
+            )
         issue = _commit(actions, roots, group)
     report.update(ok=not issue, dry_run=dry, issue=issue, review_sha256=None if issue else key)
     if json_requested(args):

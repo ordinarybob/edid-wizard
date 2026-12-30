@@ -1132,17 +1132,17 @@ def create_app() -> Flask:
         # Recovery cannot mint an origin, review ticket or connector binding.
         return jsonify(**report, draft_hex=draft.hex() if draft is not None else None)
 
-    @app.post("/api/parse")
-    @app.post("/api/import")
-    def api_import() -> Response:
-        inspect = request.path == "/api/parse"
+    def _handle_import(*, inspect: bool = False, fixed_context: str | None = None) -> Response:
         if inspect and request.is_json:
             return jsonify(document(parse_edid(hex_data(body("edid_hex"), "edid_hex"))))
-        contexts = () if inspect else (
-            "defaults", "inf_extension", "copy_extensions", "replace_extensions", "complete",
-            "cru_file_copy", "cru_extension_copy", "cru_indexed_copy",
-        )
-        context = next((key for key in contexts if key in request.files), None)
+        if fixed_context is not None:
+            context: str | None = fixed_context
+        else:
+            contexts = () if inspect else (
+                "defaults", "inf_extension", "copy_extensions", "replace_extensions", "complete",
+                "cru_file_copy", "cru_extension_copy", "cru_indexed_copy",
+            )
+            context = next((key for key in contexts if key in request.files), None)
         data, fmt = _upload(context=context)
         if context:
             try:
@@ -1264,6 +1264,43 @@ def create_app() -> Flask:
         if profile is not None:
             result["model_profile"] = profile
         return jsonify(result)
+
+    @app.post("/api/parse")
+    @app.post("/api/import")
+    def api_import() -> Response:
+        return _handle_import(inspect=request.path == "/api/parse")
+
+    @app.post("/api/import/complete")
+    def api_import_complete() -> Response:
+        return _handle_import(fixed_context="complete")
+
+    @app.post("/api/import/defaults")
+    def api_import_defaults() -> Response:
+        return _handle_import(fixed_context="defaults")
+
+    @app.post("/api/import/copy-extensions")
+    def api_import_copy_extensions() -> Response:
+        return _handle_import(fixed_context="copy_extensions")
+
+    @app.post("/api/import/replace-extensions")
+    def api_import_replace_extensions() -> Response:
+        return _handle_import(fixed_context="replace_extensions")
+
+    @app.post("/api/import/inf-extension")
+    def api_import_inf_extension() -> Response:
+        return _handle_import(fixed_context="inf_extension")
+
+    @app.post("/api/import/cru-file-copy")
+    def api_import_cru_file_copy() -> Response:
+        return _handle_import(fixed_context="cru_file_copy")
+
+    @app.post("/api/import/cru-extension-copy")
+    def api_import_cru_extension_copy() -> Response:
+        return _handle_import(fixed_context="cru_extension_copy")
+
+    @app.post("/api/import/cru-indexed-copy")
+    def api_import_cru_indexed_copy() -> Response:
+        return _handle_import(fixed_context="cru_indexed_copy")
 
     @app.post("/api/timing-preview")
     def api_timing_preview() -> Response:

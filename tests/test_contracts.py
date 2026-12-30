@@ -394,6 +394,7 @@ class TestCliSubcommandContract:
         expected = {
             "inspect", "modify", "read", "write", "write-group", "restore", "list",
             "read-all", "status", "signal", "diff", "validate", "gui", "catalog",
+            "convert", "repair", "rehearse-recovery", "backups", "list-backups",
             "override-status", "clear-override", "restore-override", "reprobe",
             "persist", "persist-group", "unpersist", "unpersist-group", "reset-all", "persist-status",
             "export-model", "persist-model", "unpersist-model", "retry-service-reload", "verify",

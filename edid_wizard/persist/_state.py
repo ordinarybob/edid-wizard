@@ -169,6 +169,16 @@ class Installation:
     boot: str = ""
     activation: str = "configured"
     artifacts: dict[str, str] = field(default_factory=dict)
+    installed_at: str = ""
+    display_name: str = ""
+    summary: str = ""
+
+    def human_label(self) -> str:
+        """Return a readable summary label for this installation."""
+        target = self.display_name or self.connector
+        when = self.installed_at or "date unknown"
+        base = f"{target} ({self.method}, {when})"
+        return f"{base} — {self.summary}" if self.summary else base
 
     @property
     def record(self) -> Path:
@@ -399,6 +409,9 @@ def read_installation(connector: str, state_dir: str = GRACE_STATE_DIR) -> Insta
     return _decode_installation(connector, path, data)
 
 
+_OPTIONAL_INSTALL_FIELDS = frozenset({"installed_at", "display_name", "summary"})
+
+
 def _decode_installation(connector: str, path: Path, data: bytes) -> Installation:
     try:
         if len(data) > _MAX_RECORD_BYTES:
@@ -406,7 +419,9 @@ def _decode_installation(connector: str, path: Path, data: bytes) -> Installatio
         raw = json.loads(data)
         # Constructor defaults describe a new install. A damaged record must
         # never silently lose its trial or fall back to different directories.
-        if not isinstance(raw, dict) or raw.keys() != {item.name for item in fields(Installation)}:
+        all_fields = {item.name for item in fields(Installation)}
+        required_fields = all_fields - _OPTIONAL_INSTALL_FIELDS
+        if not isinstance(raw, dict) or not required_fields <= raw.keys() <= all_fields:
             raise ValueError("Incomplete installation record")
         if not isinstance(raw["roots"], dict) or raw["roots"].keys() != {item.name for item in fields(Paths)}:
             raise ValueError("Incomplete installation directories")
@@ -418,6 +433,7 @@ def _decode_installation(connector: str, path: Path, data: bytes) -> Installatio
             or record.record != path
             or not re.fullmatch("[0-9a-f]{32}", record.installation_id)
             or not all(type(v) is bool for v in (record.grace, record.oneshot, record.rehearsal, record.systemd_udev))
+            or not all(type(v) is str for v in (record.installed_at, record.display_name, record.summary))
             or (record.oneshot and (record.grace or record.method != "udev"))
             or (record.rehearsal and not record.grace)
             or (record.method == "firmware" and not record.rehearsal and not all(

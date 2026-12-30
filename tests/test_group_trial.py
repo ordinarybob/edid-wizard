@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from edid_wizard import system
-from edid_wizard._cli_common import EX_GENERIC, EX_OK, EX_USAGE
+from edid_wizard._cli_common import EX_DATAERR, EX_GENERIC, EX_IOERR, EX_NOPERM, EX_OK, EX_USAGE
 from edid_wizard.backup import list_backups
 from edid_wizard.cli import main
 from tests import test_direct_activation
@@ -721,14 +721,16 @@ def command(live, edits, monkeypatch, tmp_path):
 def test_cli_default_preview_and_unprivileged_dry_run_are_read_only(command, live, edits, monkeypatch, capsys):
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
     monkeypatch.setattr(sys, "stdin", None)
-    for flags, expected in [([], EX_GENERIC), (["--dry-run"], EX_OK)]:
-        assert main([*command, *flags]) == expected
-        output = capsys.readouterr().out
-        for edit in edits:
-            assert edit.connector in output
-            assert hashlib.sha256(edit.original).hexdigest() in output
-            assert hashlib.sha256(edit.candidate).hexdigest() in output
-        assert "30s" in output
+    assert main(command) == EX_USAGE
+    captured = capsys.readouterr()
+    assert "--dry-run to preview" in captured.err and captured.out == ""
+    assert main([*command, "--dry-run"]) == EX_OK
+    output = capsys.readouterr().out
+    for edit in edits:
+        assert edit.connector in output
+        assert hashlib.sha256(edit.original).hexdigest() in output
+        assert hashlib.sha256(edit.candidate).hexdigest() in output
+    assert "30s" in output
     assert not live.device.commands and not live.notices and not live.device.backup.exists()
     _check(live.device, edits, active=False)
 
@@ -737,16 +739,16 @@ def test_cli_refusals_precede_every_backup_or_write(command, live, edits, monkey
     first, second = command[1:5], command[5:]
     for invalid, expected in (
         ([*command, "--dry-run"], EX_USAGE),
-        ([*command, "--grace", "0"], EX_GENERIC),
-        ([*command, "--confirm-word", " "], EX_GENERIC),
+        ([*command, "--grace", "0"], EX_DATAERR),
+        ([*command, "--confirm-word", " "], EX_DATAERR),
         (["write-group", *first], EX_USAGE),
         (["write-group", *first, *first], EX_USAGE),
-        (["write-group", *first, *second[:2], first[2], second[3]], EX_GENERIC),
-        (["write-group", *first, *second[:3], first[3]], EX_GENERIC),
+        (["write-group", *first, *second[:2], first[2], second[3]], EX_DATAERR),
+        (["write-group", *first, *second[:3], first[3]], EX_DATAERR),
     ):
         assert main([*invalid, "--confirm"]) == expected
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
-    assert main([*command, "--confirm"]) == EX_GENERIC
+    assert main([*command, "--confirm"]) == EX_NOPERM
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
     assert main([*command, "--confirm"]) == EX_USAGE
     assert not live.device.commands and not live.notices and not live.device.backup.exists()
@@ -762,7 +764,7 @@ def test_cli_rechecks_the_bound_original_under_lock_before_writing(command, live
 
     monkeypatch.setattr(system, "write_group_trial", changed_after_read)
     monkeypatch.setattr(system, "await_confirmation", lambda *_: pytest.fail("Prompted after a stale read"))
-    assert main([*command, "--confirm"]) == EX_GENERIC
+    assert main([*command, "--confirm"]) == EX_DATAERR
     assert not live.device.commands and not live.notices
 
 
@@ -783,7 +785,8 @@ def test_cli_one_timed_prompt_and_independent_recovery(command, live, edits, mon
 
     monkeypatch.setattr(system, "await_confirmation", decide)
     result = main([*command, "--confirm", "--grace", "9", "--confirm-word", "OK", "--backup-dir", str(directory)])
-    assert result == (EX_OK if outcome == "keep" else EX_GENERIC)
+    expected_result = EX_OK if outcome == "keep" else EX_IOERR if outcome == "lost_property" else EX_GENERIC
+    assert result == expected_result
     assert prompts == [(9, "OK")]
     output = capsys.readouterr().out
     assert output.count("Check every picture") == 1 and "9s" in output and "'OK'" in output

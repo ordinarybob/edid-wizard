@@ -200,7 +200,7 @@ def test_restore_review_preserves_a_slot_claimed_during_final_driver_lookup(
         return restore(snapshot, **options)
 
     monkeypatch.setattr(system, "restore_override", reviewed)
-    assert main([*args, *key, "--json"]) == 1
+    assert main([*args, *key, "--json"]) == 65
     assert "newer override" in json.loads(capsys.readouterr().out)["error"]
     assert device.commands == ([device.candidate, b"reset"] if activate else [device.candidate])
     assert device.node().read_bytes() == foreign and recovery.active.read_bytes() == device.original
@@ -235,7 +235,7 @@ def test_restore_review_of_clear_cannot_request_live_undo(recovery, capsys):
     plan = json.loads(capsys.readouterr().out)
     assert plan["override_state"] == "empty" and plan["applied_override_sha256"] is None
     assert plan["previous_override_sha256"] == sha256(device.previous).hexdigest()
-    assert main([*args, "--activate", "--dry-run"]) == 1
+    assert main([*args, "--activate", "--dry-run"]) == 65
     assert "activate" in json.loads(capsys.readouterr().out)["error"]
     assert device.commands == [b"reset"] and not recovery.notices
 
@@ -286,7 +286,7 @@ def test_restore_rechecks_review_under_write_lock(recovery, change, monkeypatch,
         return restore(snapshot, **options)
 
     monkeypatch.setattr(system, "restore_override", changed)
-    assert main([*args, *key, "--json"]) == 1
+    assert main([*args, *key, "--json"]) == 65
     assert "error" in json.loads(capsys.readouterr().out)
     assert device.commands == [device.candidate] and recovery.notices == [DP]
 
@@ -311,7 +311,7 @@ def test_restore_preview_refuses_unverified_targets(recovery, change, capsys):
         device.node().write_bytes(device.candidate)
     else:
         recovery.force.write_bytes(b"on\n")
-    assert main(["restore-override", str(saved), "--dry-run", "--json"]) == 1
+    assert main(["restore-override", str(saved), "--dry-run", "--json"]) == 65
     result = json.loads(capsys.readouterr().out)
     assert "error" in result and "review_sha256" not in result
     assert device.commands == [device.candidate] and recovery.notices == [DP]
@@ -375,7 +375,7 @@ def test_connector_confirmation_rechecks_review_under_lock(single, live, verb, c
         return operation(connector, **kwargs)
 
     monkeypatch.setattr(system, name, changed)
-    assert main([*args, *key, "--json"]) == 1
+    assert main([*args, *key, "--json"]) == 65
     assert "error" in json.loads(capsys.readouterr().out)
     assert not device.backup.exists() and not device.commands and not live.notices
 
@@ -383,7 +383,7 @@ def test_connector_confirmation_rechecks_review_under_lock(single, live, verb, c
 def test_clear_review_backs_up_a_staged_override_without_scanning(single, live, capsys):
     device = live.device
     args = ["clear-override", DP]
-    assert main([*args, "--dry-run", "--json"]) == 1
+    assert main([*args, "--dry-run", "--json"]) == 65
     assert "error" in json.loads(capsys.readouterr().out)
     device.node().write_bytes(device.previous)
     key = approval(args, capsys)
@@ -440,7 +440,7 @@ def test_disconnected_clear_archives_only_the_reviewed_slot(single, recovery, ca
     # A later connection must not turn a slot-only capture into a restorable snapshot.
     for status in (b"disconnected\n", b"connected\n"):
         recovery.status.write_bytes(status)
-        assert main(["restore-override", str(path), "--dry-run", "--json"]) == 1
+        assert main(["restore-override", str(path), "--dry-run", "--json"]) == 65
         assert "error" in json.loads(capsys.readouterr().out)
     assert device.commands == [b"reset"] and not recovery.notices
 
@@ -457,21 +457,23 @@ def test_disconnected_preview_rechecks_the_cable_after_reading_the_slot(single, 
         return prior
 
     monkeypatch.setattr(system, "_read_override", reconnect)
-    assert main(["clear-override", DP, "--disconnected", "--dry-run", "--json"]) == 1
+    assert main(["clear-override", DP, "--disconnected", "--dry-run", "--json"]) == 65
     assert "Disconnected status changed" in json.loads(capsys.readouterr().out)["error"]
     assert device.node().read_bytes() == device.previous
     assert not device.backup.exists() and not device.commands and not live.notices
 
 
-def test_disconnected_clear_rejects_ambiguous_requests(single, live, capsys):
+def test_disconnected_clear_rejects_ambiguous_requests(single, live, monkeypatch, capsys):
     device = live.device
     device.node().write_bytes(device.previous)
     ordinary = approval(["clear-override", DP], capsys)
     args = ["clear-override", DP, "--disconnected"]
-    assert main([*args, "--dry-run"]) == 1
+    assert main([*args, "--dry-run"]) == 65
     live.status.write_bytes(b"disconnected\n")
-    assert main(["clear-override", DP, "--dry-run"]) == 1
-    assert main([*args, "--confirm"]) == 64
+    assert main(["clear-override", DP, "--dry-run"]) == 65
+    with monkeypatch.context() as detached:
+        detached.setattr(sys, "stdin", None)
+        assert main([*args, "--confirm"]) == 64
     assert main([*args, *ordinary]) == 64
     assert main([*args, "--rescan", "--dry-run"]) == 64
     assert main(["clear-override", DP, HDMI, "--disconnected", "--dry-run"]) == 64
@@ -501,7 +503,7 @@ def test_clear_rechecks_approval_after_the_digest_check(single, live, operation,
         return commit(review, **options)
 
     monkeypatch.setattr(system, name, changed)
-    assert main([*args, *key, "--json"]) == 1
+    assert main([*args, *key, "--json"]) == 65
     assert "Repeat the dry run" in json.loads(capsys.readouterr().out)["error"]
     assert not device.backup.exists() and not device.commands and not live.notices
     assert device.node().read_bytes() == (device.previous if change == "status" else device.candidate)
@@ -607,7 +609,7 @@ def test_cancelled_reprobe_shows_actual_recovery_and_retains_staging(single, liv
     assert live.notices == [*ports, DP] and device.commands == [b"reset", device.previous]
 
 
-def test_bypass_requires_its_own_review_and_retains_the_bad_slot_offline(single, live, capsys):
+def test_bypass_requires_its_own_review_and_retains_the_bad_slot_offline(single, live, monkeypatch, capsys):
     device = live.device
     device.node().write_bytes(device.previous)
     live.active.write_bytes(device.previous)
@@ -616,7 +618,9 @@ def test_bypass_requires_its_own_review_and_retains_the_bad_slot_offline(single,
     ordinary = approval(clear, capsys)
     output, key = review_output(args, capsys)
     assert "Startup settings stay unchanged" in output and "No automatic replay" in output
-    assert main([*args, "--confirm"]) == 64
+    with monkeypatch.context() as detached:
+        detached.setattr(sys, "stdin", None)
+        assert main([*args, "--confirm"]) == 64
     assert main([*args, *ordinary]) == 64
     assert main([*clear, *key]) == 64
     assert not live.notices and not device.commands and not device.backup.exists()
@@ -648,7 +652,7 @@ def test_bypass_reviews_a_slot_the_driver_cannot_replay(single, live, drivers, s
             return readlink(path)
 
         monkeypatch.setattr(Path, "readlink", change_display)
-        assert main([*args, "--dry-run"]) == 1
+        assert main([*args, "--dry-run"]) == 65
         assert "display changed while reviewing" in json.loads(capsys.readouterr().out)["error"]
         assert not device.backup.exists() and not device.commands and not live.notices
         return
@@ -665,7 +669,7 @@ def test_bypass_refuses_a_recognizably_different_display_before_backup(single, l
     device = live.device
     device.node().write_bytes(device.previous)
     live.active.write_bytes(_change(device.original, index=12))
-    assert main(["clear-override", DP, "--rescan", "--dry-run", "--json"]) == 1
+    assert main(["clear-override", DP, "--rescan", "--dry-run", "--json"]) == 65
     assert "identities differ" in json.loads(capsys.readouterr().out)["error"]
     assert not device.commands and not live.notices and not device.backup.exists()
 
@@ -787,7 +791,7 @@ def test_bypass_rechecks_the_target_before_the_reset(single, live, change, monke
             device.node().write_bytes(device.previous)
 
     monkeypatch.setattr(system, "atomic_write", race)
-    assert main([*args, *key, "--json"]) == 1
+    assert main([*args, *key, "--json"]) == (74 if change == "backup" else 65)
     assert "error" in json.loads(capsys.readouterr().out)
     assert not device.commands and not live.notices
     assert device.node().read_bytes() == (device.candidate if change == "slot" else device.previous)
@@ -949,11 +953,13 @@ def test_group_reprobe_uses_one_keep_for_all_staged_ports(single, live, both, ke
 
 
 @pytest.mark.parametrize("before", ["empty", "stale", "current"])
-def test_reprobe_empty_slot_reads_native_edid_without_override_writes(single, live, before, capsys):
+def test_reprobe_empty_slot_reads_native_edid_without_override_writes(single, live, before, monkeypatch, capsys):
     device = live.device
     live.active.write_bytes({"empty": b"", "stale": device.previous, "current": device.original}[before])
     args = ["reprobe", DP]
-    assert main([*args, "--confirm"]) == 64
+    with monkeypatch.context() as detached:
+        detached.setattr(sys, "stdin", None)
+        assert main([*args, "--confirm"]) == 64
     key = approval(args, capsys)
     assert main([*args, "--dry-run", "--json"]) == 0
     plan = json.loads(capsys.readouterr().out)
@@ -992,7 +998,7 @@ def test_reprobe_pins_both_endpoints_even_with_identical_bytes(single, live, sta
             return operation(*args, **kwargs)
 
         monkeypatch.setattr(system, name, changed)
-    assert main([*args, *key, "--json"]) == (64 if when == "before-confirmation" else 1)
+    assert main([*args, *key, "--json"]) == (64 if when == "before-confirmation" else 65)
     assert "error" in json.loads(capsys.readouterr().out)
     assert not device.commands and not live.notices and not device.backup.exists()
 
@@ -1019,7 +1025,7 @@ def test_empty_reprobe_refuses_damaged_or_replaced_display_after_scan(single, li
             live.status.write_bytes(b"connected\n")
 
     monkeypatch.setattr(system._Endpoint, "detect", changed)
-    assert main([*args, *key, "--json"]) == 1
+    assert main([*args, *key, "--json"]) == 65
     assert "error" in json.loads(capsys.readouterr().out)
     assert live.notices == [DP] and not device.commands and not device.backup.exists()
 
@@ -1069,7 +1075,7 @@ def test_reprobe_rechecks_port_after_final_slot_read(single, live, staged, chang
 
     monkeypatch.setattr(system._Endpoint, "detect", race)
     monkeypatch.setattr(system, "await_confirmation", test_cli_persist.forbid)
-    assert main([*args, *key, "--json"]) == 1
+    assert main([*args, *key, "--json"]) == 65
     assert "error" in json.loads(capsys.readouterr().out)
     expected_slot = device.candidate if change == "owner-during-force" else slot
     assert not live.notices and not device.commands and device.node().read_bytes() == expected_slot
@@ -1092,7 +1098,7 @@ def test_staged_reprobe_rechecks_connection_at_detect(single, live, change, monk
         detect(target, *args, **kwargs)
 
     monkeypatch.setattr(system._Endpoint, "detect", changed)
-    assert main([*args, *key, "--json"]) == 1
+    assert main([*args, *key, "--json"]) == 65
     assert "error" in json.loads(capsys.readouterr().out)
     assert not live.notices and not device.commands and device.node().read_bytes() == device.previous
 
@@ -1155,7 +1161,7 @@ def test_reprobe_refuses_unsafe_scans_before_backup(single, live, issue, capsys,
     else:
         live.active.write_bytes(b"")
         device.node().write_bytes(device.previous)
-    assert main(["reprobe", DP, "--dry-run", "--json"]) == 1
+    assert main(["reprobe", DP, "--dry-run", "--json"]) == 65
     assert "error" in json.loads(capsys.readouterr().out)
     assert not device.commands and not live.notices and not device.backup.exists()
 
@@ -1198,7 +1204,7 @@ def test_review_defers_inaccessible_default_to_mandatory_backup_check(single, li
     with monkeypatch.context() as changed:
         changed.setattr(Path, "lstat", restricted)
         key = approval(single, capsys)
-        assert main([*single, *key]) == 1
+        assert main([*single, *key]) == 77
     assert not live.device.commands and not live.notices and not live.device.backup.exists()
 
 
@@ -1228,7 +1234,7 @@ def test_write_rejects_valid_input_and_option_changes_before_backup(single, live
 
 
 def test_trial_uses_the_decoded_bytes_checked_once_and_the_effective_options(single, live, capsys, monkeypatch):
-    key = approval([*single, "--grace", "30"], capsys)
+    key = approval([*single, "--grace", "15"], capsys)
     assert main([*single, "--grace", "29", *key]) == 64
     assert main([*single, "--confirm-word", "YES", *key]) == 64
     assert not live.device.commands
@@ -1242,6 +1248,7 @@ def test_trial_uses_the_decoded_bytes_checked_once_and_the_effective_options(sin
 
     read = Mock(side_effect=read_then_replace)
     monkeypatch.setattr(_cli_linux, "load_edid", read)
+    monkeypatch.setattr(system, "await_confirmation", lambda seconds, word: (seconds, word) == (15, "KEEP"))
     assert main([*single, "--input-format", "dat", "--confirm-word", "KEEP", *key]) == 0
     read.assert_called_once_with(str(source), "dat")
     assert live.active.read_bytes() == live.device.candidate
@@ -1258,7 +1265,7 @@ def _check_disconnected_trial(args, connectors, live, monkeypatch, capsys):
         return False
 
     monkeypatch.setattr(system, "await_confirmation", timeout)
-    assert main([*args, *key]) == 1
+    assert main([*args, *key]) == 74
     output = capsys.readouterr()
     assert "Recovery incomplete" in output.err and f"{DP} is not connected" in output.err
     assert "Restored the previous override state" not in output.out + output.err
@@ -1339,7 +1346,7 @@ def test_write_review_pins_staged_override_through_lock(
         return write(*positional, **options)
 
     monkeypatch.setattr(system, writer, replace_after_review)
-    assert main([*args, *key]) == 1
+    assert main([*args, *key]) == 65
     assert slot.read_bytes() == device.candidate and live.active.read_bytes() == device.original
     assert not device.commands and not live.notices and not device.backup.exists()
 
@@ -1359,7 +1366,7 @@ def test_restricted_override_review_only_authorizes_an_empty_slot(fixture, reque
 
     with monkeypatch.context() as changed:
         changed.setattr(system, "override_status", restricted)
-        assert main([*args, "--dry-run"]) == 1
+        assert main([*args, "--dry-run"]) == 77
         assert "--review-sha256" not in capsys.readouterr().out
         changed.setattr(os, "geteuid", lambda: 1000)
         output, key = review_output(args, capsys)
@@ -1367,7 +1374,7 @@ def test_restricted_override_review_only_authorizes_an_empty_slot(fixture, reque
         assert "repeat --dry-run as administrator" in output
         assert f"{DP} existing override: empty" not in output
         changed.setattr(os, "geteuid", lambda: 0)
-        assert main([*args, *key]) == 1
+        assert main([*args, *key]) == 77
     assert main([*args, *key]) == 64
     assert not device.commands and not live.notices and not device.backup.exists()
     slot.write_bytes(b"")
@@ -1382,7 +1389,7 @@ def test_restricted_override_review_only_authorizes_an_empty_slot(fixture, reque
 
     with monkeypatch.context() as changed:
         changed.setattr(system, "override_status", stage_after_read)
-        assert main([*args, *key]) == 1
+        assert main([*args, *key]) == 65
         assert slot.read_bytes() == device.previous
         assert not device.commands and not live.notices and not device.backup.exists()
     slot.write_bytes(b"")
@@ -1399,7 +1406,7 @@ def test_write_preview_refuses_a_changed_display_or_unrestorable_override(single
         system.OverrideStatus(True, device.original, device.previous, "Unsafe prior override"),
     ):
         monkeypatch.setattr(system, "override_status", Mock(return_value=status))
-        assert main([*single, "--dry-run"]) == 1
+        assert main([*single, "--dry-run"]) == 65
         assert "--review-sha256" not in capsys.readouterr().out
     assert not device.commands and not live.notices and not device.backup.exists()
 
@@ -1440,19 +1447,19 @@ def test_persist_review_does_not_replace_the_owner_check_under_lock(lab, capsys,
     first = lab.install(method, display_variant(2))
     record = lab.roots.record(PORT)
     original_owner = record.read_bytes()
-    assert main([*args, *vacant]) == 64
+    assert main([*args, *vacant]) == 1
     output, replacement = review_output(args, capsys)
     assert replacement != vacant
     assert str(first.path) in output and f"--previous-installation-id {first.installation_id}" in output
     prior = ["--previous-installation-id", first.installation_id]
-    assert main([*args, *replacement]) == 64
     assert main([*args, *prior, *vacant]) == 64
     assert first.path.read_bytes() == display_variant(2) and record.read_bytes() == original_owner
-    assert main([*args, *prior, *replacement]) == 0
+    # Stage 6 F1.6/E3.19: a matching replacement digest pins the active owner even without --previous-installation-id.
+    assert main([*args, *replacement]) == 0
     new_owner = record.read_bytes()
     assert json.loads(new_owner)["installation_id"] != first.installation_id
     assert first.path.read_bytes() == display_variant()
-    assert main([*args, *prior, *replacement]) == 64
+    assert main([*args, *prior, *replacement]) == 1
     assert record.read_bytes() == new_owner and first.path.read_bytes() == display_variant()
 
 
@@ -1489,7 +1496,7 @@ def test_firmware_approval_rechecks_boot_targets_inside_transaction(lab, capsys,
         args = [route, selector, str(lab.file), "--method", "firmware"]
         preview_text, approval_args = review_output(args, capsys)
         assert "Linux release 6.18.0-lab" in preview_text
-        assert main([*args, *approval_args]) == (1 if route == "persist-model" else 64)
+        assert main([*args, *approval_args]) == 1
         output = capsys.readouterr()
         assert "boot targets changed" in output.out + output.err
     assert lab.image.regenerate_calls == 0 and not lab.image.registered

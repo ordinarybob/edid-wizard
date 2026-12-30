@@ -39,10 +39,11 @@ def _file(path: Path, data: bytes = DISPLAY) -> str:
     return str(path)
 
 
-def _json(capsys, *args: str, valid: bool = True) -> dict:
+def _json(capsys, *args: str, valid: bool = True, expected_code: int | None = None) -> dict:
     code = cli.main([*args, "--json"])
     captured = capsys.readouterr()
-    assert code == (0 if valid else 1), captured
+    expected = (0 if valid else 1) if expected_code is None else expected_code
+    assert code == expected, captured
     return json.loads(captured.out)
 
 
@@ -113,7 +114,7 @@ def test_cli_and_signed_web_exports_agree(tmp_path, capsys, client, raw, options
     command = ["modify", path, *options, "--confirm", "-o", str(out)]
     if not valid:
         command += ["--backup", "--backup-dir", str(tmp_path / "backups")]
-    result = _json(capsys, *command, valid=valid)
+    result = _json(capsys, *command, valid=valid, expected_code=0 if valid else 65)
     assert Path(path).read_bytes() == raw
     assert out.exists() == valid and not (tmp_path / "backups").exists()
     reviewed = _modify(client, raw, kind, **params)
@@ -209,7 +210,10 @@ def test_last_required_base_timing_still_rejects_invalid_removal(tmp_path, capsy
     source = _file(tmp_path / "input.bin", raw)
     target = tmp_path / "out.bin"
     for flags in (["0"], ["1", "--add-resolution", "1920x1080@60"], ["0", "--add-resolution", "bad"]):
-        result = _json(capsys, "modify", source, "--remove-dtd", *flags, "-o", str(target), "--confirm", valid=False)
+        result = _json(
+            capsys, "modify", source, "--remove-dtd", *flags, "-o", str(target),
+            "--confirm", valid=False, expected_code=65,
+        )
         assert result["error"] and not target.exists() and Path(source).read_bytes() == raw
 
 
@@ -233,7 +237,7 @@ def test_extended_audio_and_profile_match_cli_and_http(tmp_path, capsys, client)
     target = tmp_path / "extended.bin"
     args = ["modify", path, "-o", str(target), "--add-audio", "15", "2", "48",
             "--format-code-extension", "4", "--confirm", "--draft", "--profile"]
-    reserved = _json(capsys, *args, "1", valid=False)
+    reserved = _json(capsys, *args, "1", valid=False, expected_code=65)
     assert "Reserved" in reserved["error"] and not target.exists()
     assert _modify(client, raw, "add_audio_format", format_code=15, channels=2, sample_rates_khz=[48],
                    format_code_extension=4, profile=1).status_code == 400
@@ -274,10 +278,18 @@ def _apply_review(page):
 
 
 def _binary(page) -> bytes:
-    page.locator("#mod-export-btn").click()
+    export_btn = page.locator("#mod-export-btn")
+    if not export_btn.is_visible():
+        page.locator("#header-file-menu > summary").click()
+    export_btn.click()
     with page.expect_download() as download:
         page.locator("#export-download").click()
     return download.value.path().read_bytes()
+
+
+def _open_more_menu(page):
+    if not page.locator("#record-btn").is_visible():
+        page.locator("#header-more-menu > summary").click()
 
 
 @pytest.mark.e2e
@@ -285,10 +297,11 @@ class TestDocumentControls:
     def test_switch_clears_pending_rows_and_reset_does_not_reparse(self, display_page):
         screen = display_page
         page = expert.start(screen)
-        expert.view(page, "fields")
-        page.locator("#displayid-timing-list summary").first.click()
-        page.locator("#mod-displayid-0-h_active").fill("1900")
+        expert.view(page, "extensions")
+        page.locator("#organizer .ew-block-link").filter(has_text="DisplayID").first.click()
         source = forms.compact()
+        if not page.locator("#file-label").is_visible():
+            page.locator("#header-file-menu > summary").click()
         with page.expect_file_chooser() as picker:
             page.locator("#file-label").click()
         picker.value.set_files({
@@ -296,18 +309,18 @@ class TestDocumentControls:
         })
         page.locator("#replace-document").click()
         page.locator("#status-loaded", has_text="128 bytes").wait_for(state="attached")
-        expert.view(page, "fields")
-        assert not page.locator("#displayid-timing-list input").count()
-        assert page.locator("#mod-gamma").input_value() == ""
-        assert page.locator("#mod-range-limits").is_hidden()
+        expert.view(page, "timings")
+        assert "DisplayID" not in page.get_by_label("Resolution block", exact=True).inner_text()
+        assert "No declared limits" in page.locator('#organizer [data-prop="range"]').inner_text()
         assert _binary(page) == source
-        assert screen.bodies("/api/modify")[-1]["modifications"] == []
+        assert not screen.bodies("/api/modify")
         forms.apply_field(page, "model-code", "123")
+        assert "Model 123" in page.locator('#organizer [data-prop="identity"]').inner_text()
         screen.failures["/api/parse"] = (400, {"error": "Simulated parse failure"})
         page.locator("#mod-reset-btn").click()
         page.locator("#modal-footer").get_by_text("Reset", exact=True).click()
         page.locator("#mod-reset-btn:disabled").wait_for(state="attached")
-        assert page.locator("#mod-model-code").input_value() == "33485"
+        assert "Model 33485" in page.locator('#organizer [data-prop="identity"]').inner_text()
         assert _binary(page) == source
         assert len(screen.bodies("/api/parse")) == 2
 
@@ -315,22 +328,17 @@ class TestDocumentControls:
         screen = display_page
         guide._installer(screen)
         page = expert.start(screen, live=True)
-        expert.view(page, "fields")
-        page.locator("#mod-gamma").fill("2.3")
         assert page.locator("#mod-write-btn").is_disabled()
         assert page.locator("#mod-persist-btn").is_disabled()
         assert not screen.bodies("/api/write") and not screen.bodies(guide.PERSIST)
+        forms.apply_field(page, "gamma", "2.3")
         saved = _binary(page)
-        assert saved != DISPLAY and expert.current(page) == DISPLAY
-        page.locator("#mod-apply-btn").click()
-        _apply_review(page)
-        assert expert.current(page) == saved
+        assert saved != DISPLAY and expert.current(page) == saved
         page.locator("#mod-persist-btn").click()
         page.locator("#persist-check").click()
         page.locator("#persist-confirm").wait_for()
         page.keyboard.press("Escape")
         page.locator("#guided-feedback").wait_for(state="hidden")
-        page.locator("#mod-write-debugfs-details summary").click()
         page.locator("#mod-write-btn").click()
         page.locator("#start-display-trial").click()
         page.locator("#trial-dialog[open]").wait_for()
@@ -344,17 +352,18 @@ class TestDocumentControls:
 
     def test_standard_timing_can_be_added_and_retained_across_editors(self, display_page):
         page = expert.start(display_page)
-        expert.view(page, "fields")
-        page.locator("#mod-std-timing-6-hactive").fill("256")
-        page.locator("#mod-std-timing-6-aspect").select_option("16:9")
-        page.locator("#mod-std-timing-6-refresh").fill("60")
-        page.locator("#mod-preview-btn").click()
-        page.locator("#diff-apply-btn").wait_for()
-        text = page.locator("#modal-body .diff-table").inner_text()
-        assert "256" in text and "16:9" in text and "[object Object]" not in text
-        _apply_review(page)
-        assert expert.current(page)[50:54] == b"\x01\xc0\x01\x01"
         expert.view(page, "timings")
+        expert.control(page, "set_standard_timings").first.click()
+        d = expert.dialog(page)
+        d.get_by_role("button", name="+ Add row", exact=True).click()
+        row = d.locator(".ew-data-row").last
+        row.locator('[data-field="h_active"]').fill("256")
+        row.locator('[data-field="aspect_ratio"]').select_option("16:9")
+        row.locator('[data-field="refresh_rate"]').fill("60")
+        text = expert.review(page)
+        assert "256" in text and "16:9" in text and "[object Object]" not in text
+        expert.accept(page)
+        assert expert.current(page)[50:54] == b"\x01\xc0\x01\x01"
         expert.control(page, "set_standard_timings").first.click()
         expert.set_field(page, "refresh_rate", "61")
         assert "[object Object]" not in expert.review(page)
@@ -384,42 +393,58 @@ class TestDocumentControls:
     def test_final_video_removal_still_allows_old_and_extended_vics(self, display_page):
         source = _small(_cta(b"\x41\x10"))
         page = expert.start(display_page, source)
-        expert.view(page, "fields")
-        page.locator("#mod-video-list button").click()
-        _apply_review(page)
-        assert page.locator("#mod-add-video-btn").is_visible()
-        assert not page.locator("#mod-video-list button").count()
+        expert.view(page, "extensions")
+        video = page.locator("#organizer .ew-record").filter(has_text="TV resolutions").first
+        video.locator("summary").first.click()
+        expert.control(page, "remove_video_mode").first.click()
+        expert.review(page, direct=True)
+        expert.accept(page)
+        assert expert.control(page, "add_video_mode").first.is_visible()
+        assert not expert.control(page, "remove_video_mode").count()
         for vic in (16, 219):
-            page.locator("#mod-add-video-btn").click()
-            page.locator("#mod-video-vic").select_option(str(vic))
-            assert page.locator("#mod-video-native").is_disabled() == (vic == 219)
-            page.locator("#mod-video-add-confirm").click()
-            _apply_review(page)
+            expert.control(page, "add_video_mode").first.click()
+            d = expert.dialog(page)
+            d.locator('[data-field="vic"]').select_option(str(vic))
+            native = d.locator('[data-field="native"]')
+            assert native.is_disabled() == (vic == 219)
+            expert.review(page)
+            expert.accept(page)
             if vic == 16:
                 assert expert.current(page) == source
         assert expert.current(page)[132:135] == b"\x42\x10\xdb"
 
     def test_checkbox_log_records_directions_once_and_keeps_data_local(self, display_page):
         page = expert.start(display_page)
-        expert.view(page, "fields")
+        _open_more_menu(page)
         record = page.locator("#record-btn")
         assert "checkbox states" in record.get_attribute("title")
         record.click()
         assert "checkbox states" in page.locator("#status-text").text_content()
+        expert.view(page, "extensions")
+        page.locator("#organizer .ew-block-link").filter(has_text="CTA").first.click()
+        page.locator("#organizer .ew-record").filter(has_text="HDMI Forum capabilities").first.get_by_role(
+            "button", name="Edit", exact=True
+        ).click()
+        allm = expert.dialog(page).locator('[data-field="allm"]')
         for state in (False, True):
-            page.locator("#mod-allm").set_checked(state)
-        serial = page.locator("#mod-serial-number")
+            allm.set_checked(state)
+        expert.dismiss(page)
+        expert.view(page, "timings")
+        page.locator('#organizer [data-prop="identity"] select').select_option(label="Numeric serial")
+        serial = expert.dialog(page).locator('[data-field="serial"]')
         serial.fill("3917286045")
         serial.blur()
+        expert.dismiss(page)
+        _open_more_menu(page)
         record.click()
         with page.expect_download() as download:
             page.locator("#record-download-btn").click()
         raw = download.value.path().read_bytes()
         assert b"3917286045" not in raw
         log = json.loads(raw)
-        serial_events = [row for row in log["events"] if row.get("control") == "mod-serial-number"]
+        serial_events = [row for row in log["events"] if row.get("kind") == "change" and "checked" not in row]
         assert serial_events and all(set(row) == {"elapsed_ms", "kind", "control"} for row in serial_events)
-        events = [row for row in log["events"] if row.get("control") == "mod-allm"]
+        events = [row for row in log["events"] if row.get("kind") == "change" and "checked" in row]
         assert [row["checked"] for row in events] == [False, True]
         assert not display_page.bodies("/api/_trace")
 

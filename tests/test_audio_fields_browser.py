@@ -1,4 +1,4 @@
-"""Fields audio entries retain only the selected codec's controls at review."""
+"""Organizer audio entries retain only the selected codec's controls at review."""
 
 import pytest
 
@@ -17,24 +17,27 @@ display_page = workspace.display_page
 ])
 def test_fields_audio_codec_switch_excludes_stale_flags_and_rates(display_page, extension, rates, descriptor):
     original, page = workspace._open_audio_form(display_page)
-    codec = page.locator("#mod-audio-format")
-    ext = page.locator("#mod-audio-format-ext")
-    flags = page.locator("#mod-audio-flags")
+    dlg = ui.dialog(page)
+    codec = dlg.locator('[data-field="format_code"]')
+    ext = dlg.locator('[data-field="format_code_extension"]')
+    flags = dlg.locator('[data-field="format_flags"]')
+    rate_input = dlg.locator('[data-field="sample_rates_khz"]')
     codec.select_option("10")
     flags.fill("3")
     codec.select_option("15")
     assert flags.input_value() == ""
-    ext.select_option("11")
-    flags.fill("3")  # Both MPEG-H profiles
-    ext.select_option("11")
+    ext.select_option("14")
+    flags.fill("3")
+    ext.select_option("14")
     assert flags.input_value() == "3"
-    for rate in (32, 88.2, 96, 176.4, 192):
-        page.locator(f'[data-rate="{rate}"]').check()
+    rate_input.fill("32, 44.1, 48, 88.2, 96, 176.4, 192")
 
     ext.select_option(str(extension))
     assert flags.input_value() == ""
-    assert flags.is_disabled() == flags.is_hidden() == (extension == 15)
-    assert page.locator("[data-rate]:visible").evaluate_all("els => els.map(el => +el.dataset.rate)") == rates
+    assert flags.is_hidden() == (extension == 15)
+    assert rate_input.input_value() == ", ".join(f"{r:g}" for r in rates)
+    if extension != 12:
+        dlg.locator('[data-field="channels"]').fill("2")
     params = {
         "format_code": 15, "format_code_extension": extension,
         "channels": None if extension == 12 else 2, "sample_rates_khz": rates,
@@ -44,30 +47,34 @@ def test_fields_audio_codec_switch_excludes_stale_flags_and_rates(display_page, 
 
 def test_fields_audio_rate_validation_and_reopen_restore_defaults(display_page):
     original, page = workspace._open_audio_form(display_page)
-    codec = page.locator("#mod-audio-format")
-    ext = page.locator("#mod-audio-format-ext")
-    page.locator('[data-rate="44.1"]').uncheck()
-    page.locator('[data-rate="48"]').uncheck()
-    page.locator('[data-rate="32"]').check()
+    dlg = ui.dialog(page)
+    codec = dlg.locator('[data-field="format_code"]')
+    ext = dlg.locator('[data-field="format_code_extension"]')
+    rate_input = dlg.locator('[data-field="sample_rates_khz"]')
+    flags = dlg.locator('[data-field="format_flags"]')
+    rate_input.fill("")
     codec.select_option("15")
     ext.select_option("12")
-    page.locator("#mod-audio-flags").fill("7")
-    page.locator("#mod-audio-add-confirm").click()
-    rates = page.get_by_role("group", name="Sample Rates (kHz)", exact=True)
-    assert rates.get_attribute("aria-invalid") == "true"
-    assert page.locator('[data-rate="44.1"]:focus').count() == 1
+    flags.fill("7")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-error:visible").wait_for()
     assert not display_page.bodies("/api/modify")
 
+    rate_input.fill("32, 44.1, 48")
     ext.select_option("14")
-    assert page.locator('[data-rate="32"]').is_checked()
-    assert not rates.get_attribute("aria-invalid") and not page.locator("#warning-text").text_content()
+    assert rate_input.input_value() == "32, 44.1, 48"
     ext.select_option("12")
-    page.locator("#mod-audio-flags").fill("5")
-    page.locator("#mod-audio-add-cancel").click()
-    page.locator("#mod-add-audio-btn").click()
-    assert codec.input_value() == "1"
-    assert page.locator("[data-rate]:enabled:visible").count() == 7
-    assert page.locator("#mod-audio-flags").input_value() == ""
+    assert rate_input.input_value() == "44.1, 48"
+    flags.fill("5")
+    dlg.get_by_role("button", name="Cancel", exact=True).click()
+    page.locator(".ew-dialog").wait_for(state="detached")
+    page.get_by_label("CTA controls…", exact=True).select_option(label="Add audio format")
+    dlg = ui.dialog(page)
+    assert dlg.locator('[data-field="format_code"]').input_value() == "1"
+    assert dlg.locator('[data-field="format_flags"]').input_value() == ""
+    dlg.locator('[data-field="channels"]').fill("2")
+    dlg.locator('[data-field="sample_rates_khz"]').fill("44.1, 48")
+    dlg.locator('[data-field="bit_depths"]').fill("16")
     params = {"format_code": 1, "channels": 2, "sample_rates_khz": [44.1, 48], "bit_depths": [16]}
     workspace._apply_audio_form(display_page, original, params, "09 06 01")
 
@@ -86,7 +93,7 @@ def test_hdmi_audio_stream_edit_cannot_clear_hidden_descriptor_bits(display_page
     assert d.locator("[data-field=channels]").input_value() == "12"
     ui.set_field(page, "max_streams", 3)
     d.get_by_role("button", name="Review changes").click()
-    d.locator(".ew-error:visible", has_text="Edit raw bytes").wait_for()
+    d.locator(".ew-error:visible", has_text="Edit hex bytes").wait_for()
     assert not d.locator(".ew-review").is_visible()
     ui.dismiss(page)
     assert ui.current(page) == original

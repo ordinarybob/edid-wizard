@@ -94,6 +94,18 @@
             return extra ? `${connector} (${extra})` : connector;
         }
 
+        function installationHeadline(record, connector, sourceData = null) {
+            if (typeof record?.human_label === "string" && record.human_label.trim()) {
+                return record.human_label.trim();
+            }
+            const parts = [displayLabel(connector, sourceData)];
+            if (record?.installed_at) parts.push(String(record.installed_at));
+            if (typeof record?.summary === "string" && record.summary.trim()) {
+                parts.push(record.summary.trim());
+            }
+            return parts.join(" \u00b7 ");
+        }
+
         function techDetails(entries, summary = "Technical details / Terminal fallback") {
             const open = !api.workspace?.getCapabilities?.()?.polkit_available;
             if (typeof ui.renderTechnicalDetails === "function") {
@@ -972,14 +984,14 @@
                 throw new Error("The server did not return a valid installation review.");
             const approvals = [];
             const approved = () => approvals.every(box => box.checked);
-            function approval(verb, connector, id) {
+            function approval(verb, connector, id, record = null) {
                 const label = ui.node("label", null, "workspace-draft-label");
                 const box = ui.node("input");
                 box.type = "checkbox";
                 box.value = connector;
                 approvals.push(box);
                 box.addEventListener("change", () => { byId("confirm-group-boot").disabled = !approved(); });
-                label.append(box, verb + " the systemd installation on " + displayLabel(connector));
+                label.append(box, verb + " the systemd installation on " + installationHeadline(record, connector));
                 const wrap = ui.node("div");
                 wrap.append(label, techDetails([["Installation ID", id, true]]));
                 return wrap;
@@ -987,7 +999,8 @@
             targetsFor(plan, false).forEach((row, i) => {
                 const heading = content.children[i].firstElementChild;
                 if (row.previous_installation_id) {
-                    heading.after(approval("Replace", row.connector, row.previous_installation_id));
+                    const prevRec = api.statusBar?.status?.(row.connector) || null;
+                    heading.after(approval("Replace", row.connector, row.previous_installation_id, prevRec));
                 } else if (replacing || mixed) {
                     heading.after(ui.node("p", "New systemd installation"));
                 }
@@ -998,8 +1011,8 @@
             for (const record of removals) {
                 const card = ui.node("section", null, "trial-card");
                 card.append(
-                    ui.node("h3", displayLabel(record.connector)),
-                    approval("Remove", record.connector, record.installation_id),
+                    ui.node("h3", installationHeadline(record, record.connector)),
+                    approval("Remove", record.connector, record.installation_id, record),
                     ui.node("p", record.pending_confirmation ? "Pending trial. Removal ends this trial." : "Installed"),
                     techDetails([["Backup", record.backup_path, true]]),
                 );
@@ -1070,7 +1083,7 @@
                     record.backup_verified === true && record.backup_path === backup_path &&
                     record.persisted_hex === displays.find(d => d.connector === connector).edid_hex;
                 summary.append(
-                    ui.node("h3", displayLabel(connector)),
+                    ui.node("h3", installationHeadline(record, connector)),
                     matched ? ui.node("p", "Next-boot trial pending.") :
                         ui.node("p", "Refresh Installations to verify this record before restarting.", "workspace-warning"),
                     techDetails([
@@ -1079,10 +1092,11 @@
                     ]),
                 );
             }
-            for (const {connector, installation_id, backup_path} of removals) {
+            for (const record of removals) {
+                const {connector, installation_id, backup_path} = record;
                 const absent = checked && !api.statusBar.owners().includes(connector);
                 summary.append(
-                    ui.node("h3", displayLabel(connector)),
+                    ui.node("h3", installationHeadline(record, connector)),
                     absent ? ui.node("p", "Startup override removed. The active display is unchanged.") :
                         ui.node("p", "Refresh Installations to verify removal before restarting.", "workspace-warning"),
                     techDetails([

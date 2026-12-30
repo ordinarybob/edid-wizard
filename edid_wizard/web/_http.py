@@ -208,6 +208,17 @@ _READ_ONLY_SUDO_ENDPOINTS: frozenset[str] = frozenset({
     "api_persist_status",
     "api_read",
 })
+_MULTIPART_CSRF_ENDPOINTS: frozenset[str] = frozenset({
+    "api_import",
+    "api_import_complete",
+    "api_import_defaults",
+    "api_import_copy_extensions",
+    "api_import_replace_extensions",
+    "api_import_inf_extension",
+    "api_import_cru_file_copy",
+    "api_import_cru_extension_copy",
+    "api_import_cru_indexed_copy",
+})
 
 
 def describe_polkit_reason_safe(reason: str | None) -> str | None:
@@ -1020,7 +1031,7 @@ def protect(app: Flask) -> None:
                 "before re-launching from your application menu. Only requests to this computer's local "
                 "editor address are allowed.",
             )
-        if request.args and not (request.endpoint == "api_persist_status" and request.method == "GET"):
+        if request.args:
             abort(400, "This endpoint does not accept query parameters.")
         if request.content_length and request.content_length > app.config["MAX_CONTENT_LENGTH"]:
             abort(413)
@@ -1040,7 +1051,7 @@ def protect(app: Flask) -> None:
             session.update(origin=request.host_url, csrf_token=secrets.token_urlsafe(32))
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             supplied = request.headers.get("X-CSRF-Token")
-            if request.endpoint == "api_import" and request.mimetype == "multipart/form-data":
+            if request.endpoint in _MULTIPART_CSRF_ENDPOINTS and request.mimetype == "multipart/form-data":
                 tokens = request.form.getlist("csrf_token")
                 if tokens:
                     if len(tokens) != 1 or supplied is not None:

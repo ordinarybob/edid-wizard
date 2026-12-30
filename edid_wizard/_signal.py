@@ -16,6 +16,7 @@ from . import system
 from ._logging import get_logger
 from ._naming import extract_card_number, extract_connector_suffix, validate_connector
 from ._signal_contract import SignalChange, SignalDiff, SignalReading, SignalSeverity
+from .format import format_mode_line
 
 __all__ = [
     "SignalChange",
@@ -2266,7 +2267,9 @@ def format_signal_summary(reading: SignalReading) -> str:
 
     if reading.width is not None and reading.height is not None:
         if reading.refresh_hz is not None:
-            parts.append(f"{reading.width}×{reading.height} @ {reading.refresh_hz:.2f} Hz")
+            parts.append(
+                format_mode_line(reading.width, reading.height, False, reading.refresh_hz).replace("x", "×", 1)
+            )
         else:
             parts.append(f"{reading.width}×{reading.height}")
     elif reading.refresh_hz is not None:

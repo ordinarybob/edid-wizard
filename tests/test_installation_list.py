@@ -94,5 +94,5 @@ def test_http_discovery_is_private_and_independent_of_active_status(monkeypatch)
     monkeypatch.setattr(persist, "get_persistence_status", lambda *a, **kw: {"apply_verified": True})
     response = client.get("/api/installations")
     assert response.status_code == 403 and "private internal path" not in response.json["error"]
-    current = client.get("/api/persist-status", query_string={"connector": CONNECTOR})
+    current = client.post("/api/persist-status", json={"connector": CONNECTOR})
     assert current.status_code == 200 and current.json["apply_verified"]

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from edid_wizard import persist, system
-from edid_wizard._cli_common import EX_GENERIC, EX_OK
+from edid_wizard._cli_common import EX_DATAERR, EX_OK
 from edid_wizard.cli import main
 from edid_wizard.modifier import set_displayid_product_identity, set_manufacturer_id
 from edid_wizard.parser import parse_edid
@@ -211,7 +211,7 @@ def test_cli_clear_rejects_a_stale_confirmation_before_touching_either_port(live
     else:
         device.node().write_bytes(b"")
         reason = "No override to clear" if offline else "No override to bypass"
-    assert main([*args, "--confirm", "--review-sha256", key, "--json"]) == EX_GENERIC
+    assert main([*args, "--confirm", "--review-sha256", key, "--json"]) == EX_DATAERR
     error = json.loads(capsys.readouterr().out)["error"]
     assert DP in error and reason in error
     assert device.node().read_bytes() == (b"" if change == "cleared" else device.previous)

@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass, replace
 
 from .diagnostics import observations
-from .layout import EXTENSIONS
+from .layout import EXTENSIONS, Record
 from .modes import cta_avi_pr_codes, cta_timing_variants
 from .parser import EdidData
 from .parser._common import AUDIO_EXTENSION_NAMES, AUDIO_FORMAT_NAMES, SPEAKER_IDS, SPEAKERS
@@ -23,7 +23,18 @@ from .parser.cta import (
     _parse_hf_vsdb,
     resolve_vic,
 )
-from .parser.displayid import _PRODUCT_TYPES
+from .parser.displayid import (
+    _PRODUCT_TYPES,
+    _VESA_OUI,
+    _displayport,
+    _identity,
+    _opaque_metadata,
+    _params,
+    _tile,
+    displayid_tag_issue,
+    displayid_version_issue,
+    validate_displayid_record,
+)
 from .parser.models import (
     ColorimetryData,
     CtaBlock,
@@ -60,9 +71,12 @@ __all__ = [
     "format_cta_dtds",
     "format_displayid",
     "format_dtd_line",
+    "format_frl_summary",
     "format_hdmi_vsdb",
     "format_hdr",
     "format_hf_vsdb",
+    "format_mode_line",
+    "format_model_code",
     "format_speaker_allocation",
     "format_video_modes",
     "format_warnings",
@@ -70,10 +84,92 @@ __all__ = [
 ]
 
 
+_SCAN_CE_IT_LABELS: dict[int, str] = {
+    0: "not supported",
+    1: "always overscanned",
+    2: "always underscanned",
+    3: "both overscan and underscan",
+}
+_SCAN_PT_LABELS: dict[int, str] = {
+    0: "no data",
+    1: "always overscanned",
+    2: "always underscanned",
+    3: "both overscan and underscan",
+}
+_RANGE_TIMING_SUPPORT: dict[int, str] = {
+    0: "default GTF",
+    1: "range limits only",
+    2: "secondary GTF",
+    4: "CVT",
+}
+_DTD_STEREO_CODES: dict[int, str] = {
+    0: "none",
+    1: "none (interleaved bit set)",
+    2: "field sequential right",
+    3: "2-way interleaved right",
+    4: "field sequential left",
+    5: "2-way interleaved left",
+    6: "4-way interleaved",
+    7: "side-by-side interleaved",
+}
+_DID_STEREO_CODES: dict[int, str] = {
+    0: "mono only",
+    1: "stereo only",
+    2: "mono and stereo",
+    3: "reserved",
+}
+_DID_ASPECT_CODES: dict[int, str] = {
+    0: "1:1",
+    1: "5:4",
+    2: "4:3",
+    3: "15:9",
+    4: "16:9",
+    5: "16:10",
+    6: "64:27",
+    7: "256:135",
+    8: "undefined",
+}
+_DID_TIMING_TYPES: dict[int, str] = {
+    1: "Type I (detailed)",
+    7: "Type VII (detailed)",
+}
+_HDMI_IMAGE_SIZE_CODES: dict[int, str] = {
+    0: "no additional info",
+    1: "correct aspect ratio (size approximate)",
+    2: "correct size (nearest 1 cm)",
+    3: "correct size (nearest 5 cm)",
+}
+
+
+def _format_enum(code: int, labels: Mapping[int, str], fallback: str = "reserved") -> str:
+    return f"{labels.get(code, fallback)} ({code})"
+
+
+def format_model_code(code: int) -> str:
+    """Format an EDID model/product code as hex with decimal in parentheses."""
+    return f"0x{code:04X} ({code})"
+
+
+def format_frl_summary(code: int) -> str:
+    """Format an HDMI Forum FRL selector code with aggregate rate and lane topology."""
+    if code == 0:
+        return "-"
+    if 0 < code < len(FRL_GBPS):
+        gbps = FRL_GBPS[code]
+        lanes = 3 if code <= 2 else 4
+        return f"{gbps} Gbit/s ({gbps // lanes}G{lanes}L)"
+    return f"reserved ({code})"
+
+
 def _mode(width: int, height: int, interlaced: bool, hz: float) -> str:
     if interlaced:
         return f"{width}x{height}i @ {hz:.2f} Hz field rate ({hz / 2:.2f} frames/s)"
     return f"{width}x{height} @ {hz:.2f} Hz"
+
+
+def format_mode_line(width: int, height: int, interlaced: bool, refresh_hz: float) -> str:
+    """Format a display mode line, distinguishing interlaced field and frame rates."""
+    return _mode(width, height, interlaced, refresh_hz)
 
 
 def format_dtd_line(dt: DetailedTiming) -> str:
@@ -98,7 +194,7 @@ def _geometry(
         result[f"{label} Borders"] = f"{timing.h_border} horizontal, {timing.v_border} vertical"
         sync = ["analog composite", "bipolar analog composite", "digital composite", "digital separate"]
         result[f"{label} Sync"] = sync[timing.sync_type] if 0 <= timing.sync_type < len(sync) else "unknown"
-        result[f"{label} Stereo Code"] = str(timing.stereo_mode)
+        result[f"{label} Stereo Code"] = _format_enum(timing.stereo_mode, _DTD_STEREO_CODES, "unknown")
         if timing.serrated is not None:
             result[f"{label} Serration"] = str(timing.serrated)
         if timing.sync_on_green is not None:
@@ -106,14 +202,14 @@ def _geometry(
     else:
         h_blank, v_blank = timing.h_blank, timing.v_blank
         v_front, v_width = timing.v_front_porch, timing.v_sync_width
-        result[f"{label} Type"] = str(timing.timing_type)
+        result[f"{label} Type"] = _format_enum(timing.timing_type, _DID_TIMING_TYPES, "unknown")
         result[f"{label} Revision"] = str(timing.revision)
         if timing.timing_type == 7 and timing.revision >= 2:
             result[f"{label} YCbCr 4:2:0"] = str(timing.ycbcr420)
         else:
             result[f"{label} Preferred"] = str(timing.preferred)
-        result[f"{label} Aspect Code"] = str(timing.aspect_code)
-        result[f"{label} Stereo Code"] = str(timing.stereo)
+        result[f"{label} Aspect Code"] = _format_enum(timing.aspect_code, _DID_ASPECT_CODES)
+        result[f"{label} Stereo Code"] = _format_enum(timing.stereo, _DID_STEREO_CODES)
         if timing.timing_type == 7 and timing.revision >= 1:
             result[f"{label} DSC Passthrough"] = str(timing.dsc_passthrough)
     for axis, units, blank, front, width, positive in (
@@ -163,7 +259,7 @@ def format_base_block(edid: EdidData) -> dict[str, str]:
     b = edid.base
     result = {
         "Manufacturer ID": b.manufacturer_id,
-        "Model Code": f"0x{b.model_code:04X} ({b.model_code})",
+        "Model Code": format_model_code(b.model_code),
         "Serial Number": str(b.serial_number),
         "EDID Version": f"{b.edid_version}.{b.edid_revision}",
         "Extension Count": str(b.extension_count),
@@ -211,7 +307,7 @@ def format_base_block(edid: EdidData) -> dict[str, str]:
                 "Range Limits Min H (kHz)": str(rl.min_h_rate_khz),
                 "Range Limits Max H (kHz)": str(rl.max_h_rate_khz),
                 "Range Limits Max Pixel Clock (MHz)": _detail(rl.max_pixel_clock_mhz),
-                "Range Timing Support": str(rl.timing_support),
+                "Range Timing Support": _format_enum(rl.timing_support, _RANGE_TIMING_SUPPORT),
                 "Range Formula Bytes": _detail(rl.formula_data),
             }
         )
@@ -242,9 +338,9 @@ def format_cta_block(edid: EdidData) -> dict[str, str]:
     if vc:
         result.update(
             {
-                "Video Capability CE Scan": str(vc.ce_overunderscan),
-                "Video Capability IT Scan": str(vc.it_overunderscan),
-                "Video Capability PT Scan": str(vc.pt_overunderscan),
+                "Video Capability CE Scan": _format_enum(vc.ce_overunderscan, _SCAN_CE_IT_LABELS, "unknown"),
+                "Video Capability IT Scan": _format_enum(vc.it_overunderscan, _SCAN_CE_IT_LABELS, "unknown"),
+                "Video Capability PT Scan": _format_enum(vc.pt_overunderscan, _SCAN_PT_LABELS, "unknown"),
                 "Video Capability Selectable RGB Quantization (QS)": str(vc.selectable_rgb_quantization),
                 "Video Capability Selectable YCC Quantization (QY)": str(vc.selectable_ycc_quantization),
             }
@@ -328,7 +424,7 @@ def format_hdmi_vsdb(edid: EdidData) -> dict[str, str]:
             value = "unsupported" if supported is False else "unspecified" if duration is None else str(duration)
             result[f"HDMI {label} Latency (ms)"] = value
     if hv.video_present:
-        result["HDMI Image Size Code"] = str(hv.image_size_code)
+        result["HDMI Image Size Code"] = _format_enum(hv.image_size_code, _HDMI_IMAGE_SIZE_CODES, "unknown")
         result["HDMI VICs"] = _detail(hv.hdmi_vics)
         result["HDMI 3D Present"] = str(hv.three_d_present)
         if hv.three_d_present:
@@ -896,7 +992,76 @@ def format_displayid(
         else:
             continue
         result.update({f"DID CTA Record {number} {key}": value for key, value in fields.items()})
+    decoded_indices: set[int] = {
+        *(item.record_index for item in did.brightness_ranges),
+        *(item.record_index for item in did.interfaces),
+        *(item.record_index for item in did.eotfs),
+        *(item.record_index for item in did.timing_ranges),
+        *(item.record_index for item in did.adaptive_sync),
+        *(item.record_index for item in did.code_lists),
+        *(item.record_index for item in did.timings),
+        *(item.record_index for item in did.enumerated_timings),
+    }
+    nested_ok: set[int] = set()
+    nested_err: set[int] = set()
+    for child in did.nested_cta_records:
+        if child.error:
+            nested_err.add(child.record_index)
+        else:
+            nested_ok.add(child.record_index)
+    decoded_indices.update(nested_ok - nested_err)
+    seen_identity = False
+    seen_params = False
+    seen_tile = False
+    if len(did.raw) > 1 and not displayid_version_issue(did.raw[1]):
+        version = did.raw[1]
+        for index, row in enumerate(did.data_blocks):
+            if (
+                index in decoded_indices
+                or displayid_tag_issue(version, row.tag)
+                or _opaque_metadata(row.tag, row.revision)
+            ):
+                continue
+            raw_record = Record(row.offset, row.tag, row.payload, row.revision)
+            try:
+                validate_displayid_record(raw_record)
+                if (
+                    did.product_identity is not None
+                    and not seen_identity
+                    and row.tag in (0x00, 0x20)
+                    and _identity(row.payload, row.tag == 0x20) == did.product_identity
+                ):
+                    seen_identity = True
+                    decoded_indices.add(index)
+                elif (
+                    did.display_params is not None
+                    and not seen_params
+                    and row.tag in (0x01, 0x21)
+                    and _params(row.payload, row.tag == 0x21, row.revision) == did.display_params
+                ):
+                    seen_params = True
+                    decoded_indices.add(index)
+                elif (
+                    did.tiled_topology is not None
+                    and not seen_tile
+                    and row.tag in (0x12, 0x28)
+                    and _tile(row.payload, row.tag == 0x28) == did.tiled_topology
+                ):
+                    seen_tile = True
+                    decoded_indices.add(index)
+                elif (
+                    did.displayport
+                    and row.tag == 0x7E
+                    and row.revision == 0
+                    and row.payload.startswith(_VESA_OUI)
+                    and _displayport(row.payload) in did.displayport
+                ):
+                    decoded_indices.add(index)
+            except ValueError:
+                continue
     for index, row in enumerate(did.data_blocks):
+        if index in decoded_indices:
+            continue
         size = len(row.payload)
         result[f"DID Record {index}"] = (
             f"tag 0x{row.tag:02X}, revision 0x{row.revision:02X}, {size} byte{'s' if size != 1 else ''}"

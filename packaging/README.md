@@ -78,19 +78,24 @@ sudo dnf install ./dist/edid-wizard-0.5.0-1*.noarch.rpm
 
 Recipes live in `packaging/arch/PKGBUILD` and `packaging/arch/.SRCINFO` and
 source the deterministic GitHub Release sdist asset
-(`edid_wizard-<version>.tar.gz`).
+(`edid_wizard-<version>.tar.gz`). Both files ship with the fail-closed
+placeholder `REPLACE_WITH_VERIFIED_SDIST_SHA256` in source control so
+`makepkg` refuses unsealed builds.
 
-Before publishing a tagged release, replace `SKIP` with the verified SHA-256 of
-the sealed `dist/edid_wizard-<version>.tar.gz` release asset (matching
-`SHA256SUMS`, or via `updpkgsums`) and regenerate `.SRCINFO`:
+Seal and verify the checksums against the built sdist with
+`packaging/seal-arch.py` (standard library only):
 
 ```bash
-cd packaging/arch
-updpkgsums
-makepkg --printsrcinfo > .SRCINFO
+python3 packaging/seal-arch.py --sdist dist/edid_wizard-<version>.tar.gz
+python3 packaging/seal-arch.py --sdist dist/edid_wizard-<version>.tar.gz --check
 ```
 
-Build, inspect, and install locally:
+`--check` fails non-zero if either file holds `SKIP`, the placeholder, a
+malformed value, or a digest that does not match the archive. GitHub Release
+builds run the same sealing and verification steps and attach the sealed
+`PKGBUILD` and `.SRCINFO` alongside `SHA256SUMS`.
+
+Build, inspect, and install locally from a sealed copy:
 
 ```bash
 cd packaging/arch

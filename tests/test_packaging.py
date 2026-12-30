@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import re
@@ -142,6 +143,7 @@ class TestPackagingRecipes:
             PACKAGING_DIR / "build-deb.sh",
             PACKAGING_DIR / "build-rpm.sh",
             PACKAGING_DIR / "README.md",
+            PACKAGING_DIR / "seal-arch.py",
             PACKAGING_DIR / "rpm" / "edid-wizard.spec",
             PACKAGING_DIR / "arch" / "PKGBUILD",
             PACKAGING_DIR / "arch" / ".SRCINFO",
@@ -297,6 +299,69 @@ class TestPackagingRecipes:
             assert res.returncode != 0, f"Expected build-rpm.sh repack to reject {label} member"
             assert not bad_out.exists()
 
+    def test_arch_recipes_forbid_skip_and_seal_arch_round_trips(self, tmp_path: Path) -> None:
+        pkgbuild_src = PACKAGING_DIR / "arch" / "PKGBUILD"
+        srcinfo_src = PACKAGING_DIR / "arch" / ".SRCINFO"
+        seal_script = PACKAGING_DIR / "seal-arch.py"
+        assert seal_script.is_file()
+
+        for path in (pkgbuild_src, srcinfo_src):
+            text = path.read_text(encoding="utf-8")
+            assert "SKIP" not in text, f"Unverified SKIP checksum present in {path}"
+
+        sdist = tmp_path / f"edid_wizard-{__version__}.tar.gz"
+        payload = b"edid-wizard-test-sdist\n"
+        sdist.write_bytes(payload)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+
+        pkgbuild_copy = tmp_path / "PKGBUILD"
+        srcinfo_copy = tmp_path / ".SRCINFO"
+        pkgbuild_copy.write_text(pkgbuild_src.read_text(encoding="utf-8"), encoding="utf-8")
+        srcinfo_copy.write_text(srcinfo_src.read_text(encoding="utf-8"), encoding="utf-8")
+
+        def run_seal(*extra: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(seal_script),
+                    "--sdist",
+                    str(sdist),
+                    "--pkgbuild",
+                    str(pkgbuild_copy),
+                    "--srcinfo",
+                    str(srcinfo_copy),
+                    *extra,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+        # Unsealed placeholder fails --check.
+        pre_check = run_seal("--check")
+        assert pre_check.returncode == 1
+
+        # Sealing writes exact SHA-256 into both copies and passes --check.
+        seal_res = run_seal()
+        assert seal_res.returncode == 0, seal_res.stderr
+        assert f"sha256sums=('{expected_sha}')" in pkgbuild_copy.read_text(encoding="utf-8")
+        assert f"sha256sums = {expected_sha}" in srcinfo_copy.read_text(encoding="utf-8")
+        post_check = run_seal("--check")
+        assert post_check.returncode == 0, post_check.stderr
+
+        # Corrupted digest or SKIP is rejected by --check.
+        bad_text = pkgbuild_copy.read_text(encoding="utf-8").replace(expected_sha, "SKIP")
+        pkgbuild_copy.write_text(bad_text, encoding="utf-8")
+        skip_check = run_seal("--check")
+        assert skip_check.returncode == 1 and "SKIP" in skip_check.stderr
+
+        bad_hex = ("0" if expected_sha[0] != "0" else "1") + expected_sha[1:]
+        pkgbuild_copy.write_text(bad_text.replace("SKIP", bad_hex), encoding="utf-8")
+        mismatch_check = run_seal("--check")
+        assert mismatch_check.returncode == 1 and "mismatch" in mismatch_check.stderr.lower()
+
     def test_shell_scripts_pass_bash_syntax_check(self) -> None:
         bash = shutil.which("bash")
         if os.name != "posix" or not bash:
@@ -363,6 +428,8 @@ class TestGithubWorkflows:
             "python -m build",
             "packaging/build-deb.sh",
             "packaging/build-rpm.sh",
+            "packaging/seal-arch.py",
+            "--check",
             "SHA256SUMS",
             "sha256sum -c SHA256SUMS",
         ):

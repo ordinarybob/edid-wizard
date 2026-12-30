@@ -39,6 +39,24 @@
             return details;
         }
 
+        function installationHeadline(record) {
+            if (typeof record?.human_label === "string" && record.human_label.trim()) {
+                return record.human_label.trim();
+            }
+            const connector = record?.connector || "";
+            const base = record?.display_name && connector && !String(record.display_name).includes(connector)
+                ? `${connector} \u00b7 ${record.display_name}`
+                : (record?.display_name || connector || "Display");
+            const parts = [base];
+            if (record?.installed_at) parts.push(String(record.installed_at));
+            const state = typeof record?.summary === "string" && record.summary.trim()
+                ? record.summary.trim()
+                : (record?.pending_confirmation ? "Pending trial" : "Installed");
+            parts.push(state);
+            if (!record?.effective_hex) parts.push("No current EDID");
+            return parts.join(" \u00b7 ");
+        }
+
         function describeDraft(data) {
             const model = data.document?.display_name || data.parsed?.base?.monitor_name ||
                 [data.parsed?.base?.manufacturer_id, data.parsed?.base?.model_code].filter(Boolean).join(" ") || "EDID";
@@ -148,7 +166,8 @@
             const choices = [];
             const selected = () => choices.filter(c => c.box.checked).map(c => c.record);
             for (const record of eligible) {
-                const label = ui.node("label", null, "workspace-option workspace-removal");
+                const row = ui.node("div", null, "workspace-option workspace-removal");
+                const label = ui.node("label");
                 const box = ui.node("input");
                 box.type = "checkbox";
                 box.value = record.connector;
@@ -160,10 +179,14 @@
                     status.textContent = total > 16 ? "Choose up to 16 displays in total." :
                         displays.size + " to install or replace, " + count + " to remove.";
                 });
-                label.append(box, " " + record.connector + " ", ui.node("code", record.installation_id, "workspace-digest"),
-                    record.pending_confirmation ? " Pending trial" : " Installed",
-                    record.effective_hex ? "" : " \u00b7 No current EDID");
-                content.append(label);
+                label.append(box, " " + installationHeadline(record));
+                row.append(label);
+                if (record.installation_id) {
+                    const idDetail = ui.node("small", "ID: ", "workspace-digest");
+                    idDetail.append(ui.node("code", record.installation_id));
+                    row.append(" ", idDetail);
+                }
+                content.append(row);
             }
             const action = await ui.dialog({
                 title: "Choose startup overrides to remove", content, wide: true,
@@ -197,7 +220,10 @@
             const combinable = marked.every(record => record.installed_method === "systemd");
             for (const record of marked) {
                 const row = ui.node("article", null, "workspace-draft");
-                row.append(ui.node("h3", record.connector + " · marked for removal"),
+                const markedTitle = typeof record.human_label === "string" && record.human_label.trim()
+                    ? record.human_label.trim() + " · marked for removal"
+                    : record.connector + " · marked for removal";
+                row.append(ui.node("h3", markedTitle),
                     ui.node("p", record.installed_method + " installation"));
                 const tech = renderTechnical([
                     {label: "Installation ID", value: record.installation_id, copyLabel: "Copy"},

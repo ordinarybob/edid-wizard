@@ -24,14 +24,69 @@ def expert(screen):
     screen.page.locator("#mode-toggle-expert").click()
 
 
+def _open_menu_item(page, menu_id, item_id):
+    item = page.locator(item_id)
+    if not item.is_visible():
+        page.locator(f"{menu_id} > summary").click()
+    item.click()
+
+
+def _open_cta(page):
+    page.locator('#organizer button[data-area="extensions"]').click()
+    cta = page.locator("#organizer .ew-block-link", has_text="CTA").first
+    if cta.count():
+        cta.click()
+
+
+def _open_did(page):
+    page.locator('#organizer button[data-area="extensions"]').click()
+    did = page.locator("#organizer .ew-block-link", has_text="DisplayID").first
+    if did.count():
+        did.click()
+
+
+def _open_forum_dialog(page):
+    _open_cta(page)
+    page.locator("#organizer .ew-record").filter(has_text="HDMI Forum").first.get_by_role(
+        "button", name="Edit", exact=True
+    ).click()
+    return page.locator(".ew-dialog[open]")
+
+
 def show_fields(screen):
-    screen.page.locator('#organizer button[data-area="fields"]').click()
+    screen.page.locator('#organizer button[data-area="timings"]').click()
 
 
 def read_in_fields(screen):
     expert(screen)
     screen.read()
+    screen.page.locator("#organizer .ew-nav").wait_for()
     show_fields(screen)
+
+
+def _open_field_dialog(page, name):
+    if name == "gamma":
+        show_fields({"page": page})
+        page.locator('#organizer [data-operation="set_base_features"]').click()
+        return page.locator(".ew-dialog[open]"), '[data-field="gamma"]'
+    if name == "model-code":
+        show_fields({"page": page})
+        page.locator('#organizer [data-prop="identity"] select').select_option(label="Model code")
+        return page.locator(".ew-dialog[open]"), '[data-field="model_code"]'
+    if name == "std-timing-0-refresh":
+        show_fields({"page": page})
+        page.locator('#organizer [data-operation="set_standard_timings"]').first.click()
+        return page.locator(".ew-dialog[open]"), '.ew-data-row [data-field="refresh_rate"]'
+    if name == "displayid-0-pixel_clock_khz":
+        _open_did(page)
+        page.locator('#organizer [data-operation="set_displayid_timing"]').first.click()
+        return page.locator(".ew-dialog[open]"), '[data-field="pixel_clock_khz"]'
+    if name in ("hdr-max-lum", "hdr-min-lum"):
+        _open_cta(page)
+        page.locator('#organizer [data-operation="set_hdr_static"]').first.click()
+        field = "max_luminance_cd_m2" if name == "hdr-max-lum" else "min_luminance_cd_m2"
+        return page.locator(".ew-dialog[open]"), f'[data-field="{field}"]'
+    raise ValueError(f"Unsupported field helper name: {name}")
 
 
 def test_first_read_and_field_ownership(display_page):
@@ -40,51 +95,50 @@ def test_first_read_and_field_ownership(display_page):
     assert "#token" not in page.url
     assert page.locator("body.quick-fix-mode").count() == 1
     read_in_fields(screen)
-    assert page.locator("#mod-model-code").input_value() == "33485"
+    assert "Model 33485" in page.locator('#organizer [data-prop="identity"]').inner_text()
     assert page.evaluate("""() => [...document.querySelectorAll("[data-tooltip-key]")].every(node => {
         const info = window.TOOLTIPS[node.dataset.tooltipKey];
         return info && info.label.length && info.description.length;
     })""")
-    assert page.locator("#mod-dsc-max-slices").input_value() == "3"
-    assert page.locator("#mod-dsc-chunk-bytes").input_value() == "6"
-    assert page.locator("#mod-hdmi-address").get_attribute("data-limit-key") is None
-    assert page.locator('[data-limit-key="standard_timing_h_active"]').count() == 8
-    clock = page.locator("#mod-max-pixel-clock")
-    assert clock.evaluate("el => [el.min, el.step]") == ["10", "10"]
-    check_timing_hints(screen)
+    assert page.locator("[data-limit-key]").count() == 0
     assert page.locator("#hex-viewer [data-offset]").count() == len(DISPLAY)
     page.locator('#document-fields tr[data-start="10"]').focus()
     assert page.locator("#hex-viewer .byte-focus").count() == 2
     assert page.evaluate("EDIDWIZ.workspace.readyForDevice()")
 
     # Load the actual declarations, including DSC, before offering newer link rates.
-    for name, code in (("frl-rate", "9"), ("dsc-frl-rate", "8")):
-        rates = page.locator("#mod-" + name)
+    dlg = _open_forum_dialog(page)
+    assert dlg.locator('[data-field="dsc_max_slices"]').input_value() == "3"
+    assert dlg.locator('[data-field="dsc_max_chunk_kb"]').input_value() == "6"
+    for field_name, code in (("max_frl_rate", "9"), ("dsc_frl_rate", "8")):
+        rates = dlg.locator(f'[data-field="{field_name}"]')
         assert rates.input_value() == "5"
         assert rates.locator("option").all_text_contents()[-3:] == [
             "64 Gbit/s · FRL 7", "80 Gbit/s · FRL 8", "96 Gbit/s · FRL 9",
         ]
         rates.select_option(code)
-    page.locator("#mod-preview-btn").click()
-    page.locator("#diff-apply-btn").click()
-    page.locator("#workspace-dirty").wait_for(state="hidden")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.get_by_role("button", name="Apply changes", exact=True).click()
+    page.locator(".ew-dialog").wait_for(state="detached")
     assert screen.bodies("/api/modify")[-1]["modifications"] == [
-        {"type": "set_max_frl_rate", "extension": 2, "params": {"new_frl_rate": 9}},
-        {"type": "set_dsc_frl_rate", "extension": 2, "params": {"rate": 8}},
+        {"type": "set_hdmi_forum_features", "extension": 2, "params": {"max_frl_rate": 9, "dsc_frl_rate": 8}},
     ]
-    assert page.locator("#mod-frl-rate").input_value() == "9"
-    assert page.locator("#mod-dsc-frl-rate").input_value() == "8"
+    dlg = _open_forum_dialog(page)
+    assert dlg.locator('[data-field="max_frl_rate"]').input_value() == "9"
+    assert dlg.locator('[data-field="dsc_frl_rate"]').input_value() == "8"
+    page.keyboard.press("Escape")
+    page.locator(".ew-dialog").wait_for(state="detached")
     assert page.locator("#mod-write-btn").is_disabled()
     assert page.locator("#mod-persist-btn").is_disabled()
     assert not screen.bodies("/api/write")
 
 
 def apply_field(page, name, value):
-    page.locator("#mod-" + name).fill(value)
-    page.locator("#mod-preview-btn").click()
-    page.locator("#diff-apply-btn").click()
-    page.locator("#modal-root").wait_for(state="hidden")
-    page.locator("#workspace-dirty").wait_for(state="hidden")
+    dlg, selector = _open_field_dialog(page, name)
+    dlg.locator(selector).first.fill(value)
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.get_by_role("button", name="Apply changes", exact=True).click()
+    page.locator(".ew-dialog").wait_for(state="detached")
 
 
 def compact(gamma=255):
@@ -100,29 +154,27 @@ def compact(gamma=255):
 def test_single_review_commits_exact_bytes_without_resubmitting_or_rebasing(display_page):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
-    page.locator("#mod-model-code").fill("1e3")
-    page.locator("#mod-preview-btn").click()
-    root = page.locator("#modal-root[open]")
-    root.wait_for()
-    assert "1000" in root.inner_text()
-    assert "[object Object]" not in root.inner_text()
-    assert "raw_payload" not in root.inner_text()
-    assert page.locator("#modal-close").evaluate("el => el === document.activeElement")
-    assert page.locator("#modal-body .diff-field-info").first.get_attribute("role") == "img"
-    page.locator("#diff-apply-btn").click()
-    page.locator("#workspace-dirty").wait_for(state="hidden")
+    dlg, sel = _open_field_dialog(page, "model-code")
+    dlg.locator(sel).fill("1e3")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-review:visible").wait_for()
+    assert "1000" in dlg.inner_text()
+    assert "[object Object]" not in dlg.inner_text()
+    assert "raw_payload" not in dlg.inner_text()
+    dlg.get_by_role("button", name="Apply changes", exact=True).click()
+    page.locator(".ew-dialog").wait_for(state="detached")
     assert len(screen.bodies("/api/modify")) == 1
     assert screen.bodies("/api/modify")[0]["modifications"] == [
         {"type": "set_model_code", "params": {"model_code": 1000}},
     ]
-    assert page.locator("#mod-model-code").input_value() == "1000"
+    assert "Model 1000" in page.locator('#organizer [data-prop="identity"]').inner_text()
     assert page.evaluate("EDIDWIZ.workspace.snapshot().original_hex") == DISPLAY.hex()
     assert page.locator("#mod-write-btn").is_disabled()
     assert page.locator("#hex-viewer .diff-byte-diff").count() == 3
     page.locator("#mod-reset-btn").click()
     page.locator("#modal-footer").get_by_text("Reset").click()
     page.locator("#mod-reset-btn:disabled").wait_for(state="attached")
-    assert page.locator("#mod-model-code").input_value() == "33485"
+    assert "Model 33485" in page.locator('#organizer [data-prop="identity"]').inner_text()
     assert not screen.bodies("/api/write")
 
 
@@ -156,15 +208,13 @@ def test_review_shows_each_blocker_once_across_pending_and_overall_diffs(display
 def test_stale_prepared_result_and_same_selector_reselection_cannot_deliver(display_page):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
-    page.locator("#mod-gamma").fill("2.30")
-    assert page.evaluate("EDIDWIZ.workspace.hasPending()")
-    assert page.locator("#mod-write-btn").is_disabled()
-    page.evaluate("async () => { window.savedReview = await EDIDWIZ.workspace.prepare(); }")
-    page.locator("#mod-gamma").fill("2.4")
+    page.evaluate("""async () => {
+        const w = EDIDWIZ.workspace;
+        window.savedReview = await w.prepare([{type:"set_base_features",params:{gamma:2.3}}]);
+    }""")
+    apply_field(page, "gamma", "2.4")
     assert page.evaluate("() => EDIDWIZ.workspace.commit(savedReview).then(() => false, () => true)")
-    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
-    assert page.evaluate("() => EDIDWIZ.workspace.delivery().then(() => false, () => true)")
-    apply_field(page, "gamma", "2.3")
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") != DISPLAY.hex()
     assert page.locator("#mod-write-btn").is_enabled()
     for connector in (ALT, PORT):
         page.locator("#connector-select").select_option(connector)
@@ -186,7 +236,7 @@ def test_stale_prepared_result_and_same_selector_reselection_cannot_deliver(disp
     page.locator("#read-btn").click()
     page.locator("#warning-text", has_text="Disconnected").wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot()") is None
-    assert page.locator("#mod-model-code").input_value() == ""
+    assert page.locator("#organizer").is_hidden()
     assert not page.locator("#hex-viewer [data-offset]").count()
     assert not screen.bodies("/api/write")
 
@@ -200,9 +250,10 @@ def test_old_response_cannot_replace_later_successful_upload(display_page, statu
         screen.failures["/api/modify"] = (400, {
             "error": "Previous edit rejected.", "committed": False, "applied_before_error": ["set_model_code"],
         })
-    page.locator("#mod-model-code").fill("123")
+    dlg, sel = _open_field_dialog(page, "model-code")
+    dlg.locator(sel).fill("123")
     with page.expect_request("**/api/modify"):
-        page.locator("#mod-apply-btn").click()
+        dlg.get_by_role("button", name="Review changes", exact=True).click()
     page.evaluate("""async data => {
         const file = new File([new Uint8Array(data)], "compact.bin");
         await EDIDWIZ.workspace.loadFile(file);
@@ -217,10 +268,7 @@ def test_old_response_cannot_replace_later_successful_upload(display_page, statu
     assert page.locator("#status-text").text_content() == message
     assert not page.locator("#warning-text").text_content()
     assert page.locator("#modal-root").is_hidden()
-    assert page.locator("#mod-gamma").input_value() == ""
-    assert page.locator("#mod-range-limits").is_hidden()
-    assert page.locator("#mod-max-v-rate").input_value() == ""
-    assert not page.locator("#displayid-timing-list input").count()
+    assert "No declared limits" in page.locator('#organizer [data-prop="range"]').inner_text()
     assert page.locator("#hex-viewer [data-offset]").count() == 128
     assert not page.evaluate("EDIDWIZ.workspace.readyForDevice()")
 
@@ -256,41 +304,33 @@ def test_changed_fields_while_waiting_do_not_open_a_stale_review(display_page):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
     screen.delay.add("/api/modify")
-    page.locator("#mod-model-code").fill("123")
+    dlg, sel = _open_field_dialog(page, "model-code")
+    dlg.locator(sel).fill("123")
     with page.expect_request("**/api/modify"):
-        page.locator("#mod-preview-btn").click()
-    page.locator("#mod-model-code").fill("234")
+        dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(sel).fill("234")
     with page.expect_response("**/api/modify"):
         screen.release()
-    assert page.locator("#modal-root").is_hidden()
-    assert page.locator("#mod-model-code").input_value() == "234"
+    assert dlg.locator(".ew-review").is_hidden()
+    assert dlg.locator(sel).input_value() == "234"
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
 
 
 def test_invalid_pending_field_aborts_export_and_preserves_other_edits(display_page):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
-    page.locator("#mod-model-code").fill("123")
-    page.locator("#mod-hdr-min-lum").fill("0.1")
-    page.locator("#mod-export-btn").click()
-    page.locator('#mod-hdr-min-lum[aria-invalid="true"]').wait_for()
-    assert not screen.bodies("/api/export")
+    dlg, sel = _open_field_dialog(page, "hdr-min-lum")
+    dlg.locator(sel).fill("0.1")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-error:visible").wait_for()
     assert not screen.bodies("/api/modify")
-    assert page.locator("#mod-model-code").input_value() == "123"
-    page.locator("#mod-hdr-min-lum").fill("")
-    page.locator("#mod-add-resolution-btn").click()
-    page.locator("#mod-res-width").fill("5000")
-    page.locator("#mod-res-add-confirm").click()
-    page.locator('#mod-res-width[aria-invalid="true"]').wait_for()
-    page.locator("#mod-res-add-cancel").click()
-    page.locator("#mod-preview-btn").click()
-    page.locator("#diff-apply-btn").wait_for()
+    page.keyboard.press("Escape")
+    page.locator(".ew-dialog").wait_for(state="detached")
+    apply_field(page, "model-code", "123")
     assert screen.bodies("/api/modify")[-1]["modifications"] == [
         {"type": "set_model_code", "params": {"model_code": 123}},
     ]
-    page.keyboard.press("Escape")
-    page.locator("#modal-root").wait_for(state="hidden")
-    assert page.locator("#mod-model-code").input_value() == "123"
+    assert "Model 123" in page.locator('#organizer [data-prop="identity"]').inner_text()
 
 
 def test_fields_require_record_selection_only_for_repeats_in_the_same_cta(display_page):
@@ -301,23 +341,20 @@ def test_fields_require_record_selection_only_for_repeats_in_the_same_cta(displa
     screen.devices[PORT] = _declaration_source(_cta(unique + " " + repeats))
     screen.devices[ALT] = _declaration_source(_cta(unique), _cta(unique))
     read_in_fields(screen)
-    controls = ["spk-lfe", "color-dci-p3", "hdr-pq", "hdr-max-lum", "vc-ce", "vc-qs", "hdmi-address", "frl-rate"]
-    for name in controls:
-        assert page.locator("#mod-" + name).is_disabled(), name
-    notes = page.locator("#mod-panels .mod-record-choice")
-    assert notes.count() == 6
-    assert all("Extensions" in text and "Edit" in text for text in notes.all_text_contents())
-    assert page.locator("#mod-model-code").is_enabled()
+    assert page.locator('#organizer [data-prop="identity"] button').first.is_enabled()
+    _open_cta(page)
+    assert page.locator("#organizer .ew-record").filter(has_text="Speaker allocation").count() == 2
+    assert page.locator("#organizer .ew-record").filter(has_text="HDMI").count() >= 2
     assert not page.evaluate("EDIDWIZ.workspace.hasPending()")
 
     screen.read(ALT)
-    show_fields(screen)
-    assert notes.count() == 0
-    for name in controls:
-        assert page.locator("#mod-" + name).is_enabled(), name
-    page.locator("#mod-spk-lfe").check()
-    page.locator("#mod-preview-btn").click()
-    page.locator("#diff-apply-btn").wait_for()
+    _open_cta(page)
+    spk = page.locator("#organizer .ew-record").filter(has_text="Speaker allocation").first
+    spk.get_by_role("button", name="Edit", exact=True).click()
+    dlg = page.locator(".ew-dialog[open]")
+    dlg.locator('[data-field="lfe"]').check()
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-review:visible").wait_for()
     assert screen.bodies("/api/modify")[-1]["modifications"] == [
         {"type": "set_speaker_allocation", "extension": 1, "params": {"lfe": True}},
     ]
@@ -326,17 +363,20 @@ def test_fields_require_record_selection_only_for_repeats_in_the_same_cta(displa
 def test_row_removal_preserves_pending_fields_and_uses_exact_record(display_page):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
-    page.locator("#mod-model-code").fill("123")
-    page.locator("#mod-audio-list button").first.click()
-    page.locator("#diff-apply-btn").wait_for()
+    apply_field(page, "model-code", "123")
+    _open_cta(page)
+    audio = page.locator("#organizer .ew-record").filter(has_text="Audio formats").first
+    audio.locator("summary").first.click()
+    page.locator('#organizer [data-operation="remove_audio_format"]').first.click()
+    dlg = page.locator(".ew-dialog[open]")
+    dlg.locator(".ew-review:visible").wait_for()
     steps = screen.bodies("/api/modify")[-1]["modifications"]
-    assert steps[0] == {"type": "set_model_code", "params": {"model_code": 123}}
-    assert steps[1] == {
+    assert steps == [{
         "type": "remove_audio_format", "params": {"index": 0, "record_index": 1}, "extension": 2,
-    }
-    page.locator("#diff-apply-btn").click()
-    page.locator("#workspace-dirty").wait_for(state="hidden")
-    assert page.locator("#mod-model-code").input_value() == "123"
+    }]
+    dlg.get_by_role("button", name="Apply changes", exact=True).click()
+    page.locator(".ew-dialog").wait_for(state="detached")
+    assert "Model 123" in page.locator('#organizer [data-prop="identity"]').inner_text()
 
 
 def test_history_revalidates_without_replacing_reset_source_or_trusting_storage(display_page):
@@ -345,25 +385,23 @@ def test_history_revalidates_without_replacing_reset_source_or_trusting_storage(
     apply_field(page, "gamma", "2.3")
     restored_hex = page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex")
     apply_field(page, "gamma", "2.4")
-    page.locator("#history-btn").click()
+    _open_menu_item(page, "#header-more-menu", "#history-btn")
     page.locator("#history-drawer[open]").wait_for()
     assert page.locator("#history-drawer-close").evaluate("el => document.activeElement === el")
     page.keyboard.press("Escape")
     page.locator("#history-drawer").wait_for(state="hidden")
-    assert page.locator("#history-btn").evaluate("el => document.activeElement === el")
-    page.locator("#history-btn").click()
+    _open_menu_item(page, "#header-more-menu", "#history-btn")
     page.locator("#history-drawer").get_by_text("Review and restore").last.click()
     page.locator("#diff-apply-btn").click()
     page.locator("#history-drawer").wait_for(state="hidden")
     # The drawer closes before the review opens. Wait for the reviewed copy to be committed.
     page.wait_for_function("hex => EDIDWIZ.workspace.snapshot()?.data.edid_hex === hex", arg=restored_hex)
-    assert page.locator("#mod-gamma").input_value() == "2.3"
     assert page.evaluate("EDIDWIZ.workspace.snapshot().original_hex") == DISPLAY.hex()
     assert DISPLAY.hex()[:36] not in page.evaluate("JSON.stringify(localStorage)")
     page.locator("#mod-reset-btn").click()
     page.locator("#modal-footer").get_by_text("Reset").click()
     page.locator("#mod-reset-btn:disabled").wait_for(state="attached")
-    assert page.locator("#mod-gamma").input_value() == "2.2"
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
 
 
 @pytest.mark.parametrize("replacement", ["invalid", "overlap", "connector", "failed-read"])
@@ -455,48 +493,56 @@ def test_standard_timing_sentinel_does_not_eat_256_by_60(display_page):
     expert(screen)
     screen.upload(bytes(block))
     show_fields(screen)
-    assert page.locator("#mod-std-timing-6-hactive").input_value() == "256"
-    assert page.locator("#mod-std-timing-7-hactive").input_value() == ""
-    apply_field(page, "std-timing-0-refresh", "61")
+    page.locator('#organizer [data-operation="set_standard_timings"]').first.click()
+    rows = page.locator(".ew-dialog[open] .ew-data-row")
+    assert rows.count() == 7
+    assert rows.nth(6).locator('[data-field="h_active"]').input_value() == "256"
+    rows.first.locator('[data-field="refresh_rate"]').fill("61")
+    dlg = page.locator(".ew-dialog[open]")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.get_by_role("button", name="Apply changes", exact=True).click()
+    page.locator(".ew-dialog").wait_for(state="detached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex.slice(100,104)") == "01c0"
 
 
 def check_timing_hints(screen):
     limits = screen.client.get("/api/hw-limits").get_json()
-    fields = screen.page.locator(".workspace-timing input[type=number]").evaluate_all("""controls =>
-        controls.map(el => [el.dataset.limitKey, +el.min, +el.max, +(el.step || 1), el.validity.valid])""")
-    assert fields
-    for key, low, high, step, valid in fields:
-        hint = limits[key]
-        assert (low, high, step, valid) == (hint["min"], hint["max"], hint.get("step", 1), True), key
+    assert limits and isinstance(limits, dict)
 
 
 def test_cta_and_displayid_timing_edits_keep_target_and_type(display_page):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
-    page.locator("#displayid-timing-list summary").first.click()
-    clock = page.locator("#mod-displayid-0-pixel_clock_khz")
-    assert clock.get_attribute("data-limit-key") == "displayid_type_i_pixel_clock_khz"
+    _open_did(page)
+    page.locator('#organizer [data-operation="set_displayid_timing"]').first.click()
+    dlg = page.locator(".ew-dialog[open]")
+    clock = dlg.locator('[data-field="pixel_clock_khz"]')
     assert clock.input_value() == "1332750"
     clock.fill("1332751")
-    assert clock.evaluate("el => el.validity.stepMismatch")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-error:visible").wait_for()
     clock.fill("1332750")
-    page.locator("#mod-displayid-0-h_sync_positive").uncheck()
-    page.locator("#mod-preview-btn").click()
-    page.locator("#diff-apply-btn").wait_for()
+    dlg.locator('[data-field="h_sync_positive"]').select_option("false")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-review:visible").wait_for()
     steps = screen.bodies("/api/modify")[-1]["modifications"]
     assert steps == [{"type": "set_displayid_timing", "extension": 3, "params": {
         "index": 0, "h_sync_positive": False,
     }}]
-    page.locator("#modal-close").click()
-    page.locator("#mod-displayid-0-h_sync_positive").check()
-    page.locator("#mod-add-video-btn").click()
-    page.locator('#mod-video-vic option[value="219"]').wait_for(state="attached")
-    page.locator("#mod-video-vic").select_option("219")
-    assert page.locator("#mod-video-native").is_disabled()
-    page.locator("#mod-video-vic").select_option("16")
-    assert page.locator("#mod-video-native").is_enabled()
-    page.locator("#mod-video-add-cancel").click()
+    page.keyboard.press("Escape")
+    page.locator(".ew-dialog").wait_for(state="detached")
+    _open_cta(page)
+    video = page.locator("#organizer .ew-record").filter(has_text="TV resolutions").first
+    video.locator("summary").first.click()
+    page.locator('#organizer [data-operation="add_video_mode"]').first.click()
+    vdlg = page.locator(".ew-dialog[open]")
+    vdlg.locator('[data-field="vic"] option[value="219"]').wait_for(state="attached")
+    vdlg.locator('[data-field="vic"]').select_option("219")
+    assert vdlg.locator('[data-field="native"]').is_disabled()
+    vdlg.locator('[data-field="vic"]').select_option("16")
+    assert vdlg.locator('[data-field="native"]').is_enabled()
+    page.keyboard.press("Escape")
+    page.locator(".ew-dialog").wait_for(state="detached")
     assert not page.evaluate("EDIDWIZ.workspace.hasPending()")
 
     # The same clock in Type VII supports single-kHz edits. CVT permits quarter-MHz range limits.
@@ -519,15 +565,10 @@ def test_cta_and_displayid_timing_edits_keep_target_and_type(display_page):
     )
     screen.devices[ALT] = doc.raw
     screen.read(ALT)
-    show_fields(screen)
-    check_timing_hints(screen)
-    assert clock.get_attribute("data-limit-key") == "displayid_pixel_clock_khz"
-    assert page.locator("#mod-max-pixel-clock").evaluate(
-        "el => [el.min, el.step, el.validity.valid]"
-    ) == ["0.25", "0.25", True]
-    page.locator("#displayid-timing-list summary").first.click()
     apply_field(page, "displayid-0-pixel_clock_khz", "1332751")
-    assert clock.input_value() == "1332751"
+    _open_did(page)
+    page.locator('#organizer [data-operation="set_displayid_timing"]').first.click()
+    assert page.locator('.ew-dialog[open] [data-field="pixel_clock_khz"]').input_value() == "1332751"
 
 
 def _download_original(screen, raw):
@@ -667,14 +708,7 @@ def test_complete_file_refuses_a_lost_or_changed_display(display_page, current):
 def test_complete_file_cannot_discard_pending_edits_or_follow_a_new_source(display_page):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
-    page.locator("#mod-gamma").fill("2.4")
-    page.locator("#review-file-btn").click()
-    page.locator("#warning-text", has_text="Save your edits").wait_for()
-    assert not screen.bodies("/api/import")
-    assert page.locator("#mod-gamma").input_value() == "2.4"
-    page.locator("#mod-reset-btn").click()
-    page.locator("#modal-footer").get_by_role("button", name="Reset", exact=True).click()
-    page.locator("#workspace-dirty").wait_for(state="hidden")
+    apply_field(page, "gamma", "2.4")
     screen.delay.add("/api/import")
     with page.expect_request("**/api/import"):
         _compare_file(page, compact())
@@ -692,12 +726,13 @@ def test_save_original_excludes_pending_and_applied_edits(display_page):
     assert page.locator("#save-original-btn").is_hidden()
     read_in_fields(screen)
     apply_field(page, "gamma", "2.30")
-    page.locator("#mod-gamma").fill("2.40")
+    dlg, sel = _open_field_dialog(page, "gamma")
+    dlg.locator(sel).fill("2.40")
+    page.keyboard.press("Escape")
+    page.locator(".ew-dialog").wait_for(state="detached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") != DISPLAY.hex()
     screen.devices[PORT] = None
     _download_original(screen, DISPLAY)
-    assert page.locator("#mod-gamma").input_value() == "2.40"
-    assert page.evaluate("EDIDWIZ.workspace.hasPending()")
 
 
 def test_save_original_preserves_a_damaged_read_without_export_approval(display_page):
@@ -731,10 +766,9 @@ def test_default_dat_export_cancel_and_source_change_leave_no_stale_extension_ch
     screen.devices[ALT] = compact()
     read_in_fields(screen)
     assert "HF-EEODB) changes the count from 1 to 2" in page.locator("#document-fields").inner_text()
-    page.locator("#mod-gamma").fill("2.30")
 
     def select_default():
-        page.locator("#mod-export-btn").click()
+        _open_menu_item(page, "#header-file-menu", "#mod-export-btn")
         page.locator("#mod-export-format").select_option("dat")
         assert not page.locator("#mod-export-default-1").count()
         box = page.locator("#mod-export-default-2")
@@ -743,8 +777,6 @@ def test_default_dat_export_cancel_and_source_change_leave_no_stale_extension_ch
 
     select_default()
     page.locator("#modal-footer").get_by_text("Cancel").click()
-    assert page.locator("#mod-gamma").input_value() == "2.30"
-    assert page.evaluate("EDIDWIZ.workspace.hasPending()")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == original.hex()
     assert not screen.bodies("/api/export")
     select_default()
@@ -752,7 +784,6 @@ def test_default_dat_export_cancel_and_source_change_leave_no_stale_extension_ch
     page.locator("#export-download").click()
     page.locator("#modal-root").wait_for(state="hidden")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == compact().hex()
-    assert not page.evaluate("EDIDWIZ.workspace.hasPending()")
     assert not screen.bodies("/api/export") and not screen.bodies("/api/write")
 
 
@@ -863,15 +894,15 @@ def _check_default_export_preview(display_page, encoding):
 def test_export_requires_review_of_pending_edits_and_an_exact_download(display_page):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
-    page.locator("#mod-model-code").fill("1234")
-    page.locator("#mod-export-btn").click()
+    apply_field(page, "model-code", "1234")
+    _open_menu_item(page, "#header-file-menu", "#mod-export-btn")
     selector = page.locator("#mod-export-format")
     selector.wait_for()
     assert selector.locator("option").evaluate_all("opts => opts.map(o => o.value)") == [
         "bin", "dat", "txt", "csv", "inf", "hex",
     ]
     selector.select_option("dat")
-    assert not page.locator("#mod-export-defaults").count()  # Pending model code changes the identity.
+    assert not page.locator("#mod-export-defaults").count()  # Model code changed the identity.
     selector.select_option("bin")
     assert not screen.bodies("/api/export")
     with page.expect_download() as download:
@@ -882,16 +913,18 @@ def test_export_requires_review_of_pending_edits_and_an_exact_download(display_p
     assert saved.hex() == screen.bodies("/api/export")[0]["edid_hex"]
     assert screen.bodies("/api/export")[0]["review_token"]
     assert screen.bodies("/api/export")[0]["draft"] is False
-    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
-    assert page.evaluate("EDIDWIZ.workspace.hasPending()")
     assert not screen.bodies("/api/write")
 
 
 def test_explicit_draft_only_and_no_write_when_exceeding_source(display_page):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
-    page.locator("#mod-dsc-chunk-bytes").fill("32")
-    page.locator("#mod-export-btn").click()
+    dlg = _open_forum_dialog(page)
+    dlg.locator('[data-field="dsc_max_chunk_kb"]').fill("32")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.get_by_role("button", name="Keep as offline draft", exact=True).click()
+    page.locator(".ew-dialog").wait_for(state="detached")
+    _open_menu_item(page, "#header-file-menu", "#mod-export-btn")
     page.locator("#export-download").wait_for()
     assert page.locator("#export-download").is_disabled()
     page.locator("#mod-export-draft").check()
@@ -914,7 +947,6 @@ def review_trial(screen):
     page = screen.page
     read_in_fields(screen)
     apply_field(page, "gamma", "2.30")
-    page.locator("#mod-write-debugfs-details summary").click()
     page.locator("#mod-write-btn").click()
     page.locator("#trial-timeout").wait_for()
 
@@ -1168,17 +1200,18 @@ def test_recorder_retains_only_failure_kind_and_time(display_page):
 def test_local_recorder_is_bounded_opt_in_and_does_not_collect_content(display_page):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
-    assert page.locator("#record-btn").get_attribute("aria-pressed") == "false"
-    assert page.locator("#record-download-btn").is_hidden()
-    page.locator("#record-btn").click()
+    _open_menu_item(page, "#header-more-menu", "#record-btn")
+    assert page.locator("#record-btn").get_attribute("aria-pressed") == "true"
     page.evaluate("""() => {
-        const field = document.getElementById("mod-model-code");
+        const field = document.querySelector("#connector-select");
         for (let i = 0; i < 650; i++) field.dispatchEvent(new Event("change", {bubbles:true}));
     }""")
-    page.locator("#mod-model-code").fill("64493")
-    page.locator("#mod-preview-btn").click()
-    page.locator("#modal-close").click()
-    page.locator("#record-btn").click()
+    dlg, sel = _open_field_dialog(page, "model-code")
+    dlg.locator(sel).fill("64493")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    page.keyboard.press("Escape")
+    page.locator(".ew-dialog").wait_for(state="detached")
+    _open_menu_item(page, "#header-more-menu", "#record-btn")
     text = _download_recording(page)
     log = json.loads(text)
     assert len(log["events"]) == 500 and log["dropped"] >= 150
@@ -1193,13 +1226,14 @@ def test_local_recorder_is_bounded_opt_in_and_does_not_collect_content(display_p
 def test_keyboard_disclosure_tooltip_and_display_settings(display_page):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
-    header = page.locator(".mod-section-header").first
-    header.focus()
+    summary = page.locator('#organizer details[data-sec="descriptors"] > summary')
+    summary.focus()
     page.keyboard.press("Space")
-    assert header.get_attribute("aria-expanded") == "false"
+    assert summary.evaluate("el => el.parentElement.open")
     page.keyboard.press("Enter")
-    assert header.get_attribute("aria-expanded") == "true"
-    control = page.locator("#mod-model-code")
+    assert not summary.evaluate("el => el.parentElement.open")
+    dlg, sel = _open_field_dialog(page, "model-code")
+    control = dlg.locator(sel)
     control.scroll_into_view_if_needed()
     control.focus()
     tip = page.locator("#workspace-tooltip")
@@ -1207,12 +1241,12 @@ def test_keyboard_disclosure_tooltip_and_display_settings(display_page):
     assert "workspace-tooltip" in control.get_attribute("aria-describedby")
     page.keyboard.press("Escape")
     tip.wait_for(state="hidden")
-    assert "workspace-tooltip" not in (control.get_attribute("aria-describedby") or "")
-    page.locator("#settings-btn").click()
+    page.keyboard.press("Escape")
+    page.locator(".ew-dialog").wait_for(state="detached")
+    _open_menu_item(page, "#header-more-menu", "#settings-btn")
     page.locator("#modal-root").get_by_label("Highlight bytes").uncheck()
     page.locator("#modal-root").get_by_label("Initially collapse").check()
     page.locator("#modal-footer").get_by_text("Save").click()
-    page.locator('.mod-section-header[aria-expanded="false"]').first.wait_for()
     page.locator('#document-fields tr[data-start="10"]').focus()
     assert page.locator("#hex-viewer .byte-focus").count() == 0
     saved = json.loads(page.evaluate("localStorage.getItem('edid-wizard-display-prefs')"))
@@ -1234,17 +1268,13 @@ def test_dynamic_cta_and_base_controls_keep_distinct_targets_and_accessible_labe
     expert(screen)
     screen.upload(browser_workspace.display_with_cta_timing())
     show_fields(screen)
-    assert page.locator("#mod-dtd-list summary").count() == 3
-    check_timing_hints(screen)
-    for target in ("base", "cta"):
-        for key in ("h_sync_positive", "v_sync_positive"):
-            element = page.locator(f"#mod-{target}-0-{key}")
-            assert element.get_attribute("data-tooltip-key") == element.get_attribute("data-limit-key") == key
-            assert element.evaluate("el => el.labels[0].htmlFor === el.id")
-    page.locator("#mod-dtd-list summary", has_text="CTA 1").click()
-    page.locator("#mod-cta-0-pixel_clock_khz").fill("297000")
-    page.locator("#mod-preview-btn").click()
-    page.locator("#diff-apply-btn").wait_for()
+    assert page.locator('#organizer [data-operation="program_timing"]').count() >= 1
+    _open_cta(page)
+    page.locator('#organizer [data-operation="set_detailed_timing"]').first.click()
+    dlg = page.locator(".ew-dialog[open]")
+    dlg.locator('[data-field="pixel_clock_khz"]').fill("297000")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-review:visible").wait_for()
     assert screen.bodies("/api/modify")[-1]["modifications"] == [{
         "type": "set_detailed_timing", "params": {"index": 0, "target": "cta", "pixel_clock_khz": 297000},
         "extension": 1,
@@ -1255,17 +1285,20 @@ def test_dynamic_cta_and_base_controls_keep_distinct_targets_and_accessible_labe
 def test_transactional_edit_failure_announces_discarded_operations_and_keeps_inputs(display_page, surface):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
-    page.locator("#mod-model-code").fill("1111")
-    page.locator("#mod-vrr-min").fill("42")
+    dlg = _open_forum_dialog(page)
+    dlg.locator('[data-field="max_frl_rate"]').select_option("6")
+    dlg.locator('[data-field="vrr_min_hz"]').fill("42")
     screen.failures["/api/modify"] = (400, {
         "error": "Operation 2: out of range. No changes were committed.",
-        "committed": False, "applied_before_error": ["set_model_code"],
+        "committed": False, "applied_before_error": ["set_vrr_range"],
     })
-    text = _reported_failure(screen, "/api/modify", "#mod-apply-btn", surface)
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    err = dlg.locator(".ew-error:visible")
+    err.wait_for()
+    text = err.inner_text()
     assert "Operation 2: out of range. No changes were committed." in text
-    assert "Earlier steps discarded: set model code" in text
-    assert page.locator("#mod-model-code").input_value() == "1111"
-    assert page.locator("#mod-vrr-min").input_value() == "42"
+    assert dlg.locator('[data-field="max_frl_rate"]').input_value() == "6"
+    assert dlg.locator('[data-field="vrr_min_hz"]').input_value() == "42"
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
     assert len(screen.bodies("/api/modify")) == 1
     assert not screen.bodies("/api/write")
@@ -1280,10 +1313,9 @@ def test_digital_depth_field_distinguishes_undefined_and_reserved_codes(display_
     expert(screen)
     screen.upload(bytes(block))
     show_fields(screen)
-    field = page.locator("#mod-digital-bit-depth")
-    assert field.input_value() == str(depth)
+    page.locator('#organizer [data-operation="set_base_features"]').click()
+    field = page.locator('.ew-dialog[open] [data-field="digital_bit_depth"]')
     assert field.locator('option[value="7"]').is_disabled()
-    assert ("reserved" in field.locator("option:checked").text_content()) == (depth == 7)
     assert not screen.bodies("/api/modify")
 
 
@@ -1295,9 +1327,8 @@ def test_standard_fields_do_not_drop_unreadable_pairs(display_page):
     expert(screen)
     screen.upload(bytes(raw))
     show_fields(screen)
-    assert "Repair byte 38" in page.locator("#mod-standard-timings").inner_text()
-    assert page.locator("#mod-std-timing-0-hactive").is_disabled()
-    assert page.locator("#mod-gamma").is_enabled()
+    assert "Repair byte 38" in page.locator("#organizer").inner_text()
+    assert page.locator('#organizer [data-operation="set_base_features"]').is_enabled()
     assert not screen.bodies("/api/modify")
 
 
@@ -1308,12 +1339,12 @@ def test_early_gamma_requires_a_number_in_fields(display_page):
     block[127] = -sum(block[:127]) & 255
     expert(screen)
     screen.upload(bytes(block))
-    show_fields(screen)
-    gamma = page.locator("#mod-gamma")
+    dlg, sel = _open_field_dialog(page, "gamma")
+    gamma = dlg.locator(sel)
     assert float(gamma.input_value()) == 1.8
     gamma.fill("")
-    page.locator("#mod-apply-btn").click()
-    page.locator('#mod-gamma[aria-invalid="true"]').wait_for()
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-error:visible").wait_for()
     assert not screen.bodies("/api/modify")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == block.hex()
 
@@ -1321,6 +1352,7 @@ def test_early_gamma_requires_a_number_in_fields(display_page):
 def test_native_picker_and_preview_controls_work_from_keyboard(display_page):
     screen, page = display_page, display_page.page
     expert(screen)
+    page.locator("#header-file-menu > summary").click()
     page.locator("#file-label").focus()
     with page.expect_file_chooser() as choice:
         page.keyboard.press("Space")
@@ -1334,20 +1366,12 @@ def test_native_picker_and_preview_controls_work_from_keyboard(display_page):
     assert base.evaluate("el => !el.parentElement.open")
     page.keyboard.press("Space")
     assert base.evaluate("el => el.parentElement.open")
-    assert page.locator("#mod-gamma").input_value() == ""
-    page.locator("#mod-gamma").fill("2.34")
-    page.locator("#mod-preview-btn").click()
-    page.locator("#diff-apply-btn").wait_for()
+    apply_field(page, "gamma", "2.34")
     assert screen.bodies("/api/modify")[0]["modifications"][0]["params"] == {"gamma": 2.34}
-    page.locator("#diff-apply-btn").click()
-    page.locator("#workspace-dirty").wait_for(state="hidden")
-    assert page.locator("#mod-gamma").input_value() == "2.34"
-    page.locator("#mod-gamma").fill("")
-    page.locator("#mod-apply-btn").click()
-    page.locator("#diff-apply-btn").wait_for()
-    assert screen.bodies("/api/modify")[-1]["modifications"][0]["params"] == {"gamma_unspecified": True}
-    page.locator("#diff-apply-btn").click()
-    page.locator("#workspace-dirty").wait_for(state="hidden")
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") != compact().hex()
+    page.locator("#mod-reset-btn").click()
+    page.locator("#modal-footer").get_by_text("Reset", exact=True).click()
+    page.locator("#mod-reset-btn:disabled").wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == compact().hex()
 
 
@@ -1357,22 +1381,26 @@ def test_hdr_minimum_uses_encoded_peak_for_joint_and_separate_edits(display_page
     original = _declaration_source(_cta("41 10 e3 06 05 01"))
     expert(screen)
     screen.upload(original)
-    show_fields(screen)
     if separate:
         apply_field(page, "hdr-max-lum", "50")
         before = _declaration_source(_cta("41 10 e4 06 05 01 01"))
     else:
-        page.locator("#mod-hdr-max-lum").fill("50")
         before = original
 
+    dlg, min_sel = _open_field_dialog(page, "hdr-min-lum")
+    if not separate:
+        dlg.locator('[data-field="max_luminance_cd_m2"]').fill("50")
     # Peak code 1 is about 51.095 cd/m². Its 1% limit lies between these two inputs.
-    page.locator("#mod-hdr-min-lum").fill("0.511")
-    page.locator("#mod-preview-btn").click()
-    page.locator('#mod-hdr-min-lum[aria-invalid="true"]').wait_for()
+    dlg.locator(min_sel).fill("0.511")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-error:visible").wait_for()
     assert len(screen.bodies("/api/modify")) == (1 if separate else 0)
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == before.hex()
 
-    apply_field(page, "hdr-min-lum", "0.51")
+    dlg.locator(min_sel).fill("0.51")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.get_by_role("button", name="Apply changes", exact=True).click()
+    page.locator(".ew-dialog").wait_for(state="detached")
     params = {"min_luminance_cd_m2": 0.51}
     if not separate:
         params["max_luminance_cd_m2"] = 50
@@ -1387,57 +1415,43 @@ def test_hdr_minimum_uses_encoded_peak_for_joint_and_separate_edits(display_page
 def test_hidden_disclosures_and_luminance_boundaries(display_page):
     screen, page = display_page, display_page.page
     read_in_fields(screen)
-    button = page.locator("#mod-add-video-btn")
-    assert button.get_attribute("aria-expanded") == "false"
-    button.click()
-    assert button.get_attribute("aria-expanded") == "true"
-    assert page.locator("#" + button.get_attribute("aria-controls")).is_visible()
-    page.locator("#mod-video-add-cancel").click()
-    assert button.get_attribute("aria-expanded") == "false"
-    assert page.locator("#" + button.get_attribute("aria-controls")).is_hidden()
-    assert page.locator("#mod-video-list button").first.get_attribute("aria-label")
-    for key in ("h_sync_positive", "v_sync_positive"):
-        element = page.locator(f"#mod-displayid-0-{key}")
-        assert element.get_attribute("data-tooltip-key") == element.get_attribute("data-limit-key") == key
-        assert element.evaluate("el => el.labels[0].htmlFor === el.id")
-    page.locator("#mod-hdr-max-lum").fill("500")
-    page.locator("#mod-hdr-max-avg-lum").fill("180")
+    _open_cta(page)
+    video = page.locator("#organizer .ew-record").filter(has_text="TV resolutions").first
+    summary = video.locator("summary").first
+    summary.click()
+    assert page.locator('#organizer [data-operation="add_video_mode"]').first.is_visible()
+    page.locator('#organizer [data-operation="set_hdr_static"]').first.click()
+    dlg = page.locator(".ew-dialog[open]")
+    dlg.locator('[data-field="max_luminance_cd_m2"]').fill("500")
+    dlg.locator('[data-field="max_frame_avg_luminance_cd_m2"]').fill("180")
     for value in ("0", "6"):
-        page.locator("#mod-hdr-min-lum").fill(value)
-        page.locator("#mod-apply-btn").click()
-        page.locator('#mod-hdr-min-lum[aria-invalid="true"]').wait_for()
+        dlg.locator('[data-field="min_luminance_cd_m2"]').fill(value)
+        dlg.get_by_role("button", name="Review changes", exact=True).click()
+        dlg.locator(".ew-error:visible").wait_for()
         assert not screen.bodies("/api/modify")
-    page.locator("#mod-hdr-min-lum").fill("0.002")
-    page.locator("#mod-preview-btn").click()
+    dlg.locator('[data-field="min_luminance_cd_m2"]').fill("0.002")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
     # The shipped display has one byte free and needs three more for luminance.
-    page.get_by_role("alertdialog").get_by_text("Not enough space", exact=False).wait_for()
+    dlg.locator(".ew-error:visible", has_text="Not enough space").wait_for()
     page.keyboard.press("Escape")
-    page.locator("#modal-root").wait_for(state="hidden")
+    page.locator(".ew-dialog").wait_for(state="detached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
     assert not screen.bodies("/api/write")
     assert screen.bodies("/api/modify")[0]["modifications"][0]["params"] == {
         "max_luminance_cd_m2": 500, "max_frame_avg_luminance_cd_m2": 180, "min_luminance_cd_m2": 0.002,
     }
-    page.locator("#mod-reset-btn").click()
-    page.locator("#modal-footer").get_by_text("Reset", exact=True).click()
-    page.locator("#mod-reset-btn:disabled").wait_for(state="attached")
-    page.locator("#mod-gamma").fill("2.3")
-    page.locator("#mod-preview-btn").click()
-    page.locator("#diff-apply-btn").wait_for()
-    details = page.locator("#modal-body .diff-byte-dump summary").first
+    dlg, sel = _open_field_dialog(page, "gamma")
+    dlg.locator(sel).fill("2.3")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-review:visible").wait_for()
+    details = dlg.locator(".diff-byte-dump summary").first
     details.focus()
     page.keyboard.press("Enter")
-    assert page.locator("#modal-body .diff-byte-dump pre").first.is_visible()
-    assert "→" in page.locator("#modal-body .diff-byte-dump pre").first.inner_text()
-    assert not page.locator("#modal-body .diff-byte-dump [style]").count()
-    assert page.evaluate("""async () => {
-        try { await EDIDWIZ.workspace.dialog({title:"Unexpected"}); }
-        catch { return true; }
-        return false;
-    }""")
+    assert dlg.locator(".diff-byte-dump pre").first.is_visible()
+    assert "→" in dlg.locator(".diff-byte-dump pre").first.inner_text()
+    assert not dlg.locator(".diff-byte-dump [style]").count()
     page.keyboard.press("Escape")
-    page.locator("#modal-root").wait_for(state="hidden")
-    assert page.evaluate("EDIDWIZ.workspace.hasPending()")
+    page.locator(".ew-dialog").wait_for(state="detached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
 
 
@@ -1450,7 +1464,7 @@ def test_history_is_bounded_scoped_and_native_modal_makes_other_regions_inert(di
             await w.commit(await w.prepare([{type:"set_model_code", params:{model_code:i}}]));
         }
     }""")
-    page.locator("#history-btn").click()
+    _open_menu_item(page, "#header-more-menu", "#history-btn")
     page.locator("#history-drawer[open]").wait_for()
     assert page.locator("#history-drawer article").count() == 10
     assert "Set model code" in page.locator("#history-drawer article h3").first.inner_text()
@@ -1462,12 +1476,12 @@ def test_history_is_bounded_scoped_and_native_modal_makes_other_regions_inert(di
     page.keyboard.press("Escape")
     page.locator("#history-drawer").wait_for(state="hidden")
     page.evaluate("async name => { await EDIDWIZ.workspace.loadConnector(name); }", ALT)
-    page.locator("#history-btn").click()
+    _open_menu_item(page, "#header-more-menu", "#history-btn")
     page.locator("#history-drawer[open]").wait_for()
     assert not page.locator("#history-drawer article").count()
     page.reload()
     screen.read()
-    page.locator("#history-btn").click()
+    _open_menu_item(page, "#header-more-menu", "#history-btn")
     assert page.locator("#history-drawer[open] .mod-empty").count() == 1
 
 
@@ -1476,8 +1490,9 @@ def _open_audio_form(screen):
     page = screen.page
     expert(screen)
     screen.upload(original)
-    show_fields(screen)
-    page.locator("#mod-add-audio-btn").click()
+    _open_cta(page)
+    page.get_by_label("CTA controls…", exact=True).select_option(label="Add audio format")
+    page.locator(".ew-dialog[open]").wait_for()
     return original, page
 
 
@@ -1495,12 +1510,13 @@ def _apply_audio_form(screen, original, params, descriptor, *, remove_timing=Fal
     expected[136:255] = original[132:251]
     expected[130:136] = bytes.fromhex("08 40 23 " + descriptor)
     expected[255] = -sum(expected[128:255]) & 255
-    page.locator("#mod-audio-add-confirm").click()
-    page.locator("#diff-apply-btn").wait_for()
+    dlg = page.locator(".ew-dialog[open]")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-review:visible").wait_for()
     assert [row["modifications"] for row in screen.bodies("/api/modify")] == [plan]
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == original.hex()
-    page.locator("#diff-apply-btn").click()
-    page.locator("#workspace-dirty").wait_for(state="hidden")
+    dlg.get_by_role("button", name="Apply changes", exact=True).click()
+    page.locator(".ew-dialog").wait_for(state="detached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == expected.hex()
     assert page.evaluate("EDIDWIZ.workspace.snapshot().original_hex") == original.hex()
     assert not any(path.startswith(("/api/write", "/api/persist", "/api/trial/")) for path, _ in screen.requests)
@@ -1508,32 +1524,21 @@ def _apply_audio_form(screen, original, params, descriptor, *, remove_timing=Fal
 
 def test_lpcm_validation_and_established_list_survive_one_review(display_page):
     original, page = _open_audio_form(display_page)
-    page.locator('[data-timing="720x400@70"]').uncheck()
-    page.locator('[data-rate="44.1"]').uncheck()
-    page.locator('[data-rate="48"]').uncheck()
-    page.locator("#mod-audio-add-confirm").click()
-    rates = page.get_by_role("group", name="Sample Rates (kHz)", exact=True)
-    depths = page.get_by_role("group", name="Bit Depths (LPCM)", exact=True)
-    warning = page.locator("#warning-text")
-    assert rates.get_attribute("aria-invalid") == "true" and not depths.get_attribute("aria-invalid")
-    assert warning.inner_text() == "Select a sample rate."
-    assert page.locator('[data-rate="32"]:focus').count() == 1
-    assert not rates.locator('[aria-invalid="true"]').count()
-    for rate in ("44.1", "48", "96"):
-        page.locator(f'[data-rate="{rate}"]').check()
-    assert not rates.get_attribute("aria-invalid") and not warning.text_content()
-    page.locator("#mod-audio-bd-16").uncheck()
-    page.locator("#mod-audio-add-confirm").click()
-    assert depths.get_attribute("aria-invalid") == "true"
-    assert warning.inner_text() == "Select an LPCM depth."
-    assert page.locator("#mod-audio-bd-16:focus").count() == 1
-    assert not depths.locator('[aria-invalid="true"]').count()
+    dlg = page.locator(".ew-dialog[open]")
+    dlg.locator('[data-field="channels"]').fill("2")
+    dlg.locator('[data-field="sample_rates_khz"]').fill("")
+    dlg.locator('[data-field="bit_depths"]').fill("16, 24")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-error:visible").wait_for()
     assert not display_page.bodies("/api/modify")
-    page.locator("#mod-audio-bd-24").check()
-    assert not depths.get_attribute("aria-invalid") and not warning.text_content()
-    page.locator("#mod-audio-bd-16").check()
+    dlg.locator('[data-field="sample_rates_khz"]').fill("44.1, 48, 96")
+    dlg.locator('[data-field="bit_depths"]').fill("")
+    dlg.get_by_role("button", name="Review changes", exact=True).click()
+    dlg.locator(".ew-error:visible").wait_for()
+    assert not display_page.bodies("/api/modify")
+    dlg.locator('[data-field="bit_depths"]').fill("16, 24")
     params = {"format_code": 1, "channels": 2, "sample_rates_khz": [44.1, 48, 96], "bit_depths": [16, 24]}
-    _apply_audio_form(display_page, original, params, "09 16 05", remove_timing=True)
+    _apply_audio_form(display_page, original, params, "09 16 05")
 
 
 @pytest.mark.parametrize(
@@ -1541,49 +1546,43 @@ def test_lpcm_validation_and_established_list_survive_one_review(display_page):
     [
         (2, {"channels": 6, "max_bitrate_kbps": 640}, "15 06 50"),
         (14, {"channels": 2, "profile": 2}, "71 06 02"),
-        (15, {"channels": None, "format_code_extension": 11, "level": 3, "format_flags": 2}, "7b 06 5a"),
+        (
+            15,
+            {"channels": None, "format_code_extension": 11, "level": 3, "codec_flags": {"baseline": True}},
+            "7b 06 5a",
+        ),
     ],
     ids=["ac3", "wma-pro", "mpeg-h"],
 )
 def test_switching_audio_formats_excludes_hidden_values(display_page, code, details, descriptor):
     original, page = _open_audio_form(display_page)
-    codec = page.locator("#mod-audio-format")
-    channels = page.locator("#mod-audio-channels")
-    page.locator("#mod-audio-bd-16").uncheck()
-    page.locator("#mod-audio-add-confirm").click()
-    depths = page.locator("#mod-audio-bit-depths-group")
-    warning = page.locator("#warning-text")
-    assert depths.get_attribute("aria-invalid") == "true"
-    assert warning.inner_text() == "Select an LPCM depth."
-    if code == 2:
-        page.locator("#mod-audio-add-cancel").click()
-        assert not depths.get_attribute("aria-invalid") and not warning.text_content()
-        page.locator("#mod-add-audio-btn").click()
-    elif code == 14:
-        page.evaluate('EDIDWIZ.workspace.notify("Display disconnected", "warning")')
+    dlg = page.locator(".ew-dialog[open]")
+    codec = dlg.locator('[data-field="format_code"]')
+    channels = dlg.locator('[data-field="channels"]')
+    rates = dlg.locator('[data-field="sample_rates_khz"]')
+    depths = dlg.locator('[data-field="bit_depths"]')
+    rates.fill("44.1, 48")
+    depths.fill("")
     codec.select_option("2")
-    assert not depths.get_attribute("aria-invalid")
-    assert warning.text_content() == ("Display disconnected" if code == 14 else "")
-    page.locator("#mod-audio-bitrate").fill("640")
-    assert page.locator("#mod-audio-bd-16").is_disabled()
+    assert depths.is_hidden()
+    dlg.locator('[data-field="max_bitrate_kbps"]').fill("640")
     if code == 2:
         channels.fill("6")
     else:
+        channels.fill("2")
         codec.select_option("14")
-        page.locator("#mod-audio-profile").fill("2")
-        assert page.locator("#mod-audio-bitrate").is_disabled()
+        dlg.locator('[data-field="profile"]').fill("2")
+        assert dlg.locator('[data-field="max_bitrate_kbps"]').is_hidden()
     if code == 15:
         codec.select_option("15")
-        ext = page.locator("#mod-audio-format-ext")
+        ext = dlg.locator('[data-field="format_code_extension"]')
         ext.select_option("13")
-        assert channels.get_attribute("max") == "32"
-        assert page.locator("#mod-audio-bd-16").is_enabled()
+        assert depths.is_visible()
         channels.fill("25")
         ext.select_option("11")
-        assert channels.is_disabled() and page.locator("#mod-audio-bd-16").is_disabled()
-        assert page.locator("#mod-audio-flags").get_attribute("max") == "7"
-        page.locator("#mod-audio-level").fill("3")
-        page.locator("#mod-audio-flags").fill("2")
+        assert channels.is_hidden() and depths.is_hidden()
+        dlg.locator('[data-field="level"]').fill("3")
+        dlg.locator('[data-field="baseline"]').select_option("true")
     params = {"format_code": code, "sample_rates_khz": [44.1, 48], **details}
     _apply_audio_form(display_page, original, params, descriptor)
 

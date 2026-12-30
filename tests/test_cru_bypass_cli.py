@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from edid_wizard import system
-from edid_wizard._cli_common import EX_GENERIC, EX_OK, EX_USAGE
+from edid_wizard._cli_common import EX_DATAERR, EX_GENERIC, EX_OK, EX_USAGE
 from edid_wizard.cli import main
 from tests import test_direct_activation
 from tests.test_direct_transactions import DP, HDMI
@@ -51,7 +51,7 @@ def test_group_bypass_requires_distinct_selected_connectors_and_approval_before_
     ):
         assert main([*args, "--json"]) == EX_USAGE
         assert json.loads(capsys.readouterr().out)["error"]
-    assert main([*COMMAND, "--json"]) == EX_GENERIC
+    assert main([*COMMAND, "--json"]) == EX_USAGE
     assert "--dry-run" in json.loads(capsys.readouterr().out)["error"]
 
 
@@ -130,7 +130,7 @@ def test_single_clear_rejects_replaced_override_with_identical_bytes(group, live
             return reset(connector, **options)
 
         monkeypatch.setattr(system, "reset_override", changed)
-        expected = EX_GENERIC
+        expected = EX_DATAERR
     assert main([*command, *key, "--json"]) == expected
     error = json.loads(capsys.readouterr().out)["error"]
     assert ("Repeat the dry run" if when == "before_confirmation" else "override endpoint changed") in error

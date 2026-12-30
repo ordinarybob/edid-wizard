@@ -7,6 +7,7 @@ import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .. import system
@@ -53,6 +54,28 @@ from .udev import render_rule, render_udev_apply_script, render_udev_apply_servi
 
 def _action(method: str) -> str:
     return "install_firmware_edid" if method == "firmware" else f"install_{method}_override"
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _safe_display_name(data: bytes) -> str:
+    try:
+        from ..parser import parse_edid
+
+        name = parse_edid(data).display_name
+        return name.strip() if isinstance(name, str) else ""
+    except (ValueError, KeyError, IndexError, TypeError):
+        return ""
+
+
+def _install_summary(method: str, *, grace: bool, oneshot: bool) -> str:
+    if oneshot:
+        return f"{method} one-shot trial"
+    if grace:
+        return f"{method} next-boot trial"
+    return f"{method} permanent install"
 
 
 def _units(record: Installation) -> list[Path]:
@@ -144,6 +167,9 @@ def prepare_record(
         boot=boot_id() if grace or oneshot else "",
         bootloader=previous.bootloader if previous else "",
         initramfs=previous.initramfs if previous else "",
+        installed_at=_utc_timestamp(),
+        display_name=_safe_display_name(data),
+        summary=_install_summary(method, grace=grace, oneshot=oneshot),
     )
     # A confirmed one-shot uses the 91 rule. Its ordinary successor uses 90.
     # The shared helper and dispatcher must still have exactly the same paths.

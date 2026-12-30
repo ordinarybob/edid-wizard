@@ -252,7 +252,7 @@
         return value;
     }
     const TIMING_METHOD_GROUPS = [
-        ["Recommended", ["cvt-rb2", "cvt-rb3"]],
+        ["Recommended", ["auto", "cvt-rb2", "cvt-rb3"]],
         ["Automatic", ["automatic-pc", "automatic-hdtv", "automatic-crt", "native-pc", "native-hdtv"]],
         ["Standard formulas", ["cvt", "cvt-rb", "gtf", "cvt-standard", "cvt-rb-standard", "cvt-rb2-standard", "gtf-standard"]],
         ["Exact & manual", ["exact", "exact-reduced", "exact-crt", "manual", "manual-vtotal"]],
@@ -2430,7 +2430,8 @@
                 throw new Error("This interlaced front porch would be zero lines per field in an EDID descriptor.");
         }
         const manual = ["manual", "manual-vtotal"];
-        const method = groupedMethodSelect(catalog.timing_methods, t ? "manual" : "cvt-rb2");
+        const defaultCalcMethod = Object.hasOwn(catalog.timing_methods || {}, "auto") ? "auto" : "cvt-rb2";
+        const method = groupedMethodSelect(catalog.timing_methods, t ? "manual" : defaultCalcMethod);
         method.dataset.field="method";
         attachTooltip(method, "method", "program_timing");
         const scan = choices([["p","Progressive"],["i","Interlaced"]], t?.interlaced ? "i" : "p");
@@ -4130,7 +4131,8 @@
         const calcW = node("input", {type: "text", inputMode: "numeric", value: current.h_active ?? 3840, placeholder: "Width"});
         const calcH = node("input", {type: "text", inputMode: "numeric", value: current.v_active ?? 2160, placeholder: "Height"});
         const calcHz = node("input", {type: "text", inputMode: "decimal", value: current.refresh_rate ? Number(current.refresh_rate.toFixed(3)) : 60, placeholder: "Hz"});
-        const calcMethod = groupedMethodSelect(catalog.timing_methods, "cvt-rb2");
+        const defaultCalcMethod = Object.hasOwn(catalog.timing_methods || {}, "auto") ? "auto" : "cvt-rb2";
+        const calcMethod = groupedMethodSelect(catalog.timing_methods, defaultCalcMethod);
         const calcMsg = node("small", {class: "ew-hint", "aria-live": "polite"});
         const fillBtn = button("Calculate & fill timing", async () => {
             try {

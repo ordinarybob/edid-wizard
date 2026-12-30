@@ -166,7 +166,7 @@ def test_group_dry_run_refuses_swapped_original_on_second_display(tmp_path, moni
     file = tmp_path / "from-first-display.bin"
     file.write_bytes(document())
     assert cli.main(["write-group", "--display", A, str(file), str(file),
-                     "--display", B, str(file), str(file), "--dry-run"]) == 1
+                     "--display", B, str(file), str(file), "--dry-run"]) == 65
     assert B in caplog.text and "differs from the supplied original" in caplog.text
     assert file.read_bytes() == document()
 
@@ -268,8 +268,13 @@ def test_one_shot_and_rehearsal_never_imply_next_boot_delivery_under_dry_run(
     assert "With --confirm, persist starts a udev trial" in text
     assert "separate confirm command on this boot keeps the rule for later boots" in text
     assert not (tmp_path / "preview.rules").exists()
-    assert cli.main([*args, "--grace", "--rehearse"]) == 64
-    assert "--rehearse and --dry-run are mutually exclusive" in caplog.text
+    monkeypatch.setattr("edid_wizard.persist._paths.uses_systemd_udev", lambda: True)
+    assert cli.main(["persist", A, "--method", "udev", "--dry-run", "--grace", "--rehearse"]) == 0
+    rehearsal = capsys.readouterr().out
+    assert "Recovery rehearsal (udev)" in rehearsal
+    assert "No files will be written." in rehearsal
+    assert "without installing EDID bytes" in rehearsal
+    assert not (tmp_path / "preview.rules").exists()
 
 
 def test_reprobe_single_and_group_forward_grace_to_trial_timeout(monitor, tmp_path, monkeypatch, capsys):
@@ -366,12 +371,12 @@ def test_cli_read_and_write_format_empty_edid_errors(tmp_path, monkeypatch, capl
     )
 
     caplog.clear()
-    assert cli.main(["read", A, "-o", str(tmp_path / "out.bin"), "--confirm"]) == 1
+    assert cli.main(["read", A, "-o", str(tmp_path / "out.bin"), "--confirm"]) == 65
     assert f"Linux reports {A} as connected (driver: amdgpu)" in caplog.text
     assert "EDID file is empty" not in caplog.text
 
     caplog.clear()
-    assert cli.main(["write", A, str(candidate), "--dry-run"]) == 1
+    assert cli.main(["write", A, str(candidate), "--dry-run"]) == 65
     assert f"Linux reports {A} as connected (driver: amdgpu)" in caplog.text
     assert "EDID file is empty" not in caplog.text
 
@@ -379,7 +384,7 @@ def test_cli_read_and_write_format_empty_edid_errors(tmp_path, monkeypatch, capl
     assert cli.main([
         "write-group", "--display", A, str(candidate), str(candidate),
         "--display", B, str(candidate), str(candidate), "--dry-run",
-    ]) == 1
+    ]) == 65
     assert f"Linux reports {A} as connected (driver: amdgpu)" in caplog.text
     assert "EDID file is empty" not in caplog.text
 

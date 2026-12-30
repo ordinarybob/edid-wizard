@@ -44,7 +44,7 @@ def test_unchanged_conflict_cannot_be_published(tmp_path, capsys, field, payload
     src.write_bytes(original)
     assert cli.main(["validate", str(src), "--json"]) == 1
     assert reason in capsys.readouterr().out
-    assert cli.main(["modify", str(src), "--gamma", "2.3", "-o", str(dest), "--confirm", "--json"]) == 1
+    assert cli.main(["modify", str(src), "--gamma", "2.3", "-o", str(dest), "--confirm", "--json"]) == 65
     assert not dest.exists()
 
 

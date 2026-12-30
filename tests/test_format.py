@@ -219,7 +219,7 @@ def test_displayid_adaptive_readout_uses_rb3_timings_from_a_continuation():
 
     label = "DID Adaptive Sync 1 calculated rates"
     fields = fmt.format_displayid(doc)
-    assert fields["DID Record 0"] == "tag 0x2B, revision 0x00, 6 bytes"
+    assert "DID Record 0" not in fields
     summary = fields[label]
     upper, *shown, omitted = summary.split(" · ")
     assert upper == "descriptor upper 120.078 Hz"

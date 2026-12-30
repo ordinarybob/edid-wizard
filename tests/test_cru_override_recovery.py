@@ -300,8 +300,10 @@ def test_cli_rejects_repeated_resolution_donors_before_reading_files(tmp_path, c
     output = tmp_path / "copy.bin"
     args = ["modify", str(tmp_path / "unread.bin"), "-o", str(output), "--json", "--copy-resolutions", "one.bin"]
     for action, donor in (("--dry-run", "one.bin"), ("--confirm", "another.bin")):
-        assert cli.main([*args, *options, f"--copy-resolutions={donor}", action]) == 64
-        assert "exactly one --copy-resolutions" in json.loads(capsys.readouterr().out)["error"]
+        with pytest.raises(SystemExit) as exc:
+            cli.main([*args, *options, f"--copy-resolutions={donor}", action])
+        assert exc.value.code == 2
+        assert "Supply a single --copy-resolutions value" in capsys.readouterr().err
         assert not output.exists()
 
 
@@ -310,8 +312,10 @@ def test_cli_rejects_multiple_replacement_files_before_opening_them(tmp_path, ca
     source, output = tmp_path / "source.bin", tmp_path / "out.bin"
     source.write_bytes(_edid())
     args = ["modify", str(source), "-o", str(output), "--confirm", "--json"]
-    assert cli.main([*args, option, str(tmp_path / "first"), option, str(tmp_path / "second")]) == 64
-    assert f"exactly one {option}" in json.loads(capsys.readouterr().out)["error"]
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*args, option, str(tmp_path / "first"), option, str(tmp_path / "second")])
+    assert exc.value.code == 2
+    assert f"Supply a single {option} value" in capsys.readouterr().err
     assert not output.exists()
 
 
@@ -439,8 +443,15 @@ def test_cli_cru_indexed_copy_requires_an_exclusive_draft_and_complete_binary(tm
                   ["--draft", "--replace-extensions", str(donor)], ["--draft", "--default-extension", "1"],
                   ["--draft", "--output-format", "hex"], ["--draft", "--gamma", "2.3"],
                   ["--draft", "--cru-template", "--default-extension", "1", "--output-format", "inf"]):
-        assert cli.main([*args, *flags]) == 64
-        assert "error" in json.loads(capsys.readouterr().out) and not output.exists()
+        if "--replace-extensions" in flags:
+            with pytest.raises(SystemExit) as exc:
+                cli.main([*args, *flags])
+            assert exc.value.code == 2
+            assert "Supply a single --replace-extensions value" in capsys.readouterr().err
+            assert not output.exists()
+        else:
+            assert cli.main([*args, *flags]) == 64
+            assert "error" in json.loads(capsys.readouterr().out) and not output.exists()
     donor.write_bytes(_rows("dat", rows, 2))
     assert cli.main([*args, "--draft"]) != 0 and not output.exists()
     assert "error" in json.loads(capsys.readouterr().out)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +18,12 @@ from ._cli_common import (
     command,
     emit,
     json_requested,
-    logger,
-    preview,
     preview_exit,
     read_drm_edid,
+    require_action_mode,
 )
 from ._errors import ValidationError
-from .backup import FILE_BACKUP_DIR, create_backup, restore_backup
+from .backup import FILE_BACKUP_DIR, create_backup, list_backups, restore_backup
 from .backup import _directory as _backup_directory
 from .diagnostics import assess_signal_stress, classified_observations, compare_observations, observations
 from .diff import diff_edid_fields_text
@@ -401,9 +401,33 @@ def inspect_recovery(args: argparse.Namespace) -> int:
     return EX_OK
 
 
+def _single_arg(value: Any, flag: str) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], str):
+        return value[0]
+    raise UsageError(f"Supply exactly one {flag} file")
+
+
+def _single_pair(value: Any, flag: str) -> tuple[str, str] | None:
+    if value is None:
+        return None
+    if isinstance(value, list) and len(value) == 2 and all(isinstance(item, str) for item in value):
+        return value[0], value[1]
+    if (
+        isinstance(value, list) and len(value) == 1
+        and isinstance(value[0], (list, tuple)) and len(value[0]) == 2
+        and isinstance(value[0][0], str) and isinstance(value[0][1], str)
+    ):
+        return value[0][0], value[0][1]
+    raise UsageError(f"Supply exactly one {flag} FILE BLOCK")
+
+
 def _repair_file(args: argparse.Namespace, target: Path, dry: bool, option: str) -> int:
     _exclusive_edit(args, option)
-    if not args.draft or args.output_format != "bin" or args.backup:
+    if not getattr(args, "draft", False) or args.output_format != "bin" or getattr(args, "backup", False):
         raise UsageError(f"--{option.replace('_', '-')} requires --draft and binary output without --backup")
     data = read_input(args.file)
     if option == "recover_copy":
@@ -466,19 +490,19 @@ def default_extension_numbers(values: list[str]) -> list[int]:
 
 def _write_cru_draft(args: argparse.Namespace, target: Path, dry: bool) -> int:
     """Save a separate CRU file without interpreting unresolved slots as a complete EDID."""
-    indexed = getattr(args, "replace_extensions", None)
+    indexed = _single_arg(getattr(args, "replace_extensions", None), "--replace-extensions")
+    draft = bool(getattr(args, "draft", False))
+    backup = bool(getattr(args, "backup", False))
     if indexed is not None:
         _exclusive_edit(args, "cru_file_layout")
-        if (len(indexed) != 1 or not args.draft or args.backup
-                or args.output_format not in ("bin", *DEFAULT_EXPORT_FORMATS)):
+        if not draft or backup or args.output_format not in ("bin", *DEFAULT_EXPORT_FORMATS):
             raise UsageError(
                 "--cru-file-layout with one --replace-extensions FILE requires --draft without --backup "
                 "and bin, cru-bin, dat, txt, csv or inf output"
             )
     else:
         _exclusive_edit(args, "cru_template")
-        if (not args.draft or not args.default_extension or args.backup
-                or args.output_format not in DEFAULT_EXPORT_FORMATS):
+        if not draft or not args.default_extension or backup or args.output_format not in DEFAULT_EXPORT_FORMATS:
             raise UsageError(
                 "--cru-template requires --draft, --default-extension N and --output-format cru-bin, dat, txt, csv or "
                 "inf without --backup"
@@ -487,7 +511,7 @@ def _write_cru_draft(args: argparse.Namespace, target: Path, dry: bool) -> int:
     profiles: dict[str, Any] = {}
     source = _offline_bytes(data, args.input_format, profiles)
     if indexed is not None:
-        donor = read_input(indexed[0])
+        donor = read_input(indexed)
         wire, copied, defaults, declared = cru_indexed_copy(source, donor, output_format=args.output_format)
         return _save_cru_draft(args, target, dry, data, source, profiles, wire, defaults, declared,
                                donor=donor, copied=copied)
@@ -550,19 +574,16 @@ def _save_cru_draft(
 
 @command
 def cmd_modify(args: argparse.Namespace) -> int:
-    dry = preview(args)
-    donor = getattr(args, "copy_resolutions", None)
-    if isinstance(donor, list):
-        if len(donor) != 1:
-            raise UsageError("Supply exactly one --copy-resolutions file")
-        donor = donor[0]
+    dry = require_action_mode(args)
+    donor = _single_arg(getattr(args, "copy_resolutions", None), "--copy-resolutions")
+    backup = bool(getattr(args, "backup", False))
     backup_dir = getattr(args, "backup_dir", None)
-    if backup_dir is not None and not args.backup:
+    if backup_dir is not None and not backup:
         raise UsageError("--backup-dir requires --backup")
-    if args.backup:
+    if backup:
         backup_dir = backup_location(backup_dir)
     target = new_path(args.output)
-    replace = getattr(args, "replace_extensions", None)
+    replace = _single_arg(getattr(args, "replace_extensions", None), "--replace-extensions")
     file_layout = getattr(args, "cru_file_layout", False)
     if getattr(args, "cru_template", False) or (file_layout and replace is not None):
         return _write_cru_draft(args, target, dry)
@@ -574,7 +595,7 @@ def cmd_modify(args: argparse.Namespace) -> int:
     draft = bool(getattr(args, "draft", False))
     if file_layout:
         _exclusive_edit(args, "cru_file_layout")
-        if not draft or not donor or args.backup:
+        if not draft or not donor or backup:
             raise UsageError(
                 "--cru-file-layout requires --copy-resolutions FILE or --replace-extensions FILE "
                 "and --draft without --backup"
@@ -605,10 +626,10 @@ def cmd_modify(args: argparse.Namespace) -> int:
                 "--default-extension requires --output-format cru-bin, dat, txt, csv or inf without --draft"
             )
         defaults = default_extension_numbers(defaults)
-    overrides = getattr(args, "resolve_defaults", None)
-    extensions = getattr(args, "copy_extensions", None)
-    single = getattr(args, "copy_inf_extension", None)
-    complete = getattr(args, "import_complete", None)
+    overrides = _single_arg(getattr(args, "resolve_defaults", None), "--resolve-defaults")
+    extensions = _single_arg(getattr(args, "copy_extensions", None), "--copy-extensions")
+    single = _single_pair(getattr(args, "copy_inf_extension", None), "--copy-inf-extension")
+    complete = _single_arg(getattr(args, "import_complete", None), "--import-complete")
     baseline_error = "Supply an independent original EDID to restore default slots. A profile opens its candidate."
     if profiles:
         if overrides is not None or getattr(args, "resolve_copy_defaults", False):
@@ -621,34 +642,24 @@ def cmd_modify(args: argparse.Namespace) -> int:
         candidate = transfer.draft
     elif overrides is not None:
         _exclusive_edit(args, "resolve_defaults")
-        if len(overrides) != 1:
-            raise UsageError("Supply exactly one --resolve-defaults file")
-        candidate, restored = resolve_defaults(original.raw, read_input(overrides[0]))
+        candidate, restored = resolve_defaults(original.raw, read_input(overrides))
     elif extensions is not None:
         _exclusive_edit(args, "copy_extensions")
-        if len(extensions) != 1:
-            raise UsageError("Supply exactly one --copy-extensions file")
-        candidate, copied, relinked = review_indexed_extensions(original.raw, read_input(extensions[0]))
+        candidate, copied, relinked = review_indexed_extensions(original.raw, read_input(extensions))
     elif replace is not None:
         _exclusive_edit(args, "replace_extensions")
-        if len(replace) != 1:
-            raise UsageError("Supply exactly one --replace-extensions file")
         try:
             candidate, copied, restored = replace_indexed_extensions(
-                original.raw, read_input(replace[0]), allow_defaults=not profiles,
+                original.raw, read_input(replace), allow_defaults=not profiles,
             )
         except OriginalRequired as exc:
             raise UsageError(baseline_error) from exc
     elif complete is not None:
         _exclusive_edit(args, "import_complete")
-        if len(complete) != 1:
-            raise UsageError("Supply exactly one --import-complete file")
-        candidate = _donor_bytes(complete[0], profiles)
+        candidate = _donor_bytes(complete, profiles)
     elif single is not None:
         _exclusive_edit(args, "copy_inf_extension")
-        if len(single) != 1:
-            raise UsageError("Supply exactly one --copy-inf-extension FILE BLOCK")
-        path, block = single[0]
+        path, block = single
         if not (block.isascii() and block.isdecimal() and len(block) <= 3 and 1 <= int(block) <= 255):
             raise UsageError("Supply the physical extension number from 1 to 255")
         index = int(block)
@@ -709,7 +720,7 @@ def cmd_modify(args: argparse.Namespace) -> int:
             print(f"Copied extension blocks none of {len(modified.extensions)}")
         if copied and indexed_file is not None:
             noun = "block" if len(copied) == 1 else "blocks"
-            print(f"Copied extension {noun} {', '.join(map(str, copied))} from {indexed_file[0]}")
+            print(f"Copied extension {noun} {', '.join(map(str, copied))} from {indexed_file}")
             print("An extension-only file cannot identify the source display. Check compatibility before use.")
         print(_build_change_summary(args, original, modified))
         for warning in review["warnings"]:
@@ -741,10 +752,106 @@ def cmd_modify(args: argparse.Namespace) -> int:
     return EX_OK
 
 
+def cmd_convert(args: argparse.Namespace) -> int:
+    """Convert EDID formats or run CRU interchange workflows using the modify pipeline."""
+    return cmd_modify(args)
+
+
+@command
+def cmd_repair(args: argparse.Namespace) -> int:
+    """Produce an offline draft repair using an explicit recovery mode."""
+    dry = require_action_mode(args)
+    selected = [
+        opt for opt in ("repair_checksums", "repair_speakers", "recover_copy")
+        if getattr(args, opt, False)
+    ]
+    if len(selected) != 1:
+        raise UsageError(
+            "Choose exactly one repair mode: --repair-checksums, --repair-speakers, or --recover-copy"
+        )
+    target = new_path(args.output)
+    repair_args = argparse.Namespace(**{**vars(args), "draft": True})
+    return _repair_file(repair_args, target, dry, selected[0])
+
+
+@command
+def cmd_backups(args: argparse.Namespace) -> int:
+    """List saved EDID backup files, optionally filtered by connector or stem."""
+    directory = backup_location(getattr(args, "backup_dir", None))
+    connector = getattr(args, "connector", None)
+    entries = list_backups(directory)
+    if connector is not None:
+        entries = [(label, path) for label, path in entries if label == connector]
+    rows: list[dict[str, Any]] = []
+    for label, path in entries:
+        try:
+            st = path.stat()
+            size: int | None = st.st_size
+            modified = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(timespec="seconds")
+        except OSError:
+            size = None
+            modified = ""
+        rows.append({"connector": label, "path": str(path), "size": size, "modified": modified})
+    if json_requested(args):
+        emit({"backup_dir": directory, "connector": connector, "backups": rows})
+        return EX_OK
+    if not rows:
+        suffix = f" for {connector}" if connector is not None else ""
+        print(f"No backups found in {directory}{suffix}.")
+        return EX_OK
+    headers = ("Connector", "Size", "Modified", "Path")
+    table = [
+        (
+            str(r["connector"]),
+            "-" if r["size"] is None else str(r["size"]),
+            str(r["modified"]) or "-",
+            str(r["path"]),
+        )
+        for r in rows
+    ]
+    widths = [max(len(h), *(len(row[i]) for row in table)) for i, h in enumerate(headers)]
+    print(" | ".join(h.ljust(widths[i]) for i, h in enumerate(headers)))
+    print("-+-".join("-" * w for w in widths))
+    for row in table:
+        print(" | ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+    return EX_OK
+
+
 @command
 def cmd_restore(args: argparse.Namespace) -> int:
-    if not args.confirm:
-        logger.error("Use --confirm to write the restored backup.")
-        return EX_GENERIC
-    save_copy(restore_backup(args.backup_file), args)
+    dry = require_action_mode(args)
+    data = restore_backup(args.backup_file)
+    encoding = getattr(args, "output_format", "bin")
+    target = new_path(args.output)
+    if dry:
+        validation.validate_draft(data)
+        wire = encode_output(data, encoding)
+        if json_requested(args):
+            emit({
+                "backup_file": str(args.backup_file),
+                "output": str(target),
+                "output_format": encoding,
+                "output_bytes": len(wire),
+                "output_sha256": hashlib.sha256(wire).hexdigest(),
+                "dry_run": True,
+                "written": False,
+            })
+        else:
+            print(f"Would restore {len(wire)} bytes ({encoding}) from {args.backup_file} to {target}")
+        return preview_exit(args)
+    if json_requested(args):
+        validation.validate_draft(data)
+        wire = encode_output(data, encoding)
+        atomic_write(target, wire, exclusive=True)
+        emit({
+            "backup_file": str(args.backup_file),
+            "output": str(target),
+            "output_format": encoding,
+            "output_bytes": len(wire),
+            "output_sha256": hashlib.sha256(wire).hexdigest(),
+            "dry_run": False,
+            "written": True,
+        })
+        return EX_OK
+    save_copy(data, args)
     return EX_OK

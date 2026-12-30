@@ -16,7 +16,7 @@ edid-wizard status
 edid-wizard signal
 ```
 
-`list` includes DRM connectors that lack a readable EDID. `status` skips unreadable or structurally damaged data. For a missing row, check the connection or [save a diagnostic copy](TROUBLESHOOTING.md#save-a-display-that-fails-validation). `edid-wizard signal` (or `edid-wizard signal card1-HDMI-A-1` / `--json`) reports the live negotiated display signal (resolution, refresh rate, bit depth, color format, HDR, VRR, DSC and link status); in the web editor, check the **Active signal** strip in the status bar.
+`list` includes DRM connectors that lack a readable EDID. `status` summarizes connected displays and shows `ERROR` rows for damaged or unreadable connected EDIDs (while skipping disconnected ports and empty EDIDs). For an `ERROR` or missing row, check the connection or [save a diagnostic copy](TROUBLESHOOTING.md#save-a-display-that-fails-validation). `edid-wizard signal` (or `edid-wizard signal card1-HDMI-A-1`) reports the live negotiated display signal (resolution, refresh rate, bit depth, color format, HDR, VRR, DSC and link status); in the web editor, check the **Active signal** strip in the status bar. Add `--json` to data or action CLI subcommands (excluding `gui` and internal hooks) for structured output.
 
 In `status`, the HDMI column identifies the declared vendor block (VSDB) and any HDMI Forum block (HF-VSDB or HF-SCDB). These labels do not establish the negotiated HDMI version. FRL and DSC describe the HDMI Forum data. The VRR column labels the source of each reported interval. **DP range** is the range Linux can use for DisplayPort refresh control when the driver and display support it. A question mark means the data could not be resolved. Use `inspect` to see the details.
 
@@ -66,7 +66,16 @@ Under **Expert → Extensions**, open a block's action menu to swap positions (*
 
 In **Expert → All modes**, locate the detailed timing and choose **Edit** directly, or choose **Jump to block** to open its block in **Resolutions**. Toggle **Inspector** or **Hex dump** in the Expert panel bar to inspect the parsed structure or raw bytes alongside the editor. In the timing dialog, set **Calculation** to **Manual** and **Calculate from** to **Pixel clock (kHz)**, enter the clock and choose **Review changes**.
 
-Check the resulting rate and changed bytes, then choose **Apply changes** and **Export**. For records that refer to other modes, choose **Reset list** and review the linked modes together. [Editing and standards](STANDARDS.md) includes working file examples, byte limits and ordered CLI plans.
+Check the resulting rate and changed bytes, then choose **Apply changes** and **Export**. For quick terminal edits without writing a JSON plan, `modify` supports `--cap-refresh`, `--vrr-goal`, `--limit-color-depth`, and automatic placement and formula selection (`--target auto --method auto`). Use `edid-wizard convert` to change file formats and `edid-wizard repair` to inspect and build offline repair drafts. For records that refer to other modes, choose **Reset list** and review the linked modes together. [Editing and standards](STANDARDS.md) includes working file examples, byte limits and ordered CLI plans.
+
+```bash
+edid-wizard modify "$HOME/original.bin" --cap-refresh 120 -o "$HOME/capped.bin" --dry-run
+edid-wizard modify "$HOME/original.bin" --vrr-goal 48 120 -o "$HOME/vrr.bin" --dry-run
+edid-wizard modify "$HOME/original.bin" --limit-color-depth 8 -o "$HOME/depth.bin" --dry-run
+edid-wizard modify "$HOME/original.bin" --add-resolution 2560x1440@120 --target auto --method auto -o "$HOME/mode.bin" --dry-run
+edid-wizard convert "$HOME/candidate.bin" -o "$HOME/candidate.inf" --output-format inf --confirm
+edid-wizard repair "$HOME/original.bin" --repair-checksums -o "$HOME/repaired.bin" --dry-run
+```
 
 **Review a file for this display.** After **Read display**, save your original. If you have edits, save them and choose **Reset**. In **File**, choose **Review file for display**, select a complete EDID and choose **Compare file**. If the fresh display read differs, read the display again and restart the comparison.
 
@@ -130,14 +139,13 @@ Compare the two binary file hashes with **Active SHA-256** and **Proposed SHA-25
 
 If a preview without administrator access says the override is unreadable, confirmation with that digest can proceed only if the slot is empty. To replace an existing override, repeat the dry run with `sudo` and the root-owned CLI, check the override hash and use the new review digest. Repeat the preview if the slot changes.
 
-**Keep confirmation tied to this preview.** For `write`, `write-group` and `persist`, `--review-sha256` lets you require the same connectors, decoded EDIDs and effective delivery options. Without this optional check, the command can accept a different valid edit at confirmation. A preview leaves the connector available to other processes. If anything changes, inspect a fresh preview.
-
-Copy the 64 lowercase hexadecimal characters shown after `--review-sha256`. This review digest is separate from the two EDID hashes. Paste it at the prompt to start the trial.
+In an interactive terminal, EDID Wizard displays the full plan and asks you to confirm directly — you do not need to copy and paste 64-character review digests or 32-character installation IDs for normal use. For scripts or strict pinning, `--review-sha256` and `--installation-id` remain available. A preview leaves the connector available to other processes; if anything changes, inspect a fresh preview.
 
 ```bash
-read -r -p "Trial review SHA-256 " review
 sudo "$ew" write "$port" "$HOME/candidate.bin" --grace 30 --review-sha256 "$review" --confirm
 ```
+
+In an interactive terminal, you can omit `--review-sha256 "$review" --confirm` and confirm after reviewing the summary. Keep them in scripts to pin strictly to the preview.
 
 Record the backup path. Type `KEEP` and press Enter before the deadline only if the intended mode is active and the picture is stable. A timeout or rejected response triggers a restore attempt. Check the terminal for the result. Keeping this trial leaves a temporary override in effect.
 
@@ -147,6 +155,7 @@ The CLI defaults `write` to a `15 s` interactive trial (`KEEP`) unless `--no-tri
 
 ```bash
 sudo "$ew" override-status "$port"
+sudo "$ew" backups --connector "$port"
 ```
 
 **Before a permanent install**, keep the exported candidate and undo the temporary override. During a browser trial use **Undo now**. If you kept the temporary test, use its exact backup path with the [recovery command](TROUBLESHOOTING.md#undo-a-temporary-override). After recovery, check the picture and the original bytes. You may need to restore the previous mode separately in desktop settings.
@@ -170,10 +179,9 @@ Use this option only when you need to control when the app requests a mode scan.
 sudo "$ew" write "$port" "$HOME/candidate.bin" --stage --dry-run
 ```
 
-Check the connector, active and proposed EDID hashes, existing override and backup directory. Use the review digest from this staging preview.
+Check the connector, active and proposed EDID hashes, existing override and backup directory. Confirm interactively in the terminal (or pass `--review-sha256 DIGEST --confirm` when scripting).
 
 ```bash
-read -r -p "Staging review SHA-256 " review
 sudo "$ew" write "$port" "$HOME/candidate.bin" --stage --review-sha256 "$review" --confirm
 sudo "$ew" override-status "$port"
 ```
@@ -184,10 +192,9 @@ Save the staging backup path and keep its `.override.json` beside it. To test th
 sudo "$ew" reprobe "$port" --dry-run
 ```
 
-Check that the override hash matches your candidate and review the current EDID. An empty slot requests only a mode scan. A nonempty slot starts a supervised trial. Use the new digest from the scan preview.
+Check that the override hash matches your candidate and review the current EDID. An empty slot requests only a mode scan. A nonempty slot starts a supervised trial. Pin the preview with `--review-sha256 "$review" --confirm` (or confirm interactively in a terminal).
 
 ```bash
-read -r -p "Scan review SHA-256 " review
 sudo "$ew" reprobe "$port" --review-sha256 "$review" --confirm
 ```
 
@@ -202,10 +209,9 @@ other=card1-DP-1
 sudo "$ew" reprobe "$port" "$other" --dry-run
 ```
 
-Check every readback and slot, then use the digest from this preview. Keep the arguments in the same order.
+Check every readback and slot, then keep the arguments in the same order and pass `--review-sha256 "$review" --confirm` (or confirm interactively in a terminal).
 
 ```bash
-read -r -p "Group scan review SHA-256 " review
 sudo "$ew" reprobe "$port" "$other" --review-sha256 "$review" --confirm
 ```
 
@@ -231,10 +237,9 @@ other=card1-DP-1
   --grace 30 --dry-run
 ```
 
-Check every pair, each [existing override](#test-on-a-display) and the shared trial options. If any slot is unreadable and you intend to replace its contents, repeat the whole preview with `sudo "$ew" write-group` and the same arguments. Copy the value after `--review-sha256` from the final group preview. Keep the same order when you start the timed trial from an interactive terminal.
+Check every pair, each [existing override](#test-on-a-display) and the shared trial options. If any slot is unreadable and you intend to replace its contents, repeat the whole preview with `sudo "$ew" write-group` and the same arguments. Confirm interactively when starting the timed trial (or pass `--review-sha256 DIGEST --confirm` from the preview when scripting).
 
 ```bash
-read -r -p "Group trial review SHA-256 " review
 sudo "$ew" write-group \
   --display "$port" "$HOME/original.bin" "$HOME/candidate.bin" \
   --display "$other" "$HOME/other-original.bin" "$HOME/other-candidate.bin" \
@@ -266,10 +271,9 @@ sudo "$ew" persist-group \
   --dry-run
 ```
 
-For `persist-group`, the review digest is required. After checking every target, both hashes and any installation IDs being replaced or removed, copy the 64-character value shown after `--review-sha256`. The group review covers the connectors, active EDIDs, edits, prior installations and boot trial policy. Repeat the review if anything changes.
+After checking every target, both hashes and any installation IDs being replaced or removed, confirm interactively in the terminal (or pass `--review-sha256 DIGEST --confirm` when scripting non-interactively). The group review covers the connectors, active EDIDs, edits, prior installations and boot trial policy. Repeat the review if anything changes.
 
 ```bash
-read -r -p "Group review SHA-256 " review
 sudo "$ew" persist-group \
   --display "$port" "$HOME/original.bin" "$HOME/candidate.bin" \
   --display "$other" "$HOME/other-original.bin" "$HOME/other-candidate.bin" \
@@ -319,21 +323,16 @@ Set `ew` and `port` as in the [display test](#test-on-a-display) and preview you
 sudo "$ew" persist "$port" "$HOME/candidate.bin" --method firmware --grace --dry-run
 ```
 
-Check the connector, both EDID hashes, planned paths, bootloader, image builder and recovery plan. Verify the [boot targets](#configure-a-boot-trial), including each kernel, early microcode image, initrd and **Rebuild** path with its Linux release. Copy the value after `--review-sha256` from this installation preview. The digest covers the selected boot targets and resolved method, even with `--method auto`. If a kernel update or boot selection changes the plan, preview again. Use the same file, method and recovery options when confirming. For the firmware trial above, choose **one** of the following commands.
-
-For a **first installation**, check that the preview lists no prior installation. The command stops if one has appeared on this connector.
+Check the connector, both EDID hashes, planned paths, bootloader, image builder and recovery plan. Verify the [boot targets](#configure-a-boot-trial), including each kernel, early microcode image, initrd and **Rebuild** path with its Linux release. Copy the value after `--review-sha256` from this installation preview. The digest covers the selected boot targets and resolved method, even with `--method auto`. If a kernel update or boot selection changes the plan, preview again. In an interactive terminal you may omit the review digest and confirm after checking the summary. For scripted runs, choose **one** of the following commands.
 
 ```bash
-read -r -p "Installation review SHA-256 " review
 sudo "$ew" persist "$port" "$HOME/candidate.bin" --method firmware --grace \
   --review-sha256 "$review" --confirm
 ```
 
-For a **replacement**, match the 32-character ID under **Replaces installation** to your saved record. Supply it with `--previous-installation-id` only when confirming. A replacement always requires this ID, even with the review digest. The example replaces a firmware installation. For another method, use that same method in both preview and confirmation. If the installation changes or disappears, repeat the dry run and check the result.
+To replace an existing installation, set `previous` to the verified 32-character ID shown by the preview and include `--previous-installation-id`:
 
 ```bash
-read -r -p "Previous installation ID " previous
-read -r -p "Replacement review SHA-256 " review
 sudo "$ew" persist "$port" "$HOME/candidate.bin" --method firmware --grace \
   --previous-installation-id "$previous" --review-sha256 "$review" --confirm
 ```
@@ -352,10 +351,9 @@ For the terminal option, set `ew` and `port` as in the [display test](#test-on-a
 sudo "$ew" persist "$port" "$HOME/candidate.bin" --method udev --oneshot --dry-run
 ```
 
-Check the connector, EDID hashes and planned files. Copy the digest after `--review-sha256` from this preview. On `persist`, **`--oneshot --confirm` starts the trial**. Leave out `--grace`.
+Check the connector, EDID hashes and planned files, then pass `--review-sha256 "$review" --oneshot --confirm` (or confirm interactively in a terminal). On `persist`, **`--oneshot`** starts the trial immediately. Leave out `--grace`.
 
 ```bash
-read -r -p "One-shot review SHA-256 " review
 sudo "$ew" persist "$port" "$HOME/candidate.bin" --method udev \
   --review-sha256 "$review" --oneshot --confirm
 ```
@@ -372,13 +370,19 @@ In **Quick fix**, open **Check or undo an installation**, choose the saved insta
 ew=/opt/edid-wizard/bin/edid-wizard
 port=card1-HDMI-A-1
 sudo "$ew" persist-status "$port"
-read -r -p "Installation ID saved at install time: " id
 sudo "$ew" verify "$port" "$HOME/candidate.bin" --installation-id "$id"
+sudo "$ew" backups --connector "$port"
 ```
 
-`verify` compares the expected file with the installed and active EDID byte for byte, checks the saved installation ID and reports outstanding issues. A successful check cannot judge the visible picture.
+You can also rehearse automatic next-boot recovery without installing EDID bytes:
 
-**For this boot only**, stop after `verify` on a one-shot udev trial. Reboot without choosing **Keep installation** or running `confirm`. The trial cannot apply again. [Remove the saved installation](#remove-an-installation) using its ID before starting another trial.
+```bash
+sudo "$ew" rehearse-recovery "$port" --dry-run
+```
+
+`verify` compares the expected file with the installed and active EDID byte for byte, checks the recorded installation and reports outstanding issues (pass `--installation-id ID` when scripting against a specific record). A successful check cannot judge the visible picture.
+
+**For this boot only**, stop after `verify` on a one-shot udev trial. Reboot without choosing **Keep installation** or running `confirm`. The trial cannot apply again. [Remove the saved installation](#remove-an-installation) before starting another trial.
 
 **To keep the installation**, wait until `verify` succeeds and the picture is stable. Choose **Keep installation** and then **Picture works, keep it**, or run the separate `confirm` command below. For a one-shot trial, confirming before reboot keeps the udev rule across reboots and lets it apply again on later display events.
 
@@ -400,7 +404,7 @@ In **Check or undo an installation**, choose a saved record and **Mark for remov
 
 To remove one marked installation, choose **More → Saved copies → Review marked removals**. For direct removal, select the record in **Installations** and choose **Remove installation**. Check the connector and installation ID, then choose **Remove installation** in the confirmation dialog. You can mark a firmware or udev installation individually. Only systemd installations can be grouped.
 
-For CLI removal, preview the current installation by its full connector name and ID.
+For CLI removal, preview the current installation by its full connector name, then confirm interactively (pass `--installation-id ID --confirm` when scripting).
 
 ```bash
 sudo "$ew" unpersist "$port" --installation-id "$id" --dry-run
@@ -432,7 +436,7 @@ sudo "$ew" unpersist-group \
   --installation "$other" "$other_id" --dry-run
 ```
 
-For `unpersist-group`, the review digest is required. Check both entries and copy the digest from this preview. Repeat the preview if you change the order or any installation changes.
+In an interactive terminal, `unpersist-group` can confirm without `--review-sha256`. In scripts or non-interactive runs, copy the digest from this preview and pin it with `--review-sha256`. Repeat the preview if you change the order or any installation changes.
 
 ```bash
 read -r -p "Removal review SHA-256 " review
@@ -452,10 +456,9 @@ ew=/opt/edid-wizard/bin/edid-wizard
 sudo "$ew" reset-all --dry-run
 ```
 
-If the preview reports nothing to remove, stop here. Otherwise check each connector, installation ID, method, trial state and backup path. For firmware, check the mapping, kernels and boot images that will be rebuilt. A blocked entry prevents approval. If you only want some entries, use [individual removal](#remove-an-installation) or [selected systemd removal](#remove-several-systemd-installations). Otherwise copy the digest from this exact preview. If the inventory, files, archives, service settings or boot targets change, review again.
+If the preview reports nothing to remove, stop here. Otherwise check each connector, label, method, trial state and backup path. For firmware, check the mapping, kernels and boot images that will be rebuilt. A blocked entry prevents approval. If you only want some entries, use [individual removal](#remove-an-installation) or [selected systemd removal](#remove-several-systemd-installations). Otherwise run `reset-all` interactively and confirm after reviewing the summary (or pass `--review-sha256 DIGEST --confirm` from the preview when scripting). If the inventory, files, archives, service settings or boot targets change, review again.
 
 ```bash
-read -r -p "Reset review SHA-256 " review
 sudo "$ew" reset-all --review-sha256 "$review" --confirm
 ```
 

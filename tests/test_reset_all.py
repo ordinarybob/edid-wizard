@@ -108,10 +108,10 @@ def test_reset_requires_explicit_confirmation_and_one_review_digest(lab, monkeyp
 
     monkeypatch.setattr(reset, "_inventory", forbidden)
     monkeypatch.setattr(persist, "require_root", forbidden)
-    for flags in ([], ["--confirm"], key, [*key, "--dry-run"], ["--confirm", "--dry-run"],
+    for flags in ([], ["--confirm"], ["--yes"], key, [*key, "--dry-run"], ["--confirm", "--dry-run"],
                   ["--review-sha256", "A" * 64, "--confirm"]):
         assert main(["reset-all", *flags]) == 64
-    for flags in (["--yes"], ["--conf"], [*key, *key, "--confirm"]):
+    for flags in (["--conf"], [*key, *key, "--confirm"]):
         with pytest.raises(SystemExit):
             build_parser().parse_args(["reset-all", *flags])
     with pytest.raises(ConfirmGateError):
@@ -201,7 +201,7 @@ def test_reset_rejects_a_changed_set_before_any_removal(lab, capsys, change):
         ) == "record-test-boot"
     before = _files(lab)
     lab.services.run.reset_mock()
-    assert "changed" in _commit(capsys, preview, code=64)["error"]
+    assert "changed" in _commit(capsys, preview, code=1)["error"]
     assert all(call.args[0][1] == "is-enabled" for call in lab.services.run.call_args_list)
     assert read_installation(FIRST, lab.roots.state) is not None and not lab.writes
     after = _files(lab)
@@ -276,7 +276,7 @@ def test_reset_refuses_a_valid_owner_outside_configured_locations(lab, tmp_path,
     assert blocked["connector"] == SECOND and blocked["outcome"] == "blocked"
     assert f"directories do not match the configured locations for {SECOND}" in blocked["issue"]
     assert _files(lab) == before
-    assert "changed" in _commit(capsys, preview, code=64)["error"]
+    assert "changed" in _commit(capsys, preview, code=1)["error"]
     assert read_installation(SECOND, lab.roots.state).installation_id == extra.installation_id
     assert first.path.exists() and extra.path.exists() and lab.services.enabled == enabled
     assert not lab.writes and not lab.restores
@@ -295,7 +295,7 @@ def test_reset_protects_the_previous_backup_of_an_unconfirmed_trial(lab, capsys)
     blocked, = report["installations"]
     assert report["review_sha256"] is None and blocked["outcome"] == "blocked"
     assert f"Untrusted installation file: {prior.backup_path}" in blocked["issue"]
-    assert "changed" in _commit(capsys, preview, code=64)["error"]
+    assert "changed" in _commit(capsys, preview, code=1)["error"]
     assert lab.status()["pending_confirmation"] and trial.path.read_bytes() == display_variant(2)
     assert {path: path.read_bytes() for path in recovery} == recovery
 
@@ -455,7 +455,7 @@ def test_reset_rechecks_earlier_generations_before_removing_the_first_display(la
         return result
 
     lab.services.run.side_effect = change_earlier_owner
-    result = _preview(capsys, code=64) if preview is None else _commit(capsys, preview, code=64)
+    result = _preview(capsys, code=1) if preview is None else _commit(capsys, preview, code=1)
     assert "changed" in result["error"] and not result.get("review_sha256")
     assert all(call.args[0][1] == "is-enabled" for call in lab.services.run.call_args_list)
     assert first.path.exists() and second.path.exists() and not lab.writes
@@ -540,7 +540,7 @@ def test_reset_stops_if_a_new_writer_appears_during_review(lab, capsys):
         return lab.services.dispatch(args, **kwargs)
 
     lab.services.run.side_effect = arrive
-    assert "installation list changed" in _commit(capsys, preview, code=64)["error"]
+    assert "installation list changed" in _commit(capsys, preview, code=1)["error"]
     assert first.path.exists() and first.paths[1].name in lab.services.enabled
     assert extra.read_bytes() == b"unreviewed" and not lab.writes
 
@@ -580,7 +580,7 @@ def test_reset_text_distinguishes_completed_removal_from_final_inventory(lab, ca
         assert f"{SECOND}  removed" not in text
         Path(lab.roots.rules).unlink()
         new = read_installation(SECOND, lab.roots.state)
-        assert "changed" in _commit(capsys, preview, code=64)["error"]
+        assert "changed" in _commit(capsys, preview, code=1)["error"]
         assert new.primary[0].read_bytes() == display_variant(2) and new.primary[1].name in lab.services.enabled
         retry = _preview(capsys)
         remaining, = retry["installations"]
@@ -657,7 +657,7 @@ def test_reset_binds_detached_firmware_targets_before_any_removal(lab, capsys, d
             lab.image.registered.clear()
         blocked = _preview(capsys, code=1)
         assert blocked["review_sha256"] is None and "firmware" in blocked["installations"][1]["issue"]
-    assert "changed" in _commit(capsys, preview, code=64)["error"]
+    assert "changed" in _commit(capsys, preview, code=1)["error"]
     assert firmware.path.exists() and other.path.exists()
     assert lab.loader.remove_calls == 0 and lab.image.regenerate_calls == 1 and not lab.writes
 

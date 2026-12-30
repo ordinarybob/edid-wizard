@@ -1240,17 +1240,17 @@ def test_cli_confirmation_requires_the_exact_staged_installation(delivery, metho
     request = ["persist", PORT, str(source), "--method", method]
     assert main([*request, "--dry-run"]) == 0
     assert "--previous-installation-id" not in capsys.readouterr().out
-    assert main([*request, "--confirm", "--previous-installation-id", "a" * 32]) == 64
+    assert main([*request, "--confirm", "--previous-installation-id", "a" * 32]) == 1
     assert not lab.roots.record(PORT).exists()
 
     staged = lab.install(method, display_variant())
     record = lab.roots.record(PORT).read_bytes()
     assert lab.edid_path.read_bytes() == DISPLAY
     pin = ["--previous-installation-id", staged.installation_id]
-    assert main([*request, "--dry-run", *pin]) == 64
+    assert main([*request, "--dry-run", *pin]) == 0
     assert main([*request, "--confirm", "--previous-installation-id", "invalid"]) == 64
-    assert main([*request, "--confirm"]) == 64
-    assert main([*request, "--confirm", "--previous-installation-id", "f" * 32]) == 64
+    assert main([*request, "--confirm"]) == 1
+    assert main([*request, "--confirm", "--previous-installation-id", "f" * 32]) == 1
     assert lab.roots.record(PORT).read_bytes() == record and staged.path.read_bytes() == display_variant()
     assert main([*request, "--confirm", *pin]) == 0
     assert staged.path.read_bytes() == source.read_bytes()

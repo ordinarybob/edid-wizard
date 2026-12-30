@@ -64,7 +64,7 @@ def test_cli_previews_refuse_unsupported_requests(tmp_path, large, guard, caplog
         ["persist", PORT, str(candidate), "--method", "firmware"],
     ):
         caplog.clear()
-        assert main([*args, "--dry-run"]) == 1
+        assert main([*args, "--dry-run"]) == 65
         assert MESSAGE in caplog.text
     assert original.read_bytes() == DISPLAY and candidate.read_bytes() == large
 
@@ -196,13 +196,13 @@ def test_clear_does_not_recommend_an_unavailable_restore(tmp_path, large, guard,
 
 
 def test_unconfirmed_recovery_does_not_offer_an_unknown_flag(guard, caplog, capsys):
-    assert main(["clear-override", PORT]) == 1
+    assert main(["clear-override", PORT]) == 64
     assert "--dry-run to preview" in caplog.text and "--confirm" in caplog.text
 
     caplog.clear()
     args = ["restore-override", "saved.bin"]
-    assert main(args) == 1
+    assert main(args) == 64
     assert "--dry-run to preview" in caplog.text and "--confirm" in caplog.text
-    assert main([*args, "--json"]) == 1
+    assert main([*args, "--json"]) == 64
     error = json.loads(capsys.readouterr().out)["error"]
-    assert "--dry-run to preview" in error and "--confirm to restore" in error
+    assert "--dry-run to preview" in error and "--confirm to apply" in error

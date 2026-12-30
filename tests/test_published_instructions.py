@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from edid_wizard import _lockdown, cli, persist, system
+from edid_wizard._cli_common import EX_IOERR
 from edid_wizard.cli import main
 from edid_wizard.interchange import export_edid
 from edid_wizard.layout import encode_cta, encode_displayid
@@ -35,7 +36,7 @@ def test_terminal_only_launch_never_starts_a_browser_or_logs_the_link(server, mo
     monkeypatch.setattr(terminal, "isatty", lambda: interactive)
     monkeypatch.setattr(sys, "stderr", terminal)
     monkeypatch.setattr(os, "geteuid", lambda: uid)
-    assert main(["gui", "--port", "0", *args]) == (0 if interactive else 1)
+    assert main(["gui", "--port", "0", *args]) == (0 if interactive else EX_IOERR)
     token = app.config["EDID_WIZARD_AUTH_TOKEN"]
     if interactive:
         assert events == ["bind", "serve", "close", "settled"]
@@ -59,14 +60,14 @@ def test_summaries_describe_the_records_in_all_extensions(lg_g4, monkeypatch, ca
         expected = ("VSDB + HF-VSDB", "-", "-", "No")
     elif kind == "nested":
         source = _document(lg_g4, _cta(legacy), child)
-        expected = ("VSDB + HF-SCDB", "12G4L", "HDMI 40-144 Hz", "Yes")
+        expected = ("VSDB + HF-SCDB", "48 Gbit/s (12G4L)", "HDMI 40-144 Hz", "Yes")
     elif kind == "mixed":
         source = _mixed(lg_g4)
         expected = ("-", "-", "FreeSync 48-120 Hz, DisplayID 48-120 Hz, DP range 24-120 Hz", "-")
     else:
         source = _document(lg_g4, _cta(legacy, forum), child)
         expected = ("?", "?", "?", "?")
-    monkeypatch.setattr(cli, "read_all_edids", lambda **kwargs: {PORT: source.raw})
+    monkeypatch.setattr(cli, "scan_all_edids", lambda **kwargs: ({PORT: source.raw}, {}))
     assert main(["status", "--json"]) == 0
     row, = json.loads(capsys.readouterr().out)["connectors"]
     assert row["Connector"] == PORT and row["Manufacturer"] == source.base.manufacturer_id
@@ -180,11 +181,10 @@ def test_diagnostic_read_preserves_damaged_bytes_without_authorizing_them(delive
     path = tmp_path / "display-capture.bin"
     args = ["read", PORT, "-o", str(path)]
     assert main([*args, "--confirm"]) != 0
-    assert main([*args, "--raw"]) != 0
     assert main([*args, "--raw", "--output-format", "hex", "--confirm"]) != 0
     assert not path.exists()
     capsys.readouterr()
-    assert main([*args, "--raw", "--confirm"]) == 0
+    assert main([*args, "--raw"]) == 0
     assert "inspection" in capsys.readouterr().out
     assert path.read_bytes() == damaged
     assert main(["inspect", str(path), "--json"]) == 0

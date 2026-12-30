@@ -220,8 +220,14 @@ def test_copy_extensions_reports_a_localized_noop(tmp_path, target, capsys):
 ])
 def test_copy_extensions_is_an_exclusive_action(source, target, other, capsys):
     args = ["modify", source, "--copy-extensions", "first", "-o", target, "--yes", "--json"]
-    assert cli.main([*args, *other]) == 64
-    assert "--copy-extensions" in as_json(capsys)["error"]
+    if other == ["--copy-extensions", "second"]:
+        with pytest.raises(SystemExit) as exc:
+            cli.main([*args, *other])
+        assert exc.value.code == 2
+        assert "Supply a single --copy-extensions value" in capsys.readouterr().err
+    else:
+        assert cli.main([*args, *other]) == 64
+        assert "--copy-extensions" in as_json(capsys)["error"]
     assert not Path(target).exists()
 
 
@@ -231,7 +237,7 @@ def test_copy_extensions_invalid_later_slot_never_writes_even_a_draft(tmp_path, 
     donor = tmp_path / "mixed.inf"
     donor.write_bytes(_reg(1, _cta("41 10")) + b"\n" + _reg(3, _cta("41 01")))
     for flags in (["--copy-extensions", str(donor)], ["--copy-inf-extension", str(donor), "1"]):
-        assert cli.main(["modify", str(source), *flags, "-o", target, "--confirm", "--json", "--draft"]) == 1
+        assert cli.main(["modify", str(source), *flags, "-o", target, "--confirm", "--json", "--draft"]) == 65
         assert "error" in as_json(capsys) and not Path(target).exists()
 
 
@@ -329,8 +335,14 @@ def test_resolve_defaults_reports_provenance_and_preserves_both_inputs(tmp_path,
 ])
 def test_resolve_defaults_is_an_exclusive_action(source, target, other, capsys):
     args = ["modify", source, "--resolve-defaults", "first", "-o", target, "--yes", "--json"]
-    assert cli.main([*args, *other]) == 64
-    assert "--resolve-defaults" in as_json(capsys)["error"]
+    if other == ["--resolve-defaults", "second"]:
+        with pytest.raises(SystemExit) as exc:
+            cli.main([*args, *other])
+        assert exc.value.code == 2
+        assert "Supply a single --resolve-defaults value" in capsys.readouterr().err
+    else:
+        assert cli.main([*args, *other]) == 64
+        assert "--resolve-defaults" in as_json(capsys)["error"]
     assert not Path(target).exists()
 
 
@@ -342,7 +354,7 @@ def test_resolving_defaults_does_not_grant_new_hardware_limits(source, target, t
     override = tmp_path / "partial.bin"
     override.write_bytes(changed[:128] + bytes(128) + changed[256:])
     args = ["modify", source, "--resolve-defaults", str(override), "-o", target, "--confirm", "--json"]
-    assert cli.main(args) == 1
+    assert cli.main(args) == 65
     assert "DSC chunk" in as_json(capsys)["error"]
     assert not Path(target).exists()
     assert cli.main([*args, "--draft"]) == 0

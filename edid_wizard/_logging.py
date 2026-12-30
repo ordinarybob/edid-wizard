@@ -136,6 +136,11 @@ class _DynamicStderrHandler(logging.StreamHandler):  # type: ignore[type-arg]
         # but always defer to ``sys.stderr`` at emit time.
         return
 
+    def emit(self, record: logging.LogRecord) -> None:
+        if getattr(record, "_suppress_stderr", False):
+            return
+        super().emit(record)
+
 
 def _select_formatter() -> logging.Formatter:
     """Return the formatter dictated by ``EDID_WIZARD_LOG_FORMAT``.

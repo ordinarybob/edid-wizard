@@ -1158,8 +1158,12 @@ def test_cli_copy_inf_extension_preserves_local_hardware(tmp_path: Path, capsys:
     dest.write_bytes(target)
     args = ["modify", str(dest), "-o", str(output), "--json"]
     flag = ["--copy-inf-extension", str(source), "2"]
+    with pytest.raises(SystemExit) as exc:
+        main([*args, *flag, *flag, "--confirm"])
+    assert exc.value.code == 2 and not output.exists()
+    assert "Supply a single --copy-inf-extension value" in capsys.readouterr().err
     for options in (
-        [*flag, *flag], [*flag, "--gamma", "2.3"], [*flag, "--plan", "-"],
+        [*flag, "--gamma", "2.3"], [*flag, "--plan", "-"],
         [*flag, "--resolve-defaults", str(source)], [*flag, "--copy-resolutions", str(dest)],
         [*flag, "--match-descriptors"], [*flag[:2], "0"], [*flag[:2], "2.0"], [*flag[:2], "256"],
     ):

@@ -76,6 +76,22 @@
         return suffix ? `${name} · ${suffix}` : name;
     }
 
+    function installationHeadline(record, fallbackConnector = "") {
+        if (typeof record?.human_label === "string" && record.human_label.trim()) {
+            return record.human_label.trim();
+        }
+        const connector = record?.connector || fallbackConnector || "";
+        const base = record?.display_name && connector && !String(record.display_name).includes(connector)
+            ? `${connector} \u00b7 ${record.display_name}`
+            : (record?.display_name || connectorLabel(connector) || "Display");
+        const parts = [base];
+        if (record?.installed_at) parts.push(String(record.installed_at));
+        if (typeof record?.summary === "string" && record.summary.trim()) {
+            parts.push(record.summary.trim());
+        }
+        return parts.join(" \u00b7 ");
+    }
+
     function graceDeadlineSeconds(record) {
         const value = Number(record?.grace_deadline_seconds);
         return Number.isFinite(value) && value > 0 ? Math.round(value) : 300;
@@ -659,7 +675,7 @@
             record.effective_hex ? "Installed bytes not verified" :
             "No current EDID available";
         const frontRows = [
-            ["Display", connectorLabel(record.connector)],
+            ["Display", installationHeadline(record)],
             ["Method", methodLabel(record.installed_method)],
             ["Status", statusText],
         ];
@@ -824,7 +840,7 @@
         const list = get("guided-remove-group-list");
         if (!list) return;
         const key = JSON.stringify([journal, owners.map(r => [
-            r.connector, connectorLabel(r.connector), r.installation_id,
+            r.connector, installationHeadline(r), r.installation_id,
             r.pending_confirmation, !!r.effective_hex, r.transaction_pending,
         ])]);
         if (list.dataset.owners === key) {
@@ -838,7 +854,7 @@
         list.dataset.owners = key;
         list.replaceChildren();
         for (const record of owners) {
-            const labelText = connectorLabel(record.connector);
+            const labelText = installationHeadline(record);
             const label = element("label");
             const box = element("input");
             box.type = "checkbox";
@@ -849,8 +865,13 @@
             box.setAttribute("aria-label", labelText);
             const text = element("span", labelText);
             const state = record.transaction_pending ? "Recovery pending" :
-                record.pending_confirmation ? "Pending trial" : "Installed";
-            const note = element("small", state + (record.effective_hex ? "" : " \u00b7 No current EDID"));
+                (typeof record.summary === "string" && record.summary.trim()
+                    ? record.summary.trim()
+                    : (record.pending_confirmation ? "Pending trial" : "Installed"));
+            const noteText = record.summary && labelText.includes(record.summary.trim())
+                ? (record.effective_hex ? "" : "No current EDID")
+                : (state + (record.effective_hex ? "" : " \u00b7 No current EDID"));
+            const note = element("small", noteText);
             note.id = "guided-remove-state-" + record.connector;
             box.setAttribute("aria-describedby", note.id);
             text.append(note);
@@ -1049,11 +1070,17 @@
         }
         const emptyLabel = bar.loading() ? "Checking installations…" :
             bar.problem() ? "Installations unavailable" : "No installations found";
-        const optionSpec = JSON.stringify([emptyLabel, names.map(name => [name, connectorLabel(name)])]);
+        const optionText = name => {
+            const rec = bar.status(name);
+            return typeof rec?.human_label === "string" && rec.human_label.trim()
+                ? rec.human_label.trim()
+                : connectorLabel(name);
+        };
+        const optionSpec = JSON.stringify([emptyLabel, names.map(name => [name, optionText(name)])]);
         if (selector.dataset.owners !== optionSpec) {
             const prompt = new Option(names.length ? "Choose an installation" : emptyLabel, "");
             prompt.disabled = true;
-            selector.replaceChildren(prompt, ...names.map(name => new Option(connectorLabel(name), name)));
+            selector.replaceChildren(prompt, ...names.map(name => new Option(optionText(name), name)));
             selector.dataset.owners = optionSpec;
         }
         selector.value = currentOwner || "";
@@ -1645,7 +1672,11 @@
                     ["Recovery", modeLabel],
                 ];
                 if (plan.previous_installation_id) {
-                    summaryRows.push(["Replaces installation", plan.previous_installation_id]);
+                    const prevLabel = typeof previous?.human_label === "string" && previous.human_label.trim()
+                        ? previous.human_label.trim()
+                        : [displayName, previous?.installed_at, methodLabel(previous?.installed_method)]
+                            .filter(Boolean).join(" \u00b7 ");
+                    summaryRows.push(["Replaces installation", prevLabel || plan.previous_installation_id]);
                 }
                 if (plan.method === "firmware") {
                     summaryRows.push(["Bootloader recovery menu", plan.recovery_entry ? "10-second visible recovery boot menu" : "Not verified"]);
@@ -1934,7 +1965,7 @@
         if (plan.issue) content.append(element("p", plan.issue, "workspace-warning"));
         for (const row of rows) {
             const card = element("section", null, "trial-card");
-            card.append(element("h3", connectorLabel(row.connector) + (row.method ? " · " + methodLabel(row.method) : "")));
+            card.append(element("h3", installationHeadline(row) + (row.method ? " · " + methodLabel(row.method) : "")));
             card.append(pairs([
                 ["Mode", row.mode],
                 ["Status", row.outcome],

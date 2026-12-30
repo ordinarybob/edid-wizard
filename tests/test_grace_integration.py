@@ -142,7 +142,7 @@ def _persist_args(
     return argparse.Namespace(
         command="persist",
         connector="card0-HDMI-A-1",
-        edid_file=str(edid_file),
+        edid_file=None if rehearse else str(edid_file),
         method="systemd",
         confirm=confirm,
         dry_run=dry_run,
@@ -187,12 +187,21 @@ def forbid_install(*args, **kwargs):
 
 
 def test_persist_rehearse_requires_grace(tmp_path, capsys, lab):
-    """--rehearse without --grace must fail with a clear error."""
-    args = _persist_args(tmp_path, rehearse=True, grace=False)
-    rc = cli_mod.cmd_persist(args)
-    assert rc == 64
+    """--rehearse implies --grace by default and rejects disabling it."""
+    no_grace_args = _persist_args(tmp_path, rehearse=True, grace=False)
+    no_grace_args.no_grace = True
+    assert cli_mod.cmd_persist(no_grace_args) == 64
+    assert "--no-grace cannot be combined with --rehearse" in capsys.readouterr().err
+
+    oneshot_args = _persist_args(tmp_path, rehearse=True, grace=False)
+    oneshot_args.oneshot = True
+    assert cli_mod.cmd_persist(oneshot_args) == 64
     err = capsys.readouterr().err
     assert "--rehearse requires --grace" in err
+
+    implicit_args = _persist_args(tmp_path, rehearse=True, grace=False, dry_run=True, confirm=False)
+    assert cli_mod.cmd_persist(implicit_args) == 0
+    assert "Recovery rehearsal" in capsys.readouterr().out
 
 
 def test_persist_rehearse_and_dry_run_are_mutually_exclusive(

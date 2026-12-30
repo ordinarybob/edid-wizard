@@ -131,7 +131,7 @@ def _polkit_preflight_group(
         "removals": [[c, i] for c, i in removals],
     }
     helper_data = _polkit.invoke_live_recovery_helper("preflight_group", preflight_payload)
-    raw_plan = helper_data.get("plan_sha256") or helper_data.get("plan") or helper_data.get("review_sha256")
+    raw_plan = helper_data.get("plan_sha256")
     if not isinstance(raw_plan, str) or not re.fullmatch("[0-9a-f]{64}", raw_plan):
         raise _polkit.PolkitHelperError(
             "Polkit helper returned an invalid group preflight plan.",
@@ -162,7 +162,7 @@ def _polkit_preflight_removal(installations: list[tuple[str, str]]) -> str:
         for connector, installation_id in installations
     ]
     helper_data = _polkit.invoke_preflight_removal_helper(removals)
-    raw_plan = helper_data.get("plan_sha256") or helper_data.get("plan") or helper_data.get("review_sha256")
+    raw_plan = helper_data.get("plan_sha256") or helper_data.get("review_sha256")
     if not isinstance(raw_plan, str) or not re.fullmatch("[0-9a-f]{64}", raw_plan):
         raise _polkit.PolkitHelperError(
             "Polkit helper returned an invalid removal preflight plan.",
@@ -480,16 +480,10 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
             )
             conflict("installation_changed", f"{detail} Check them with sudo {admin_cli()} persist-status.")
 
-    @app.route("/api/persist-status", methods=["GET", "POST"])
+    @app.post("/api/persist-status")
     def api_persist_status() -> Response:
-        elevate = False
-        if request.method == "POST":
-            data = body("connector", optional=("loaded_hex", "elevate"))
-            elevate = flag(data, "elevate")
-        else:
-            if len(request.args.getlist("connector")) != 1:
-                raise ValueError("Expected exactly one connector")
-            data = fields(request.args.to_dict(), ("connector",))
+        data = body("connector", optional=("loaded_hex", "elevate"))
+        elevate = flag(data, "elevate")
         connector = data["connector"]
         validate_connector(connector)
         loaded = hex_data(data, "loaded_hex").hex() if "loaded_hex" in data else None

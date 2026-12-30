@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..parser import EdidData
+from ..parser._common import AUDIO_FORMAT_NAMES, SPEAKER_LAYOUTS, SPEAKERS
 from ..parser.cta import forum_version_issue
 from . import (
     add_audio_format,
@@ -195,18 +196,20 @@ def _bool_val(s: str) -> bool:
 
 
 def _kv_to_kwargs(arg_list: list[str], allowed_keys: set[str]) -> dict[str, str]:
-    """Parse ``["key=val", ...]`` strictly: typo keys raise."""
+    """Parse ``["key=val", ...]`` (including comma-separated pairs) strictly: typo keys raise."""
     result: dict[str, str] = {}
-    for item in arg_list:
-        if "=" not in item:
-            raise ValueError(f"Expected KEY=VALUE format, got {item!r}")
-        k, v = item.split("=", 1)
-        if k not in allowed_keys:
-            valid = ", ".join(sorted(allowed_keys))
-            raise ValueError(f"Unknown key {k!r}; valid keys are: {valid}")
-        if k in result:
-            raise ValueError(f"Repeated key {k!r}")
-        result[k] = v
+    for raw_item in arg_list:
+        parts = raw_item.split(",") if "," in raw_item else [raw_item]
+        for item in parts:
+            if "=" not in item:
+                raise ValueError(f"Expected KEY=VALUE format, got {item!r}")
+            k, v = item.split("=", 1)
+            if k not in allowed_keys:
+                valid = ", ".join(sorted(allowed_keys))
+                raise ValueError(f"Unknown key {k!r}; valid keys are: {valid}")
+            if k in result:
+                raise ValueError(f"Repeated key {k!r}")
+            result[k] = v
     return result
 
 
@@ -304,10 +307,49 @@ def _cli_vrr(args: Any, edid: EdidData) -> dict[str, Any] | None:
     }
 
 
+def _normalize_audio_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", name.lower())
+
+
+_AUDIO_CODEC_ALIASES: dict[str, int] = {
+    _normalize_audio_key(label): code for code, label in AUDIO_FORMAT_NAMES.items()
+}
+_AUDIO_CODEC_ALIASES.update({
+    "pcm": 1,
+    "ac3": 2,
+    "dd": 2,
+    "mpeg1": 3,
+    "mpeg2": 5,
+    "aac": 6,
+    "aaclc": 6,
+    "eac3": 10,
+    "ddplus": 10,
+    "ddp": 10,
+    "dtshd": 11,
+    "truehd": 12,
+    "mat": 12,
+    "wmapro": 14,
+    "ext": 15,
+})
+
+
+def _parse_audio_format(token: str) -> int:
+    raw = token.strip()
+    try:
+        return int(raw, 0)
+    except ValueError:
+        pass
+    key = _normalize_audio_key(raw)
+    if key in _AUDIO_CODEC_ALIASES:
+        return _AUDIO_CODEC_ALIASES[key]
+    valid = ", ".join(f"{code} ({name})" for code, name in AUDIO_FORMAT_NAMES.items())
+    raise ValueError(f"Unknown audio format {token!r}. Use a CTA code (1-15) or codec name: {valid}")
+
+
 def _cli_add_audio(args: Any, _edid: EdidData) -> dict[str, Any] | None:
     if getattr(args, "add_audio", None) is None:
         return None
-    format_code = int(args.add_audio[0])
+    format_code = _parse_audio_format(args.add_audio[0])
     channels = None if args.add_audio[1] == "none" else int(args.add_audio[1])
     rates = [float(r) for r in args.add_audio[2].split(",")]
     bit_depths = (
@@ -370,6 +412,52 @@ def _cli_hdr_static(args: Any, _edid: EdidData) -> dict[str, Any] | None:
     }
 
 
+def _cli_speaker_allocation(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+    speaker = getattr(args, "speaker", None)
+    layout = getattr(args, "speaker_layout", None)
+    if not speaker and layout is None:
+        return None
+    if speaker and layout is not None:
+        raise ValueError("Choose either --speaker or --speaker-layout, not both")
+    if layout is not None:
+        if not isinstance(layout, str) or layout not in SPEAKER_LAYOUTS:
+            raise ValueError(f"Unknown speaker layout {layout!r}; valid layouts: {', '.join(SPEAKER_LAYOUTS)}")
+        return {"layout": layout}
+    if speaker is None:
+        return None
+    return _kv_bools(speaker, _SPEAKERS)
+
+
+def _cli_cap_refresh(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+    max_hz = getattr(args, "cap_refresh", None)
+    if max_hz is None:
+        return None
+    return {"max_hz": max_hz, "strict": bool(getattr(args, "cap_refresh_strict", False))}
+
+
+def _cli_vrr_goal(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+    span = getattr(args, "vrr_goal", None)
+    if span is None:
+        return None
+    if len(span) != 2:
+        raise ValueError("--vrr-goal requires MIN and MAX refresh rates in Hz")
+    return {
+        "min_hz": span[0],
+        "max_hz": span[1],
+        "cap_refresh_first": bool(getattr(args, "vrr_goal_cap_refresh", False)),
+    }
+
+
+def _cli_limit_color_depth(args: Any, _edid: EdidData) -> dict[str, Any] | None:
+    max_bpc = getattr(args, "limit_color_depth", None)
+    if max_bpc is None:
+        return None
+    return {
+        "max_bpc": max_bpc,
+        "remove_dolby_vision": bool(getattr(args, "remove_dolby_vision", False)),
+    }
+
+
 def _cli_add_resolution(args: Any, _edid: EdidData) -> dict[str, Any] | None:
     spec = getattr(args, "add_resolution", None)
     if spec is None:
@@ -379,10 +467,10 @@ def _cli_add_resolution(args: Any, _edid: EdidData) -> dict[str, Any] | None:
         "width": width,
         "height": height,
         "refresh_hz": refresh,
-        "method": getattr(args, "method", None) or "cvt-rb2",
+        "method": getattr(args, "method", None) or "auto",
         "interlaced": getattr(args, "interlaced", False),
         "video_optimized": getattr(args, "video_optimized", False),
-        "target": getattr(args, "target", "base"),
+        "target": getattr(args, "target", None) or "auto",
     }
 
 
@@ -390,13 +478,16 @@ def _cli_remove_dtd(args: Any, _edid: EdidData) -> dict[str, Any] | None:
     idx = getattr(args, "remove_dtd", None)
     if idx is None:
         return None
-    return {"index": idx, "target": getattr(args, "target", "base")}
+    return {"index": idx, "target": getattr(args, "target", None) or "base"}
 
 
 # Order matters only for legacy flags. Free space before allocating replacement
 # rows. Plans always execute in the order specified by their author.
-_SPEAKERS = {"fl_fr", "lfe", "fc", "bl_br", "bc", "flc_frc", "rlc_rrc"}
+_SPEAKERS = set(SPEAKERS)
 _CLI: dict[Setter, CliApply] = {
+    limit_color_depth: _cli_limit_color_depth,
+    set_vrr_goal: _cli_vrr_goal,
+    cap_refresh: _cli_cap_refresh,
     set_manufacturer_id: _cli_simple("manufacturer_id", "manufacturer_id"),
     set_model_code: _cli_simple("model_code", "model_code"),
     set_serial_number: _cli_simple("serial", "serial"),
@@ -418,7 +509,7 @@ _CLI: dict[Setter, CliApply] = {
     ),
     set_hdmi_tmds_clock: _cli_simple("hdmi_tmds_clock", "clock_mhz"),
     set_hdmi_content_types: _cli_kv_bools("hdmi_content_type", {"graphics", "photo", "cinema", "game"}),
-    set_speaker_allocation: _cli_kv_bools("speaker", _SPEAKERS),
+    set_speaker_allocation: _cli_speaker_allocation,
     set_hdr_static: _cli_hdr_static,
     set_colorimetry: _cli_kv_bools("colorimetry", {
         "xvycc601", "xvycc709", "sycc601", "opycc601", "oprgb", "bt2020_cycc", "bt2020_ycc", "bt2020_rgb",
@@ -588,8 +679,14 @@ def apply_modifications_from_args(
     # Longer lists retain their established remove-then-append order.
     replace_sole_base = (
         getattr(args, "remove_dtd", None) == 0 and getattr(args, "add_resolution", None) is not None
-        and getattr(args, "target", "base") == "base" and len(edid.base.detailed_timings) == 1
+        and (getattr(args, "target", None) or "base") == "base" and len(edid.base.detailed_timings) == 1
     )
+    if getattr(args, "cap_refresh", None) is None and getattr(args, "cap_refresh_strict", False):
+        raise ValueError("--cap-refresh-strict requires --cap-refresh")
+    if getattr(args, "vrr_goal", None) is None and getattr(args, "vrr_goal_cap_refresh", False):
+        raise ValueError("--vrr-goal-cap-refresh requires --vrr-goal")
+    if getattr(args, "limit_color_depth", None) is None and getattr(args, "remove_dolby_vision", False):
+        raise ValueError("--remove-dolby-vision requires --limit-color-depth")
     audio_flags = (
         ("profile", "--profile"),
         ("format_code_extension", "--format-code-extension"),
@@ -612,6 +709,7 @@ def apply_modifications_from_args(
             continue
         if replace_sole_base and spec.setter_fn is program_timing:
             kwargs["replace_index"] = 0
+            kwargs["target"] = "base"
         kwargs = {k: v for k, v in kwargs.items() if v is not None or k == "channels"}
         if spec.section in ("cta", "timing"):
             source = _select(edid, spec.section, kwargs, index)

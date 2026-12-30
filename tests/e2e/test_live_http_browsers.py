@@ -245,12 +245,12 @@ def test_full_live_http_walkthrough(browser_name, live_server):
             # 3. Switching to Expert mode before loading an EDID still offers clear return controls.
             page.locator("#mode-toggle-expert").click()
             assert page.locator("#mode-toggle-expert").get_attribute("aria-pressed") == "true"
-            assert page.locator("#expert-back-quick-btn").is_visible()
+            assert page.locator("#mode-toggle-quick").is_visible()
             quick_bg = page.locator("#mode-toggle-quick").evaluate(
                 "el => getComputedStyle(el).backgroundColor"
             )
             assert quick_bg not in ("rgba(0, 0, 0, 0)", "transparent")
-            page.locator("#expert-back-quick-btn").click()
+            page.locator("#mode-toggle-quick").click()
             assert page.locator("#mode-toggle-quick").get_attribute("aria-pressed") == "true"
             assert page.locator("#guided-home").is_visible()
 
@@ -308,24 +308,27 @@ def test_full_live_http_walkthrough(browser_name, live_server):
             page.locator("#wiz-next").click()
             page.locator("#guided-body-3").wait_for()
 
-            # 9. Enter Expert editor, edit a field, preview/apply, export, then return via Back to Quick fix.
+            # 9. Enter Expert editor, edit a field via Organizer dialog, export, then return via Quick fix toggle.
             page.locator("#guided-heading-2").click()
             page.locator("#guided-expert-btn").click()
-            assert page.locator("#expert-back-quick-btn").is_visible()
+            assert page.locator("#mode-toggle-quick").is_visible()
             quick_bg = page.locator("#mode-toggle-quick").evaluate(
                 "el => getComputedStyle(el).backgroundColor"
             )
             assert quick_bg not in ("rgba(0, 0, 0, 0)", "transparent")
-            for area in ("extensions", "modes", "fields", "timings"):
+            for area in ("extensions", "modes", "timings"):
                 page.locator(f'#organizer [data-area="{area}"]').click()
-            page.locator('#organizer [data-area="fields"]').click()
-            page.locator("#mod-gamma").fill("2.40")
+            page.locator('#organizer [data-operation="set_base_features"]').click()
+            dlg = page.locator(".ew-dialog[open]")
+            dlg.locator('[data-field="gamma"]').fill("2.40")
             with page.expect_response(f"{origin}/api/modify") as edit_resp:
-                page.locator("#mod-preview-btn").click()
+                dlg.get_by_role("button", name="Review changes", exact=True).click()
             assert edit_resp.value.status == 200
-            page.locator("#diff-apply-btn").click()
-            page.locator("#modal-root[open]").wait_for(state="detached")
+            dlg.get_by_role("button", name="Apply changes", exact=True).click()
+            page.locator(".ew-dialog").wait_for(state="detached")
 
+            if not page.locator("#mod-export-btn").is_visible():
+                page.locator("#header-file-menu > summary").click()
             page.locator("#mod-export-btn").click()
             page.locator("#export-download").wait_for()
             with page.expect_download() as download_info, page.expect_response(f"{origin}/api/export") as export_resp:
@@ -334,11 +337,23 @@ def test_full_live_http_walkthrough(browser_name, live_server):
             saved_bytes = Path(download_info.value.path()).read_bytes()
             assert len(saved_bytes) == len(DISPLAY) and saved_bytes != DISPLAY
 
-            page.locator("#expert-back-quick-btn").click()
+            page.locator("#mode-toggle-quick").click()
             assert page.locator("#mode-toggle-quick").get_attribute("aria-pressed") == "true"
             assert page.locator("#guided-home").is_visible()
 
+            # 9b. Real multipart/form-data upload to /api/import over loopback HTTP.
+            csrf_token = page.evaluate('document.querySelector(\'meta[name="csrf-token"]\').content')
+            import_resp = context.request.post(
+                f"{origin}/api/import",
+                headers={"X-CSRF-Token": csrf_token, "Origin": origin},
+                multipart={"file": {"name": "upload.bin", "mimeType": "application/octet-stream", "buffer": DISPLAY}},
+            )
+            assert import_resp.status == 200
+            assert import_resp.json()["edid_hex"] == DISPLAY.hex()
+
             # 10. Stop server sends real POST /api/shutdown and displays stopped state.
+            if not page.locator("#stop-server-btn").is_visible():
+                page.locator("#header-more-menu > summary").click()
             page.locator("#stop-server-btn").click()
             with page.expect_response(f"{origin}/api/shutdown") as shutdown_resp:
                 page.locator("#confirm-stop-server-btn").click()
@@ -352,6 +367,81 @@ def test_full_live_http_walkthrough(browser_name, live_server):
             assert page.evaluate("window.__cspViolations") == []
             assert bad_responses == []
             assert request_failures == []
+        finally:
+            context.close()
+            browser.close()
+
+
+def test_login_origin_null_403_and_needs_sudo_paths(browser_name, live_server):
+    sync = pytest.importorskip("playwright.sync_api")
+    origin = live_server["origin"]
+    token = live_server["token"]
+
+    with sync.sync_playwright() as playwright:
+        browser = _launch_browser(playwright, browser_name)
+        context = browser.new_context(
+            viewport={"width": 1366, "height": 768},
+            accept_downloads=True,
+            service_workers="block",
+        )
+        page = context.new_page()
+        page.set_default_timeout(int(os.environ.get("EDID_WIZARD_BROWSER_TIMEOUT_MS", "15000")))
+        page_errors: list[str] = []
+        page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+        try:
+            # 1. Server rejects Origin: null on /api/login with HTTP 403.
+            login_page = context.request.get(f"{origin}/")
+            assert login_page.status == 200
+            rejected = context.request.post(
+                f"{origin}/api/login",
+                headers={"Origin": "null"},
+                data={"token": token},
+            )
+            assert rejected.status == 403
+
+            # 2. login.js surfaces HTTP 403 clearly in #message without redirecting.
+            def reject_origin_null(route):
+                route.fulfill(
+                    status=403,
+                    content_type="application/json",
+                    body='{"error":"Origin null rejected"}',
+                )
+
+            page.route(f"{origin}/api/login", reject_origin_null)
+            page.goto(f"{origin}/")
+            page.locator("#token").fill(token)
+            page.locator('#login button[type="submit"]').click()
+            page.locator("#message", has_text="Origin null rejected").wait_for()
+            assert page.url == f"{origin}/"
+            page.unroute(f"{origin}/api/login")
+
+            # 3. Sign in normally, then verify mocked needs_sudo responses in Quick fix and Expert.
+            with page.expect_response(f"{origin}/api/login") as ok_login:
+                page.goto(f"{origin}/#token={quote(token, safe='')}")
+            assert ok_login.value.status == 200
+            page.locator("#guided-heading-1").wait_for()
+
+            def deny_read(route):
+                route.fulfill(
+                    status=403,
+                    content_type="application/json",
+                    body='{"error":"Permission denied","needs_sudo":true,"command":"sudo edid-wizard read"}',
+                )
+
+            page.route(f"{origin}/api/read/{CONNECTED}", deny_read)
+            page.locator("#guided-read-btn").click()
+            page.locator("#guided-step1-error", has_text="Permission denied").wait_for()
+
+            page.locator("#mode-toggle-expert").click()
+            page.locator("#read-btn").click()
+            alert = page.get_by_role("alertdialog")
+            alert.wait_for()
+            assert "Administrator" in alert.inner_text() or "Permission denied" in alert.inner_text()
+            page.keyboard.press("Escape")
+            page.locator("#modal-root").wait_for(state="hidden")
+            page.unroute(f"{origin}/api/read/{CONNECTED}")
+
+            assert page_errors == []
         finally:
             context.close()
             browser.close()

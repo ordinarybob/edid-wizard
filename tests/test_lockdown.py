@@ -66,7 +66,7 @@ class TestCmdWriteLockdownDiagnostic:
         ), caplog.at_level("ERROR", logger="edid_wizard.cli"):
             rc = cli_mod.cmd_write(args)
 
-        assert rc == 1
+        assert rc == 77
         log_text = " ".join(r.getMessage() for r in caplog.records)
         assert "Kernel lockdown is active" in log_text
         assert "integrity" in log_text
@@ -91,7 +91,7 @@ class TestCmdWriteLockdownDiagnostic:
         ), caplog.at_level("ERROR", logger="edid_wizard.cli"):
             rc = cli_mod.cmd_write(args)
 
-        assert rc == 1
+        assert rc == 77
         log_text = " ".join(r.getMessage() for r in caplog.records)
         assert "Kernel lockdown is active" in log_text
 
@@ -113,7 +113,7 @@ class TestCmdWriteLockdownDiagnostic:
         ), caplog.at_level("ERROR", logger="edid_wizard.cli"):
             rc = cli_mod.cmd_write(args)
 
-        assert rc == 1
+        assert rc == 77
         log_text = " ".join(r.getMessage() for r in caplog.records)
         assert "Kernel lockdown is active" in log_text
 
@@ -131,7 +131,7 @@ class TestCmdWriteLockdownDiagnostic:
         ), caplog.at_level("ERROR", logger="edid_wizard.cli"):
             rc = cli_mod.cmd_write(args)
 
-        assert rc == 1
+        assert rc == 77
         log_text = " ".join(r.getMessage() for r in caplog.records)
         assert "requires root privileges" in log_text
         assert "Kernel lockdown" not in log_text
@@ -149,7 +149,7 @@ class TestCmdWriteLockdownDiagnostic:
         ), caplog.at_level("ERROR", logger="edid_wizard.cli"):
             rc = cli_mod.cmd_write(args)
 
-        assert rc == 1
+        assert rc == 77
         log_text = " ".join(r.getMessage() for r in caplog.records)
         assert "Kernel lockdown" not in log_text
 
@@ -314,7 +314,7 @@ class TestCmdWriteGraceCommitConfirm:
 
     @pytest.mark.parametrize(("flags", "seconds", "word"), [
         (["--grace", "5"], 5, "KEEP"),
-        (["--confirm-word", "YES"], 30, "YES"),
+        (["--confirm-word", "YES"], 15, "YES"),
         (["--grace", "7", "--confirm-word", "OK"], 7, "OK"),
     ])
     def test_grace_correct_word_keeps_write(self, tmp_path, capsys, endpoint, flags, seconds, word):
