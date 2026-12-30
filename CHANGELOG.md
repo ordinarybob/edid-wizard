@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0
+
+### Redesigned web editor, clearer validation and CLI ergonomics
+
+- **Streamlined Quick fix workspace.** Redesigned the guided editor with a single-row header, a collapsible status bar, inline guided task cards with live previews, and an always-visible action bar so common changes stay clear from start to finish.
+- **Unified Expert mode.** Merged the separate Fields view into Organizer with collapsible Inspector and Hex Dump panes, grouped overflow menus, clearer plain-English field labels, and Undo.
+- **Clearer validation and HDMI 2.1 link checks.** Separated safety blockers from profile warnings, added audio-aware HDMI 2.1 FRL and DSC 1.2 link checks, adopted nominal ±0.5 Hz refresh-rate matching by default (with an exact-Hz opt-in), and preserved a valid preferred timing when capping refresh rates.
+- **Stronger safety and recovery guidance.** Improved error dialogs, Polkit refusal and permission handling, post-removal installation selection, and terminal fallback commands across live trials and startup installations.
+- **Friendlier CLI and sealed Arch releases.** Added plain-English `status` and `inspect` summaries, interactive confirmations without manual hash copy-paste, `--target auto` and `--method auto`, quick-fix flags, dedicated `convert`, `repair`, `backups`, and `rehearse-recovery` commands, and automatic Arch `PKGBUILD` and `.SRCINFO` checksum sealing in releases.
+
 ## 0.5.2
 
 ### Firefox fix, clearer mode switching and connected-display selection

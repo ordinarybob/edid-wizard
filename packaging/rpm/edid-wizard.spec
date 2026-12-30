@@ -1,5 +1,5 @@
 Name:           edid-wizard
-Version:        0.5.2
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        Inspect and edit EDIDs and manage display overrides on Linux
 
@@ -335,6 +335,12 @@ chmod 0644 %{buildroot}%{_datadir}/applications/edid-wizard.desktop
 %attr(0644,root,root) %{_datadir}/applications/edid-wizard.desktop
 
 %changelog
+* Tue Dec 30 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.6.0-1
+- Redesign Quick fix workspace with single-row header, inline guided editors, and live previews
+- Unify Expert mode into Organizer with collapsible Inspector and Hex Dump panes and Undo
+- Improve validation clarity, HDMI 2.1 link checks, nominal ±0.5 Hz refresh matching, and CLI ergonomics
+- Harden display recovery messaging, Polkit refusal handling, and release Arch checksum sealing
+
 * Mon Dec 28 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.5.2-1
 - Fix Firefox blocking requests from the local web editor (read, edit, export, stop server)
 - Make Quick fix and Expert switching unmistakable and add a Back to Quick fix button inside Expert mode

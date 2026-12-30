@@ -5,7 +5,7 @@
   CLI + local web editor · CRU-compatible · reversible live tests &amp; boot recovery · never touches monitor EEPROM</p>
 
   <p>
-    <a href="https://github.com/ordinarybob/edid-wizard/releases/latest"><img src="https://img.shields.io/badge/release-v0.5.2-6cb6ff" alt="Release v0.5.2"></a>
+    <a href="https://github.com/ordinarybob/edid-wizard/releases/latest"><img src="https://img.shields.io/badge/release-v0.6.0-6cb6ff" alt="Release v0.6.0"></a>
     <img src="https://img.shields.io/badge/platform-Linux-3b82f6" alt="Platform Linux">
     <img src="https://img.shields.io/badge/python-3.10%2B-3776ab" alt="Python 3.10+">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="MIT License"></a>
@@ -64,21 +64,21 @@ Prebuilt native packages (with CLI, desktop icon, and one-click Polkit authentic
 
 - **Debian / Ubuntu:**
   ```bash
-  sudo apt install ./edid-wizard_0.5.2-1_all.deb
+  sudo apt install ./edid-wizard_0.6.0-1_all.deb
   ```
 - **Fedora / RHEL / openSUSE:**
   ```bash
-  sudo dnf install ./edid-wizard-0.5.2-1.fc42.noarch.rpm
+  sudo dnf install ./edid-wizard-0.6.0-1.fc42.noarch.rpm
   ```
 - **Fedora Silverblue / Kinoite / Bazzite (`rpm-ostree`):**
   ```bash
-  rpm-ostree install ./edid-wizard-0.5.2-1.fc42.noarch.rpm
+  rpm-ostree install ./edid-wizard-0.6.0-1.fc42.noarch.rpm
   ```
 - **Arch Linux:** build with the included [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) (`makepkg -si`) after sealing checksums with `packaging/seal-arch.py` (release assets ship pre-sealed).
 - **SteamOS / Steam Deck:** install into `/var/opt/edid-wizard` using `--method systemd` or `--method udev` so overrides survive OS updates without disabling `steamos-readonly` — see [SteamOS safe mode](INSTALL.md#steamos-and-steam-deck-safe-mode).
 - **From source or Python wheel:**
   ```bash
-  python -m pip install "./edid_wizard-0.5.2-py3-none-any.whl[gui]"
+  python -m pip install "./edid_wizard-0.6.0-py3-none-any.whl[gui]"
   ```
 
 Omit `[gui]` if you only want the command-line tool. For manual root-owned `/opt/edid-wizard` installation or Polkit setup from a wheel, see [Installation](INSTALL.md).
