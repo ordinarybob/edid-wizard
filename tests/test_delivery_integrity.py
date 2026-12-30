@@ -653,7 +653,9 @@ def test_unprivileged_observation_can_preview_but_never_claim_activation(deliver
     monkeypatch.setattr(system, "override_status", denied)
     status = lab.status()
     assert not status["apply_verified"] and status["effective_hex"] == display_variant().hex()
-    assert any("administrator" in message for message in status["issues"])
+    assert any("administrator" in message for message in status["access_notes"])
+    assert not status["issues"] and status["verification_access_limited"]
+    assert status["state_label"] == "access_limited"
     with pytest.raises(PermissionError):
         keep()
     assert lab.status()["pending_confirmation"]
@@ -722,7 +724,9 @@ def test_unprivileged_firmware_preview_defers_only_debugfs_access(delivery, monk
     with monkeypatch.context() as user:
         user.setattr(os, "geteuid", lambda: 1000)
         status = lab.status()
-        assert not status["apply_verified"] and any("administrator" in issue for issue in status["issues"])
+        assert not status["apply_verified"] and any("administrator" in note for note in status["access_notes"])
+        assert not status["issues"] and status["verification_access_limited"]
+        assert status["state_label"] == "access_limited"
     with pytest.raises(PermissionError):
         persist.confirm_grace(PORT, confirm=True, state_dir=lab.roots.state,
                               expected_installation_id=result.installation_id)

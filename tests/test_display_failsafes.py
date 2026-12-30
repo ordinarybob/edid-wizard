@@ -394,7 +394,7 @@ class TestPart3OutOfProcessDeadManWatchdog:
         backup.write_bytes(DISPLAY)
         ov_stat = env.connectors[PORT]["override"].stat()
         snap = system.OverrideSnapshot(
-            PORT, DISPLAY, None, backup, cand, (ov_stat.st_dev, ov_stat.st_ino), activate=False,
+            PORT, DISPLAY, DISPLAY, backup, cand, (ov_stat.st_dev, ov_stat.st_ino), activate=False,
         )
         backup.with_suffix(".override.json").write_bytes(system._metadata(snap))
 
@@ -455,7 +455,7 @@ class TestPart3OutOfProcessDeadManWatchdog:
                 os.kill(owner.pid, signal.SIGKILL)
                 owner.wait(timeout=5.0)
                 assert wd_proc.wait(timeout=10.0) == 0
-                assert env.connectors[PORT]["override"].read_bytes().startswith(b"reset")
+                assert env.connectors[PORT]["override"].read_bytes() == DISPLAY
                 assert not state_file.exists() and not ready_file.exists()
             finally:
                 if wd_proc.poll() is None:
@@ -735,7 +735,7 @@ class TestParts5And6BootRecoveryAndFirmwareGrace:
             PORT, "a" * 32, lab.roots.state,
             runner=lambda cmd: (armed_cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, "", ""))[1],
         )
-        assert armed_cmds and "--on-active=90s" in armed_cmds[0] and "_grace-deadline" in armed_cmds[0]
+        assert armed_cmds and "--on-active=30s" in armed_cmds[0] and "_grace-deadline" in armed_cmds[0]
         assert grace._cancel_grace_deadline_timer(
             PORT, runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, "", ""),
         )
@@ -848,7 +848,7 @@ class TestPart7BootloaderVisibleMenuTimeout:
 
         # One-shot GRUB helper checks GRUB_DEFAULT=saved + grub-reboot.
         monkeypatch.setattr(
-            _bootloader_backends.shutil, "which",
+            _bootloader_backends._subproc, "find_executable",
             lambda n: "/usr/sbin/grub-reboot" if n == "grub-reboot" else None,
         )
         assert backend.supports_oneshot_entry() is True
@@ -904,7 +904,7 @@ class TestPart7BootloaderVisibleMenuTimeout:
 
         # One-shot bootctl helper.
         monkeypatch.setattr(
-            _bootloader_backends.shutil, "which",
+            _bootloader_backends._subproc, "find_executable",
             lambda n: "/usr/bin/bootctl" if n == "bootctl" else None,
         )
         monkeypatch.setattr(_bootloader_backends, "_run", lambda cmd: subprocess.CompletedProcess(cmd, 0, b"", b""))
@@ -976,7 +976,7 @@ class TestPart7BootloaderVisibleMenuTimeout:
         # Missing tool (explicit empty string or shutil.which returning None) is a clean no-op.
         grubenv.write_text("# GRUB Environment Block\nmenu_auto_hide=1\n", encoding="utf-8")
         assert run_sync(active=True, path=grubenv, editenv_bin="") == (False, set())
-        monkeypatch.setattr(_bootloader_backends.shutil, "which", lambda _n: None)
+        monkeypatch.setattr(_bootloader_backends._subproc, "find_executable", lambda _n: None)
         assert run_sync(active=True, path=grubenv, editenv_bin=None) == (False, set())
         assert tools.calls == []
 
@@ -1825,3 +1825,482 @@ class TestPart10LinkStatusQuarantineAndSignalStress:
         assert "multi_axis_link_timing_jump" in codes
         # Warning-only candidate does NOT trigger the hard <150 us activation error.
         diagnostics.check_signal_stress_activation(DISPLAY, tight_doc.raw)
+
+
+# ===========================================================================
+# E1 Stage 1 regressions — KMS link-status, Polkit relight, guard, watchdog,
+# trial_timeout, quarantine & check_force
+# ===========================================================================
+
+
+class TestE1Stage1LiveSafetyAndRelight:
+    def test_kms_link_status_helper_fallback_and_relight_delegation(self, tmp_path, monkeypatch):
+        env = _FakeDrmEnv(tmp_path, (PORT,))
+        env.connectors[PORT]["link_status"].write_bytes(b"Bad\n")
+        assert system.read_connector_link_status(PORT, drm_base=str(env.drm)) == "Bad"
+        assert _relight.read_kms_state(PORT, drm_base=str(env.drm)).link_status == "Bad"
+        monkeypatch.setattr(system.os, "open", Mock(side_effect=PermissionError("denied")))
+        assert system.read_connector_link_status(PORT, drm_base="/sys/class/drm") is None
+        monkeypatch.setattr(system.os, "open", Mock(side_effect=FileNotFoundError("missing")))
+        assert system.read_connector_link_status("card99-HDMI-A-1", drm_base="/sys/class/drm") is None
+
+    def test_session_context_pkexec_serialization_and_privilege_drop(self, tmp_path, monkeypatch):
+        if os.name != "posix":
+            pytest.skip("POSIX pwd/geteuid required")
+        import pwd
+
+        fake_home = tmp_path / "alice"
+        kscreen_outputs = fake_home / ".local" / "share" / "kscreen" / "outputs"
+        kscreen_outputs.mkdir(parents=True)
+        orig_output = kscreen_outputs / "disp-1"
+        orig_output.write_bytes(b'{"scale":1.5}')
+        monitors = fake_home / ".config" / "monitors.xml"
+        monitors.parent.mkdir(parents=True)
+        monitors.write_bytes(b"<monitors>saved</monitors>")
+
+        monkeypatch.setattr(
+            pwd, "getpwuid",
+            lambda uid: pwd.struct_passwd(("alice", "x", uid, 1001, "Alice", str(fake_home), "/bin/bash")),
+        )
+        monkeypatch.delenv("SUDO_UID", raising=False)
+        monkeypatch.setenv("PKEXEC_UID", "1001")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("LD_PRELOAD", "/tmp/bad.so")
+
+        ctx = _relight.capture_session_context({
+            "session_env": {
+                "DISPLAY": ":1",
+                "WAYLAND_DISPLAY": "wayland-1",
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1001/bus",
+                "XDG_RUNTIME_DIR": "/run/user/1001",
+                "EVIL_VAR": "drop-me",
+                "SWAYSOCK": "../escape",
+            },
+        })
+        assert ctx is not None and ctx.uid == 1001 and ctx.gid == 1001 and ctx.home == fake_home
+        assert ctx.env["DISPLAY"] == ":1" and ctx.env["WAYLAND_DISPLAY"] == "wayland-1"
+        assert "EVIL_VAR" not in ctx.env and "SWAYSOCK" not in ctx.env and "LD_PRELOAD" not in ctx.env
+        assert fake_home in _relight._discover_session_homes("/sys/class/drm", None)
+
+        env = _FakeDrmEnv(tmp_path / "drm_root", (PORT,))
+        state = _relight.capture_pre_trial_state(
+            [PORT], drm_base=str(env.drm), session_homes=[fake_home], session_context=ctx,
+        )
+        assert str(orig_output) in state.layout_files
+        roundtrip = _relight.deserialize_pre_trial_state(_relight.serialize_pre_trial_state(state))
+        assert roundtrip is not None and roundtrip.session_context == ctx
+
+        # Simulate deleted layout file + new kscreen output file + dark display.
+        monitors.unlink()
+        new_ks = kscreen_outputs / "trial-new"
+        new_ks.write_bytes(b'{"enabled":false}')
+        env.connectors[PORT]["enabled"].write_bytes(b"disabled\n")
+        env.connectors[PORT]["dpms"].write_bytes(b"Off\n")
+        env.connectors[PORT]["link_status"].write_bytes(b"Bad\n")
+
+        seen_calls: list[tuple[list[str], dict[str, object]]] = []
+
+        def fake_subproc_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+            seen_calls.append((cmd, dict(kw)))
+            stdout = ""
+            if cmd[:3] == ["hyprctl", "monitors", "all"]:
+                stdout = json.dumps([{"name": "HDMI-A-1", "scale": 1.5, "x": 1920, "y": 0}])
+            elif cmd[:2] == ["gdctl", "show"]:
+                stdout = "Monitor HDMI-A-1 (LG)\n"
+            elif cmd[0] == "fgconsole":
+                stdout = "2\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(_relight.subprocess, "run", fake_subproc_run)
+        actions = _relight.recover_display_output(
+            PORT,
+            roundtrip,
+            drm_base=str(env.drm),
+            link_wedged=True,
+            quiescent_seconds=0.0,
+            runner=None,
+            which=lambda name: f"/usr/bin/{name}",
+        )
+        assert monitors.read_bytes() == b"<monitors>saved</monitors>"
+        assert not new_ks.exists()
+        assert "restored_layout:monitors.xml" in actions
+        assert "removed_trial_layout:trial-new" in actions
+        assert not any(a.startswith(("relight_", "quiescent_", "vt_bounce:")) for a in actions)
+
+        # Force host-DRM path check while mocking read_kms_state to stay inside tmp_path.
+        monkeypatch.setattr(_relight, "read_kms_state", lambda _c, drm_base="/sys/class/drm": (
+            _relight.ConnectorKmsState(enabled="disabled", dpms="Off", status="connected", link_status="Bad")
+        ))
+        actions = _relight.recover_display_output(
+            PORT,
+            roundtrip,
+            drm_base="/sys/class/drm",
+            link_wedged=True,
+            quiescent_seconds=0.0,
+            runner=None,
+            which=lambda name: f"/usr/bin/{name}",
+        )
+        assert "relight_gnome_wake" in actions and "relight_gdctl_set" in actions
+        assert "relight_hyprland" in actions and "vt_bounce:2->1->2" in actions
+        hypr_cmds = [cmd for cmd, _kw in seen_calls if cmd[:2] == ["hyprctl", "keyword"]]
+        assert hypr_cmds and hypr_cmds[0][-1] == "HDMI-A-1,preferred,1920x0,1.5"
+        for cmd, kw in seen_calls:
+            if cmd[0] in {"fgconsole", "chvt"}:
+                assert "user" not in kw
+            else:
+                assert kw.get("user") == 1001 and kw.get("group") == 1001
+                env_arg = kw.get("env")
+                assert isinstance(env_arg, dict) and env_arg["DISPLAY"] == ":1"
+
+    def test_relight_runs_after_debugfs_lock_released(self, tmp_path, monkeypatch):
+        if os.name != "posix":
+            pytest.skip("POSIX flock required")
+        import fcntl
+
+        env = _FakeDrmEnv(tmp_path, (PORT,))
+        env.install_detect_hook(monkeypatch)
+        cand = display_variant()
+        lock_was_free: list[bool] = []
+
+        def check_lock_free(connector: str, *_args: object, **_kw: object) -> list[str]:
+            fd = os.open(env.connectors[connector]["override"], os.O_RDWR)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_was_free.append(True)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    lock_was_free.append(False)
+            finally:
+                os.close(fd)
+            return []
+
+        monkeypatch.setattr(_relight, "recover_display_output", check_lock_free)
+        with system.write_trial(
+            PORT, cand, confirm=True, activate=True,
+            backup_dir=str(env.backups), drm_base=str(env.drm), debug_base=str(env.debug),
+        ):
+            pass
+        assert lock_was_free == [True]
+
+    def test_live_guard_hardening_trust_hotplug_whitespace_debounce_and_corrupt_edid(self, tmp_path, monkeypatch):
+        env = _FakeDrmEnv(tmp_path, (PORT,))
+        env.install_detect_hook(monkeypatch)
+        cand = display_variant()
+        run_dir = tmp_path / "run"
+        rules_dir = tmp_path / "rules"
+
+        # Untrusted boot_python() refuses to write rule (no sys.executable fallback).
+        monkeypatch.setattr(
+            "edid_wizard.persist._state.boot_python", Mock(side_effect=PersistError("user-writable venv")),
+        )
+        assert not _live_guard.arm_live_override_guard(
+            PORT, DISPLAY, cand,
+            drm_base=str(env.drm), debug_base=str(env.debug),
+            runtime_dir=str(run_dir), volatile_rules_dir=str(rules_dir),
+            reload_rules=False,
+        )
+        assert not (rules_dir / f"92-edid-wizard-live-{PORT}.rules").exists()
+
+        # Rule includes ENV{HOTPLUG}=="1" and rejects whitespace in paths.
+        rule = _live_guard.render_live_guard_rule(
+            PORT, "/usr/bin/python3", runtime_dir=str(run_dir), volatile_rules_dir=str(rules_dir),
+        )
+        assert 'ENV{HOTPLUG}=="1"' in rule
+        with pytest.raises(ValueError, match="Unsafe python_path"):
+            _live_guard.render_live_guard_rule(PORT, "/opt/my venv/python")
+        assert not _live_guard.arm_live_override_guard(
+            PORT, DISPLAY, cand,
+            drm_base=str(env.drm), debug_base=str(env.debug),
+            runtime_dir=str(tmp_path / "bad dir"), volatile_rules_dir=str(rules_dir),
+            python_path="/usr/bin/python3", reload_rules=False,
+        )
+
+        # Debounce retains override on transient disconnect -> same-identity reconnect pulse.
+        assert _live_guard.arm_live_override_guard(
+            PORT, DISPLAY, cand,
+            drm_base=str(env.drm), debug_base=str(env.debug),
+            runtime_dir=str(run_dir), volatile_rules_dir=str(rules_dir),
+            python_path="/usr/bin/python3", reload_rules=False,
+        )
+        env.connectors[PORT]["override"].write_bytes(cand)
+        env.connectors[PORT]["edid"].write_bytes(cand)
+        env.connectors[PORT]["status"].write_bytes(b"disconnected\n")
+
+        def flip_back(_secs: float) -> None:
+            env.connectors[PORT]["status"].write_bytes(b"connected\n")
+
+        monkeypatch.setattr(_live_guard.time, "sleep", flip_back)
+        assert _live_guard.run_live_udev_guard(
+            PORT, runtime_dir=str(run_dir), volatile_rules_dir=str(rules_dir),
+        ) == "retained"
+        assert env.connectors[PORT]["override"].read_bytes() == cand
+
+        # Corrupt/unparseable connected EDID fails closed and clears override.
+        env.connectors[PORT]["edid"].write_bytes(b"\xff" * 128)
+        assert _live_guard.run_live_udev_guard(
+            PORT, runtime_dir=str(run_dir), volatile_rules_dir=str(rules_dir),
+        ) == "cleared-on-unreadable-edid"
+        assert env.connectors[PORT]["override"].read_bytes() == b""
+
+    def test_write_group_trial_reloads_udev_once_and_restore_updates_guard(self, tmp_path, monkeypatch):
+        env = _FakeDrmEnv(tmp_path, (PORT, "card0-DP-1"))
+        env.install_detect_hook(monkeypatch)
+        cand = display_variant()
+        arm_calls: list[dict[str, object]] = []
+        reloads: list[int] = []
+        monkeypatch.setattr(
+            _live_guard, "arm_live_override_guard",
+            lambda *a, **kw: (arm_calls.append(kw), True)[1],
+        )
+        monkeypatch.setattr(_live_guard, "_reload_udev_rules", lambda: reloads.append(1))
+        real_abspath = os.path.abspath
+        monkeypatch.setattr(os.path, "abspath", lambda p: "/sys/class/drm" if p == str(env.drm) else real_abspath(p))
+
+        edits = [
+            system.DisplayEdit(PORT, DISPLAY, cand),
+            system.DisplayEdit("card0-DP-1", DISPLAY, cand),
+        ]
+        # Avoid touching host /run/edid-wizard in unit test by stubbing arm_trial_watchdog.
+        monkeypatch.setattr(
+            _watchdog, "arm_trial_watchdog", lambda *a, **kw: _watchdog.TrialWatchdogHandle(active=False),
+        )
+        with system.write_group_trial(
+            edits, confirm=True, backup_dir=str(env.backups), drm_base=str(env.drm), debug_base=str(env.debug),
+        ) as (_snaps, keep):
+            keep()
+        assert len(arm_calls) == 2 and all(call.get("reload_rules") is False for call in arm_calls)
+        assert len(reloads) == 1
+
+        # restore_override with non-None previous disarms stale guard and re-arms previous payload.
+        prior = display_variant(2)
+        ov_stat = env.connectors[PORT]["override"].stat()
+        env.connectors[PORT]["override"].write_bytes(cand)
+        env.connectors[PORT]["edid"].write_bytes(cand)
+        backup = env.backups / "prev_snap.bin"
+        backup.write_bytes(DISPLAY)
+        snap = system.OverrideSnapshot(
+            PORT, DISPLAY, prior, backup, cand, (ov_stat.st_dev, ov_stat.st_ino), activate=True,
+        )
+        backup.with_suffix(".override.json").write_bytes(system._metadata(snap))
+        disarms: list[dict[str, object]] = []
+        arm_calls.clear()
+        monkeypatch.setattr(
+            _live_guard, "disarm_live_override_guard",
+            lambda *a, **kw: (disarms.append(kw), True)[1],
+        )
+        system.restore_override(snap, confirm=True, drm_base=str(env.drm), debug_base=str(env.debug))
+        assert disarms and disarms[0].get("reload_rules") is False
+        assert arm_calls and env.connectors[PORT]["override"].read_bytes() == prior
+
+    def test_watchdog_systemd_fallback_flock_retry_and_selective_quarantine(self, tmp_path, monkeypatch):
+        # systemd-run returns 0 without creating ready_path -> falls back quickly to Popen.
+        monkeypatch.setattr(_watchdog, "_SYSTEMD_READY_WAIT", 0.04)
+        monkeypatch.setattr(_watchdog.shutil, "which", lambda _n: "/usr/bin/systemd-run")
+        monkeypatch.setattr(
+            _watchdog.subprocess, "run",
+            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+        )
+        popens: list[list[str]] = []
+        monkeypatch.setattr(_watchdog.subprocess, "Popen", lambda cmd, **kw: popens.append(cmd))
+        _watchdog._default_launcher(tmp_path / "slow.state", "slow1", True)
+        assert len(popens) == 1
+
+        # Rollback retries flock contention and only quarantines when slot held snapshot.applied.
+        env = _FakeDrmEnv(tmp_path, (PORT,))
+        env.install_detect_hook(monkeypatch)
+        cand = display_variant()
+        env.connectors[PORT]["override"].write_bytes(b"")  # Parent died before writing slot.
+        backup = tmp_path / "backups" / f"{PORT}_unwritten.bin"
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(DISPLAY)
+        ov_stat = env.connectors[PORT]["override"].stat()
+        snap = system.OverrideSnapshot(
+            PORT, DISPLAY, None, backup, cand, (ov_stat.st_dev, ov_stat.st_ino), activate=True,
+        )
+        backup.with_suffix(".override.json").write_bytes(system._metadata(snap))
+        qdir = tmp_path / "quarantine"
+        monkeypatch.setattr(_quarantine, "_resolve_dir", lambda _drm, q: Path(q) if q else qdir)
+
+        real_locked = system._locked
+        attempts = [0]
+
+        def flaky_locked(*args: object, **kw: object):
+            attempts[0] += 1
+            if attempts[0] < 3:
+                raise ValueError("Another operation is using this override") from BlockingIOError("busy")
+            return real_locked(*args, **kw)
+
+        monkeypatch.setattr(system, "_locked", flaky_locked)
+        monkeypatch.setattr(_watchdog.time, "sleep", lambda _s: None)
+        relight_calls: list[dict[str, object]] = []
+        monkeypatch.setattr(
+            _watchdog, "recover_display_output",
+            lambda *a, **kw: (relight_calls.append(kw), [])[1],
+        )
+        payload = {
+            "trial_id": "retry",
+            "auth_token": "tok",
+            "owner_pid": 999_999_999,
+            "owner_start_ticks": None,
+            "deadline_monotonic": 0.0,
+            "drm_base": str(env.drm),
+            "debug_base": str(env.debug),
+            "snapshots": [str(backup)],
+            "pre_trial_state": None,
+            "state": "armed",
+        }
+        assert _watchdog._execute_watchdog_rollback(payload) is True
+        assert attempts[0] == 3
+        assert not any(qdir.glob("*.quarantine"))
+        assert relight_calls and relight_calls[0]["link_wedged"] is False
+
+        # Verify watchdog forces detect when reset immediately mirrors snapshot.original.
+        env.connectors[PORT]["override"].write_bytes(cand)
+        env.connectors[PORT]["edid"].write_bytes(cand)
+        detect_calls: list[str] = []
+        orig_detect = system._Endpoint.detect
+
+        def spy_detect(self: system._Endpoint, expected: bytes | None, *, expected_current: tuple[bytes, ...]) -> None:
+            detect_calls.append(self.connector)
+            env.connectors[self.connector]["edid"].write_bytes(DISPLAY)
+            return orig_detect(self, expected, expected_current=expected_current)
+
+        orig_send = system._Endpoint.send
+
+        def mirror_send(self: system._Endpoint, value: bytes | None) -> None:
+            orig_send(self, value)
+            if value is None:
+                env.connectors[self.connector]["edid"].write_bytes(DISPLAY)
+
+        monkeypatch.setattr(system._Endpoint, "detect", spy_detect)
+        monkeypatch.setattr(system._Endpoint, "send", mirror_send)
+        assert _watchdog._execute_watchdog_rollback(payload) is True
+        assert detect_calls == [PORT]
+        monkeypatch.setattr(system._Endpoint, "detect", orig_detect)
+        monkeypatch.setattr(system._Endpoint, "send", orig_send)
+
+        # Exhausted flock retries retain state file and write .failed marker.
+        monkeypatch.setattr(
+            system, "_locked",
+            Mock(side_effect=ValueError("busy")),
+        )
+        state_file = tmp_path / "stuck.state"
+        state_file.write_text(json.dumps(payload), encoding="utf-8")
+        assert _watchdog.run_watchdog_daemon(str(state_file), poll_interval=0.01) == 1
+        assert state_file.exists() and state_file.with_suffix(".failed").exists()
+
+    def test_trial_timeout_propagation_across_all_trial_apis(self, tmp_path, monkeypatch):
+        env = _FakeDrmEnv(tmp_path, (PORT, "card0-DP-1"))
+        env.install_detect_hook(monkeypatch)
+        cand = display_variant()
+        seen_timeouts: list[float] = []
+
+        def fake_arm(*_a: object, **kw: object) -> _watchdog.TrialWatchdogHandle:
+            seen_timeouts.append(float(kw["timeout_seconds"]))
+            return _watchdog.TrialWatchdogHandle(active=False)
+
+        monkeypatch.setattr(_watchdog, "arm_trial_watchdog", fake_arm)
+        with system.write_trial(
+            PORT, cand, confirm=True, activate=True, trial_timeout=120.0,
+            backup_dir=str(env.backups), drm_base=str(env.drm), debug_base=str(env.debug),
+        ):
+            pass
+        edits = [system.DisplayEdit(PORT, DISPLAY, cand), system.DisplayEdit("card0-DP-1", DISPLAY, cand)]
+        with system.write_group_trial(
+            edits, confirm=True, trial_timeout=120.0,
+            backup_dir=str(env.backups), drm_base=str(env.drm), debug_base=str(env.debug),
+        ):
+            pass
+        env.connectors[PORT]["override"].write_bytes(cand)
+        env.connectors["card0-DP-1"]["override"].write_bytes(cand)
+        reviews = (
+            system.review_reprobe(PORT, drm_base=str(env.drm), debug_base=str(env.debug)),
+            system.review_reprobe("card0-DP-1", drm_base=str(env.drm), debug_base=str(env.debug)),
+        )
+        with system.reprobe_group(
+            reviews, confirm=True, trial_timeout=120.0,
+            backup_dir=str(env.backups), drm_base=str(env.drm), debug_base=str(env.debug),
+        ):
+            pass
+        env.connectors[PORT]["edid"].write_bytes(cand)
+        ov_stat = env.connectors[PORT]["override"].stat()
+        backup = env.backups / "direct.bin"
+        backup.write_bytes(DISPLAY)
+        snap = system.OverrideSnapshot(
+            PORT, DISPLAY, None, backup, cand, (ov_stat.st_dev, ov_stat.st_ino), activate=True,
+        )
+        backup.with_suffix(".override.json").write_bytes(system._metadata(snap))
+        with system.direct_trial(snap, trial_timeout=120.0, drm_base=str(env.drm), debug_base=str(env.debug)):
+            pass
+        assert seen_timeouts == [165.0, 165.0, 165.0, 165.0]
+
+    def test_quarantine_permission_error_deferred_clear_group_clear_and_recheck(self, tmp_path, monkeypatch):
+        env = _FakeDrmEnv(tmp_path, (PORT, "card0-DP-1"))
+        env.install_detect_hook(monkeypatch)
+        cand = display_variant()
+        qdir = tmp_path / "quarantine"
+        monkeypatch.setattr(_quarantine, "_resolve_dir", lambda _drm, q: Path(q) if q else qdir)
+
+        marker = _quarantine.record_quarantine(PORT, cand, reason="link fail", drm_base=str(env.drm))
+        assert marker is not None and marker.is_file()
+
+        # PermissionError reading 0600 marker surfaces admin hint instead of generic fallback.
+        orig_read_bytes = Path.read_bytes
+
+        def deny_marker(self: Path) -> bytes:
+            if self == marker:
+                raise PermissionError("root only")
+            return orig_read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", deny_marker)
+        with pytest.raises(ValueError, match=r"administrator|sudo"):
+            _quarantine.check_not_quarantined(PORT, cand, drm_base=str(env.drm))
+        monkeypatch.setattr(Path, "read_bytes", orig_read_bytes)
+
+        # Failed preflight with clear_quarantine=True leaves marker intact.
+        with pytest.raises(ValueError, match="changed since preview"):
+            system.write_edid_to_drm(
+                PORT, cand, confirm=True, activate=False, clear_quarantine=True,
+                expected_original=display_variant(2),
+                backup_dir=str(env.backups), drm_base=str(env.drm), debug_base=str(env.debug),
+            )
+        assert marker.is_file()
+
+        # write_group_trial blocks quarantined candidate until clear_quarantine=True.
+        edits = [system.DisplayEdit(PORT, DISPLAY, cand), system.DisplayEdit("card0-DP-1", DISPLAY, cand)]
+        with pytest.raises(ValueError, match="quarantined"), system.write_group_trial(
+            edits, confirm=True,
+            backup_dir=str(env.backups), drm_base=str(env.drm), debug_base=str(env.debug),
+        ):
+            pytest.fail("Quarantined group candidate must not start without clear_quarantine=True")
+        assert marker.is_file()
+
+        # write_group_trial(clear_quarantine=True) clears marker after preflight and succeeds.
+        with system.write_group_trial(
+            edits, confirm=True, clear_quarantine=True,
+            backup_dir=str(env.backups), drm_base=str(env.drm), debug_base=str(env.debug),
+        ) as (_snaps, keep):
+            assert not marker.exists()
+            keep()
+
+        # Transient link_status=Bad that settles to Good on recheck does NOT quarantine or roll back.
+        reads = iter(["Bad", "Good"])
+        monkeypatch.setattr(system, "_connector_link_status", lambda _c, _d: next(reads, "Good"))
+        monkeypatch.setattr(system.time, "sleep", lambda _s: None)
+        assert system._confirm_link_bad(PORT, str(env.drm)) is False
+
+    def test_emergency_baseline_works_on_forced_connector(self, tmp_path, monkeypatch):
+        env = _FakeDrmEnv(tmp_path, (PORT,))
+        env.install_detect_hook(monkeypatch)
+        env.connectors[PORT]["force"].write_bytes(b"on\n")
+        assert system.apply_emergency_baseline_edid(PORT, DISPLAY, drm_base=str(env.drm), debug_base=str(env.debug))
+        assert env.connectors[PORT]["override"].read_bytes() == DISPLAY
+
+        # Missing force file also pushes baseline cleanly without bailing out.
+        env.connectors[PORT]["override"].write_bytes(b"")
+        env.connectors[PORT]["force"].unlink()
+        assert system.apply_emergency_baseline_edid(PORT, DISPLAY, drm_base=str(env.drm), debug_base=str(env.debug))
+        assert env.connectors[PORT]["override"].read_bytes() == DISPLAY

@@ -15,10 +15,14 @@
     let records = new Map();
     let owners = [];
     let unavailable = "";
+    let unavailableStatus = 0;
     let generation = 0;
     let fetching = false;
     let trialBusy = false;
     let lastSignalConnector = null;
+
+    const isAccessLimited = status =>
+        Boolean(status && (status.state_label === "access_limited" || status.verification_access_limited === true));
 
     function notifySignal(connector, force = false) {
         const target = connector || null;
@@ -49,7 +53,7 @@
         else if (snapshot && !target) label = "unbound";
         else if (target && !status) label = fetching ? "checking" : "status_fetch_failed";
         else if (status?.error) label = "status_fetch_failed";
-        else if (status?.state_label === "access_limited") label = "access_limited";
+        else if (isAccessLimited(status)) label = "access_limited";
         else if (status?.service_reload_id || status?.issues?.length) label = "mismatch_needs_investigation";
         else if (status?.state_label === "oneshot_consumed") label = "oneshot_consumed";
         else if (status?.pending_confirmation) label = verified(status) ? "trial_ready" : "trial_waiting";
@@ -58,7 +62,7 @@
             ? "active_matches_persisted" : "persisted_pending_reboot";
         else if (target) label = "loaded_only";
         let installation = target ? "Checking…" : "No bound display";
-        if (status?.error || status?.state_label === "access_limited") installation = "Unavailable";
+        if (status?.error || (status?.state_label === "access_limited" && !status?.installed_method)) installation = "Unavailable";
         else if (status?.installed_method) installation = status.installed_method + (status.pending_confirmation ? " · trial" : "");
         else if (saved) installation = "Unverified file";
         else if (status) installation = status.issues?.length ? "Unverified" : "None found";
@@ -69,16 +73,20 @@
             else if (active === snapshot?.original_hex) live = "Matches original read";
             else live = "Different EDID";
         }
+        const accessNote = label === "access_limited" && Array.isArray(status?.access_notes) && status.access_notes.length
+            ? status.access_notes.join(" ") : "";
         const issue = label === "mismatch_needs_investigation" && !status.installation_id &&
             !status.service_reload_id && status.issues?.join(" ");
-        const body = issue || strings?.[label]?.body || (strings ? "Checking display and installation status…" :
+        const body = issue || (accessNote ? accessNote + (strings?.access_limited?.body ? " " + strings.access_limited.body : "") : "") ||
+            strings?.[label]?.body || (strings ? "Checking display and installation status…" :
             "Installation descriptions are unavailable.");
         return {label, installation, live, body};
     }
 
     function verified(status) {
-        return Boolean(!status?.service_reload_id && status?.installation_id && status.apply_verified === true && !status.issues?.length &&
-            status.persisted_hex && status.persisted_hex === status.effective_hex);
+        return Boolean(!status?.service_reload_id && !status?.verification_access_limited &&
+            status?.state_label !== "access_limited" && status?.installation_id && status.apply_verified === true &&
+            !status.issues?.length && status.persisted_hex && status.persisted_hex === status.effective_hex);
     }
 
     function render() {
@@ -105,22 +113,86 @@
         document.dispatchEvent(new CustomEvent("edid-installations-change"));
     }
 
+    function validateStatusPayload(status, connector) {
+        if (status.connector !== connector || !Array.isArray(status.issues) ||
+            typeof status.apply_verified !== "boolean" || !("installation_id" in status) ||
+            (status.service_reload_id != null && (typeof status.service_reload_id !== "string" ||
+                !/^[0-9a-f]{64}$/.test(status.service_reload_id))) ||
+            (status.installation_id !== null && (!/^[0-9a-f]{32}$/.test(status.installation_id) ||
+                !["systemd", "udev", "firmware"].includes(status.installed_method) ||
+                typeof status.pending_confirmation !== "boolean"))) {
+            throw new Error("The server did not return a valid status for this connector.");
+        }
+        return status;
+    }
+
     async function statusFor(connector, loaded) {
         const input = loaded ? {connector, loaded_hex: loaded} : {connector};
         try {
             const status = await workspace().request("/api/persist-status", {method: "POST", body: JSON.stringify(input)});
-            if (status.connector !== connector || !Array.isArray(status.issues) ||
-                typeof status.apply_verified !== "boolean" || !("installation_id" in status) ||
-                (status.service_reload_id != null && (typeof status.service_reload_id !== "string" ||
-                    !/^[0-9a-f]{64}$/.test(status.service_reload_id))) ||
-                (status.installation_id !== null && (!/^[0-9a-f]{32}$/.test(status.installation_id) ||
-                    !["systemd", "udev", "firmware"].includes(status.installed_method) ||
-                    typeof status.pending_confirmation !== "boolean"))) {
-                throw new Error("The server did not return a valid status for this connector.");
-            }
-            return status;
+            return validateStatusPayload(status, connector);
         } catch (error) {
             return {connector, error: error.message || "The display status is unavailable."};
+        }
+    }
+
+    async function verifyWithPolkit(connector = null) {
+        const epoch = ++generation;
+        const verifyList = Boolean(unavailable && unavailableStatus === 403);
+        const target = connector && validConnector(connector) ? connector : null;
+        fetching = true;
+        render();
+        try {
+            let discovered = null;
+            if (verifyList) {
+                const result = await workspace().request("/api/installations/verify", {
+                    method: "POST",
+                    body: JSON.stringify({}),
+                });
+                if (!Array.isArray(result?.connectors) || !result.connectors.every(validConnector)) {
+                    throw new Error("Invalid installation list.");
+                }
+                discovered = result.connectors;
+                if (epoch === generation) {
+                    owners = Array.from(new Set(discovered)).sort();
+                    unavailable = "";
+                    unavailableStatus = 0;
+                }
+            }
+            let verifiedStatus = null;
+            if (target) {
+                const current = workspace().snapshot();
+                const loaded = current && current.origin?.connector === target ? current.data.edid_hex : null;
+                const input = loaded ? {connector: target, loaded_hex: loaded, elevate: true} :
+                    {connector: target, elevate: true};
+                const status = await workspace().request("/api/persist-status", {
+                    method: "POST",
+                    body: JSON.stringify(input),
+                });
+                verifiedStatus = validateStatusPayload(status, target);
+                if (epoch === generation) {
+                    records.set(target, verifiedStatus);
+                    if ((verifiedStatus.transaction_pending || verifiedStatus.service_reload_id ||
+                        verifiedStatus.installation_id) && !owners.includes(target)) {
+                        owners = Array.from(new Set([...owners, target])).sort();
+                    }
+                }
+            }
+            if (discovered && epoch === generation) {
+                for (const name of discovered) {
+                    if (name !== target && !records.has(name)) {
+                        const item = await statusFor(name);
+                        if (epoch !== generation) break;
+                        records.set(name, item);
+                    }
+                }
+            }
+            return verifiedStatus;
+        } finally {
+            if (epoch === generation) {
+                fetching = false;
+                render();
+            }
         }
     }
 
@@ -176,6 +248,7 @@
         const display = connector ? statusFor(connector, current.data.edid_hex) : null;
         let names;
         let problem = "";
+        let problemCode = 0;
         try {
             const result = await workspace().request("/api/installations");
             if (!Array.isArray(result.connectors) || !result.connectors.every(validConnector)) {
@@ -185,6 +258,7 @@
         } catch (error) {
             names = owners;
             problem = error.message || "Could not check saved installations.";
+            problemCode = error?.status || 0;
         }
         if (connector) latest.set(connector, await display);
         if (epoch !== generation) return false;
@@ -201,6 +275,7 @@
         owners = Array.from(new Set(names)).sort();
         records = latest;
         unavailable = problem;
+        unavailableStatus = problemCode;
         fetching = false;
         // A partial set would silently change what a batch action means. Drop the whole selection on drift.
         if ([...marks].some(([name, id]) => {
@@ -234,10 +309,12 @@
         validConnector,
         statusFor,
         refresh,
+        verifyWithPolkit,
         verified,
         owners: () => owners.slice(),
         status: connector => records.get(connector) || null,
         problem: () => unavailable,
+        problemStatus: () => unavailableStatus,
         loading: () => fetching,
     });
 

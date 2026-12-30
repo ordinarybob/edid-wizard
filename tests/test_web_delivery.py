@@ -778,3 +778,177 @@ def test_full_history_only_evicts_an_outcome_when_a_new_worker_starts(app, effec
     assert trials.recent("browser") == before
     newest = finish()
     assert [row["trial_id"] for row in trials.recent("browser")] == [newest, *reversed(previous[1:])]
+
+
+def test_installation_original_and_override_status_polkit_fallbacks(client, monkeypatch, lg_g4_raw):
+    import os
+
+    from edid_wizard import _polkit, persist
+    from edid_wizard._polkit_contract import PolkitStatus
+    from edid_wizard.persist._state import digest
+
+    sha = digest(lg_g4_raw)
+    ident = "ab" * 16
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(_polkit, "is_polkit_available", lambda **kw: True)
+    monkeypatch.setattr(_polkit, "polkit_status", lambda **kw: PolkitStatus(available=True, reason="ready"))
+    monkeypatch.setattr(
+        system, "override_status", lambda connector, **kw: (_ for _ in ()).throw(PermissionError("0700 debugfs")),
+    )
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_override_status_helper",
+        lambda connector, *, sha256=None: {
+            "connector": connector, "connected": True, "active": True,
+            "edid_sha256": sha, "override_sha256": sha, "override_hex": lg_g4_raw.hex(),
+        },
+        raising=False,
+    )
+    ov = client.post("/api/override-status", json={"connector": CONNECTOR, "sha256": sha})
+    assert ov.status_code == 200 and ov.json["override_hex"] == lg_g4_raw.hex()
+
+    monkeypatch.setattr(
+        persist,
+        "get_persistence_status",
+        lambda connector, **kw: {"state_label": "access_limited", "pre_install_hex": None},
+    )
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_installation_original_helper",
+        lambda connector, installation_id, expected_sha: {
+            "connector": connector, "installation_id": installation_id,
+            "sha256": expected_sha, "edid_hex": lg_g4_raw.hex(),
+        },
+        raising=False,
+    )
+    orig = client.post(
+        "/api/installation-original",
+        json={"connector": CONNECTOR, "installation_id": ident, "sha256": sha},
+    )
+    assert orig.status_code == 200 and orig.json["edid_hex"] == lg_g4_raw.hex()
+
+
+def test_document_marks_replacement_check_limited_on_permission_error(client, monkeypatch, lg_g4):
+    from edid_wizard._errors import PersistError
+
+    def wrapped_deny(*args):
+        raise PersistError("locked") from PermissionError("denied")
+
+    candidate = modifier.set_max_frl_rate(lg_g4, 6).raw
+    source = device_delivery(client, monkeypatch, lg_g4.raw)
+    monkeypatch.setattr("edid_wizard.web.app.validate_delivery", wrapped_deny)
+    monkeypatch.setattr("edid_wizard.web.app.read_edid_from_drm", lambda _: lg_g4.raw)
+    imported = client.post("/api/import", data=_complete_upload(source, candidate))
+    assert imported.status_code == 200
+    assert imported.json["review"]["replacement_check_limited"] is True
+    assert "Administrator" in imported.json["review"]["replacement_check_error"]
+
+
+def test_polkit_trial_session_env_observe_recovery_and_unlaunched_no_burn(
+    app, client, monkeypatch, lg_g4_raw, tmp_path,
+):
+    import os
+
+    from edid_wizard import _polkit
+    from edid_wizard._polkit_contract import PolkitHelperError, PolkitStatus
+    from edid_wizard.persist._state import digest
+
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(os, "getuid", lambda: 1000)
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-1")
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "GNOME")
+    monkeypatch.setenv("UNRELATED_SECRET", "do-not-forward")
+    monkeypatch.setattr(_polkit, "is_polkit_available", lambda **kw: True)
+    monkeypatch.setattr(_polkit, "polkit_status", lambda **kw: PolkitStatus(available=True, reason="ready"))
+    monkeypatch.setattr(system, "require_root", lambda action: (_ for _ in ()).throw(PermissionError("root needed")))
+    monkeypatch.setattr(
+        system, "override_status", lambda connector, **kw: (_ for _ in ()).throw(PermissionError("0700 debugfs")),
+    )
+
+    captured_kwargs: dict[str, object] = {}
+    backup_path = str(tmp_path / "polkit-trial.bin")
+    attempts = {"start": 0}
+
+    class _Session:
+        def start(self, edits, timeout_seconds, *, session_uid=None, session_env=None):
+            attempts["start"] += 1
+            captured_kwargs["session_uid"] = session_uid
+            captured_kwargs["session_env"] = session_env
+            if attempts["start"] == 1:
+                raise PolkitHelperError("pkexec missing", status_code=503, code="polkit_not_launched")
+            return {
+                "snapshots": [{
+                    "connector": CONNECTOR, "original_sha256": digest(lg_g4_raw),
+                    "applied_sha256": digest(lg_g4_raw), "previous_sha256": None,
+                    "backup_path": backup_path, "metadata_sha256": "c" * 64, "activate": True,
+                }],
+                "signals": {},
+            }
+
+        def decide(self, decision):
+            return {"state": "kept" if decision == "keep" else "reverted"}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(_polkit, "PolkitLiveTrialSession", _Session)
+    ticket = device_delivery(client, monkeypatch, lg_g4_raw)
+
+    unlaunched = client.post("/api/write", json={**ticket, "timeout_seconds": 20})
+    assert unlaunched.status_code == 503 and unlaunched.json["needs_sudo"] is True
+    assert client.get("/api/trials").json["trials"] == []
+
+    started = client.post("/api/write", json={**ticket, "timeout_seconds": 20})
+    assert started.status_code == 200
+    assert captured_kwargs["session_uid"] == 1000
+    assert captured_kwargs["session_env"]["WAYLAND_DISPLAY"] == "wayland-1"
+    assert "UNRELATED_SECRET" not in captured_kwargs["session_env"]
+    trial_id = started.json["trial_id"]
+    kept = client.post("/api/trial", json={"trial_id": trial_id, "decision": "keep"})
+    assert kept.status_code == 200 and kept.json["state"] == "kept"
+
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_override_status_helper",
+        lambda connector, *, sha256=None: {
+            "connector": connector, "connected": True, "active": True,
+            "edid_sha256": digest(lg_g4_raw), "override_sha256": digest(lg_g4_raw), "activation_issue": None,
+        },
+        raising=False,
+    )
+    obs = client.post("/api/trial", json={"trial_id": trial_id, "decision": "observe"})
+    assert obs.status_code == 200 and obs.json["observations"][0]["activation"] == "active"
+
+    live_ops: list[str] = []
+
+    def fake_live(op, payload, **kw):
+        live_ops.append(op)
+        if op == "review_recovery":
+            return {
+                "plan": {
+                    "connector": CONNECTOR, "connected": True, "active": True,
+                    "edid_sha256": digest(lg_g4_raw), "override_sha256": digest(lg_g4_raw),
+                    "activation_issue": None, "action": "restore",
+                    "backup_path": backup_path, "metadata_sha256": "c" * 64,
+                    "restore_edid_sha256": digest(lg_g4_raw), "restore_override_sha256": None,
+                    "snapshot_ready": True, "verify_returned": False,
+                },
+                "status_endpoint": None,
+            }
+        return {"backup_path": backup_path, "edid_sha256": digest(lg_g4_raw), "override_sha256": None}
+
+    monkeypatch.setattr(_polkit, "invoke_live_recovery_helper", fake_live)
+    rec_dry = client.post(
+        "/api/trial/recovery",
+        json={"trial_id": trial_id, "connector": CONNECTOR, "action": "restore", "dry_run": True},
+    )
+    assert rec_dry.status_code == 200 and live_ops == ["review_recovery"]
+    rec_ok = client.post(
+        "/api/trial/recovery",
+        json={
+            "trial_id": trial_id, "connector": CONNECTOR, "action": "restore",
+            "confirm": True, "review_sha256": rec_dry.json["review_sha256"],
+        },
+    )
+    assert rec_ok.status_code == 200
+    assert live_ops == ["review_recovery", "restore_override"]

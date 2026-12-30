@@ -30,7 +30,9 @@ from .._initramfs_backends import (
 )
 from .._logging import get_logger
 from .._ostree_backends import RpmOstreeBootBackend, RpmOstreeInitramfsBackend
+from .._subprocess import find_executable
 from .._uki_backends import UkiBootBackend, UkiInitramfsBackend
+from . import _paths
 from ._paths import Paths, _debugfs_path_for_connector, effective_firmware_dir
 
 logger = get_logger(__name__)
@@ -119,6 +121,8 @@ def firmware_backends(
         )
 
     def _bootloader_construct_err(cls: type, err: BaseException) -> None:
+        if isinstance(err, PermissionError):
+            raise err
         logger.error(
             "%s() constructor raised during firmware-backend selection: %s",
             cls.__name__, err,
@@ -129,6 +133,8 @@ def firmware_backends(
         ) from err
 
     def _initramfs_construct_err(cls: type, err: BaseException) -> None:
+        if isinstance(err, PermissionError):
+            raise err
         logger.error(
             "%s() constructor raised during firmware-backend selection: %s",
             cls.__name__, err,
@@ -142,6 +148,7 @@ def firmware_backends(
         (cls for cls in _BOOTLOADER_BACKEND_CASCADE if not bootloader_name or cls.__name__ == bootloader_name),
         on_probe_error=_select_probe_err,
         on_construct_error=_bootloader_construct_err,
+        propagate_permission_errors=True,
     )
     if bootloader is None:
         raise NoSupportedBootloaderError(
@@ -158,6 +165,7 @@ def firmware_backends(
         (cls for cls in _INITRAMFS_BACKEND_CASCADE if not initramfs_name or cls.__name__ == initramfs_name),
         on_probe_error=_select_probe_err,
         on_construct_error=_initramfs_construct_err,
+        propagate_permission_errors=True,
     ))
     if not candidates:
         raise NoSupportedInitramfsError(
@@ -176,6 +184,8 @@ def auto_select_method(
     def available(cmd: list[str]) -> bool:
         try:
             return _run(cmd).returncode == 0
+        except PermissionError:
+            raise
         except (OSError, subprocess.TimeoutExpired):
             return False
 
@@ -252,7 +262,7 @@ def installation_review(
 
 
 def preflight_install(
-    connector: str, method: str = "auto",
+    connector: str, method: str = "auto", *, grace: bool = False,
 ) -> tuple[str, BootloaderBackend | None, InitramfsBackend | None, bool]:
     """Resolve and check a proposed installation without writing any configuration.
 
@@ -286,6 +296,13 @@ def preflight_install(
         tool = ["udevadm", "version"] if method == "udev" else ["systemctl", "--version"]
         if _run(tool).returncode:
             raise ValueError(f"{method} cannot be installed because {tool[0]} is unavailable")
+        if method == "udev" and grace and (
+            not _paths.uses_systemd_udev() or find_executable("systemctl") is None
+        ):
+            raise ValueError(
+                "udev with next-boot trial recovery (--grace) requires systemd, which is not active on this host. "
+                "Use explicit --oneshot for an immediate trial on this boot, or --no-grace if already tested live."
+            )
         return method, None, None, False
     else:
         raise ValueError(f"Unknown persistence method: {method}")
@@ -319,6 +336,13 @@ def preflight_candidate(
         raise ValueError("Select a supported installation method before checking this EDID")
     if oneshot and (grace or method != "udev"):
         raise ValueError("One-shot requires udev and cannot be combined with grace")
+    if method == "udev" and grace and (
+        not _paths.uses_systemd_udev() or find_executable("systemctl") is None
+    ):
+        raise ValueError(
+            "udev with next-boot trial recovery (--grace) requires systemd, which is not active on this host. "
+            "Use explicit --oneshot for an immediate trial on this boot, or --no-grace if already tested live."
+        )
     if roots is None:
         roots = Paths()
         if method == "firmware":

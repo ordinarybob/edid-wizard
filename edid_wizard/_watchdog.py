@@ -33,6 +33,9 @@ logger = get_logger(__name__)
 
 DEFAULT_WATCHDOG_DIR = "/run/edid-wizard/watchdogs"
 _ARM_TIMEOUT = 20.0
+_SYSTEMD_READY_WAIT = 2.0
+_LOCK_RETRY_ATTEMPTS = 10
+_LOCK_RETRY_BASE_SLEEP = 0.05
 
 
 def _process_start_ticks(pid: int) -> str | None:
@@ -117,7 +120,7 @@ def _default_launcher(state_path: Path, trial_id: str, use_systemd: bool) -> Non
     if use_systemd:
         systemd_run = shutil.which("systemd-run")
         if systemd_run is not None:
-            with suppress(OSError, subprocess.SubprocessError):
+            try:
                 res = subprocess.run(
                     [
                         systemd_run,
@@ -132,13 +135,47 @@ def _default_launcher(state_path: Path, trial_id: str, use_systemd: bool) -> Non
                     ],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
                     env=env,
                     timeout=10.0,
                     check=False,
                 )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning("systemd-run watchdog launch failed (%s); falling back to detached process", exc)
+            else:
                 if res.returncode == 0:
-                    return
+                    ready_path = state_path.with_suffix(".ready")
+                    wait_deadline = time.monotonic() + _SYSTEMD_READY_WAIT
+                    while time.monotonic() < wait_deadline:
+                        if ready_path.is_file() and not ready_path.is_symlink():
+                            return
+                        time.sleep(0.02)
+                    logger.warning(
+                        "systemd-run queued watchdog %s but it did not become ready within %.1fs; "
+                        "stopping unit and falling back to detached process",
+                        trial_id,
+                        _SYSTEMD_READY_WAIT,
+                    )
+                    with suppress(OSError, subprocess.SubprocessError):
+                        subprocess.run(
+                            ["systemctl", "stop", f"edid-wizard-watchdog-{trial_id}"],
+                            capture_output=True,
+                            timeout=5.0,
+                            check=False,
+                        )
+                else:
+                    stderr_raw: Any = res.stderr
+                    if isinstance(stderr_raw, bytes):
+                        stderr_text = stderr_raw.decode("utf-8", errors="replace").strip()
+                    else:
+                        stderr_text = str(stderr_raw or "").strip()
+                    logger.warning(
+                        "systemd-run exited %d launching watchdog %s%s; falling back to detached process",
+                        res.returncode,
+                        trial_id,
+                        f": {stderr_text}" if stderr_text else "",
+                    )
     subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -239,18 +276,71 @@ def _terminate_hung_owner(pid: int, start_ticks: str | None) -> None:
         time.sleep(0.2)
 
 
-def _execute_watchdog_rollback(payload: dict[str, Any]) -> None:
+def _acquire_and_restore(
+    system_mod: Any,
+    snapshot: OverrideSnapshot,
+    drm_base: str,
+    debug_base: str,
+) -> tuple[bool, bool]:
+    """Retry flock acquisition with bounded backoff; return (slot_held_applied, link_was_bad)."""
+    for attempt in range(_LOCK_RETRY_ATTEMPTS):
+        try:
+            with system_mod._locked(snapshot.connector, drm_base, debug_base) as endpoint:
+                current_slot = endpoint.read()
+                slot_held_applied = bool(snapshot.applied) and current_slot == snapshot.applied
+                link_before = system_mod.read_connector_link_status(snapshot.connector, drm_base=drm_base)
+                link_was_bad = link_before is not None and link_before.lower() == "bad"
+                force_detect = (
+                    slot_held_applied
+                    and snapshot.activate
+                    and bool(snapshot.applied)
+                    and snapshot.applied != snapshot.original
+                )
+                endpoint.restore(
+                    snapshot,
+                    rollback=True,
+                    require_active=bool(snapshot.applied),
+                    force_detect=force_detect,
+                )
+                return slot_held_applied, link_was_bad or bool(getattr(endpoint, "link_wedged", False))
+        except ValueError as exc:
+            if isinstance(exc.__cause__, BlockingIOError) and attempt + 1 < _LOCK_RETRY_ATTEMPTS:
+                delay = min(_LOCK_RETRY_BASE_SLEEP * (attempt + 1), 0.5)
+                logger.debug(
+                    "Watchdog lock contention on %s (attempt %d/%d); retrying in %.2fs",
+                    snapshot.connector,
+                    attempt + 1,
+                    _LOCK_RETRY_ATTEMPTS,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            raise
+    raise ValueError(f"Timed out waiting for override lock on {snapshot.connector}")
+
+
+def _execute_watchdog_rollback(payload: dict[str, Any]) -> bool:
     from . import system
 
     drm_base = str(payload["drm_base"])
     debug_base = str(payload["debug_base"])
+    host_drm = os.path.abspath(drm_base) == "/sys/class/drm"
     pre_state = deserialize_pre_trial_state(payload.get("pre_trial_state"))
-    snapshots = [system.load_override_snapshot(path) for path in payload.get("snapshots", [])]
-    for snapshot in reversed(snapshots):
+    snapshots: list[OverrideSnapshot] = []
+    all_ok = True
+    for raw_path in payload.get("snapshots", []):
         try:
-            with system._locked(snapshot.connector, drm_base, debug_base) as endpoint:
-                endpoint.restore(snapshot, rollback=True, require_active=bool(snapshot.applied))
-            if snapshot.applied:
+            snapshots.append(system.load_override_snapshot(raw_path))
+        except BaseException as exc:
+            logger.error("Watchdog snapshot load error for %s: %s", raw_path, exc)
+            all_ok = False
+    for snapshot in reversed(snapshots):
+        rolled_back = False
+        link_was_bad = False
+        try:
+            slot_held_applied, link_was_bad = _acquire_and_restore(system, snapshot, drm_base, debug_base)
+            rolled_back = True
+            if slot_held_applied and snapshot.applied:
                 record_quarantine(
                     snapshot.connector,
                     snapshot.applied,
@@ -259,16 +349,19 @@ def _execute_watchdog_rollback(payload: dict[str, Any]) -> None:
                 )
         except BaseException as exc:
             logger.error("Watchdog rollback error on %s: %s", snapshot.connector, exc)
-        try:
-            recover_display_output(
-                snapshot.connector,
-                pre_state,
-                drm_base=drm_base,
-                link_wedged=True,
-                quiescent_seconds=0.0 if os.path.abspath(drm_base) != "/sys/class/drm" else 3.0,
-            )
-        except BaseException as exc:
-            logger.error("Watchdog relight error on %s: %s", snapshot.connector, exc)
+            all_ok = False
+        if rolled_back:
+            try:
+                recover_display_output(
+                    snapshot.connector,
+                    pre_state,
+                    drm_base=drm_base,
+                    link_wedged=link_was_bad,
+                    quiescent_seconds=3.0 if (host_drm and link_was_bad) else 0.0,
+                )
+            except BaseException as exc:
+                logger.error("Watchdog relight error on %s: %s", snapshot.connector, exc)
+    return all_ok
 
 
 def run_watchdog_daemon(state_path: str, *, poll_interval: float = 0.05) -> int:
@@ -278,36 +371,70 @@ def run_watchdog_daemon(state_path: str, *, poll_interval: float = 0.05) -> int:
     if path.is_symlink() or not path.is_file():
         return 1
     ready_path = path.with_suffix(".ready")
-    try:
-        initial = json.loads(path.read_bytes().decode("utf-8"))
-        owner_pid = int(initial["owner_pid"])
-        owner_ticks = initial.get("owner_start_ticks")
-        deadline = float(initial["deadline_monotonic"])
-    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
-        return 1
+    lock_fd: int | None = None
+    if os.name == "posix":
+        import fcntl
 
-    atomic_write(ready_path, f"{os.getpid()}\n".encode("ascii"), mode=0o600)
+        lock_path = path.with_suffix(".lock")
+        try:
+            lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            return 0
+        except OSError:
+            if lock_fd is not None:
+                os.close(lock_fd)
+                lock_fd = None
     try:
-        while True:
-            if not path.is_file() or path.is_symlink():
-                return 0
-            try:
-                current = json.loads(path.read_bytes().decode("utf-8"))
-            except (OSError, UnicodeDecodeError, ValueError):
-                return 0
-            state = current.get("state")
-            if state in ("committed", "reverted"):
-                return 0
-            dead = not _owner_alive(owner_pid, owner_ticks)
-            expired = time.monotonic() >= deadline
-            if dead or expired:
-                if expired and not dead:
-                    _terminate_hung_owner(owner_pid, owner_ticks)
-                _execute_watchdog_rollback(current)
-                with suppress(OSError):
-                    _write_state(path, {**current, "state": "watchdog_recovered"})
-                return 0
-            time.sleep(poll_interval)
+        try:
+            initial = json.loads(path.read_bytes().decode("utf-8"))
+            owner_pid = int(initial["owner_pid"])
+            owner_ticks = initial.get("owner_start_ticks")
+            deadline = float(initial["deadline_monotonic"])
+        except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+            return 1
+
+        atomic_write(ready_path, f"{os.getpid()}\n".encode("ascii"), mode=0o600)
+        cleanup_state = False
+        try:
+            while True:
+                if not path.is_file() or path.is_symlink():
+                    return 0
+                try:
+                    current = json.loads(path.read_bytes().decode("utf-8"))
+                except (OSError, UnicodeDecodeError, ValueError):
+                    return 0
+                state = current.get("state")
+                if state in ("committed", "reverted"):
+                    cleanup_state = True
+                    return 0
+                dead = not _owner_alive(owner_pid, owner_ticks)
+                expired = time.monotonic() >= deadline
+                if dead or expired:
+                    if expired and not dead:
+                        _terminate_hung_owner(owner_pid, owner_ticks)
+                    ok = _execute_watchdog_rollback(current)
+                    if ok:
+                        with suppress(OSError):
+                            _write_state(path, {**current, "state": "watchdog_recovered"})
+                        cleanup_state = True
+                        return 0
+                    failed_path = path.with_suffix(".failed")
+                    failure_payload = {**current, "state": "watchdog_rollback_failed", "failed_at": time.time()}
+                    with suppress(OSError):
+                        _write_state(failed_path, failure_payload)
+                    with suppress(OSError):
+                        _write_state(path, failure_payload)
+                    return 1
+                time.sleep(poll_interval)
+        finally:
+            ready_path.unlink(missing_ok=True)
+            if cleanup_state:
+                path.unlink(missing_ok=True)
+                path.with_suffix(".lock").unlink(missing_ok=True)
     finally:
-        ready_path.unlink(missing_ok=True)
-        path.unlink(missing_ok=True)
+        if lock_fd is not None:
+            with suppress(OSError):
+                os.close(lock_fd)

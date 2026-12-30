@@ -99,10 +99,18 @@ def test_udev_release_rechecks_status_force_and_slot(live, monkeypatch, change):
     live.status.write_bytes(b"disconnected\n")
     device.node().write_bytes(device.candidate)
     read = system._read_file
+    status_reads = 0
 
     def changed(path, limit):
+        nonlocal status_reads
         data = read(path, limit)
-        if path == {"late-reconnect": device.node(), "late-foreign": live.force}.get(change, live.status):
+        if change == "late-foreign":
+            if path == live.status:
+                status_reads += 1
+                if status_reads == 2:
+                    monkeypatch.setattr(system, "_read_file", read)
+                    device.node().write_bytes(device.previous)
+        elif path == {"late-reconnect": device.node()}.get(change, live.status):
             monkeypatch.setattr(system, "_read_file", read)
             if change in {"reconnect", "late-reconnect"}:
                 live.status.write_bytes(b"connected\n")
@@ -118,11 +126,15 @@ def test_udev_release_rechecks_status_force_and_slot(live, monkeypatch, change):
     release = partial(system._release_disconnected_override, DP, device.candidate, confirm=True, **device.options)
     if change in {"reconnect", "late-reconnect", "rebind"}:
         assert not release()
+        assert not device.commands and not live.notices and device.node().read_bytes() == device.candidate
+    elif change == "force":
+        assert release()
+        assert device.commands == [b"reset"] and not live.notices and device.node().read_bytes() == b""
     else:
-        with pytest.raises(ValueError, match="forced|newer override"):
+        with pytest.raises(ValueError, match="newer override"):
             release()
-    assert not device.commands and not live.notices
-    assert device.node().read_bytes() == (device.previous if change.endswith("foreign") else device.candidate)
+        assert not device.commands and not live.notices
+        assert device.node().read_bytes() == (device.previous if change.endswith("foreign") else device.candidate)
 
 
 @pytest.mark.parametrize("issue", ["connected", "unknown", "truncated", "empty", "forced", "missing-force"])
@@ -136,8 +148,13 @@ def test_disconnected_review_requires_an_unforced_occupied_port(live, issue):
         live.force.write_bytes(b"off\n")
     elif issue == "missing-force":
         live.force.unlink()
-    with pytest.raises(OSError if issue == "missing-force" else ValueError):
-        system.review_disconnected_override(DP, **device.options)
+    if issue in {"forced", "missing-force"}:
+        review = system.review_disconnected_override(DP, **device.options)
+        assert not review.snapshot_ready and review.display_id is None
+        assert not review.current.connected and review.current.override == prior
+    else:
+        with pytest.raises(ValueError):
+            system.review_disconnected_override(DP, **device.options)
     assert device.node().read_bytes() == prior
     assert not device.commands and not device.backup.exists() and not live.notices
 
@@ -294,6 +311,12 @@ def test_disconnected_clear_rechecks_target_and_capture_before_reset(live, monke
             path.write_bytes(data.replace(device.previous.hex().encode(), device.candidate.hex().encode()))
 
     monkeypatch.setattr(system, "atomic_write", race)
+    if change == "force":
+        path = system.release_disconnected_override(review, confirm=True, **device.options)
+        assert json.loads(path.read_bytes())["override_hex"] == device.previous.hex()
+        assert device.node().read_bytes() == b""
+        assert device.commands == [b"reset"] and not live.notices and live.active.read_bytes() == device.original
+        return
     with pytest.raises((OSError, ValueError)):
         system.release_disconnected_override(review, confirm=True, **device.options)
     path, = attempted
@@ -315,13 +338,16 @@ def test_disconnected_clear_rechecks_status_after_final_override_read(live, monk
     review = system.review_disconnected_override(DP, **device.options)
     read = system._read_file
     armed = False
+    status_reads = 0
 
     def hotplug(path, limit):
-        nonlocal armed
+        nonlocal armed, status_reads
         data = read(path, limit)
-        # Ignore preliminary reviews. The manual clear saves its capture before the final force check.
-        if path == live.force and (automatic or device.backup.exists()):
-            armed = True
+        # Ignore preliminary reviews. Arm on the first status check inside _disconnected_slot.
+        if path == live.status:
+            status_reads += 1
+            if (automatic and status_reads == 2) or (not automatic and device.backup.exists()):
+                armed = True
         elif armed and path == device.node() and not device.commands:
             monkeypatch.setattr(system, "_read_file", read)
             if change == "reconnect":

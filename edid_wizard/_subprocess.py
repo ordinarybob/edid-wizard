@@ -3,17 +3,40 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-__all__ = ["run", "check_call", "safe_write_text"]
+from ._atomic import atomic_write
+
+__all__ = ["run", "check_call", "safe_write_text", "find_executable"]
 
 # Default ceiling for short-running control-plane calls (systemctl,
 # udevadm, bootctl, grubby). Initramfs regenerators override with a
 # longer timeout via the `timeout` kwarg — dracut/mkinitcpio/booster
 # routinely exceed 2 minutes on slow disks.
 _DEFAULT_TIMEOUT: float = 30.0
+_EXTRA_BIN_DIRS: tuple[str, ...] = ("/usr/sbin", "/sbin", "/usr/bin", "/bin")
+
+
+def find_executable(
+    name: str,
+    *,
+    extra_paths: Sequence[str] = _EXTRA_BIN_DIRS,
+) -> str | None:
+    """Locate `name` on PATH, falling back to standard sbin/bin locations."""
+    found = shutil.which(name)
+    if found:
+        return found
+    if os.path.sep in name or (os.path.altsep and os.path.altsep in name):
+        return None
+    for directory in extra_paths:
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 def run(
@@ -55,17 +78,5 @@ def check_call(
 
 
 def safe_write_text(target: Path, text: str, *, mode: int = 0o644) -> None:
-    """Write `text` to `target` refusing to follow a final-component symlink.
-
-    Uses O_NOFOLLOW so a pre-existing symlink at the drop-in location
-    fails with ELOOP rather than writing through to an attacker-chosen
-    target. `mode` is baked into the open() creation, eliminating the
-    chmod-after-write race window.
-    """
-    fd = os.open(
-        str(target),
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-        mode,
-    )
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    """Atomically write `text` to `target`, refusing final-component symlinks."""
+    atomic_write(Path(target), text.encode("utf-8"), mode=mode)

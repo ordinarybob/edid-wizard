@@ -366,7 +366,7 @@ def test_grub_shared_recovery_and_removal_retry(tmp_path: Path, kind) -> None:
         backend.remove_recovery_entry()
         assert backend.has_recovery_entry()
         assert HDMI in default.read_text()
-    with patch.object(boot, "_run", side_effect=PermissionError), pytest.raises(BootloaderInvocationError):
+    with patch.object(boot, "_run", side_effect=PermissionError), pytest.raises(PermissionError):
         backend.remove_kernel_arg(HDMI)
     assert HDMI in default.read_text()
     with patch.object(boot, "_run", side_effect=generate):
@@ -505,7 +505,7 @@ def test_regeneration_rollback_restores_inputs_and_output(tmp_path: Path) -> Non
     builder = images.select_image_backend(backend, [images.DracutBackend(conf_d=str(tmp_path / "dracut"))])
 
     def failed(cmd):
-        assert cmd == ["dracut", "--force", str(image), "6"]
+        assert Path(cmd[0]).name == "dracut" and cmd[1:] == ["--force", str(image), "6"]
         image.write_bytes(b"truncated")
         return subprocess.CompletedProcess(cmd, 1, b"", b"out of space")
 
@@ -831,7 +831,11 @@ def test_failed_builder_restores_image_bytes_and_metadata(tmp_path: Path, damage
 
     with patch.object(images, "_run", side_effect=fail) as run, pytest.raises(InitramfsRegenerateError):
         builder.regenerate()
-    run.assert_called_once_with(["dracut", "--force", str(image), "6"])
+    assert (
+        run.call_count == 1
+        and Path(run.call_args.args[0][0]).name == "dracut"
+        and run.call_args.args[0][1:] == ["--force", str(image), "6"]
+    )
     restored = image.stat()
     assert image.read_bytes() == b"old"
     assert restored.st_mtime_ns == original.st_mtime_ns

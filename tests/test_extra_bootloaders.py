@@ -955,3 +955,158 @@ class TestRefindBackend:
         assert "drm.edid_firmware=VGA-1:edid/manual.bin" in linux_conf.read_text(encoding="utf-8")
         assert "# BEGIN edid-wizard managed recovery menu" not in refind_conf.read_text(encoding="utf-8")
         assert "timeout 10" not in refind_conf.read_text(encoding="utf-8")
+
+
+class TestE4ExtraBootloadersFixes:
+    def test_e4_1_permission_errors_for_sbctl_limine_and_refind(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        efivars = tmp_path / "efivars"
+        efivars.mkdir()
+        _write_secure_boot(efivars, b"\x07\x00\x00\x00\x01")
+        keys_dir = _make_sbctl_keys(tmp_path / "keys")
+        real_open = Path.open
+
+        def deny_key_open(self: Path, *args, **kwargs):
+            if self.name == "db.key":
+                raise PermissionError("db.key is root-only")
+            return real_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", deny_key_open)
+        with pytest.raises(PermissionError, match="db.key"):
+            extra.detect_uki_signer(sbctl_bin="/usr/bin/sbctl", sbctl_key_dirs=(str(keys_dir),))
+
+        state = extra.assess_uki_safety(
+            efivars_root=str(efivars),
+            sbctl_bin="/usr/bin/sbctl",
+            sbctl_key_dirs=(str(keys_dir),),
+        )
+        assert state.enabled is True
+        assert state.uki_signer == "sbctl"
+        assert state.can_rebuild_uki is False
+        assert "administrator privileges" in state.reason
+        assert "no configured UKI signing tool" not in state.reason
+
+        # sbctl status permission denied also reports administrator privileges.
+        monkeypatch.setattr(Path, "open", real_open)
+        with patch.object(extra, "_run", return_value=_completed(1, stderr=b"Permission denied")):
+            enroll_state = extra.assess_uki_safety(
+                efivars_root=str(efivars),
+                sbctl_bin="/usr/bin/sbctl",
+                sbctl_key_dirs=(str(keys_dir),),
+            )
+        assert enroll_state.can_rebuild_uki is False
+        assert "administrator privileges" in enroll_state.reason
+
+        # Limine and rEFInd propagate PermissionError on unreadable config files.
+        limine_conf = tmp_path / "limine.conf"
+        limine_conf.write_text(_SAMPLE_LIMINE, encoding="utf-8")
+        refind_conf = tmp_path / "refind_linux.conf"
+        refind_conf.write_text(_SAMPLE_REFIND_LINUX, encoding="utf-8")
+
+        def deny_conf_open(self: Path, *args, **kwargs):
+            if self in (limine_conf, refind_conf):
+                raise PermissionError(f"cannot open {self}")
+            return real_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(extra, "LIMINE_CONF_CANDIDATES", (str(limine_conf),))
+        monkeypatch.setattr(extra, "REFIND_LINUX_CONF_PATH", str(refind_conf))
+        monkeypatch.setattr(Path, "open", deny_conf_open)
+        with (
+            patch.object(extra, "_active_loader_product", return_value=None),
+            pytest.raises(PermissionError),
+        ):
+            extra.LimineBackend.probe(efivars_root=str(efivars))
+        with (
+            patch.object(extra, "_active_loader_product", return_value="rEFInd 0.14.2"),
+            pytest.raises(PermissionError),
+        ):
+            extra.RefindBackend.probe(efivars_root=str(efivars))
+
+    def test_e4_10_limine_candidates_blake2b_hashes_and_nested_default_entry(self, tmp_path: Path) -> None:
+        assert "/boot/efi/limine/limine.conf" in extra.LIMINE_CONF_CANDIDATES
+        assert "/efi/limine/limine.conf" in extra.LIMINE_CONF_CANDIDATES
+
+        digest = "a" * 128
+        assert extra._resolve_limine_uri(tmp_path, f"boot():/vmlinuz-linux-cachyos#{digest}") == (
+            "/vmlinuz-linux-cachyos"
+        )
+        with pytest.raises(BootloaderInvocationError, match="integrity hash"):
+            extra._resolve_limine_uri(tmp_path, "boot():/vmlinuz-linux#deadbeef")
+
+        # Hashed module_path is refused in preflight; hashed kernel_path is preserved on recovery.
+        cachy_conf = tmp_path / "limine.conf"
+        cachy_text = (
+            "timeout: 5\n"
+            "default_entry: 2\n"
+            "\n"
+            "/+CachyOS\n"
+            "    //linux-cachyos\n"
+            "        protocol: linux\n"
+            f"        kernel_path: boot():/vmlinuz-linux-cachyos#{digest}\n"
+            f"        module_path: boot():/initramfs-linux-cachyos.img#{digest}\n"
+            "        cmdline: root=UUID=1234 rw\n"
+            "    //linux-cachyos-lts\n"
+            "        protocol: linux\n"
+            f"        kernel_path: boot():/vmlinuz-linux-cachyos-lts#{digest}\n"
+            "        module_path: boot():/initramfs-linux-cachyos-lts.img\n"
+            "        cmdline: root=UUID=1234 rw\n"
+        )
+        cachy_conf.write_text(cachy_text, encoding="utf-8")
+        be = extra.LimineBackend(config_path=str(cachy_conf), boot_root=str(tmp_path))
+        with pytest.raises(BootloaderInvocationError, match="BLAKE2b"):
+            be.preflight(ARG_HDMI)
+
+        # Without module_path hash, nested default_entry: 2 and path syntax select //linux-cachyos
+        # and preserve the kernel_path hash on recovery.
+        cachy_no_mod_hash = cachy_text.replace(f"initramfs-linux-cachyos.img#{digest}", "initramfs-linux-cachyos.img")
+        cachy_conf.write_text(cachy_no_mod_hash, encoding="utf-8")
+        be.preflight(ARG_HDMI)
+        be.add_kernel_arg(ARG_HDMI)
+        be.install_recovery_entry("drm.edid_firmware=")
+        assert be.has_recovery_entry() is True
+        updated = cachy_conf.read_text(encoding="utf-8")
+        assert "/EDID Wizard Recovery (linux-cachyos)" in updated
+        assert f"kernel_path: boot():/vmlinuz-linux-cachyos#{digest}" in updated.split(
+            "# BEGIN edid-wizard recovery", 1
+        )[1]
+
+        # Path-based default_entry works too.
+        cachy_conf.write_text(
+            cachy_no_mod_hash.replace("default_entry: 2", "default_entry: CachyOS/linux-cachyos-lts"),
+            encoding="utf-8",
+        )
+        primary = be._primary_linux_entry(cachy_conf.read_text(encoding="utf-8"), cachy_conf)
+        assert primary.name == "linux-cachyos-lts"
+
+        # Pointing default_entry at the /+CachyOS directory header gives a clear error.
+        cachy_conf.write_text(cachy_no_mod_hash.replace("default_entry: 2", "default_entry: 1"), encoding="utf-8")
+        with pytest.raises(BootloaderInvocationError, match="directory/group header"):
+            be.preflight(ARG_HDMI)
+
+        # Collapsed group hides its child so default_entry: 2 skips //Sub and picks /Arch Linux.
+        collapsed = (
+            "default_entry: 2\n"
+            "/Windows Group\n"
+            "    //Sub Entry\n"
+            "        protocol: efi_chainload\n"
+            "        path: boot():/EFI/Microsoft/Boot/bootmgfw.efi\n"
+            "/Arch Linux\n"
+            "    protocol: linux\n"
+            "    path: boot():/vmlinuz-linux\n"
+            "    cmdline: root=UUID=1234 rw\n"
+        )
+        collapsed_conf = tmp_path / "collapsed.conf"
+        collapsed_conf.write_text(collapsed, encoding="utf-8")
+        c_be = extra.LimineBackend(config_path=str(collapsed_conf), boot_root=str(tmp_path))
+        assert c_be._primary_linux_entry(collapsed, collapsed_conf).name == "Arch Linux"
+
+    def test_e4_21_limine_and_refind_diagnostics(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        monkeypatch.setattr(extra, "LIMINE_CONF_CANDIDATES", (str(tmp_path / "a.conf"), str(tmp_path / "b.conf")))
+        with pytest.raises(BootloaderInvocationError, match="a.conf"):
+            _ = extra.LimineBackend(boot_root=str(tmp_path)).config_path
+
+        bad_refind = tmp_path / "refind_linux.conf"
+        bad_refind.write_text("bad stanza\n", encoding="utf-8")
+        with pytest.raises(BootloaderInvocationError, match='"Label" "options"'):
+            extra.RefindBackend(linux_conf_path=str(bad_refind)).preflight(ARG_HDMI)

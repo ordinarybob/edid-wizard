@@ -23,6 +23,12 @@ LIVE_OPERATIONS: frozenset[str] = frozenset({
     "preflight_persist",
     "preflight_group",
     "signal_read",
+    "persist_status",
+    "list_installations",
+    "installation_original",
+    "override_status",
+    "validate_delivery",
+    "preflight_removal",
 })
 PERSIST_OPERATIONS: frozenset[str] = frozenset({
     "persist",
@@ -34,7 +40,7 @@ PERSIST_OPERATIONS: frozenset[str] = frozenset({
 })
 
 MAX_HELPER_REQUEST_BYTES = 2 * 1024 * 1024
-PKEXEC_CANCELLED_EXIT_CODES: frozenset[int] = frozenset({126, 127})
+PKEXEC_CANCELLED_EXIT_CODES: frozenset[int] = frozenset({126})
 
 
 class PolkitRequest(TypedDict, total=False):

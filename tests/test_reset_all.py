@@ -670,3 +670,55 @@ def test_reset_reports_failed_firmware_rebuild_and_keeps_the_original_boot_mappi
     assert "Reset incomplete" in text and f"persist-status {PORT}" in text
     assert (lab.loader.args, lab.image.images, lab.image.registered) == before
     assert owner.path.read_bytes() == display_variant() and owner.backup_path.exists() and not lab.writes
+
+
+def test_reset_default_roots_uses_effective_firmware_dir(monkeypatch):
+    monkeypatch.setattr(reset, "effective_firmware_dir", lambda _fw: "/etc/edid-wizard/firmware")
+    default = reset._default_roots()
+    assert default.firmware == "/etc/edid-wizard/firmware"
+
+
+def test_check_removal_directory_allows_ostree_usr_local_sbin_symlink(monkeypatch):
+    import os
+    import stat
+
+    from edid_wizard.persist._io import check_removal_directory
+
+    usr_local_sbin = Path("/usr/local/sbin")
+    var_usrlocal_sbin = Path("/var/usrlocal/sbin")
+    usr_local = Path("/usr/local")
+    var_usrlocal = Path("/var/usrlocal")
+    real_resolve = Path.resolve
+    real_stat = Path.stat
+
+    def fake_resolve(self, strict=False):
+        if self == usr_local_sbin:
+            return var_usrlocal_sbin
+        if self == usr_local:
+            return var_usrlocal
+        return real_resolve(self, strict=strict)
+
+    mode_holder = {"mode": stat.S_IFDIR | 0o755, "uid": 0}
+
+    def fake_stat(self, *, follow_symlinks=True):
+        if self == usr_local_sbin:
+            return os.stat_result((mode_holder["mode"], 1, 1, 1, mode_holder["uid"], 0, 0, 0, 0, 0))
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    check_removal_directory(usr_local_sbin)
+
+    mode_holder["mode"] = stat.S_IFDIR | 0o775
+    with pytest.raises(PersistError, match="Untrusted installation directory"):
+        check_removal_directory(usr_local_sbin)
+
+    mode_holder["mode"] = stat.S_IFDIR | 0o755
+    def evil_resolve(self, strict=False):
+        if self == usr_local_sbin:
+            return Path("/tmp/evil/sbin")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", evil_resolve)
+    with pytest.raises(PersistError, match="Refusing a linked installation directory"):
+        check_removal_directory(usr_local_sbin)

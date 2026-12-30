@@ -22,7 +22,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 from . import _live_guard, _quarantine, _relight, _watchdog
 from ._atomic import atomic_write
@@ -62,6 +62,7 @@ __all__ = [
     "load_override_snapshot",
     "override_status",
     "read_all_edids",
+    "read_connector_link_status",
     "read_edid_from_drm",
     "release_disconnected_override",
     "reprobe_empty",
@@ -90,6 +91,7 @@ _DEBUG = "/sys/kernel/debug/dri/"
 # checks its buffer. See standards/linux for the driver sources.
 _DRIVER_MAX_EDID = 2048
 _REPROBE_TIMEOUT = 1.0
+_LINK_STATUS_RECHECK_DELAY = 0.25
 _DEFAULT_BACKUP_DIR = "/var/lib/edid-wizard/backups"
 _NON_DDC_REPROBE_DRIVERS = frozenset({
     "bochs", "bochs-drm", "bochs_drm", "simpledrm", "simple-framebuffer",
@@ -383,8 +385,252 @@ def inspect_connector_driver(connector: str, *, drm_base: str = _DRM) -> Connect
     return ConnectorDriverInfo(connector, driver, max_bytes, non_ddc, note)
 
 
-def _connector_link_status(connector: str, drm_base: str) -> str | None:
-    """Read sysfs DRM link_status when exposed by the kernel driver."""
+_DRM_IOC_NRBITS = 8
+_DRM_IOC_TYPEBITS = 8
+_DRM_IOC_SIZEBITS = 14
+_DRM_IOC_TYPESHIFT = _DRM_IOC_NRBITS
+_DRM_IOC_SIZESHIFT = _DRM_IOC_TYPESHIFT + _DRM_IOC_TYPEBITS
+_DRM_IOC_DIRSHIFT = _DRM_IOC_SIZESHIFT + _DRM_IOC_SIZEBITS
+_DRM_IOC_READ = 2
+_DRM_IOC_WRITE = 1
+_DRM_PROP_NAME_LEN = 32
+_DRM_MODE_PROP_ENUM = 1 << 3
+_DRM_MAX_CONNECTORS = 256
+_DRM_MAX_PROPS = 256
+_DRM_MAX_ENUM_BLOBS = 64
+_DRM_CONNECTOR_TYPE_NAMES: dict[int, str] = {
+    0: "Unknown",
+    1: "VGA",
+    2: "DVI-I",
+    3: "DVI-D",
+    4: "DVI-A",
+    5: "Composite",
+    6: "SVIDEO",
+    7: "LVDS",
+    8: "Component",
+    9: "DIN",
+    10: "DP",
+    11: "HDMI-A",
+    12: "HDMI-B",
+    13: "TV",
+    14: "eDP",
+    15: "Virtual",
+    16: "DSI",
+    17: "DPI",
+    18: "Writeback",
+    19: "SPI",
+    20: "USB",
+}
+
+
+def _drm_iowr(nr: int, size: int) -> int:
+    return (
+        ((_DRM_IOC_READ | _DRM_IOC_WRITE) << _DRM_IOC_DIRSHIFT)
+        | (ord("d") << _DRM_IOC_TYPESHIFT)
+        | (size << _DRM_IOC_SIZESHIFT)
+        | nr
+    )
+
+
+def _read_sysfs_connector_id(connector: str, drm_base: str) -> int | None:
+    try:
+        raw = _read_file(Path(drm_base) / connector / "connector_id", 32).decode("ascii", errors="replace").strip()
+    except (OSError, ValueError):
+        return None
+    return int(raw) if raw.isascii() and raw.isdigit() else None
+
+
+def _query_kms_link_status(connector: str, drm_base: str) -> str | None:
+    """Query the KMS 'link-status' enum connector property via Linux DRM ioctls."""
+    if os.name != "posix" or not sys.platform.startswith("linux"):
+        return None
+    import ctypes
+    import fcntl
+
+    class _DrmModeCardRes(ctypes.Structure):
+        _fields_ = [
+            ("fb_id_ptr", ctypes.c_uint64),
+            ("crtc_id_ptr", ctypes.c_uint64),
+            ("connector_id_ptr", ctypes.c_uint64),
+            ("encoder_id_ptr", ctypes.c_uint64),
+            ("count_fbs", ctypes.c_uint32),
+            ("count_crtcs", ctypes.c_uint32),
+            ("count_connectors", ctypes.c_uint32),
+            ("count_encoders", ctypes.c_uint32),
+            ("min_width", ctypes.c_uint32),
+            ("max_width", ctypes.c_uint32),
+            ("min_height", ctypes.c_uint32),
+            ("max_height", ctypes.c_uint32),
+        ]
+
+    class _DrmModeGetConnector(ctypes.Structure):
+        _fields_ = [
+            ("encoders_ptr", ctypes.c_uint64),
+            ("modes_ptr", ctypes.c_uint64),
+            ("props_ptr", ctypes.c_uint64),
+            ("prop_values_ptr", ctypes.c_uint64),
+            ("count_modes", ctypes.c_uint32),
+            ("count_props", ctypes.c_uint32),
+            ("count_encoders", ctypes.c_uint32),
+            ("encoder_id", ctypes.c_uint32),
+            ("connector_id", ctypes.c_uint32),
+            ("connector_type", ctypes.c_uint32),
+            ("connector_type_id", ctypes.c_uint32),
+            ("connection", ctypes.c_uint32),
+            ("mm_width", ctypes.c_uint32),
+            ("mm_height", ctypes.c_uint32),
+            ("subpixel", ctypes.c_uint32),
+            ("pad", ctypes.c_uint32),
+        ]
+
+    class _DrmModeGetProperty(ctypes.Structure):
+        _fields_ = [
+            ("values_ptr", ctypes.c_uint64),
+            ("enum_blob_ptr", ctypes.c_uint64),
+            ("prop_id", ctypes.c_uint32),
+            ("flags", ctypes.c_uint32),
+            ("name", ctypes.c_char * _DRM_PROP_NAME_LEN),
+            ("count_values", ctypes.c_uint32),
+            ("count_enum_blobs", ctypes.c_uint32),
+        ]
+
+    class _DrmModePropertyEnum(ctypes.Structure):
+        _fields_ = [
+            ("value", ctypes.c_uint64),
+            ("name", ctypes.c_char * _DRM_PROP_NAME_LEN),
+        ]
+
+    req_get_res = _drm_iowr(0xA0, ctypes.sizeof(_DrmModeCardRes))
+    req_get_conn = _drm_iowr(0xA7, ctypes.sizeof(_DrmModeGetConnector))
+    req_get_prop = _drm_iowr(0xAA, ctypes.sizeof(_DrmModeGetProperty))
+
+    card_num = extract_card_number(connector)
+    target_suffix = extract_connector_suffix(connector)
+    target_conn_id = _read_sysfs_connector_id(connector, drm_base)
+    dev_path = f"/dev/dri/card{card_num}"
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(dev_path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISCHR(os.fstat(fd).st_mode):
+            return None
+        res_buf = bytearray(ctypes.sizeof(_DrmModeCardRes))
+        res = _DrmModeCardRes.from_buffer(res_buf)
+        fcntl.ioctl(fd, req_get_res, res_buf, True)
+        conn_count = int(res.count_connectors)
+        if not 1 <= conn_count <= _DRM_MAX_CONNECTORS:
+            return None
+        conn_ids: Any = (ctypes.c_uint32 * conn_count)()
+        for _ in range(2):
+            res.count_fbs = 0
+            res.fb_id_ptr = 0
+            res.count_crtcs = 0
+            res.crtc_id_ptr = 0
+            res.count_encoders = 0
+            res.encoder_id_ptr = 0
+            res.count_connectors = conn_count
+            res.connector_id_ptr = ctypes.addressof(conn_ids)
+            fcntl.ioctl(fd, req_get_res, res_buf, True)
+            new_count = int(res.count_connectors)
+            if new_count <= conn_count:
+                conn_count = new_count
+                break
+            if not 1 <= new_count <= _DRM_MAX_CONNECTORS:
+                return None
+            conn_count = new_count
+            conn_ids = (ctypes.c_uint32 * conn_count)()
+        else:
+            return None
+
+        candidate_ids = [int(conn_ids[i]) for i in range(conn_count)]
+        if target_conn_id is not None:
+            if target_conn_id not in candidate_ids:
+                return None
+            candidate_ids = [target_conn_id]
+
+        for cid in candidate_ids:
+            conn_buf = bytearray(ctypes.sizeof(_DrmModeGetConnector))
+            conn = _DrmModeGetConnector.from_buffer(conn_buf)
+            conn.connector_id = cid
+            fcntl.ioctl(fd, req_get_conn, conn_buf, True)
+            if target_conn_id is None:
+                type_name = _DRM_CONNECTOR_TYPE_NAMES.get(int(conn.connector_type))
+                if type_name is None or f"{type_name}-{int(conn.connector_type_id)}" != target_suffix:
+                    continue
+            prop_count = int(conn.count_props)
+            if not 1 <= prop_count <= _DRM_MAX_PROPS:
+                return None
+            props_arr: Any = (ctypes.c_uint32 * prop_count)()
+            vals_arr: Any = (ctypes.c_uint64 * prop_count)()
+            for _ in range(2):
+                conn.connector_id = cid
+                conn.count_modes = 0
+                conn.modes_ptr = 0
+                conn.count_encoders = 0
+                conn.encoders_ptr = 0
+                conn.count_props = prop_count
+                conn.props_ptr = ctypes.addressof(props_arr)
+                conn.prop_values_ptr = ctypes.addressof(vals_arr)
+                fcntl.ioctl(fd, req_get_conn, conn_buf, True)
+                new_prop_count = int(conn.count_props)
+                if new_prop_count <= prop_count:
+                    prop_count = new_prop_count
+                    break
+                if not 1 <= new_prop_count <= _DRM_MAX_PROPS:
+                    return None
+                prop_count = new_prop_count
+                props_arr = (ctypes.c_uint32 * prop_count)()
+                vals_arr = (ctypes.c_uint64 * prop_count)()
+            else:
+                return None
+
+            for idx in range(prop_count):
+                prop_id = int(props_arr[idx])
+                prop_val = int(vals_arr[idx])
+                prop_buf = bytearray(ctypes.sizeof(_DrmModeGetProperty))
+                prop = _DrmModeGetProperty.from_buffer(prop_buf)
+                prop.prop_id = prop_id
+                fcntl.ioctl(fd, req_get_prop, prop_buf, True)
+                prop_name = bytes(prop.name).split(b"\x00", 1)[0]
+                if prop_name != b"link-status":
+                    continue
+                if (int(prop.flags) & _DRM_MODE_PROP_ENUM) == 0:
+                    return None
+                enum_count = int(prop.count_enum_blobs)
+                val_count = int(prop.count_values)
+                if not 1 <= enum_count <= _DRM_MAX_ENUM_BLOBS or val_count > _DRM_MAX_ENUM_BLOBS:
+                    return None
+                enums_arr: Any = (_DrmModePropertyEnum * enum_count)()
+                pvals_arr: Any = (ctypes.c_uint64 * val_count)() if val_count > 0 else None
+                prop.prop_id = prop_id
+                prop.count_enum_blobs = enum_count
+                prop.enum_blob_ptr = ctypes.addressof(enums_arr)
+                prop.count_values = val_count
+                prop.values_ptr = ctypes.addressof(pvals_arr) if pvals_arr is not None else 0
+                fcntl.ioctl(fd, req_get_prop, prop_buf, True)
+                actual_enums = min(int(prop.count_enum_blobs), enum_count)
+                for eidx in range(actual_enums):
+                    if int(enums_arr[eidx].value) == prop_val:
+                        decoded = bytes(enums_arr[eidx].name).split(b"\x00", 1)[0].decode(
+                            "ascii", errors="replace",
+                        ).strip()
+                        return decoded or None
+                return None
+            return None
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    return None
+
+
+def read_connector_link_status(connector: str, drm_base: str = _DRM) -> str | None:
+    """Read DRM connector link-status from KMS ioctl on host Linux or sysfs test fixtures."""
+    validate_connector(connector)
+    if os.path.abspath(drm_base) == "/sys/class/drm":
+        return _query_kms_link_status(connector, drm_base)
     for name in ("link_status", "link-status"):
         path = Path(drm_base) / connector / name
         try:
@@ -394,6 +640,20 @@ def _connector_link_status(connector: str, drm_base: str) -> str | None:
         if raw:
             return raw
     return None
+
+
+def _connector_link_status(connector: str, drm_base: str) -> str | None:
+    """Read DRM link_status via the shared KMS/sysfs connector helper."""
+    return read_connector_link_status(connector, drm_base)
+
+
+def _confirm_link_bad(connector: str, drm_base: str) -> bool:
+    link = _connector_link_status(connector, drm_base)
+    if link is None or link.lower() != "bad":
+        return False
+    time.sleep(_LINK_STATUS_RECHECK_DELAY)
+    recheck = _connector_link_status(connector, drm_base)
+    return recheck is not None and recheck.lower() == "bad"
 
 
 def validate_driver_capacity(connector: str, data: bytes, *, drm_base: str = _DRM) -> None:
@@ -776,7 +1036,13 @@ class _Endpoint:
         except (OSError, ValueError) as exc:
             raise OSError(f"Cannot verify unforced state for {self.connector} at {path}: {exc}") from exc
         if force != b"unspecified\n":
-            raise ValueError(f"Refusing operation on forced or unknown connector state for {self.connector}")
+            observed = force.decode("ascii", errors="replace").strip() or "<empty>"
+            raise ValueError(
+                f"Refusing operation on forced or unknown connector state for {self.connector} "
+                f"(observed force={observed!r} at {path}). If this display is forced via a kernel "
+                "parameter such as video=HDMI-A-1:e or video=DP-1:D, remove it or test without forcing "
+                "because DRM detect clears connector->force."
+            )
 
     def recovery_property(self) -> bytes:
         """Read even an empty or malformed property for comparison on a connected port."""
@@ -875,8 +1141,7 @@ class _Endpoint:
         while True:
             active = self._observed(cleared=override is None, allow_empty=allow_empty)
             if active == desired:
-                link = _connector_link_status(self.connector, self.drm_base)
-                if link is not None and link.lower() == "bad":
+                if _confirm_link_bad(self.connector, self.drm_base):
                     self.link_wedged = True
                     if override is not None:
                         _quarantine.record_quarantine(
@@ -957,17 +1222,15 @@ class _Endpoint:
             return
         if (snapshot.activate or require_active) and current != snapshot.applied:
             raise OSError(f"DRM override inactive on {self.connector}. The active EDID differs from the trial")
-        if require_active:
-            link = _connector_link_status(self.connector, self.drm_base)
-            if link is not None and link.lower() == "bad":
-                self.link_wedged = True
-                if snapshot.applied:
-                    _quarantine.record_quarantine(
-                        self.connector, snapshot.applied, reason="DRM link_status=Bad", drm_base=self.drm_base,
-                    )
-                raise OSError(
-                    f"DRM link training failed on {self.connector} (link_status=Bad). Refusing to keep override."
+        if require_active and _confirm_link_bad(self.connector, self.drm_base):
+            self.link_wedged = True
+            if snapshot.applied:
+                _quarantine.record_quarantine(
+                    self.connector, snapshot.applied, reason="DRM link_status=Bad", drm_base=self.drm_base,
                 )
+            raise OSError(
+                f"DRM link training failed on {self.connector} (link_status=Bad). Refusing to keep override."
+            )
         # Reset may immediately expose the original physical EDID.
         if current not in (snapshot.original, snapshot.applied) and (
             snapshot.applied or _display_identity(current) != _display_identity(snapshot.original)
@@ -1008,6 +1271,7 @@ class _Endpoint:
         require_active: bool = False,
         reviewed: OverrideStatus | None = None,
         restage: list[OverrideSnapshot] | None = None,
+        force_detect: bool = False,
     ) -> None:
         verify_property = snapshot.activate or require_active
         if snapshot.endpoint != self.identity:
@@ -1045,7 +1309,7 @@ class _Endpoint:
         # extra scan. In particular, don't retry a denied apply on rollback.
         scanned_change = (
             snapshot.activate and snapshot.original != snapshot.applied
-            and (not rollback or self.scanned_status is not None)
+            and (not rollback or self.scanned_status is not None or force_detect)
         )
         if snapshot.previous is not None:
             try:
@@ -1100,7 +1364,7 @@ class _Endpoint:
                     self.send(None)
                     self.activate(
                         snapshot.original, prior=actual, override=None,
-                        detect_if_equal=scanned_change and actual == snapshot.applied,
+                        detect_if_equal=(scanned_change or force_detect) and actual == snapshot.applied,
                     )
                 finally:
                     visible = self._observed(cleared=True)
@@ -1143,7 +1407,10 @@ class _Endpoint:
             if snapshot.previous in (None, snapshot.original):
                 try:
                     self.activate(
-                        snapshot.original, prior=prior, override=snapshot.previous, detect_if_equal=replay_active,
+                        snapshot.original,
+                        prior=prior,
+                        override=snapshot.previous,
+                        detect_if_equal=replay_active or (force_detect and snapshot.activate),
                     )
                 except OSError:
                     # Part 8: Emergency Baseline Replay when reset leaves 0-byte EDID on a connected port.
@@ -1193,6 +1460,37 @@ def _locked(
         os.close(fd)
 
 
+_RelightEntry = tuple[str, _relight.PreTrialDisplayState | None, str, bool]
+
+
+def _watchdog_timeout_seconds(trial_timeout: float | None) -> float:
+    if trial_timeout is None:
+        return 90.0
+    return max(float(trial_timeout) + 45.0, 90.0)
+
+
+def _run_relight_queue(queue: list[_RelightEntry]) -> None:
+    for connector, pre_state, drm_base, wedged in queue:
+        try:
+            _relight.recover_display_output(
+                connector,
+                pre_state,
+                drm_base=drm_base,
+                link_wedged=wedged,
+                quiescent_seconds=3.0 if (os.path.abspath(drm_base) == "/sys/class/drm" and wedged) else 0.0,
+            )
+        except BaseException as exc:
+            logger.warning("Post-rollback relight failed for %s: %s", connector, exc)
+
+
+def _warn_guard_unarmed(connector: str) -> None:
+    logger.warning(
+        "Volatile live-override udev guard was not armed for %s; unplug or monitor swap will not "
+        "automatically clear this temporary override.",
+        connector,
+    )
+
+
 @contextmanager
 def _protected(
     devices: dict[str, _Endpoint],
@@ -1202,8 +1500,11 @@ def _protected(
     already_written: bool = False,
     scan: Callable[[], None] | None = None,
     check_peers: Callable[[], None] | None = None,
-    trial_timeout: float = 90.0,
+    trial_timeout: float | None = None,
     watchdog_dir: str | None = None,
+    session_context: Mapping[str, Any] | None = None,
+    clear_quarantine: bool = False,
+    relight_queue: list[_RelightEntry] | None = None,
 ) -> Iterator[Callable[[], None]]:
     """Arm compensation before the first command and retain it through trial I/O."""
     # A prepared snapshot alone never authorizes undo. Track slot commands
@@ -1226,15 +1527,26 @@ def _protected(
         drm_base = getattr(first_target, "drm_base", _DRM)
         debug_base = str(first_target.path.parent.parent.parent) if hasattr(first_target, "path") else _DEBUG
         if isinstance(drm_base, str):
-            pre_trial_state = _relight.capture_pre_trial_state([s.connector for s in snapshots], drm_base=drm_base)
+            pre_trial_state = _relight.capture_pre_trial_state(
+                [s.connector for s in snapshots],
+                drm_base=drm_base,
+                session_context=session_context,
+            )
             watchdog = _watchdog.arm_trial_watchdog(
                 snapshots,
-                timeout_seconds=trial_timeout,
+                timeout_seconds=_watchdog_timeout_seconds(trial_timeout),
                 drm_base=drm_base,
                 debug_base=debug_base,
                 watchdog_dir=watchdog_dir,
                 pre_trial_state=pre_trial_state,
             )
+    if clear_quarantine and not already_written and scan is None:
+        for snapshot in snapshots:
+            if snapshot.applied:
+                target = devices[snapshot.connector]
+                target_drm = getattr(target, "drm_base", _DRM)
+                if isinstance(target_drm, str):
+                    _quarantine.clear_quarantine(snapshot.connector, snapshot.applied, drm_base=target_drm)
 
     def verify(*, require_active: bool = False) -> None:
         for snapshot in snapshots:
@@ -1335,23 +1647,20 @@ def _protected(
                     target.verify_restored(prior)
                 except BaseException as exc:
                     failures[prior.connector] = f"{prior.connector} ({exc}), backup {prior.backup_path}"
-            # Part 4 & 10: Run escalating compositor/DPMS/VT relight ladder after rollback.
+            # Part 4 & 10: Schedule escalating compositor/DPMS/VT relight ladder after rollback.
+            # When relight_queue is supplied, the caller runs it after releasing debugfs locks.
             if active_trial:
+                pending_relight: list[_RelightEntry] = []
                 for prior in reversed(snapshots):
                     target = devices[prior.connector]
                     drm_base = getattr(target, "drm_base", None)
                     if isinstance(drm_base, str):
                         wedged = getattr(target, "link_wedged", False) is True
-                        try:
-                            _relight.recover_display_output(
-                                prior.connector,
-                                pre_trial_state,
-                                drm_base=drm_base,
-                                link_wedged=wedged,
-                                quiescent_seconds=3.0 if os.path.abspath(drm_base) == "/sys/class/drm" else 0.0,
-                            )
-                        except BaseException:
-                            logger.debug("Post-rollback relight skipped for %s", prior.connector)
+                        pending_relight.append((prior.connector, pre_trial_state, drm_base, wedged))
+                if relight_queue is not None:
+                    relight_queue.extend(pending_relight)
+                else:
+                    _run_relight_queue(pending_relight)
             # A single compensated target was verified by restore(). A scan can
             # affect other connectors, even when every override already matched.
             restored: set[str] = set()
@@ -1395,8 +1704,10 @@ def _operation(
     reprobe: ReprobeReview | None = None,
     trial: bool = False,
     activate: bool = False,
-    trial_timeout: float = 90.0,
+    trial_timeout: float | None = None,
     watchdog_dir: str | None = None,
+    session_context: Mapping[str, Any] | None = None,
+    clear_quarantine: bool = False,
 ) -> Iterator[tuple[list[OverrideSnapshot], Callable[[], None]]]:
     """Lock in stable order. Complete every snapshot before writing any display."""
     if type(activate) is not bool:
@@ -1406,34 +1717,45 @@ def _operation(
         raise ValueError("A batch cannot contain duplicate connectors")
     for edit in edits:
         validate_driver_capacity(edit.connector, edit.candidate, drm_base=drm_base)
-    with ExitStack() as locks:
-        devices = {
-            name: locks.enter_context(
-                _locked(name, drm_base, debug_base, reprobe=reprobe, expected_endpoint=expected_endpoint)
-            )
-            for name in sorted(connectors)
-        }
-        if len(edits) > 1:
-            # Reject stale group reviews before creating even the first backup.
-            for edit in edits:
-                if edit.expected_override is not None:
-                    devices[edit.connector].require_override(edit.expected_override or None)
-        snapshots = [
-            devices[edit.connector].prepare(
-                edit.candidate, edit.original, backup_dir, activate, edit.expected_override, expected_baseline,
-            )
-            for edit in edits
-        ]
-        if len(snapshots) > 1:
-            _verify_snapshot_set(snapshots)
-        # Verify every member before the first command. Groups repeat this at
-        # each target because a peer's scan can change its state.
-        for snapshot in snapshots:
-            devices[snapshot.connector].check_prepared(snapshot)
-        with _protected(
-            devices, snapshots, trial=trial, trial_timeout=trial_timeout, watchdog_dir=watchdog_dir,
-        ) as keep:
-            yield snapshots, keep
+    relight_queue: list[_RelightEntry] = []
+    try:
+        with ExitStack() as locks:
+            devices = {
+                name: locks.enter_context(
+                    _locked(name, drm_base, debug_base, reprobe=reprobe, expected_endpoint=expected_endpoint)
+                )
+                for name in sorted(connectors)
+            }
+            if len(edits) > 1:
+                # Reject stale group reviews before creating even the first backup.
+                for edit in edits:
+                    if edit.expected_override is not None:
+                        devices[edit.connector].require_override(edit.expected_override or None)
+            snapshots = [
+                devices[edit.connector].prepare(
+                    edit.candidate, edit.original, backup_dir, activate, edit.expected_override, expected_baseline,
+                )
+                for edit in edits
+            ]
+            if len(snapshots) > 1:
+                _verify_snapshot_set(snapshots)
+            # Verify every member before the first command. Groups repeat this at
+            # each target because a peer's scan can change its state.
+            for snapshot in snapshots:
+                devices[snapshot.connector].check_prepared(snapshot)
+            with _protected(
+                devices,
+                snapshots,
+                trial=trial,
+                trial_timeout=trial_timeout,
+                watchdog_dir=watchdog_dir,
+                session_context=session_context,
+                clear_quarantine=clear_quarantine,
+                relight_queue=relight_queue,
+            ) as keep:
+                yield snapshots, keep
+    finally:
+        _run_relight_queue(relight_queue)
 
 
 def _validate_input(data: bytes) -> None:
@@ -1468,7 +1790,8 @@ def write_edid_to_drm(
     validate_connector(connector)
     _validate_input(data)
     require_root("write_edid_to_drm")
-    _quarantine.check_not_quarantined(connector, data, clear=clear_quarantine, drm_base=drm_base)
+    if not clear_quarantine:
+        _quarantine.check_not_quarantined(connector, data, clear=False, drm_base=drm_base)
     with _operation(
         [DisplayEdit(connector, expected_original, data, expected_override)],
         backup_dir=backup_dir,
@@ -1476,11 +1799,13 @@ def write_edid_to_drm(
         debug_base=debug_base,
         expected_baseline=expected_baseline,
         activate=activate,
+        clear_quarantine=clear_quarantine,
     ) as (snapshots, _):
         snapshot = snapshots[0]
-    _live_guard.arm_live_override_guard(
+    if not _live_guard.arm_live_override_guard(
         connector, snapshot.original, data, drm_base=drm_base, debug_base=debug_base,
-    )
+    ):
+        _warn_guard_unarmed(connector)
     return snapshot
 
 
@@ -1497,9 +1822,10 @@ def write_trial(
     expected_original: bytes | None = None,
     expected_override: bytes | None = None,
     reprobe: ReprobeReview | None = None,
-    trial_timeout: float = 90.0,
+    trial_timeout: float | None = None,
     watchdog_dir: str | None = None,
     clear_quarantine: bool = False,
+    session_context: Mapping[str, Any] | None = None,
 ) -> Iterator[tuple[OverrideSnapshot, Callable[[], None]]]:
     """Keep one lock from preflight through the final readback or verified undo.
 
@@ -1512,7 +1838,8 @@ def write_trial(
     validate_connector(connector)
     _validate_input(data)
     require_root("write_trial")
-    _quarantine.check_not_quarantined(connector, data, clear=clear_quarantine, drm_base=drm_base)
+    if not clear_quarantine:
+        _quarantine.check_not_quarantined(connector, data, clear=False, drm_base=drm_base)
     if reprobe is not None and (
         not activate or expected_original != reprobe.current.original
         or data != reprobe.current.override or expected_override != data
@@ -1529,6 +1856,8 @@ def write_trial(
         trial=True,
         trial_timeout=trial_timeout,
         watchdog_dir=watchdog_dir,
+        session_context=session_context,
+        clear_quarantine=clear_quarantine,
     ) as (snapshots, keep):
         snapshot = snapshots[0]
 
@@ -1538,10 +1867,10 @@ def write_trial(
             kept = True
 
         yield snapshot, keep_and_record
-    if kept:
-        _live_guard.arm_live_override_guard(
-            connector, snapshot.original, data, drm_base=drm_base, debug_base=debug_base,
-        )
+    if kept and not _live_guard.arm_live_override_guard(
+        connector, snapshot.original, data, drm_base=drm_base, debug_base=debug_base,
+    ):
+        _warn_guard_unarmed(connector)
 
 
 def _disconnected_slot(target: _Endpoint, status_endpoint: tuple[int, int], expected: bytes | None) -> bool:
@@ -1552,10 +1881,9 @@ def _disconnected_slot(target: _Endpoint, status_endpoint: tuple[int, int], expe
         return _read_file(status, 64) == b"disconnected\n" and target.status_identity() == status_endpoint
 
     target.require_override(expected)
-    target.check_force()
     if not still_disconnected():
         return False
-    # Recheck ownership after reading force and status. A hotplug or a
+    # Recheck ownership after reading status. A hotplug or a
     # replacement status node can also occur while reopening the slot.
     target.require_override(expected)
     return still_disconnected()
@@ -1674,6 +2002,9 @@ def reprobe_group(
     backup_dir: str | None = None,
     drm_base: str = _DRM,
     debug_base: str = _DEBUG,
+    trial_timeout: float | None = None,
+    watchdog_dir: str | None = None,
+    session_context: Mapping[str, Any] | None = None,
 ) -> Iterator[tuple[tuple[OverrideStatus, ...], list[OverrideSnapshot], Callable[[], None]]]:
     """Scan in review order. Only staged overrides participate in supervised undo."""
     _require_confirm(confirm)
@@ -1687,53 +2018,67 @@ def reprobe_group(
         raise ValueError("A group scan needs an ordered review for each connector")
     names = tuple(item.connector for item in reviewed)
     by_name = {item.connector: item for item in reviewed}
-    with _group_targets(names, drm_base, debug_base, read_only=False, reprobes=by_name) as devices:
-        # Check every review under the group locks before creating even the first backup.
-        for item in reviewed:
-            if _reprobe_review(devices[item.connector], debug_base) != item:
-                raise ValueError(f"Reviewed display or override changed on {item.connector}. Repeat the dry run.")
-        staged = {}
-        for item in reviewed:
-            override = item.current.override
-            if override is not None:
-                staged[item.connector] = devices[item.connector].prepare(
-                    override, item.current.original, backup_dir, True, expected_override=override,
-                )
-        snapshots = list(staged.values())
-        _verify_snapshot_set(snapshots)
-        # A later backup can disturb an earlier peer, including a connector with no EDID yet.
-        for item in reviewed:
-            target = devices[item.connector]
-            if item.connector in staged:
-                target.check_prepared(staged[item.connector])
-            else:
-                _check_empty_peer(target, item.current)
-
-        after: dict[str, OverrideStatus] = {}
-
-        def scan() -> None:
+    relight_queue: list[_RelightEntry] = []
+    try:
+        with _group_targets(names, drm_base, debug_base, read_only=False, reprobes=by_name) as devices:
+            # Check every review under the group locks before creating even the first backup.
             for item in reviewed:
-                name = item.connector
-                target = devices[name]
-                current = item.current
-                if current.override is None:
-                    after[name] = _reprobe_empty(target, debug_base, current.original)
-                else:
-                    target.check_prepared(staged[name])
-                    target.activate(
-                        current.override, prior=current.original, override=current.override, detect_if_equal=True,
+                if _reprobe_review(devices[item.connector], debug_base) != item:
+                    raise ValueError(f"Reviewed display or override changed on {item.connector}. Repeat the dry run.")
+            staged = {}
+            for item in reviewed:
+                override = item.current.override
+                if override is not None:
+                    staged[item.connector] = devices[item.connector].prepare(
+                        override, item.current.original, backup_dir, True, expected_override=override,
                     )
-                    after[name] = _reprobe_review(target, debug_base).current
-                    if not after[name].active or after[name].override != current.override:
-                        raise ValueError(f"The staged override did not become active on {name}")
+            snapshots = list(staged.values())
+            _verify_snapshot_set(snapshots)
+            # A later backup can disturb an earlier peer, including a connector with no EDID yet.
+            for item in reviewed:
+                target = devices[item.connector]
+                if item.connector in staged:
+                    target.check_prepared(staged[item.connector])
+                else:
+                    _check_empty_peer(target, item.current)
 
-        def check_peers() -> None:
-            for name, status in after.items():
-                if name not in staged:
-                    _check_empty_peer(devices[name], status)
+            after: dict[str, OverrideStatus] = {}
 
-        with _protected(devices, snapshots, trial=True, scan=scan, check_peers=check_peers) as keep:
-            yield tuple(after[name] for name in names), snapshots.copy(), keep
+            def scan() -> None:
+                for item in reviewed:
+                    name = item.connector
+                    target = devices[name]
+                    current = item.current
+                    if current.override is None:
+                        after[name] = _reprobe_empty(target, debug_base, current.original)
+                    else:
+                        target.check_prepared(staged[name])
+                        target.activate(
+                            current.override, prior=current.original, override=current.override, detect_if_equal=True,
+                        )
+                        after[name] = _reprobe_review(target, debug_base).current
+                        if not after[name].active or after[name].override != current.override:
+                            raise ValueError(f"The staged override did not become active on {name}")
+
+            def check_peers() -> None:
+                for name, status in after.items():
+                    if name not in staged:
+                        _check_empty_peer(devices[name], status)
+
+            with _protected(
+                devices,
+                snapshots,
+                trial=True,
+                scan=scan,
+                check_peers=check_peers,
+                trial_timeout=trial_timeout,
+                watchdog_dir=watchdog_dir,
+                session_context=session_context,
+                relight_queue=relight_queue,
+            ) as keep:
+                yield tuple(after[name] for name in names), snapshots.copy(), keep
+    finally:
+        _run_relight_queue(relight_queue)
 
 
 def _bypass_review(target: _Endpoint) -> BypassReview:
@@ -2048,15 +2393,35 @@ def apply_emergency_baseline_edid(
             else connector_connected(connector, drm_base=drm_base)
         )
         if not connected:
+            logger.warning("Emergency baseline recovery skipped on %s: connector is not connected.", connector)
             return False
         with _locked(connector, drm_base, debug_base) as target:
-            target.check_force()
             target.send(baseline_edid)
-            target.activate(
-                baseline_edid, prior=target.recovery_property(), override=baseline_edid, detect_if_equal=True,
-            )
+            try:
+                target.check_force()
+            except (OSError, ValueError) as exc:
+                logger.warning(
+                    "Skipping DRM detect during emergency baseline recovery on %s because connector force state "
+                    "is not unspecified (%s); baseline EDID was written to the override slot.",
+                    connector,
+                    exc,
+                )
+                return True
+            try:
+                target.activate(
+                    baseline_edid, prior=target.recovery_property(), override=baseline_edid, detect_if_equal=True,
+                )
+            except (OSError, ValueError) as exc:
+                logger.warning(
+                    "Emergency baseline EDID was written to %s override slot, but live activation failed (%s); "
+                    "fallback reboot may be required to clear the running firmware EDID.",
+                    connector,
+                    exc,
+                )
+                return False
         return True
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        logger.warning("Emergency baseline recovery failed on %s: %s", connector, exc)
         return False
 
 
@@ -2095,7 +2460,10 @@ def write_group_trial(
     backup_dir: str | None = None,
     drm_base: str = _DRM,
     debug_base: str = _DEBUG,
-    trial_timeout: float = 90.0,
+    trial_timeout: float | None = None,
+    watchdog_dir: str | None = None,
+    clear_quarantine: bool = False,
+    session_context: Mapping[str, Any] | None = None,
 ) -> Iterator[tuple[list[OverrideSnapshot], Callable[[], None]]]:
     """Apply distinct edits in one trial. Undo all unless every target verifies and the caller keeps."""
     _require_confirm(confirm)
@@ -2111,7 +2479,8 @@ def write_group_trial(
         _validate_input(edit.candidate)
         validate_candidate(edit.original, edit.candidate)
         check_signal_stress_activation(edit.original, edit.candidate)
-        _quarantine.check_not_quarantined(edit.connector, edit.candidate, drm_base=drm_base)
+        if not clear_quarantine:
+            _quarantine.check_not_quarantined(edit.connector, edit.candidate, clear=False, drm_base=drm_base)
     kept = False
     with _operation(
         requested,
@@ -2121,6 +2490,9 @@ def write_group_trial(
         trial=True,
         activate=True,
         trial_timeout=trial_timeout,
+        watchdog_dir=watchdog_dir,
+        session_context=session_context,
+        clear_quarantine=clear_quarantine,
     ) as (snapshots, keep):
         saved = snapshots.copy()
 
@@ -2131,10 +2503,21 @@ def write_group_trial(
 
         yield saved, keep_and_record
     if kept:
+        armed_any = False
         for snapshot in saved:
-            _live_guard.arm_live_override_guard(
-                snapshot.connector, snapshot.original, snapshot.applied, drm_base=drm_base, debug_base=debug_base,
-            )
+            if _live_guard.arm_live_override_guard(
+                snapshot.connector,
+                snapshot.original,
+                snapshot.applied,
+                drm_base=drm_base,
+                debug_base=debug_base,
+                reload_rules=False,
+            ):
+                armed_any = True
+            else:
+                _warn_guard_unarmed(snapshot.connector)
+        if armed_any and os.path.abspath(drm_base) == "/sys/class/drm":
+            _live_guard._reload_udev_rules()
 
 
 def write_edid_to_connectors(
@@ -2246,6 +2629,21 @@ def restore_override(
         target.restore(snapshot, require_active=activate, reviewed=reviewed)
     if snapshot.previous is None:
         _live_guard.disarm_live_override_guard(snapshot.connector, drm_base=drm_base)
+    else:
+        removed = _live_guard.disarm_live_override_guard(
+            snapshot.connector, drm_base=drm_base, reload_rules=False,
+        )
+        rearmed = _live_guard.arm_live_override_guard(
+            snapshot.connector, snapshot.original, snapshot.previous, drm_base=drm_base, debug_base=debug_base,
+        )
+        if not rearmed:
+            if removed and os.path.abspath(drm_base) == "/sys/class/drm":
+                _live_guard._reload_udev_rules()
+            logger.warning(
+                "Disarmed stale live-override udev guard for %s after restoring previous override, "
+                "but could not re-arm it for the restored payload.",
+                snapshot.connector,
+            )
 
 
 @contextmanager
@@ -2254,19 +2652,35 @@ def direct_trial(
     *,
     drm_base: str = _DRM,
     debug_base: str = _DEBUG,
+    trial_timeout: float | None = None,
+    watchdog_dir: str | None = None,
+    session_context: Mapping[str, Any] | None = None,
 ) -> Iterator[Callable[[], None]]:
     """Retain an override only after keep() and a clean, verified exit."""
     require_root("direct_trial")
     _validate_snapshot(snapshot, for_write=True)
-    with ExitStack() as locks:
-        try:
-            target = locks.enter_context(_locked(snapshot.connector, drm_base, debug_base))
-        except BaseException as error:
-            raise OverrideRollbackError(
-                f"Cannot start the display trial ({error}). Recovery backup {snapshot.backup_path}"
-            ) from error
-        with _protected({snapshot.connector: target}, [snapshot], trial=True, already_written=True) as keep:
-            yield keep
+    relight_queue: list[_RelightEntry] = []
+    try:
+        with ExitStack() as locks:
+            try:
+                target = locks.enter_context(_locked(snapshot.connector, drm_base, debug_base))
+            except BaseException as error:
+                raise OverrideRollbackError(
+                    f"Cannot start the display trial ({error}). Recovery backup {snapshot.backup_path}"
+                ) from error
+            with _protected(
+                {snapshot.connector: target},
+                [snapshot],
+                trial=True,
+                already_written=True,
+                trial_timeout=trial_timeout,
+                watchdog_dir=watchdog_dir,
+                session_context=session_context,
+                relight_queue=relight_queue,
+            ) as keep:
+                yield keep
+    finally:
+        _run_relight_queue(relight_queue)
 
 
 def validate_confirmation(seconds: float, word: str) -> None:

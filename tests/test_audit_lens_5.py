@@ -168,7 +168,7 @@ def discover(lab, tmp_path, monkeypatch):
     monkeypatch.setattr(boot, "_active_loader_is_systemd_boot", lambda: lab.systemd_boot)
     monkeypatch.setattr(boot, "_KERNEL_INSTALL_DIR", str(tmp_path / "plugins"))
     monkeypatch.setattr(os, "access", lambda p, mode: p == "/usr/bin/python3" or access(p, mode))
-    monkeypatch.setattr(boot.shutil, "which", lambda tool: tool if tool == "grubby" else None)
+    monkeypatch.setattr(boot._subproc, "find_executable", lambda tool: tool if tool == "grubby" else None)
     monkeypatch.setattr(cascade, "_INITRAMFS_BACKEND_CASCADE", (Builder,))
     monkeypatch.setattr(persist, "firmware_backends", cascade.firmware_backends)
     monkeypatch.setattr("edid_wizard.persist.status.open", lambda *a, **kw: io.StringIO("root=a ro"))

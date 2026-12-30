@@ -84,37 +84,37 @@ class _FakeRpmOstree:
         if cmd[1:] == ["kargs"]:
             return _completed(0, (" ".join(self.kargs) + "\n").encode("utf-8"))
 
-        if len(cmd) == 3 and cmd[1] == "kargs":
-            opt = cmd[2]
-            if opt.startswith("--append-if-missing="):
-                tok = opt.removeprefix("--append-if-missing=")
-                if tok not in self.kargs:
-                    self.kargs.append(tok)
-                return _completed(0)
-            if opt.startswith("--delete-if-present="):
-                tok = opt.removeprefix("--delete-if-present=")
-                self.kargs = [item for item in self.kargs if item != tok]
-                return _completed(0)
-            if opt.startswith("--replace="):
-                spec = opt.removeprefix("--replace=")
-                key, _, rest = spec.partition("=")
-                if "=" in rest:
-                    old_val, _, new_val = rest.partition("=")
-                    old_tok = f"{key}={old_val}"
-                    new_tok = f"{key}={new_val}"
-                    self.kargs = [new_tok if item == old_tok else item for item in self.kargs]
+        if len(cmd) >= 3 and cmd[1] == "kargs":
+            for opt in cmd[2:]:
+                if opt.startswith("--append-if-missing="):
+                    tok = opt.removeprefix("--append-if-missing=")
+                    if tok not in self.kargs:
+                        self.kargs.append(tok)
+                elif opt.startswith("--delete-if-present="):
+                    tok = opt.removeprefix("--delete-if-present=")
+                    self.kargs = [item for item in self.kargs if item != tok]
+                elif opt.startswith("--replace="):
+                    spec = opt.removeprefix("--replace=")
+                    key, _, rest = spec.partition("=")
+                    if "=" in rest:
+                        old_val, _, new_val = rest.partition("=")
+                        old_tok = f"{key}={old_val}"
+                        new_tok = f"{key}={new_val}"
+                        self.kargs = [new_tok if item == old_tok else item for item in self.kargs]
+                    else:
+                        new_tok = f"{key}={rest}"
+                        replaced = False
+                        updated: list[str] = []
+                        for item in self.kargs:
+                            if not replaced and item.startswith(f"{key}="):
+                                updated.append(new_tok)
+                                replaced = True
+                            else:
+                                updated.append(item)
+                        self.kargs = updated
                 else:
-                    new_tok = f"{key}={rest}"
-                    replaced = False
-                    updated: list[str] = []
-                    for item in self.kargs:
-                        if not replaced and item.startswith(f"{key}="):
-                            updated.append(new_tok)
-                            replaced = True
-                        else:
-                            updated.append(item)
-                    self.kargs = updated
-                return _completed(0)
+                    return _completed(1, stderr=f"unexpected kargs option: {opt}".encode())
+            return _completed(0)
 
         if cmd[1:] == ["status", "--json"]:
             payload = json.dumps({"deployments": self.deployments}).encode("utf-8")
@@ -656,8 +656,8 @@ class TestRpmOstreeBootBackend:
         with patch.object(ostree, "_run", return_value=_completed(1, stderr=b"err")):
             assert backend.has_kernel_arg(ARG_HDMI) is None
 
-    def test_recovery_boot_targets_and_initrd_paths(self) -> None:
-        backend = ostree.RpmOstreeBootBackend()
+    def test_recovery_boot_targets_and_initrd_paths(self, tmp_path: Path) -> None:
+        backend = ostree.RpmOstreeBootBackend(grubenv_path=str(tmp_path / "missing-grubenv"))
         fake = _FakeRpmOstree(["quiet"])
 
         with patch.object(ostree, "_run", side_effect=fake):
@@ -1452,3 +1452,138 @@ class TestCascadeAndPlatformIntegration:
         assert st_unmanaged["firmware_edid_path"] == str(unmanaged_fw)
         assert any("Unmanaged or incomplete installation" in issue for issue in st_unmanaged["issues"])
         assert st_unmanaged["state_label"] == "mismatch_needs_investigation"
+
+
+class TestE4OstreeFixes:
+    def test_e4_2_mutating_kargs_timeout_and_batched_rollback(self) -> None:
+        backend = ostree.RpmOstreeBootBackend()
+        timeouts: list[tuple[list[str], float]] = []
+        fake = _FakeRpmOstree(["quiet"])
+
+        def recording(cmd: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[bytes]:
+            timeouts.append((list(cmd), timeout))
+            return fake(cmd, timeout=timeout)
+
+        with patch.object(ostree, "_run", side_effect=recording):
+            backend.add_kernel_arg(ARG_HDMI)
+            backend.remove_kernel_arg(ARG_HDMI)
+        assert timeouts[0] == (["rpm-ostree", "kargs"], 30.0)
+        assert timeouts[1][1] == 300.0
+        assert timeouts[3][1] == 300.0
+
+        # Multi-token rollback executes a SINGLE batched rpm-ostree kargs call with timeout=300.0.
+        timeouts.clear()
+        extra_tok = "drm.edid_firmware=VGA-1:edid/manual.bin"
+        fake_multi = _FakeRpmOstree(["quiet", ARG_HDMI, extra_tok])
+
+        def recording_multi(cmd: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[bytes]:
+            timeouts.append((list(cmd), timeout))
+            return fake_multi(cmd, timeout=timeout)
+
+        with patch.object(ostree, "_run", side_effect=recording_multi):
+            backend._revert_edid_tokens([ARG_HDMI, ARG_DP])
+        mutate_calls = [(cmd, t) for cmd, t in timeouts if len(cmd) > 2]
+        assert len(mutate_calls) == 1
+        assert mutate_calls[0][1] == 300.0
+        assert f"--delete-if-present={extra_tok}" in mutate_calls[0][0]
+        assert f"--append-if-missing={ARG_DP}" in mutate_calls[0][0]
+        assert fake_multi.kargs == ["quiet", ARG_HDMI, ARG_DP]
+
+    def test_e4_7_preserves_preexisting_initramfs_enable_on_removal(self, tmp_path: Path) -> None:
+        staging = tmp_path / "staging"
+        dracut_d = tmp_path / "dracut.conf.d"
+        dracut_d.mkdir()
+        (dracut_d / "custom-luks.conf").write_text('install_items+=" /etc/crypttab "\n', encoding="utf-8")
+        backend = ostree.RpmOstreeInitramfsBackend(
+            firmware_staging_dir=str(staging),
+            dracut_conf_dir=str(dracut_d),
+        )
+        fake = _FakeRpmOstree(
+            deployments=[{"booted": True, "initramfs-enabled": True, "initramfs-args": []}],
+        )
+        with patch.object(ostree, "_run", side_effect=fake):
+            backend.register_firmware_file(FW_HDMI)
+            backend.regenerate()
+            backend.unregister_firmware_file(FW_HDMI)
+            backend.regenerate()
+        assert fake.deployments[0]["initramfs-enabled"] is True
+        assert fake.calls[-1] == ["rpm-ostree", "initramfs", "--enable"]
+
+        # When EDID Wizard turned initramfs on (disabled -> enabled) and no foreign drop-in exists,
+        # final removal cleanly runs --disable.
+        dracut_clean = tmp_path / "dracut-clean"
+        backend_clean = ostree.RpmOstreeInitramfsBackend(
+            firmware_staging_dir=str(staging),
+            dracut_conf_dir=str(dracut_clean),
+        )
+        fake_clean = _FakeRpmOstree(
+            deployments=[{"booted": True, "initramfs-enabled": False, "initramfs-args": []}],
+        )
+        with patch.object(ostree, "_run", side_effect=fake_clean):
+            backend_clean.register_firmware_file(FW_HDMI)
+            backend_clean.regenerate()
+            backend_clean.unregister_firmware_file(FW_HDMI)
+            backend_clean.regenerate()
+        assert fake_clean.deployments[0]["initramfs-enabled"] is False
+        assert fake_clean.calls[-1] == ["rpm-ostree", "initramfs", "--disable"]
+
+    def test_e4_18_verify_firmware_checks_bytes_checksum_and_initramfs(self, tmp_path: Path) -> None:
+        import hashlib
+
+        from tests.test_uki_backends import _build_initrd_cpio
+
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        dracut_d = tmp_path / "dracut.conf.d"
+        boot_ostree = tmp_path / "boot-ostree"
+        dep_dir = boot_ostree / "fedora-abc123"
+        dep_dir.mkdir(parents=True)
+        payload = b"\x00\xff\xff\xff\xff\xff\xff\x00" + b"\x42" * 120
+        digest = hashlib.sha256(payload).hexdigest()
+        staged_str = f"{staging.as_posix()}/card0-HDMI-A-1.bin"
+        (staging / "card0-HDMI-A-1.bin").write_bytes(payload)
+
+        initrd_path = dep_dir / "initramfs-6.12.4.img"
+        initrd_path.write_bytes(_build_initrd_cpio({"lib/firmware/edid/card0-HDMI-A-1.bin": payload}))
+        dep = {
+            "booted": True,
+            "osname": "fedora",
+            "bootcsum": "abc123",
+            "kernel-version": "6.12.4",
+            "initramfs-enabled": True,
+            "initramfs-args": ["--include", staged_str, FW_HDMI],
+        }
+        backend = ostree.RpmOstreeInitramfsBackend(
+            firmware_staging_dir=str(staging),
+            dracut_conf_dir=str(dracut_d),
+            boot_ostree_dir=str(boot_ostree),
+        )
+        backend.register_firmware_file(FW_HDMI)
+        with patch.object(ostree, "_run", side_effect=_FakeRpmOstree(deployments=[dep])):
+            assert backend.verify_firmware_file(FW_HDMI, expected_bytes=payload, expected_sha256=digest) is True
+            assert backend.verify_firmware_file(FW_HDMI, expected_bytes=b"\x01" * 128) is None
+            assert backend.verify_firmware_file(FW_HDMI, expected_sha256="0" * 64) is None
+
+            # Corrupt staged file while keeping valid size -> mismatch vs initramfs returns None.
+            (staging / "card0-HDMI-A-1.bin").write_bytes(b"\x99" * 128)
+            assert backend.verify_firmware_file(FW_HDMI) is None
+
+            # Restore staged file, remove initramfs -> returns False.
+            (staging / "card0-HDMI-A-1.bin").write_bytes(payload)
+            initrd_path.unlink()
+            assert backend.verify_firmware_file(FW_HDMI) is False
+
+    def test_e4_23_has_recovery_entry_checks_grubenv_menu_auto_hide(self, tmp_path: Path) -> None:
+        grubenv = tmp_path / "grubenv"
+        grubenv.write_bytes(b"# GRUB Environment Block\n")
+        backend = ostree.RpmOstreeBootBackend(
+            grubenv_path=str(grubenv),
+            editenv_bin="/usr/bin/grub2-editenv",
+        )
+        fake = _FakeRpmOstree()
+        for hidden_val, expected in (("1", False), ("2", False), ("0", True)):
+            with (
+                patch.object(ostree, "_run", side_effect=fake),
+                patch.object(bb, "_run", return_value=_completed(0, f"menu_auto_hide={hidden_val}\n".encode())),
+            ):
+                assert backend.has_recovery_entry() is expected

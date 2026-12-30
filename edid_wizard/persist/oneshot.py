@@ -7,6 +7,7 @@ from .._naming import validate_connector
 from ._io import Transaction, connector_lock, encode_json, regular_file
 from ._paths import GRACE_STATE_DIR, Paths
 from ._state import Installation, boot_id, read_installation
+from ._trial_witness import record_live_trial_witness
 
 
 def witness(record: Installation, current_boot: str) -> bytes:
@@ -81,6 +82,15 @@ def confirm_oneshot(
             record.activation = "confirmed"
             record.publish(tx)
             record.verify_active()
+            baseline_original = record.baseline()
+            record_candidate_bytes = record.primary[0].read_bytes()
+        record_live_trial_witness(
+            record.connector,
+            baseline_original,
+            record_candidate_bytes,
+            state_dir=record.roots.state,
+            current_boot=current,
+        )
         return True
 
 

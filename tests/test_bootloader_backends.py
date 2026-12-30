@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -140,7 +139,7 @@ class TestActiveLoaderProbe:
         with (
             patch.object(boot, "_read_efi_loader_info", return_value=efi),
             patch.object(boot, "_run", return_value=_completed(0 if status else 1, output)),
-            patch.object(shutil, "which", side_effect=lambda name: name if name == tool else None),
+            patch("edid_wizard._subprocess.find_executable", side_effect=lambda name: name if name == tool else None),
         ):
             for backend in (GrubbyBackend, UpdateGrubBackend, GrubMkconfigBackend, SystemdBootBackend):
                 assert backend.probe() is False
@@ -161,7 +160,7 @@ class TestActiveLoaderProbe:
         with (
             patch.object(boot, "_read_efi_loader_info", return_value=None),
             patch.object(boot, "_run", return_value=_completed(1, output or b""), side_effect=failure),
-            patch.object(shutil, "which", return_value="/usr/bin/update-grub"),
+            patch("edid_wizard._subprocess.find_executable", return_value="/usr/bin/update-grub"),
         ):
             assert UpdateGrubBackend.probe() is allow_grub
             assert SystemdBootBackend.probe() is False
@@ -171,7 +170,7 @@ class TestActiveLoaderProbe:
         with (
             patch.object(boot, "_read_efi_loader_info", return_value=product),
             patch.object(boot, "_run", return_value=_completed(1)),
-            patch.object(shutil, "which", return_value="/usr/bin/update-grub"),
+            patch("edid_wizard._subprocess.find_executable", return_value="/usr/bin/update-grub"),
         ):
             assert UpdateGrubBackend.probe() is True
             assert SystemdBootBackend.probe() is False
@@ -179,23 +178,22 @@ class TestActiveLoaderProbe:
 
 class TestGrubbyBackendProbe:
     def test_returns_false_when_grubby_missing(self) -> None:
-        with patch.object(shutil, "which", return_value=None):
+        with patch("edid_wizard._subprocess.find_executable", return_value=None):
             assert GrubbyBackend.probe() is False
 
     def test_returns_true_when_grubby_present_and_grub_active(self) -> None:
         with (
-            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
-            patch(
-                "edid_wizard._bootloader_backends._active_loader_is_systemd_boot",
-                return_value=False,
-            ),
+            patch("edid_wizard._subprocess.find_executable", return_value="/usr/sbin/grubby"),
+            patch.object(boot, "_active_loader_is_systemd_boot", return_value=False),
+            patch.object(boot, "_grub_bls_disabled", return_value=False),
+            patch.object(Path, "is_dir", return_value=True),
         ):
             assert GrubbyBackend.probe() is True
 
     def test_returns_false_when_systemd_boot_is_active(self) -> None:
         """Cross-check: grubby on a systemd-boot system does NOT win."""
         with (
-            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
+            patch("edid_wizard._subprocess.find_executable", return_value="/usr/sbin/grubby"),
             patch(
                 "edid_wizard._bootloader_backends._active_loader_is_systemd_boot",
                 return_value=True,
@@ -224,7 +222,10 @@ class TestGrubbyBackendKernelArg:
             mock_run.assert_not_called()
 
     def test_grubby_queries_only_default(self) -> None:
-        with patch.object(boot, "_run", return_value=_completed(0, b'id="local"\n')) as run:
+        with (
+            patch.object(boot._subproc, "find_executable", side_effect=lambda name: name),
+            patch.object(boot, "_run", return_value=_completed(0, b'id="local"\n')) as run,
+        ):
             assert GrubbyBackend()._grubby_default() == {"id": "local"}
         run.assert_called_once_with(["grubby", "--info=DEFAULT"])
 
@@ -390,13 +391,13 @@ class TestSystemdBootRecoverySiblingFilter:
 class TestUpdateGrubBackendProbe:
     def test_probe_present(self) -> None:
         with (
-            patch.object(shutil, "which", return_value="/usr/sbin/update-grub"),
+            patch("edid_wizard._subprocess.find_executable", return_value="/usr/sbin/update-grub"),
             patch.object(boot, "_active_loader_is_systemd_boot", return_value=False),
         ):
             assert UpdateGrubBackend.probe() is True
 
     def test_probe_absent(self) -> None:
-        with patch.object(shutil, "which", return_value=None):
+        with patch("edid_wizard._subprocess.find_executable", return_value=None):
             assert UpdateGrubBackend.probe() is False
 
 
@@ -405,10 +406,13 @@ class TestUpdateGrubBackendKernelArg:
         default = tmp_path / "grub"
         default.write_text("GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\n", encoding="utf-8")
         backend = UpdateGrubBackend(grub_default_path=str(default))
-        with patch(
-            "edid_wizard._bootloader_backends._run",
-            return_value=_completed(0),
-        ) as mock_run:
+        with (
+            patch.object(boot._subproc, "find_executable", side_effect=lambda name: name),
+            patch(
+                "edid_wizard._bootloader_backends._run",
+                return_value=_completed(0),
+            ) as mock_run,
+        ):
             backend.add_kernel_arg("drm.edid_firmware=foo")
         text = default.read_text(encoding="utf-8")
         assert "# BEGIN edid-wizard managed args" in text
@@ -484,7 +488,7 @@ class TestGrubMkconfigBackendProbe:
             return None
 
         with (
-            patch.object(shutil, "which", side_effect=which),
+            patch("edid_wizard._subprocess.find_executable", side_effect=which),
             patch.object(boot, "_active_loader_is_systemd_boot", return_value=False),
         ):
             assert GrubMkconfigBackend.probe() is True
@@ -493,7 +497,7 @@ class TestGrubMkconfigBackendProbe:
         def which(name: str) -> str | None:
             return "/usr/bin/" + name
 
-        with patch.object(shutil, "which", side_effect=which):
+        with patch("edid_wizard._subprocess.find_executable", side_effect=which):
             assert GrubMkconfigBackend.probe() is False
 
     def test_discover_grub_cfg_probes_both_layouts(self, tmp_path: Path) -> None:
@@ -509,7 +513,7 @@ class TestGrubMkconfigBackendProbe:
                 grub_default_path=str(tmp_path / "grub"),
                 grub_cfg_path=str(boot_grub2 / "grub.cfg"),
             )
-        assert backend._regen_cmd()[0] == "grub-mkconfig"
+        assert backend._regen_cmd()[0] == "grub-mkconfig" or Path(backend._regen_cmd()[0]).name == "grub-mkconfig"
         assert Path(backend._regen_cmd()[-1]) == boot_grub2 / "grub.cfg"
 
     def test_add_invokes_grub_mkconfig_with_cfg_path(self, tmp_path: Path) -> None:
@@ -521,10 +525,13 @@ class TestGrubMkconfigBackendProbe:
             grub_default_path=str(default),
             grub_cfg_path=str(cfg),
         )
-        with patch(
-            "edid_wizard._bootloader_backends._run",
-            return_value=_completed(0),
-        ) as mock_run:
+        with (
+            patch.object(boot._subproc, "find_executable", side_effect=lambda name: name),
+            patch(
+                "edid_wizard._bootloader_backends._run",
+                return_value=_completed(0),
+            ) as mock_run,
+        ):
             backend.add_kernel_arg("drm.edid_firmware=foo")
         called_cmd = mock_run.call_args.args[0]
         assert called_cmd[0] == "grub-mkconfig"
@@ -797,10 +804,13 @@ class TestNonBLSRecoveryInstall:
         regen_tool: str,
     ) -> None:
         backend = getattr(self, maker)(tmp_path)
-        with patch(
-            "edid_wizard._bootloader_backends._run",
-            return_value=_completed(0),
-        ) as mock_run:
+        with (
+            patch.object(boot._subproc, "find_executable", side_effect=lambda name: name),
+            patch(
+                "edid_wizard._bootloader_backends._run",
+                return_value=_completed(0),
+            ) as mock_run,
+        ):
             backend.install_recovery_entry("drm.edid_firmware=")
         script = tmp_path / "grub.d" / "99_edid_wizard_recovery"
         assert script.exists()
@@ -859,10 +869,13 @@ class TestNonBLSRecoveryInstall:
             boot._render_grub_d_recovery_script("drm.edid_firmware="),
             encoding="utf-8",
         )
-        with patch(
-            "edid_wizard._bootloader_backends._run",
-            return_value=_completed(0),
-        ) as mock_run:
+        with (
+            patch.object(boot._subproc, "find_executable", side_effect=lambda name: name),
+            patch(
+                "edid_wizard._bootloader_backends._run",
+                return_value=_completed(0),
+            ) as mock_run,
+        ):
             backend.remove_recovery_entry()
         assert not (tmp_path / "grub.d" / "99_edid_wizard_recovery").exists()
         called = mock_run.call_args.args[0]
@@ -1169,7 +1182,7 @@ class TestGrubbyHasKernelArg:
         grubby_tree.write_bytes(f"linux /vmlinuz-1\noptions root=a ro quiet {_EXPECTED_FW_ARG}\n".encode())
         stdout = (f'index=0\nkernel=/boot/vmlinuz-1\nargs="ro quiet {_EXPECTED_FW_ARG}"\n').encode()
         with (
-            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
+            patch("edid_wizard._subprocess.find_executable", return_value="/usr/sbin/grubby"),
             patch(
                 "edid_wizard._bootloader_backends._run",
                 return_value=_completed(0, stdout=stdout),
@@ -1181,7 +1194,7 @@ class TestGrubbyHasKernelArg:
         backend = GrubbyBackend()
         stdout = b'index=0\nid="local"\nargs="ro quiet"\n'
         with (
-            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
+            patch("edid_wizard._subprocess.find_executable", return_value="/usr/sbin/grubby"),
             patch(
                 "edid_wizard._bootloader_backends._run",
                 return_value=_completed(0, stdout=stdout),
@@ -1206,7 +1219,7 @@ class TestGrubbyHasKernelArg:
         else:
             stdout = b'id="missing"\nargs="ro quiet"\n'
         with (
-            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
+            patch("edid_wizard._subprocess.find_executable", return_value="/usr/sbin/grubby"),
             patch.object(boot, "_run", return_value=_completed(0, stdout)),
         ):
             assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is None
@@ -1223,7 +1236,7 @@ class TestGrubbyHasKernelArg:
         # An explicit /lib/firmware also changes the search priority relative to updates.
         output = f'id="local"\nargs="firmware_class.path={directory} {_EXPECTED_FW_ARG}"\n'.encode()
         with (
-            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
+            patch("edid_wizard._subprocess.find_executable", return_value="/usr/sbin/grubby"),
             patch.object(boot, "_run", return_value=_completed(0, output)),
         ):
             with pytest.raises(BootloaderInvocationError, match=reason):
@@ -1235,13 +1248,13 @@ class TestGrubbyHasKernelArg:
         """Degraded path — backend was selected at install time, but
         grubby is gone now. Surface as 'unknown', not a false negative."""
         backend = GrubbyBackend()
-        with patch.object(shutil, "which", return_value=None):
+        with patch("edid_wizard._subprocess.find_executable", return_value=None):
             assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is None
 
     def test_returns_none_on_grubby_timeout(self) -> None:
         backend = GrubbyBackend()
         with (
-            patch.object(shutil, "which", return_value="/usr/sbin/grubby"),
+            patch("edid_wizard._subprocess.find_executable", return_value="/usr/sbin/grubby"),
             patch(
                 "edid_wizard._bootloader_backends._run",
                 side_effect=subprocess.TimeoutExpired(cmd=["grubby"], timeout=30.0),
@@ -1636,3 +1649,293 @@ class TestGrubbyIntegration:
         assert backend.has_kernel_arg(_EXPECTED_FW_ARG) is False
         assert backend.has_recovery_entry() is False
         assert entry.read_bytes() == original
+
+
+class TestE4BootloaderFixes:
+    def test_e4_1_permission_error_propagation_and_cascade(self, tmp_path: Path) -> None:
+        from edid_wizard._backend_cascade import first_probing_backend, probing_backends
+
+        # bootctl status permission denied without Product -> raises PermissionError.
+        with (
+            patch.object(boot, "_run", return_value=_completed(1, stderr=b"Permission denied")),
+            pytest.raises(PermissionError),
+        ):
+            boot._bootctl_status_loader_section_says_systemd_boot()
+
+        # bootctl status with Product: systemd-boot before ESP permission denied -> selects systemd-boot.
+        out = b"Current Boot Loader:\n      Product: systemd-boot 256\n"
+        with patch.object(boot, "_run", return_value=_completed(1, stdout=out, stderr=b"Permission denied")):
+            assert boot._bootctl_status_loader_section_says_systemd_boot() is True
+
+        # _BLSRecoveryMixin._entries() propagates PermissionError from os.scandir.
+        be = SystemdBootBackend(entries_dir=str(tmp_path / "entries"))
+        with patch.object(os, "scandir", side_effect=PermissionError("denied")), pytest.raises(PermissionError):
+            be._entries()
+
+        # grubby --info=DEFAULT permission denied raises PermissionError.
+        with (
+            patch.object(boot, "_run", return_value=_completed(1, stderr=b"Permission denied")),
+            pytest.raises(PermissionError),
+        ):
+            GrubbyBackend()._grubby_default()
+
+        # Cascade swallows PermissionError by default (status) and propagates when requested (preflight).
+        class _PermBackend:
+            @classmethod
+            def probe(cls) -> bool:
+                raise PermissionError("root required")
+
+        assert list(probing_backends((_PermBackend,))) == []
+        assert first_probing_backend((_PermBackend,)) is None
+        with pytest.raises(PermissionError, match="root required"):
+            list(probing_backends((_PermBackend,), propagate_permission_errors=True))
+        with pytest.raises(PermissionError, match="root required"):
+            first_probing_backend((_PermBackend,), propagate_permission_errors=True)
+
+    def test_e4_3_xbootldr_loader_conf_and_missing_warning(self, tmp_path: Path, caplog) -> None:
+        esp = tmp_path / "efi"
+        loader_dir = esp / "loader"
+        loader_dir.mkdir(parents=True)
+        loader_conf = loader_dir / "loader.conf"
+        loader_conf.write_text("timeout 0\n", encoding="utf-8")
+
+        be = SystemdBootBackend()
+        with patch.object(boot, "_run", return_value=_completed(0, f"{esp}\n".encode())):
+            assert be._loader_conf_path() == loader_conf
+
+        # Missing loader.conf warns rather than silently skipping when unhiding is active.
+        entries = tmp_path / "boot" / "loader" / "entries"
+        entries.mkdir(parents=True)
+        (entries / "a.conf").write_text("title Linux\nlinux /vmlinuz\noptions ro\n", encoding="utf-8")
+        be_override = SystemdBootBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "hooks"))
+        with be_override._changes() as files, caplog.at_level("WARNING", logger="edid_wizard._bootloader_backends"):
+            be_override._sync_loader_timeout(files, active=True)
+        assert any("not found" in rec.message for rec in caplog.records)
+
+        # Symlink loader.conf is refused in preflight and _sync_loader_timeout.
+        real = tmp_path / "real-loader.conf"
+        real.write_text("timeout 0\n", encoding="utf-8")
+        sym_conf = entries.parent / "loader.conf"
+        sym_conf.symlink_to(real)
+        with pytest.raises(BootloaderInvocationError, match="symlink"):
+            be_override.preflight(_EXPECTED_FW_ARG)
+
+        # expected_firmware_mappings remembers resolved XBOOTLDR loader.conf.
+        sym_conf.unlink()
+        with (
+            patch.object(boot, "_bootctl_esp_path", return_value=esp),
+            patch.object(be, "_plan", return_value={}),
+            be.transaction(),
+        ):
+            boot.expected_firmware_mappings(be, _EXPECTED_FW_ARG, remove=False)
+            assert be._files is not None
+            assert loader_conf in be._files.saved
+
+    def test_e4_6_find_executable_fallback_for_sbin(self) -> None:
+        def fake_find(name: str) -> str | None:
+            return f"/usr/sbin/{name}" if name in ("update-grub", "grubby") else None
+
+        with (
+            patch.object(boot._subproc, "find_executable", side_effect=fake_find),
+            patch.object(boot, "_active_loader_is_systemd_boot", return_value=False),
+            patch.object(boot, "_grub_bls_disabled", return_value=False),
+            patch.object(Path, "is_dir", return_value=True),
+        ):
+            assert UpdateGrubBackend.probe() is True
+            assert UpdateGrubBackend()._regen_cmd() == ["/usr/sbin/update-grub"]
+            assert GrubbyBackend.probe() is True
+
+    def test_e4_9_kernel_install_plugin_vfat_fchmod_guard(self, tmp_path: Path) -> None:
+        import errno
+        import stat
+
+        entries = tmp_path / "loader" / "entries"
+        entries.mkdir(parents=True)
+        entry = entries / "tok-6.1.conf"
+        entry.write_text("title Linux\nlinux /vmlinuz\noptions ro\n", encoding="utf-8")
+        mapping = _EXPECTED_FW_ARG.split("=", 1)[1]
+        helper = boot._render_kernel_install_plugin("drm.edid_firmware=", (mapping,))
+        env = {"KERNEL_INSTALL_ENTRY_TOKEN": "tok", "KERNEL_INSTALL_BOOT_ROOT": str(tmp_path)}
+        real_fstat = os.fstat
+
+        def restrictive_fstat(fd: int):
+            st = real_fstat(fd)
+            return os.stat_result((
+                stat.S_IFREG | 0o700, st.st_ino, st.st_dev, st.st_nlink,
+                st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
+            ))
+
+        real_stat = Path.stat
+
+        def vfat_stat(self: Path, *args, **kwargs):
+            st = real_stat(self, *args, **kwargs)
+            if self.parent == entries:
+                return os.stat_result((
+                    stat.S_IFREG | 0o700, st.st_ino, st.st_dev, st.st_nlink,
+                    st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
+                ))
+            return st
+
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(sys, "argv", ["plugin", "add", "6.1"]),
+            patch("os.fstat", side_effect=restrictive_fstat),
+            patch.object(Path, "stat", vfat_stat),
+            patch("os.fchmod", side_effect=OSError(errno.EPERM, "Operation not permitted"), create=True),
+        ):
+            exec(compile(helper, "plugin", "exec"), {})
+        assert (entries / "tok-6.1-edid-recovery.conf").exists()
+
+    def test_e4_11_and_e4_12_kernelopts_and_no_separate_boot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        boot_dir = tmp_path / "boot"
+        entries = boot_dir / "loader" / "entries"
+        entries.mkdir(parents=True)
+        (boot_dir / "vmlinuz-6.12").write_bytes(b"kernel")
+        (boot_dir / "initramfs-6.12.img").write_bytes(b"initrd")
+        entry = entries / "fedora-6.12.conf"
+        entry.write_text(
+            "title Fedora\n"
+            "linux /boot/vmlinuz-6.12\n"
+            "initrd /boot/initramfs-6.12.img\n"
+            "options $kernelopts\n",
+            encoding="utf-8",
+        )
+        grubenv = tmp_path / "grubenv"
+        grubenv.write_bytes(b"# GRUB Environment Block\n")
+        orig_text = boot._text
+
+        def fake_text(path: Path) -> str:
+            if path == Path("/etc/machine-id"):
+                return "local"
+            if path == Path("/proc/cmdline"):
+                return "root=UUID=abc ro rootflags=subvol=root"
+            return orig_text(path)
+
+        def fake_run(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
+            if cmd[0] == "/usr/bin/grub2-editenv":
+                return _completed(0, b"kernelopts=root=UUID=abc ro rootflags=subvol=root\n")
+            return _completed(
+                0,
+                b'id="fedora-6.12"\n'
+                b'kernel="/boot/vmlinuz-6.12"\n'
+                b'initrd="/boot/initramfs-6.12.img"\n'
+                b'args="root=UUID=abc ro rootflags=subvol=root"\n',
+            )
+
+        monkeypatch.setattr(boot, "_text", fake_text)
+        be = GrubbyBackend(
+            kernel_install_dir=str(tmp_path / "hooks"),
+            grubenv_path=str(grubenv),
+            editenv_bin="/usr/bin/grub2-editenv",
+        )
+        monkeypatch.setattr(be, "_resolve_entries_dir", lambda: entries)
+        with patch.object(boot, "_run", side_effect=fake_run):
+            targets = be.boot_targets()
+        assert len(targets) == 1
+        assert targets[0].kernel == boot_dir / "vmlinuz-6.12"
+        assert targets[0].initrd == boot_dir / "initramfs-6.12.img"
+        assert boot._grubby_matches("/boot/vmlinuz-6.12", ["/boot/vmlinuz-6.12"]) is True
+
+        # Unresolved $kernelopts fails clearly.
+        be_no_env = GrubbyBackend(entries_dir=str(entries), kernel_install_dir=str(tmp_path / "hooks"))
+        with pytest.raises(BootloaderInvocationError, match=r"\$kernelopts"):
+            be_no_env._entries()
+
+    def test_e4_13_grubby_probe_requires_bls(self, tmp_path: Path) -> None:
+        default = tmp_path / "grub"
+        default.write_text("GRUB_ENABLE_BLSCFG=false\n", encoding="utf-8")
+        assert boot._grub_bls_disabled(default) is True
+        with (
+            patch.object(boot._subproc, "find_executable", return_value="/usr/sbin/grubby"),
+            patch.object(boot, "_active_loader_is_systemd_boot", return_value=False),
+            patch.object(boot, "_grub_bls_disabled", return_value=True),
+        ):
+            assert GrubbyBackend.probe() is False
+        with (
+            patch.object(boot._subproc, "find_executable", return_value="/usr/sbin/grubby"),
+            patch.object(boot, "_active_loader_is_systemd_boot", return_value=False),
+            patch.object(boot, "_grub_bls_disabled", return_value=False),
+            patch.object(Path, "is_dir", return_value=False),
+        ):
+            assert GrubbyBackend.probe() is False
+        with (
+            patch.object(boot._subproc, "find_executable", return_value="/usr/sbin/grubby"),
+            patch.object(boot, "_active_loader_is_systemd_boot", return_value=False),
+            patch.object(boot, "_grub_bls_disabled", return_value=False),
+            patch.object(Path, "is_dir", side_effect=PermissionError("0700")),
+        ):
+            assert GrubbyBackend.probe() is True
+
+    def test_e4_14_fedora_grub_symlink_resolution(self, tmp_path: Path) -> None:
+        efi_fedora = tmp_path / "efi" / "EFI" / "fedora"
+        efi_fedora.mkdir(parents=True)
+        real_env = efi_fedora / "grubenv"
+        real_env.write_bytes(b"# GRUB Environment Block\n")
+        grub2_dir = tmp_path / "boot" / "grub2"
+        grub2_dir.mkdir(parents=True)
+        link_env = grub2_dir / "grubenv"
+        link_env.symlink_to(real_env)
+
+        real_lstat = Path.lstat
+
+        def root_owned_lstat(self: Path, *args, **kwargs):
+            st = real_lstat(self, *args, **kwargs)
+            return os.stat_result((
+                st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
+            ))
+
+        with (
+            patch.object(boot, "_FEDORA_EFI_GRUB_DIR", efi_fedora),
+            patch.object(Path, "lstat", root_owned_lstat),
+        ):
+            assert boot._resolve_fedora_grub_target(link_env, label="GRUB environment block") == real_env.resolve()
+
+        # Symlink outside /boot/efi/EFI/fedora/ is refused.
+        evil = tmp_path / "evil-grubenv"
+        evil.write_bytes(b"bad")
+        bad_link = grub2_dir / "grubenv"
+        bad_link.unlink()
+        bad_link.symlink_to(evil)
+        with (
+            patch.object(boot, "_FEDORA_EFI_GRUB_DIR", efi_fedora),
+            pytest.raises(BootloaderInvocationError, match="outside"),
+        ):
+            boot._resolve_fedora_grub_target(bad_link, label="GRUB environment block")
+
+    def test_e4_17_grub_dropin_and_zfs_refusal(self, tmp_path: Path) -> None:
+        defaults = tmp_path / "grub"
+        defaults.write_text("GRUB_DEFAULT=0\n", encoding="utf-8")
+        dropin_dir = tmp_path / "grub.d"
+        dropin_dir.mkdir()
+        (dropin_dir / "10_linux").touch(mode=0o755)
+        cfg = tmp_path / "grub.cfg"
+        _grub_fixture(cfg, "")
+        dropin = dropin_dir / "99-test.cfg"
+        dropin.write_text('GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n', encoding="utf-8")
+        be = UpdateGrubBackend(
+            grub_default_path=str(defaults),
+            grub_cfg_path=str(cfg),
+            grub_d_dir=str(dropin_dir),
+        )
+        with patch.object(boot, "_run") as run, pytest.raises(BootloaderInvocationError, match="99-test.cfg"):
+            be.preflight(_EXPECTED_FW_ARG)
+        run.assert_not_called()
+
+        # Harmless $GRUB_CMDLINE_LINUX_DEFAULT append is allowed.
+        dropin.write_text('GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT splash"\n', encoding="utf-8")
+        be.preflight(_EXPECTED_FW_ARG)
+
+        # 10_linux_zfs is refused with a clear ZFS-specific message.
+        dropin.unlink()
+        cfg.write_text("### BEGIN /etc/grub.d/10_linux_zfs ###\n### END /etc/grub.d/10_linux_zfs ###\n", "utf-8")
+        with pytest.raises(BootloaderInvocationError, match="10_linux_zfs"):
+            be._normal_menu()
+
+    def test_e4_21_detailed_error_messages(self) -> None:
+        with pytest.raises(BootloaderInvocationError, match="/custom/fw"):
+            boot._check_firmware_options(["firmware_class.path=/custom/fw"])
+        with pytest.raises(BootloaderInvocationError, match="DP-1:edid/a.bin"):
+            boot._check_selectors(["DP-1:edid/a.bin", "DP-10:edid/b.bin"])

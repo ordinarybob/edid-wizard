@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import re
 import select
 import shlex
 import shutil
@@ -66,9 +67,15 @@ __all__ = [
     "PolkitStatus",
     "default_libexec_dir",
     "install_polkit",
+    "invoke_installation_original_helper",
+    "invoke_list_installations_helper",
     "invoke_live_recovery_helper",
+    "invoke_override_status_helper",
     "invoke_persist_helper",
+    "invoke_persist_status_helper",
+    "invoke_preflight_removal_helper",
     "invoke_signal_helper",
+    "invoke_validate_delivery_helper",
     "is_polkit_available",
     "polkit_status",
     "render_helper_script",
@@ -84,13 +91,28 @@ _LIVE_RECOVERY_OPERATIONS: frozenset[str] = frozenset({
     "preflight_persist",
     "preflight_group",
     "signal_read",
+    "persist_status",
+    "list_installations",
+    "installation_original",
+    "override_status",
+    "validate_delivery",
+    "preflight_removal",
 })
 _EXPECTED_POLICY_DEFAULTS: dict[str, tuple[str, str, str]] = {
     ACTION_LIVE: ("no", "no", "auth_admin_keep"),
     ACTION_PERSIST: ("no", "no", "auth_admin"),
 }
 _UNTRUSTED_PREFIXES = ("/home/", "/root/", "/run/", "/tmp/", "/var/tmp/", "/media/")
+_SYSTEM_LIBEXEC_DIR = Path("/usr/libexec/edid-wizard")
+_HEX_32_RE = re.compile(r"\A[0-9a-f]{32}\Z")
+_HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_MAX_STDERR_SNIPPET = 240
 _CANCELLED_MESSAGE = "Authentication was cancelled. No changes were made."
+_AUTH_FAILED_HINT = (
+    "Polkit authentication failed or the helper could not be executed (exit 127). "
+    "Ensure a Polkit authentication agent is running and the helper is installed "
+    "(sudo edid-wizard install-polkit --dry-run), or run the command with sudo in a terminal."
+)
 _VENDOR_URL = "https://github.com/ordinarybob/edid-wizard"
 
 
@@ -153,8 +175,10 @@ def render_polkit_policy(live_helper_path: str, persist_helper_path: str) -> str
         "  <vendor>EDID Wizard</vendor>\n"
         f"  <vendor_url>{_VENDOR_URL}</vendor_url>\n"
         f'  <action id="{ACTION_LIVE}">\n'
-        "    <description>Test or recover a temporary display EDID override</description>\n"
-        "    <message>Authentication is required to test or recover a temporary display EDID override.</message>\n"
+        "    <description>Inspect protected display state, preflight changes, "
+        "or run a temporary EDID trial</description>\n"
+        "    <message>Authentication is required to inspect protected display or installation state, "
+        "run preflight checks, or test and recover a temporary display EDID override.</message>\n"
         "    <defaults>\n"
         "      <allow_any>no</allow_any>\n"
         "      <allow_inactive>no</allow_inactive>\n"
@@ -284,19 +308,35 @@ def polkit_status(
 
     resolved_pkexec = pkexec_path if pkexec_path is not None else shutil.which("pkexec")
     pkexec_ok = False
+    pkexec_not_setuid = False
     if resolved_pkexec:
         try:
             pk_path = Path(resolved_pkexec)
             pkexec_ok = pk_path.is_file() and os.access(pk_path, os.X_OK)
+            if pkexec_ok and check_root_trust and os.name == "posix":
+                pk_stat = pk_path.stat()
+                if not (pk_stat.st_mode & stat.S_ISUID):
+                    pkexec_not_setuid = True
         except OSError:
             pkexec_ok = False
-    verified_pkexec = resolved_pkexec if pkexec_ok else None
+    verified_pkexec = resolved_pkexec if (pkexec_ok and not pkexec_not_setuid) else None
 
     policy_installed, policy_reason = _check_policy_file(policy_path, live_helper, persist_helper)
     live_ok, live_reason = _check_helper_file(live_helper)
     persist_ok, persist_reason = _check_helper_file(persist_helper)
     helpers_ok = live_ok and persist_ok
     helper_reason = live_reason if not live_ok else persist_reason
+
+    helpers_in_system_prefix = False
+    if (
+        libexec_dir is None
+        and not helpers_ok
+        and helper_reason == "helpers_missing"
+        and live_helper.parent != _SYSTEM_LIBEXEC_DIR
+    ):
+        sys_live_ok, _ = _check_helper_file(_SYSTEM_LIBEXEC_DIR / LIVE_HELPER_NAME)
+        sys_persist_ok, _ = _check_helper_file(_SYSTEM_LIBEXEC_DIR / PERSIST_HELPER_NAME)
+        helpers_in_system_prefix = sys_live_ok and sys_persist_ok
 
     policy_trust_ok = True
     helpers_trusted = helpers_ok
@@ -333,6 +373,10 @@ def polkit_status(
 
     if not pkexec_ok:
         reason = "pkexec_missing"
+    elif pkexec_not_setuid:
+        reason = "pkexec_not_setuid"
+    elif helpers_in_system_prefix and policy_reason in ("ok", "policy_missing", "policy_mismatch"):
+        reason = "helpers_in_system_prefix"
     elif not policy_installed:
         reason = policy_reason
     elif not helpers_trusted:
@@ -698,11 +742,22 @@ def _encode_request(op: str, payload: dict[str, Any]) -> bytes:
     return encoded
 
 
+def _sanitize_stderr(raw: bytes | str | None, *, max_chars: int = _MAX_STDERR_SNIPPET) -> str:
+    if raw is None:
+        return ""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 3].rstrip() + "..."
+    return cleaned
+
+
 def _resolve_pkexec(pkexec_path: str | None) -> str:
     resolved = pkexec_path if pkexec_path is not None else shutil.which("pkexec")
     if not resolved:
         raise PolkitHelperError(
-            "pkexec is not available on this host.",
+            "pkexec is not available on this host. "
+            "Install the pkexec package, or run the command with sudo in a terminal.",
             status_code=503,
             code="polkit_unavailable",
         )
@@ -759,27 +814,45 @@ def _invoke_oneshot_helper(
             [pkexec, helper],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
     except OSError as exc:
         raise PolkitHelperError(
-            "Could not launch the privileged Polkit helper.",
+            "Could not launch the privileged Polkit helper. "
+            "Verify pkexec and Polkit helpers (sudo edid-wizard install-polkit --dry-run), "
+            "or run the command with sudo in a terminal.",
             status_code=503,
             code="polkit_unavailable",
         ) from exc
 
+    stderr_raw: bytes | str | None = None
     try:
         stdout_raw: bytes | str
-        stdout_raw, _ = proc.communicate(encoded, timeout=limit)
+        stdout_raw, stderr_raw = proc.communicate(encoded, timeout=limit)
     except subprocess.TimeoutExpired as exc:
-        with suppress(OSError):
+        kill_denied = False
+        try:
             proc.kill()
+        except PermissionError:
+            kill_denied = True
+        except OSError:
+            pass
         with suppress(subprocess.TimeoutExpired, OSError):
             proc.wait(timeout=5.0)
+        message = (
+            "The privileged request timed out before finishing. "
+            "Check the current display or installation status (override-status / persist-status) before retrying."
+        )
+        if kill_denied:
+            message += (
+                " The OS authentication prompt may still be open; cancel or dismiss it before retrying "
+                "so a late password entry cannot run a stale request."
+            )
         raise PolkitHelperError(
-            "Privileged helper timed out.",
+            message,
             status_code=504,
             code="polkit_timeout",
+            payload={"auth_prompt_may_be_open": True} if kill_denied else {},
         ) from exc
     except OSError as exc:
         with suppress(OSError):
@@ -787,12 +860,13 @@ def _invoke_oneshot_helper(
         with suppress(subprocess.TimeoutExpired, OSError):
             proc.wait(timeout=5.0)
         raise PolkitHelperError(
-            "Could not communicate with the privileged Polkit helper.",
+            "Could not communicate with the privileged Polkit helper. "
+            "Check the current display or installation status (override-status / persist-status) before retrying.",
             status_code=503,
             code="polkit_unavailable",
         ) from exc
     finally:
-        for pipe in (proc.stdin, proc.stdout):
+        for pipe in (proc.stdin, proc.stdout, getattr(proc, "stderr", None)):
             if pipe is not None and not pipe.closed:
                 with suppress(OSError):
                     pipe.close()
@@ -801,15 +875,36 @@ def _invoke_oneshot_helper(
     if returncode in PKEXEC_CANCELLED_EXIT_CODES:
         raise PolkitCancelledError(_CANCELLED_MESSAGE)
 
+    stderr_detail = _sanitize_stderr(stderr_raw)
     stdout_text = stdout_raw.decode("utf-8", errors="replace") if isinstance(stdout_raw, bytes) else str(stdout_raw)
     lines = [line.strip() for line in stdout_text.splitlines() if line.strip()]
     if not lines:
-        if returncode != 0:
+        if returncode == 127:
+            message = f"{_AUTH_FAILED_HINT} Details: {stderr_detail}" if stderr_detail else _AUTH_FAILED_HINT
+            payload_err: dict[str, Any] = {"exit_code": returncode}
+            if stderr_detail:
+                payload_err["stderr"] = stderr_detail
             raise PolkitHelperError(
-                f"Polkit helper exited with status {returncode}.",
+                message,
+                status_code=500,
+                code="polkit_auth_failed",
+                payload=payload_err,
+            )
+        if returncode != 0:
+            message = (
+                f"Polkit helper exited with status {returncode}. "
+                "Check Polkit setup (sudo edid-wizard install-polkit --dry-run) and "
+                "inspect the current state (override-status / persist-status) before retrying."
+            )
+            payload_err = {"exit_code": returncode}
+            if stderr_detail:
+                message = f"{message} Details: {stderr_detail}"
+                payload_err["stderr"] = stderr_detail
+            raise PolkitHelperError(
+                message,
                 status_code=500,
                 code="polkit_helper_failed",
-                payload={"exit_code": returncode},
+                payload=payload_err,
             )
         raise PolkitHelperError(
             "Polkit helper exited without returning a response.",
@@ -826,12 +921,32 @@ def _invoke_oneshot_helper(
             status_code=502,
             code="polkit_protocol_error",
         )
-    if returncode != 0:
+    if returncode == 127:
+        message = f"{_AUTH_FAILED_HINT} Details: {stderr_detail}" if stderr_detail else _AUTH_FAILED_HINT
+        payload_err = {"exit_code": returncode}
+        if stderr_detail:
+            payload_err["stderr"] = stderr_detail
         raise PolkitHelperError(
-            f"Polkit helper exited with status {returncode}.",
+            message,
+            status_code=500,
+            code="polkit_auth_failed",
+            payload=payload_err,
+        )
+    if returncode != 0:
+        message = (
+            f"Polkit helper exited with status {returncode}. "
+            "Check Polkit setup (sudo edid-wizard install-polkit --dry-run) and "
+            "inspect the current state (override-status / persist-status) before retrying."
+        )
+        payload_err = {"exit_code": returncode}
+        if stderr_detail:
+            message = f"{message} Details: {stderr_detail}"
+            payload_err["stderr"] = stderr_detail
+        raise PolkitHelperError(
+            message,
             status_code=500,
             code="polkit_helper_failed",
-            payload={"exit_code": returncode},
+            payload=payload_err,
         )
     data = response.get("data")
     if not isinstance(data, dict):
@@ -871,7 +986,7 @@ def invoke_live_recovery_helper(
     helper_path: str | None = None,
     pkexec_path: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke the live Polkit helper for recovery or debugfs signal inspection."""
+    """Invoke the live Polkit helper for recovery, preflight, or protected inspection."""
     return _invoke_oneshot_helper(
         op,
         payload,
@@ -901,6 +1016,138 @@ def invoke_signal_helper(
     )
 
 
+def invoke_persist_status_helper(
+    connector: str,
+    *,
+    loaded_hex: str | None = None,
+    include_pre_install: bool = False,
+    timeout: float = 30.0,
+    helper_path: str | None = None,
+    pkexec_path: str | None = None,
+) -> dict[str, Any]:
+    """Inspect verified persistence status (and optional pre-install EDID) via the live Polkit helper."""
+    validate_connector(connector)
+    if not isinstance(include_pre_install, bool):
+        raise ValueError("include_pre_install must be a boolean.")
+    if loaded_hex is not None and not isinstance(loaded_hex, str):
+        raise ValueError("loaded_hex must be a hex string when provided.")
+    payload: dict[str, Any] = {"connector": connector, "include_pre_install": include_pre_install}
+    if loaded_hex is not None:
+        payload["loaded_hex"] = loaded_hex
+    return invoke_live_recovery_helper(
+        "persist_status",
+        payload,
+        timeout=timeout,
+        helper_path=helper_path,
+        pkexec_path=pkexec_path,
+    )
+
+
+def invoke_list_installations_helper(
+    *,
+    timeout: float = 30.0,
+    helper_path: str | None = None,
+    pkexec_path: str | None = None,
+) -> dict[str, Any]:
+    """List managed or interrupted installation connectors via the live Polkit helper."""
+    return invoke_live_recovery_helper(
+        "list_installations",
+        {},
+        timeout=timeout,
+        helper_path=helper_path,
+        pkexec_path=pkexec_path,
+    )
+
+
+def invoke_installation_original_helper(
+    connector: str,
+    installation_id: str,
+    sha256: str,
+    *,
+    timeout: float = 30.0,
+    helper_path: str | None = None,
+    pkexec_path: str | None = None,
+) -> dict[str, Any]:
+    """Read a verified pre-install backup EDID via the live Polkit helper."""
+    validate_connector(connector)
+    if not isinstance(installation_id, str) or not _HEX_32_RE.match(installation_id):
+        raise ValueError("Expected a valid installation_id.")
+    if not isinstance(sha256, str) or not _HEX_64_RE.match(sha256):
+        raise ValueError("Expected a valid sha256 digest.")
+    return invoke_live_recovery_helper(
+        "installation_original",
+        {"connector": connector, "installation_id": installation_id, "sha256": sha256},
+        timeout=timeout,
+        helper_path=helper_path,
+        pkexec_path=pkexec_path,
+    )
+
+
+def invoke_override_status_helper(
+    connector: str,
+    *,
+    sha256: str | None = None,
+    timeout: float = 30.0,
+    helper_path: str | None = None,
+    pkexec_path: str | None = None,
+) -> dict[str, Any]:
+    """Inspect temporary override status (and optional verified bytes) via the live Polkit helper."""
+    validate_connector(connector)
+    payload: dict[str, Any] = {"connector": connector}
+    if sha256 is not None:
+        if not isinstance(sha256, str) or not _HEX_64_RE.match(sha256):
+            raise ValueError("Expected a valid sha256 digest.")
+        payload["sha256"] = sha256
+    return invoke_live_recovery_helper(
+        "override_status",
+        payload,
+        timeout=timeout,
+        helper_path=helper_path,
+        pkexec_path=pkexec_path,
+    )
+
+
+def invoke_validate_delivery_helper(
+    connector: str,
+    active_hex: str,
+    candidate_hex: str,
+    *,
+    timeout: float = 30.0,
+    helper_path: str | None = None,
+    pkexec_path: str | None = None,
+) -> dict[str, Any]:
+    """Validate a persistence candidate against protected backup state via the live Polkit helper."""
+    validate_connector(connector)
+    if not isinstance(active_hex, str) or not isinstance(candidate_hex, str):
+        raise ValueError("active_hex and candidate_hex must be hex strings.")
+    return invoke_live_recovery_helper(
+        "validate_delivery",
+        {"connector": connector, "active_hex": active_hex, "candidate_hex": candidate_hex},
+        timeout=timeout,
+        helper_path=helper_path,
+        pkexec_path=pkexec_path,
+    )
+
+
+def invoke_preflight_removal_helper(
+    removals: list[dict[str, str]],
+    *,
+    timeout: float = 30.0,
+    helper_path: str | None = None,
+    pkexec_path: str | None = None,
+) -> dict[str, Any]:
+    """Preflight a group removal via the live Polkit helper."""
+    if not isinstance(removals, list):
+        raise ValueError("removals must be a list of connector and installation_id mappings.")
+    return invoke_live_recovery_helper(
+        "preflight_removal",
+        {"removals": removals},
+        timeout=timeout,
+        helper_path=helper_path,
+        pkexec_path=pkexec_path,
+    )
+
+
 class PolkitLiveTrialSession:
     """Interactive pkexec session keeping a single root helper alive across a timed display trial."""
 
@@ -922,6 +1169,7 @@ class PolkitLiveTrialSession:
         self._stdout_buf = bytearray()
         self._pending = False
         self._started = False
+        self._auth_prompt_may_be_open = False
 
     def __enter__(self) -> PolkitLiveTrialSession:
         return self
@@ -1075,16 +1323,31 @@ class PolkitLiveTrialSession:
         self.close()
         if returncode in PKEXEC_CANCELLED_EXIT_CODES:
             raise PolkitCancelledError(_CANCELLED_MESSAGE)
+        if expect_zero and returncode == 127:
+            raise PolkitHelperError(
+                _AUTH_FAILED_HINT,
+                status_code=500,
+                code="polkit_auth_failed",
+                payload={"exit_code": returncode},
+            )
         if expect_zero and returncode != 0:
             raise PolkitHelperError(
-                f"Live Polkit helper exited with status {returncode}.",
+                f"Live Polkit helper exited with status {returncode}. "
+                "Check override-status before retrying.",
                 status_code=500,
                 code="polkit_helper_failed",
                 payload={"exit_code": returncode},
             )
         return returncode
 
-    def start(self, edits: list[dict[str, Any]], timeout_seconds: int) -> dict[str, Any]:
+    def start(
+        self,
+        edits: list[dict[str, Any]],
+        timeout_seconds: int,
+        *,
+        session_uid: int | None = None,
+        session_env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         """Start a live trial in the root helper and wait until the display change is pending."""
         if self._started:
             raise PolkitHelperError(
@@ -1097,8 +1360,21 @@ class PolkitLiveTrialSession:
         if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 120:
             raise ValueError("timeout_seconds must be an integer from 1 through 120.")
 
+        payload: dict[str, Any] = {"edits": edits, "timeout_seconds": timeout_seconds}
+        if session_uid is not None:
+            if type(session_uid) is not int or session_uid <= 0:
+                raise ValueError("session_uid must be a positive integer.")
+            payload["session_uid"] = session_uid
+        if session_env is not None:
+            if not isinstance(session_env, dict) or not all(
+                isinstance(key, str) and isinstance(value, str) and "\x00" not in value
+                for key, value in session_env.items()
+            ):
+                raise ValueError("session_env must map strings to NUL-free strings.")
+            payload["session_env"] = dict(session_env)
+
         op = "write_trial" if len(edits) == 1 else "write_group_trial"
-        encoded = _encode_request(op, {"edits": edits, "timeout_seconds": timeout_seconds})
+        encoded = _encode_request(op, payload)
         pkexec = _resolve_pkexec(self._pkexec_path)
         helper = self._helper_path if self._helper_path is not None else str(default_libexec_dir() / LIVE_HELPER_NAME)
 
@@ -1114,7 +1390,9 @@ class PolkitLiveTrialSession:
         except OSError as exc:
             self._proc = None
             raise PolkitHelperError(
-                "Could not launch the live Polkit helper.",
+                "Could not launch the live Polkit helper. "
+                "Verify pkexec and Polkit helpers (sudo edid-wizard install-polkit --dry-run), "
+                "or run the command with sudo in a terminal.",
                 status_code=503,
                 code="polkit_unavailable",
             ) from exc
@@ -1127,12 +1405,24 @@ class PolkitLiveTrialSession:
                     write_buf,
                     deadline=deadline,
                     close_stdin_after_write=False,
-                    timeout_message="Timed out waiting for the live trial to apply.",
+                    timeout_message=(
+                        "Timed out waiting for authentication or for the live trial to apply. "
+                        "Cancel any open authentication prompt and check override-status before retrying."
+                    ),
                 )
                 if line is None:
                     returncode = self._finish_and_check_exit(expect_zero=False)
+                    if returncode == 127:
+                        raise PolkitHelperError(
+                            _AUTH_FAILED_HINT,
+                            status_code=500,
+                            code="polkit_auth_failed",
+                            payload={"exit_code": returncode},
+                        )
                     raise PolkitHelperError(
-                        f"Live Polkit helper exited before entering trial state (exit {returncode}).",
+                        f"Live Polkit helper exited before entering trial state (exit {returncode}). "
+                        "Check Polkit setup (sudo edid-wizard install-polkit --dry-run) and "
+                        "override-status before retrying.",
                         status_code=500,
                         code="polkit_helper_failed",
                         payload={"exit_code": returncode},
@@ -1160,6 +1450,16 @@ class PolkitLiveTrialSession:
                         status_code=502,
                         code="polkit_protocol_error",
                     )
+        except PolkitHelperError as exc:
+            self.close()
+            if exc.code == "polkit_timeout" and self._auth_prompt_may_be_open:
+                raise PolkitHelperError(
+                    str(exc),
+                    status_code=exc.status_code,
+                    code=exc.code,
+                    payload={**exc.payload, "auth_prompt_may_be_open": True},
+                ) from exc
+            raise
         except BaseException:
             self.close()
             raise
@@ -1232,15 +1532,28 @@ class PolkitLiveTrialSession:
                 try:
                     proc.wait(timeout=wait_limit)
                 except subprocess.TimeoutExpired:
-                    with suppress(OSError):
-                        proc.terminate()
+                    kill_denied = False
                     try:
-                        proc.wait(timeout=5.0)
-                    except subprocess.TimeoutExpired:
-                        with suppress(OSError):
-                            proc.kill()
-                        with suppress(subprocess.TimeoutExpired, OSError):
+                        proc.terminate()
+                    except PermissionError:
+                        kill_denied = True
+                    except OSError:
+                        pass
+                    if not kill_denied:
+                        try:
                             proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                proc.kill()
+                            except PermissionError:
+                                kill_denied = True
+                            except OSError:
+                                pass
+                            if not kill_denied:
+                                with suppress(subprocess.TimeoutExpired, OSError):
+                                    proc.wait(timeout=5.0)
+                    if kill_denied:
+                        self._auth_prompt_may_be_open = True
         finally:
             for pipe in (proc.stdout, proc.stderr):
                 if pipe is not None and not pipe.closed:

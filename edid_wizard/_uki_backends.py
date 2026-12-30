@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -26,7 +26,12 @@ from ._errors import (
     InitramfsRegenerateError,
     NoSupportedInitramfsError,
 )
-from ._extra_bootloaders import _DEFAULT_SBCTL_KEY_DIRS, assess_uki_safety
+from ._extra_bootloaders import (
+    _DEFAULT_SBCTL_KEY_DIRS,
+    _probe_sbctl_enrollment,
+    _probe_uki_signer,
+    assess_uki_safety,
+)
 from ._logging import get_logger
 from ._platform_contract import (
     UKI_CMDLINE_DROPIN_NAME,
@@ -60,17 +65,25 @@ def _check_call(cmd: list[str], context: str, *, timeout: float) -> bytes:
         result = _run(cmd, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise BootloaderInvocationError(f"{context}: timed out after {timeout}s") from exc
+    except PermissionError:
+        raise
     except OSError as exc:
         raise BootloaderInvocationError(f"{context}: cannot run {cmd[0]}: {exc}") from exc
     if result.returncode != 0:
         stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        if _bb._is_permission_error_text(stderr):
+            raise PermissionError(f"{context}: permission denied: {' '.join(cmd)}: {stderr}")
         raise BootloaderInvocationError(f"{context}: exit {result.returncode}: {stderr}")
     return result.stdout
 
 
-def _is_regular_file(path: Path) -> bool:
+def _is_regular_file(path: Path, *, propagate_permission: bool = False) -> bool:
     try:
         st = path.lstat()
+    except PermissionError:
+        if propagate_permission:
+            raise
+        return False
     except OSError:
         return False
     return stat.S_ISREG(st.st_mode)
@@ -118,6 +131,8 @@ def inspect_uki_pe_sections(
     path = Path(efi_path)
     try:
         st = path.lstat()
+    except PermissionError:
+        raise
     except OSError as exc:
         raise ValueError(f"Cannot inspect PE file {path}: {exc}") from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -130,6 +145,8 @@ def inspect_uki_pe_sections(
     try:
         with path.open("rb") as fh:
             data = fh.read(max_bytes + 1)
+    except PermissionError:
+        raise
     except OSError as exc:
         raise ValueError(f"Cannot read PE file {path}: {exc}") from exc
 
@@ -203,11 +220,17 @@ def _decode_uki_cmdline(raw: bytes) -> str:
 
 def _discover_active_uki() -> Path | None:
     """Return the active default Type #2 UKI `.efi` path from `bootctl list --json=short`."""
+    bootctl_bin = _subproc.find_executable("bootctl") or "bootctl"
     try:
-        result = _run(["bootctl", "list", "--json=short"], timeout=_PROBE_TIMEOUT)
+        result = _run([bootctl_bin, "list", "--json=short"], timeout=_PROBE_TIMEOUT)
+    except PermissionError:
+        raise
     except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        if _bb._is_permission_error_text(stderr):
+            raise PermissionError(f"Cannot list boot entries via bootctl: {stderr}")
         return None
     try:
         listing = json.loads(result.stdout)
@@ -228,7 +251,7 @@ def _discover_active_uki() -> Path | None:
     if isinstance(raw_path, str) and raw_path:
         p = Path(raw_path)
         candidates.append(p)
-        if isinstance(root, str) and root and not _is_regular_file(p):
+        if isinstance(root, str) and root:
             candidates.append(Path(root) / raw_path.lstrip("/"))
     raw_efi = default.get("efi")
     if isinstance(raw_efi, str) and raw_efi:
@@ -236,13 +259,17 @@ def _discover_active_uki() -> Path | None:
             candidates.append(Path(root) / raw_efi.lstrip("/"))
         candidates.append(Path(raw_efi))
 
-    for candidate in candidates:
-        if (
-            candidate.suffix.lower() == ".efi"
-            and not candidate.name.lower().endswith(UKI_RECOVERY_SUFFIX)
-            and _is_regular_file(candidate)
-        ):
-            return candidate
+    perm_error: PermissionError | None = None
+    for candidate in dict.fromkeys(candidates):
+        if candidate.suffix.lower() != ".efi" or candidate.name.lower().endswith(UKI_RECOVERY_SUFFIX):
+            continue
+        try:
+            if _is_regular_file(candidate, propagate_permission=True):
+                return candidate
+        except PermissionError as exc:
+            perm_error = perm_error or exc
+    if perm_error is not None:
+        raise perm_error
     return None
 
 
@@ -264,12 +291,14 @@ def _same_path(left: Path, right: Path) -> bool:
         return False
 
 
-def _parse_mkinitcpio_preset_ukis(preset_path: Path) -> tuple[tuple[Path, ...], bool]:
-    """Return active `*_uki` paths declared in a mkinitcpio preset and whether any active entry is dynamic."""
+def _parse_mkinitcpio_preset_ukis(preset_path: Path) -> tuple[tuple[Path, ...], list[str]]:
+    """Return active `*_uki` paths declared in a mkinitcpio preset and any dynamic/unresolvable names."""
     try:
         text = preset_path.read_bytes().decode("utf-8", errors="replace")
+    except PermissionError:
+        raise
     except OSError:
-        return (), False
+        return (), []
     active_presets: list[str] | None = None
     uki_by_name: dict[str, str | None] = {}
     for raw_line in text.splitlines():
@@ -304,16 +333,16 @@ def _parse_mkinitcpio_preset_ukis(preset_path: Path) -> tuple[tuple[Path, ...], 
             uki_by_name[name] = parts[0]
     selected_names = active_presets if active_presets is not None else list(uki_by_name)
     ukis: list[Path] = []
-    has_unresolvable = False
+    unresolvable: list[str] = []
     for name in selected_names:
         if name not in uki_by_name:
             continue
         value = uki_by_name[name]
         if value is None:
-            has_unresolvable = True
+            unresolvable.append(f"{name}_uki")
             continue
         ukis.append(Path(value))
-    return tuple(dict.fromkeys(ukis)), has_unresolvable
+    return tuple(dict.fromkeys(ukis)), unresolvable
 
 
 class UkiBootBackend(_bb._BootAdapter):
@@ -346,7 +375,7 @@ class UkiBootBackend(_bb._BootAdapter):
     def _resolve_sbctl_bin(self) -> str:
         if self._sbctl_bin is not None:
             return self._sbctl_bin
-        return shutil.which("sbctl") or "sbctl"
+        return _subproc.find_executable("sbctl") or "sbctl"
 
     @classmethod
     def probe(cls) -> bool:
@@ -364,7 +393,9 @@ class UkiBootBackend(_bb._BootAdapter):
             return Path(self._uki_path_override)
         found = _discover_active_uki()
         if found is None:
-            raise BootloaderInvocationError("Cannot identify an active Type #2 UKI .efi image")
+            raise BootloaderInvocationError(
+                "Cannot identify an active Type #2 UKI .efi image from `bootctl list --json=short`"
+            )
         return found
 
     @property
@@ -377,6 +408,10 @@ class UkiBootBackend(_bb._BootAdapter):
     def _resolve_loader_conf_path(self) -> Path | None:
         if self._loader_conf_override is not None:
             return Path(self._loader_conf_override)
+        if self._uki_path_override is None:
+            esp = _bb._bootctl_esp_path(runner=lambda cmd: _run(cmd, timeout=_PROBE_TIMEOUT))
+            if esp is not None:
+                return esp / "loader" / "loader.conf"
         efi = self._resolve_uki_path()
         for anc in dict.fromkeys((efi.parent, efi.parent.parent, efi.parent.parent.parent)):
             candidate = anc / "loader" / "loader.conf"
@@ -391,6 +426,8 @@ class UkiBootBackend(_bb._BootAdapter):
             return None
         try:
             text = loader_conf.read_bytes().decode("utf-8")
+        except PermissionError:
+            raise
         except (OSError, UnicodeError) as exc:
             raise BootloaderInvocationError(f"Cannot read loader config {loader_conf}: {exc}") from exc
         _marker_block.assert_paired_markers(
@@ -405,9 +442,21 @@ class UkiBootBackend(_bb._BootAdapter):
     def _sync_loader_timeout(self, files: BootFiles, *, active: bool) -> None:
         loader_conf = self._resolve_loader_conf_path()
         if loader_conf is None:
+            if active:
+                logger.warning(
+                    "systemd-boot loader.conf not found for UKI %s; cannot ensure boot menu is visible "
+                    "during firmware trial.",
+                    self._resolve_uki_path(),
+                )
             return
         text = self._read_loader_conf(loader_conf)
         if text is None:
+            if active:
+                logger.warning(
+                    "systemd-boot loader config %s not found; cannot ensure boot menu is visible "
+                    "during firmware trial.",
+                    loader_conf,
+                )
             return
         bare = _marker_block.rewrite_block(
             text,
@@ -441,6 +490,8 @@ class UkiBootBackend(_bb._BootAdapter):
             st = path.lstat()
         except FileNotFoundError as exc:
             raise BootloaderInvocationError(f"UKI image does not exist: {path}") from exc
+        except PermissionError:
+            raise
         except OSError as exc:
             raise BootloaderInvocationError(f"Cannot inspect UKI image {path}: {exc}") from exc
         if stat.S_ISLNK(st.st_mode):
@@ -465,12 +516,69 @@ class UkiBootBackend(_bb._BootAdapter):
             return dropin.read_bytes().decode("utf-8")
         except FileNotFoundError:
             return ""
+        except PermissionError:
+            raise
         except (OSError, UnicodeError) as exc:
             raise BootloaderInvocationError(f"Cannot read cmdline drop-in {dropin}: {exc}") from exc
+
+    def _check_esp_free_space(self, efi: Path, target_ukis: tuple[Path, ...], recovery: Path) -> None:
+        statvfs_fn = getattr(os, "statvfs", None)
+        if statvfs_fn is None:
+            return
+        all_ukis = tuple(dict.fromkeys((efi, *target_ukis)))
+        required_by_dev: dict[int, tuple[Path, int]] = {}
+        efi_stat = efi.lstat()
+        efi_size = efi_stat.st_size
+        for target_uki in all_ukis:
+            try:
+                st = target_uki.lstat()
+            except FileNotFoundError:
+                continue
+            parent, prev = required_by_dev.get(st.st_dev, (target_uki.parent, 0))
+            required_by_dev[st.st_dev] = (parent, prev + st.st_size)
+        rec_extra = efi_size
+        try:
+            rec_stat = recovery.lstat()
+        except FileNotFoundError:
+            rec_stat = None
+        if rec_stat is not None:
+            rec_extra += rec_stat.st_size
+        parent, prev = required_by_dev.get(efi_stat.st_dev, (efi.parent, 0))
+        required_by_dev[efi_stat.st_dev] = (parent, prev + rec_extra)
+        for directory, required_bytes in required_by_dev.values():
+            vfs = statvfs_fn(directory)
+            free_bytes = int(vfs.f_bavail) * int(vfs.f_frsize)
+            if free_bytes < required_bytes:
+                req_mb = required_bytes / (1024 * 1024)
+                free_mb = free_bytes / (1024 * 1024)
+                raise BootloaderInvocationError(
+                    f"Insufficient free space on {directory} for UKI rollback and recovery copies "
+                    f"(need {req_mb:.1f} MiB, only {free_mb:.1f} MiB free). Free space on the ESP before "
+                    "retrying (or, if kernel_lockdown is inactive, use --method systemd or --method udev)."
+                )
+
+    def _raise_if_sbctl_permission_error(self, state: SecureBootState) -> None:
+        if state.enabled is not True:
+            return
+        signer, key_perm_error = _probe_uki_signer(
+            sbctl_bin=self._sbctl_bin,
+            sbctl_key_dirs=self._sbctl_key_dirs,
+        )
+        if signer is None and key_perm_error is not None:
+            raise PermissionError(
+                f"Cannot verify sbctl signing keys without administrator privileges: {key_perm_error}"
+            ) from key_perm_error
+        if signer == "sbctl":
+            resolved = self._sbctl_bin if self._sbctl_bin is not None else _subproc.find_executable("sbctl")
+            if resolved:
+                _, enroll_perm_error = _probe_sbctl_enrollment(resolved)
+                if enroll_perm_error is not None:
+                    raise enroll_perm_error
 
     def preflight(self, arg: str) -> None:
         state = self.safety_state()
         if not state.can_rebuild_uki:
+            self._raise_if_sbctl_permission_error(state)
             raise BootloaderInvocationError(state.reason)
 
         efi = self._resolve_uki_path()
@@ -484,20 +592,27 @@ class UkiBootBackend(_bb._BootAdapter):
                 raise BootloaderInvocationError(
                     f"Timed out verifying Secure Boot signature of active UKI {efi} with sbctl"
                 ) from exc
+            except PermissionError:
+                raise
             except OSError as exc:
                 raise BootloaderInvocationError(
                     f"Cannot run sbctl verify on active UKI {efi}: {exc}"
                 ) from exc
             if verify_result.returncode != 0:
                 stderr = verify_result.stderr.decode("utf-8", errors="replace").strip()
+                if _bb._is_permission_error_text(stderr):
+                    raise PermissionError(
+                        f"Permission denied running sbctl verify on active UKI {efi}: {stderr}"
+                    )
                 detail = f": {stderr}" if stderr else ""
                 raise BootloaderInvocationError(
                     f"Active UKI {efi} is not signed by the enrolled sbctl key{detail}. "
-                    "Sign and verify your UKI with sbctl first, or use --method systemd / --method udev."
+                    "Sign and verify your UKI with sbctl first "
+                    "(if kernel_lockdown is inactive, --method systemd or --method udev avoids rebuilding the UKI)."
                 )
 
         if not _bb._ARG.fullmatch(arg):
-            raise BootloaderInvocationError(f"Unsupported kernel argument {arg!r}")
+            raise BootloaderInvocationError(f"Unsupported kernel argument {arg!r}; expected key=value")
 
         try:
             uki_cmdline = _decode_uki_cmdline(sections[".cmdline"])
@@ -527,17 +642,18 @@ class UkiBootBackend(_bb._BootAdapter):
         uki_edid_tokens = [
             word for _, _, word in _bb._kernel_tokens([uki_cmdline]) if word.startswith(_bb._EDID)
         ]
-        has_unowned_edid = len(uki_edid_tokens) > len(dropin_edid_tokens)
-        if not has_unowned_edid:
+        unowned_tokens: list[str] = []
+        if len(uki_edid_tokens) > len(dropin_edid_tokens):
+            unowned_tokens.extend(uki_edid_tokens)
+        else:
             for word in uki_edid_tokens:
                 mappings = _bb._mappings(word)
                 if not mappings or any(item not in dropin_mappings for item in mappings):
-                    has_unowned_edid = True
-                    break
-        if has_unowned_edid:
+                    unowned_tokens.append(word)
+        if unowned_tokens:
             raise BootloaderInvocationError(
-                "Found a manually configured drm.edid_firmware option in the UKI base cmdline "
-                "outside edid-wizard's drop-in."
+                f"Found a manually configured drm.edid_firmware option ({', '.join(unowned_tokens)}) "
+                f"in UKI {efi} .cmdline outside edid-wizard's drop-in {self._cmdline_dropin_path()}."
             )
 
         recovery = self.recovery_uki_path()
@@ -546,6 +662,8 @@ class UkiBootBackend(_bb._BootAdapter):
         loader_conf = self._resolve_loader_conf_path()
         if loader_conf is not None:
             self._read_loader_conf(loader_conf)
+        _, target_ukis = self._resolve_builder_cmd(efi)
+        self._check_esp_free_space(efi, target_ukis, recovery)
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -654,60 +772,137 @@ class UkiBootBackend(_bb._BootAdapter):
     def remove_kernel_arg(self, arg: str) -> None:
         self._edit_cmdline_dropin(arg, remove=True)
 
+    def _matching_mkinitcpio_presets(self, efi: Path) -> list[tuple[Path, str, tuple[Path, ...], list[str]]]:
+        preset_dir = self._mkinitcpio_preset_dir
+        matches: list[tuple[Path, str, tuple[Path, ...], list[str]]] = []
+        try:
+            with os.scandir(preset_dir) as it:
+                preset_paths = sorted(
+                    (Path(entry.path) for entry in it if entry.name.endswith(".preset")),
+                    key=lambda p: p.name,
+                )
+        except FileNotFoundError:
+            return []
+        for preset in preset_paths:
+            if not _is_regular_file(preset, propagate_permission=True):
+                continue
+            preset_ukis, unresolvable = _parse_mkinitcpio_preset_ukis(preset)
+            if any(_same_path(candidate, efi) for candidate in preset_ukis):
+                normalized = tuple(
+                    dict.fromkeys(
+                        efi if _same_path(candidate, efi) else candidate for candidate in preset_ukis
+                    )
+                )
+                matches.append((preset, preset.stem, normalized, unresolvable))
+        return matches
+
+    def _has_other_cmdline_dropins(self) -> bool:
+        try:
+            with os.scandir(self._cmdline_dir) as it:
+                return any(
+                    entry.name.endswith(".conf") and entry.name != UKI_CMDLINE_DROPIN_NAME
+                    for entry in it
+                )
+        except FileNotFoundError:
+            return False
+
+    def _dracut_cmdline_override(self) -> str | None:
+        check_file = (
+            str(self._cmdline_dir) == "/etc/cmdline.d"
+            or str(self._kernel_cmdline_file) != "/etc/kernel/cmdline"
+        )
+        if not check_file:
+            return None
+        if self._kernel_cmdline_file.is_symlink():
+            raise BootloaderInvocationError(
+                f"Refusing to read symlink kernel cmdline file {self._kernel_cmdline_file}"
+            )
+        if not self._kernel_cmdline_file.is_file() or self._has_other_cmdline_dropins():
+            return None
+        try:
+            base = self._kernel_cmdline_file.read_bytes().decode("utf-8").strip()
+        except PermissionError:
+            raise
+        except (OSError, UnicodeError) as exc:
+            raise BootloaderInvocationError(
+                f"Cannot read kernel cmdline file {self._kernel_cmdline_file}: {exc}"
+            ) from exc
+        if not base:
+            return None
+        dropin_text = self._read_dropin_text().strip()
+        if any(word.startswith(_bb._EDID) for _, _, word in _bb._kernel_tokens([base])):
+            raise BootloaderInvocationError(
+                f"Found a manually configured drm.edid_firmware option in {self._kernel_cmdline_file} "
+                f"outside edid-wizard's drop-in {self._cmdline_dropin_path()}."
+            )
+        _bb._check_firmware_options([base])
+        return f"{base} {dropin_text}".strip() if dropin_text else base
+
     def _resolve_builder_cmd(self, efi: Path) -> tuple[list[str], tuple[Path, ...]]:
         if self._builder_cmd is not None:
             if not self._builder_cmd:
                 raise BootloaderInvocationError("Configured UKI builder command is empty")
             return list(self._builder_cmd), (efi,)
-        if shutil.which("mkinitcpio") is not None:
+        mk_bin = _subproc.find_executable("mkinitcpio")
+        dr_bin = _subproc.find_executable("dracut")
+        if mk_bin is not None:
             check_kernel_cmdline = (
                 str(self._cmdline_dir) == "/etc/cmdline.d"
                 or str(self._kernel_cmdline_file) != "/etc/kernel/cmdline"
             )
-            if check_kernel_cmdline and (
-                self._kernel_cmdline_file.exists() or self._kernel_cmdline_file.is_symlink()
-            ):
+            matches = self._matching_mkinitcpio_presets(efi)
+            if matches:
+                if check_kernel_cmdline and (
+                    self._kernel_cmdline_file.exists() or self._kernel_cmdline_file.is_symlink()
+                ):
+                    raise BootloaderInvocationError(
+                        f"{self._kernel_cmdline_file} takes precedence over {self._cmdline_dir}/ in mkinitcpio; "
+                        f"migrate to {self._cmdline_dir}/ (or, if kernel_lockdown is inactive, use "
+                        "--method systemd / --method udev)."
+                    )
+                if len(matches) > 1:
+                    stems = ", ".join(stem for _, stem, _, _ in matches)
+                    raise BootloaderInvocationError(
+                        f"Multiple mkinitcpio presets in {self._mkinitcpio_preset_dir} declare UKI output "
+                        f"{efi}: {stems}"
+                    )
+                preset_path, preset_stem, target_ukis, unresolvable = matches[0]
+                if unresolvable:
+                    raise BootloaderInvocationError(
+                        f"mkinitcpio preset {preset_stem!r} ({preset_path}) declares dynamic or unresolvable "
+                        f"*_uki outputs: {', '.join(unresolvable)}"
+                    )
+                return [mk_bin, "-p", preset_stem], target_ukis
+            if dr_bin is None:
+                if check_kernel_cmdline and (
+                    self._kernel_cmdline_file.exists() or self._kernel_cmdline_file.is_symlink()
+                ):
+                    raise BootloaderInvocationError(
+                        f"{self._kernel_cmdline_file} takes precedence over {self._cmdline_dir}/ in mkinitcpio; "
+                        f"migrate to {self._cmdline_dir}/ (or, if kernel_lockdown is inactive, use "
+                        "--method systemd / --method udev)."
+                    )
                 raise BootloaderInvocationError(
-                    "/etc/kernel/cmdline takes precedence over /etc/cmdline.d/ in mkinitcpio; "
-                    "migrate to /etc/cmdline.d/ or use --method systemd / --method udev."
+                    f"No mkinitcpio preset in {self._mkinitcpio_preset_dir} declares UKI output {efi}"
                 )
-            preset_dir = self._mkinitcpio_preset_dir
-            matches: list[tuple[str, tuple[Path, ...], bool]] = []
-            if preset_dir.is_dir():
-                for preset in sorted(preset_dir.glob("*.preset")):
-                    if not _is_regular_file(preset):
-                        continue
-                    preset_ukis, has_unresolvable = _parse_mkinitcpio_preset_ukis(preset)
-                    if any(_same_path(candidate, efi) for candidate in preset_ukis):
-                        normalized = tuple(
-                            dict.fromkeys(
-                                efi if _same_path(candidate, efi) else candidate for candidate in preset_ukis
-                            )
-                        )
-                        matches.append((preset.stem, normalized, has_unresolvable))
-            if not matches:
-                raise BootloaderInvocationError(
-                    f"No mkinitcpio preset in {preset_dir} declares UKI output {efi}"
-                )
-            if len(matches) > 1:
-                stems = ", ".join(stem for stem, _, _ in matches)
-                raise BootloaderInvocationError(
-                    f"Multiple mkinitcpio presets in {preset_dir} declare UKI output {efi}: {stems}"
-                )
-            preset_stem, target_ukis, has_unresolvable = matches[0]
-            if has_unresolvable:
-                raise BootloaderInvocationError(
-                    f"mkinitcpio preset {preset_stem!r} declares dynamic or unresolvable *_uki outputs"
-                )
-            return ["mkinitcpio", "-p", preset_stem], target_ukis
-        if shutil.which("dracut") is not None:
+            logger.info(
+                "No mkinitcpio preset in %s matched UKI %s; falling back to dracut.",
+                self._mkinitcpio_preset_dir,
+                efi,
+            )
+        if dr_bin is not None:
             sections = self._inspect_efi(efi)
             kver = _extract_uki_pe_release(sections)
             if kver is None:
                 raise BootloaderInvocationError(
                     f"Cannot determine kernel version (kver) from PE sections (.uname / .linux) in {efi}"
                 )
-            return ["dracut", "--force", "--uefi", "--kver", kver, str(efi)], (efi,)
+            cmd = [dr_bin, "--force", "--uefi", "--kver", kver]
+            cmdline_override = self._dracut_cmdline_override()
+            if cmdline_override is not None:
+                cmd.extend(["--kernel-cmdline", cmdline_override])
+            cmd.append(str(efi))
+            return cmd, (efi,)
         raise BootloaderInvocationError("No supported UKI builder found (expected mkinitcpio or dracut)")
 
     def rebuild_and_sign(self) -> None:
@@ -816,7 +1011,8 @@ class UkiInitramfsBackend(Reversible):
     @classmethod
     def probe(cls) -> bool:
         return UkiBootBackend.probe() and (
-            shutil.which("mkinitcpio") is not None or shutil.which("dracut") is not None
+            _subproc.find_executable("mkinitcpio") is not None
+            or _subproc.find_executable("dracut") is not None
         )
 
     def _resolve_builder(self) -> Literal["mkinitcpio", "dracut"]:
@@ -836,9 +1032,21 @@ class UkiInitramfsBackend(Reversible):
             return "mkinitcpio"
         if custom_dr and not custom_mk:
             return "dracut"
-        if shutil.which("mkinitcpio") is not None or self._mkinitcpio_conf_d.is_dir():
+        has_mk = _subproc.find_executable("mkinitcpio") is not None
+        has_dr = _subproc.find_executable("dracut") is not None
+        if has_mk and has_dr:
+            try:
+                efi = self._uki_loader.uki_path
+                if self._uki_loader._matching_mkinitcpio_presets(efi):
+                    return "mkinitcpio"
+                return "dracut"
+            except PermissionError:
+                raise
+            except (BootloaderInvocationError, OSError, ValueError):
+                return "mkinitcpio"
+        if has_mk or self._mkinitcpio_conf_d.is_dir():
             return "mkinitcpio"
-        if shutil.which("dracut") is not None or self._dracut_conf_d.is_dir():
+        if has_dr or self._dracut_conf_d.is_dir():
             return "dracut"
         raise InitramfsRegenerateError("No supported UKI initramfs builder found (expected mkinitcpio or dracut)")
 

@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -360,7 +361,7 @@ def test_grub_second_regeneration_failure_restores_source_menu_and_recovery(tmp_
 
     def regenerate(cmd):
         calls.append(cmd)
-        assert cmd == ["update-grub"] and FIRST not in defaults.read_text()
+        assert Path(cmd[0]).name == "update-grub" and FIRST not in defaults.read_text()
         if len(calls) == 1:
             cfg.write_text(menu("quiet"))
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
@@ -478,7 +479,7 @@ def test_failed_uninstall_restores_both_initrd_images_executable_hook_and_peer(t
         assert not backend.is_firmware_file_registered(FW)
         assert backend.is_firmware_file_registered(PEER)
         release = ("6.8", "6.9")[len(calls)]
-        assert cmd == ["update-initramfs", "-u", "-k", release, "-b", str(tmp_path)]
+        assert Path(cmd[0]).name == "update-initramfs" and cmd[1:] == ["-u", "-k", release, "-b", str(tmp_path)]
         calls.append(cmd)
         if release == "6.9":
             raise FileNotFoundError("builder unavailable")
@@ -486,7 +487,7 @@ def test_failed_uninstall_restores_both_initrd_images_executable_hook_and_peer(t
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     monkeypatch.setattr(images, "_run", build)
-    with pytest.raises(InitramfsRegenerateError, match="cannot run update-initramfs"), backend.transaction(FW):
+    with pytest.raises(InitramfsRegenerateError, match="cannot run .*update-initramfs"), backend.transaction(FW):
         backend.unregister_firmware_file(FW)
         backend.regenerate()
     assert len(calls) == 2 and state(tmp_path) == before
@@ -592,7 +593,7 @@ def test_grubby_rechecks_ordered_images_before_build_or_removal(tmp_path, monkey
         target.write_bytes(target.name.encode())
     backend = boot.GrubbyBackend(kernel_install_dir=str(tmp_path / "install.d"), efivars_root=str(tmp_path))
     monkeypatch.setattr(backend, "_resolve_entries_dir", lambda: path.parent)
-    monkeypatch.setattr(boot.shutil, "which", lambda name: "/usr/sbin/grubby" if name == "grubby" else None)
+    monkeypatch.setattr(boot._subproc, "find_executable", lambda name: "/usr/sbin/grubby" if name == "grubby" else None)
     read = boot._text
     local = {"/etc/machine-id": "machine-a", "/proc/cmdline": "root=UUID=local rootflags=subvol=@"}
     monkeypatch.setattr(boot, "_text", lambda p: local[p.as_posix()] if p.as_posix() in local else read(p))

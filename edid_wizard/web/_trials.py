@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import os
 import secrets
 import shlex
 import threading
@@ -12,14 +13,65 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from typing import Any, Literal, TypedDict
 
-from flask import abort
+from flask import abort, g
 from werkzeug.exceptions import HTTPException
 
 from .. import _polkit, _signal, persist, system
 from ..persist._state import admin_cli
-from ._http import Reviews, digest, failure, privilege_or_polkit, use_polkit
+from ._http import (
+    Reviews,
+    digest,
+    failure,
+    is_unlaunched_polkit_error,
+    privilege_or_polkit,
+    use_polkit,
+)
 
 _FINAL = ("kept", "reverted", "failed", "rollback_failed")
+_SESSION_ENV_ALLOWLIST: tuple[str, ...] = (
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "SWAYSOCK",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CURRENT_DESKTOP",
+)
+
+
+def _capture_session_metadata() -> dict[str, Any]:
+    """Capture invoking desktop UID and allowlisted display env vars for Polkit relight."""
+    meta: dict[str, Any] = {}
+    if hasattr(os, "getuid"):
+        uid = int(os.getuid())
+        if uid > 0:
+            meta["session_uid"] = uid
+    env: dict[str, str] = {}
+    for key in _SESSION_ENV_ALLOWLIST:
+        value = os.environ.get(key)
+        if isinstance(value, str) and value and "\x00" not in value:
+            env[key] = value
+    if env:
+        meta["session_env"] = env
+    return meta
+
+
+def _start_polkit_session(
+    session: _polkit.PolkitLiveTrialSession,
+    edit_dicts: list[dict[str, Any]],
+    timeout_seconds: int,
+) -> dict[str, Any]:
+    params = inspect.signature(session.start).parameters
+    accepts_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+    kwargs: dict[str, Any] = {}
+    meta = _capture_session_metadata()
+    if "session_uid" in meta and ("session_uid" in params or accepts_var_kw):
+        kwargs["session_uid"] = meta["session_uid"]
+    if "session_env" in meta and ("session_env" in params or accepts_var_kw):
+        kwargs["session_env"] = meta["session_env"]
+    return session.start(edit_dicts, timeout_seconds, **kwargs)
 
 
 class _Outcome(TypedDict, total=False):
@@ -72,30 +124,97 @@ def _polkit_edit_dicts(edits: list[system.DisplayEdit]) -> list[dict[str, Any]]:
     return rows
 
 
+def _activation_from_status(
+    *,
+    expected: str,
+    connection_unknown: bool,
+    connected: bool,
+    active: bool,
+    reported: str | None,
+    staged: str | None,
+    activation_issue: str | None,
+) -> str:
+    if connection_unknown:
+        return "connection_unknown"
+    if not connected:
+        return "disconnected"
+    if activation_issue is not None or reported is None:
+        return "unavailable"
+    if staged == expected:
+        return "active" if active else "staged"
+    if reported == expected:
+        return "conflict"
+    return "absent" if staged is None else "different"
+
+
 def _observe(target: _Target) -> dict[str, Any]:
     """Compare both live readbacks with this trial, without claiming ownership of a matching override."""
     connector, expected = target["connector"], target["sha256"]
     row = {"connector": connector, "sha256": expected}
     try:
         current = system.override_status(connector, allow_empty=True)
+    except PermissionError:
+        if use_polkit():
+            try:
+                summary = _polkit.invoke_override_status_helper(connector)
+            except _polkit.PolkitCancelledError:
+                raise
+            except (_polkit.PolkitHelperError, OSError, ValueError):
+                return {
+                    **row,
+                    "activation": "unavailable",
+                    "connected": None,
+                    "edid_sha256": None,
+                    "override_sha256": None,
+                    "activation_issue": "permission_denied",
+                }
+            connection_unknown = bool(summary.get("connection_unknown", False))
+            connected = bool(summary.get("connected", False))
+            active = bool(summary.get("active", False))
+            reported = summary.get("edid_sha256") if isinstance(summary.get("edid_sha256"), str) else None
+            staged = summary.get("override_sha256") if isinstance(summary.get("override_sha256"), str) else None
+            raw_issue = summary.get("activation_issue")
+            issue = raw_issue if isinstance(raw_issue, str) else None
+            activation = _activation_from_status(
+                expected=expected,
+                connection_unknown=connection_unknown,
+                connected=connected,
+                active=active,
+                reported=reported,
+                staged=staged,
+                activation_issue=issue,
+            )
+            return {
+                **row,
+                "activation": activation,
+                "connected": None if connection_unknown else connected,
+                "edid_sha256": reported,
+                "override_sha256": staged,
+                "activation_issue": issue,
+            }
+        return {
+            **row,
+            "activation": "unavailable",
+            "connected": None,
+            "edid_sha256": None,
+            "override_sha256": None,
+            "activation_issue": "permission_denied",
+        }
     except (OSError, ValueError):
         return {
             **row, "activation": "unavailable", "connected": None, "edid_sha256": None, "override_sha256": None,
         }
     reported = digest(current.original) if current.connected and current.original else None
     staged = digest(current.override) if current.override is not None else None
-    if current.connection_unknown:
-        activation = "connection_unknown"
-    elif not current.connected:
-        activation = "disconnected"
-    elif current.activation_issue is not None or reported is None:
-        activation = "unavailable"
-    elif staged == expected:
-        activation = "active" if current.active else "staged"
-    elif reported == expected:
-        activation = "conflict"
-    else:
-        activation = "absent" if staged is None else "different"
+    activation = _activation_from_status(
+        expected=expected,
+        connection_unknown=current.connection_unknown,
+        connected=current.connected,
+        active=current.active,
+        reported=reported,
+        staged=staged,
+        activation_issue=current.activation_issue,
+    )
     return {
         **row, "activation": activation, "connected": None if current.connection_unknown else current.connected,
         "edid_sha256": reported, "override_sha256": staged, "activation_issue": current.activation_issue,
@@ -108,7 +227,7 @@ def _write(
     *,
     timeout: int = 30,
 ) -> Iterator[tuple[list[system.OverrideSnapshot], Callable[[], None]]]:
-    watchdog_timeout = max(float(timeout) + 45.0, 90.0)
+    watchdog_timeout = float(timeout)
     if len(edits) == 1:
         edit = edits[0]
         extra: dict[str, Any] = {}
@@ -373,7 +492,7 @@ class Trial:
         edit_dicts = _polkit_edit_dicts(edits)
         session = _polkit.PolkitLiveTrialSession()
         try:
-            pending_data = session.start(edit_dicts, self.timeout)
+            pending_data = _start_polkit_session(session, edit_dicts, self.timeout)
             self._enter_polkit_pending(edits, pending_data)
         except BaseException:
             session.close()
@@ -547,12 +666,11 @@ class Trials:
         session = _polkit.PolkitLiveTrialSession()
         try:
             try:
-                pending_data = session.start(edit_dicts, timeout)
-            except _polkit.PolkitCancelledError:
-                session.close()
-                raise
+                pending_data = _start_polkit_session(session, edit_dicts, timeout)
             except BaseException as exc:
                 session.close()
+                if is_unlaunched_polkit_error(exc):
+                    raise
                 trial._record_failure(edits, exc)
                 with self._lock:
                     oldest = self._evict_candidate(excluding=trial.connectors)
@@ -721,11 +839,35 @@ class Trials:
             metadata_sha256: str
             returned: bool
 
+            def _use_stored_recovery(stored: dict[str, Any] | None) -> tuple[
+                dict[str, Any], dict[str, Any], str, str, bool,
+            ]:
+                if stored is None:
+                    abort(409, "The recovery review changed or was already used. Review the display again.")
+                backup_val = stored.get("backup_path")
+                meta_val = stored.get("metadata_sha256")
+                if (
+                    stored.get("trial_id") != trial_id
+                    or stored.get("connector") != connector
+                    or stored.get("action") != action
+                    or stored.get("version") != version
+                    or not isinstance(backup_val, str)
+                    or not isinstance(meta_val, str)
+                ):
+                    abort(409, "The recovery review changed or was already used. Review the display again.")
+                stored_plan = {k: v for k, v in stored.items() if k not in ("version", "status_endpoint")}
+                return stored_plan, stored, backup_val, meta_val, bool(stored.get("verify_returned", False))
+
             if trial._via_polkit and use_polkit():
-                plan, approval, backup_path_str, metadata_sha256 = self._polkit_review_recovery(
-                    trial, trial_id, connector, action, version,
-                )
-                returned = bool(plan.get("verify_returned", False))
+                if supplied is not None:
+                    plan, approval, backup_path_str, metadata_sha256, returned = _use_stored_recovery(
+                        reviews.lookup_recovery_approval(supplied),
+                    )
+                else:
+                    plan, approval, backup_path_str, metadata_sha256 = self._polkit_review_recovery(
+                        trial, trial_id, connector, action, version,
+                    )
+                    returned = bool(plan.get("verify_returned", False))
             else:
                 try:
                     saved = trial.recovery_snapshot(connector)
@@ -733,14 +875,20 @@ class Trials:
                     current = bypass.current if bypass else system.review_restore_override(saved)
                 except PermissionError:
                     if not use_polkit():
+                        g.needs_sudo = True
                         raise
                     saved = None
                     bypass = None
                     current = None
-                    plan, approval, backup_path_str, metadata_sha256 = self._polkit_review_recovery(
-                        trial, trial_id, connector, action, version,
-                    )
-                    returned = bool(plan.get("verify_returned", False))
+                    if supplied is not None:
+                        plan, approval, backup_path_str, metadata_sha256, returned = _use_stored_recovery(
+                            reviews.lookup_recovery_approval(supplied),
+                        )
+                    else:
+                        plan, approval, backup_path_str, metadata_sha256 = self._polkit_review_recovery(
+                            trial, trial_id, connector, action, version,
+                        )
+                        returned = bool(plan.get("verify_returned", False))
                 else:
                     if bypass and bypass.endpoint != saved.endpoint:
                         abort(409, "The trial connector changed. Review the display again.")
@@ -785,11 +933,10 @@ class Trials:
                     helper_payload["verify_returned"] = returned
                 try:
                     helper_result = _polkit.invoke_live_recovery_helper(helper_op, helper_payload)
-                except _polkit.PolkitCancelledError:
-                    raise
-                except BaseException:
-                    with suppress(HTTPException):
-                        reviews.recovery_review(approval, supplied, consume=True)
+                except BaseException as exc:
+                    if not is_unlaunched_polkit_error(exc):
+                        with suppress(HTTPException):
+                            reviews.recovery_review(approval, supplied, consume=True)
                     raise
                 with suppress(HTTPException):
                     reviews.recovery_review(approval, supplied, consume=True)

@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import signal
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -62,6 +63,7 @@ from ._cli_persist import (
 )
 from ._logging import apply_log_format
 from ._naming import validate_connector
+from ._subprocess import find_executable
 from .format import (
     cta_record_summary,
     displayid_adaptive_rates,
@@ -482,6 +484,32 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 
+def _notify_gui_error(title: str, message: str) -> bool:
+    """Best-effort desktop notification for non-TTY GUI launch failures without secrets."""
+    notifiers: tuple[tuple[str, list[str]], ...] = (
+        ("notify-send", ["--urgency=critical", "--app-name=EDID Wizard", title, message]),
+        ("zenity", ["--error", f"--title={title}", f"--text={message}"]),
+        ("kdialog", ["--title", title, "--error", message]),
+    )
+    for exe_name, args in notifiers:
+        executable = find_executable(exe_name)
+        if not executable:
+            continue
+        try:
+            result = subprocess.run(
+                [executable, *args],
+                timeout=5.0,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0:
+            return True
+    return False
+
+
 @command
 def cmd_gui(args: argparse.Namespace) -> int:
     """Bind the authenticated loopback service before disclosing a one-time launch fragment."""
@@ -503,6 +531,11 @@ def cmd_gui(args: argparse.Namespace) -> int:
         from .web import listener_config
         from .web.app import LocalRequestHandler, create_app
     except ImportError as exc:
+        if sys.stderr is None or not sys.stderr.isatty():
+            _notify_gui_error(
+                "EDID Wizard could not start",
+                "Web dependencies (Flask) are missing. Install edid-wizard[gui] or run edid-wizard gui in a terminal.",
+            )
         raise ValueError("The GUI requires the web dependencies. Install edid-wizard[gui].") from exc
 
     app = create_app()
@@ -542,6 +575,10 @@ def cmd_gui(args: argparse.Namespace) -> int:
                 opened = False
         if not opened:
             if sys.stderr is None or not sys.stderr.isatty():
+                _notify_gui_error(
+                    "EDID Wizard could not open a browser",
+                    "No web browser could be opened. Run edid-wizard gui in a terminal to get a launch link.",
+                )
                 raise OSError("Launch from an interactive terminal to receive a private URL.")
             print(f"Open this private link on this computer:\n{launch}", file=sys.stderr)
         server.serve_forever()

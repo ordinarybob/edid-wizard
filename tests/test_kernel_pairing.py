@@ -459,7 +459,7 @@ def test_mid_build_kernel_change_rolls_back_registration_and_image(tmp_path: Pat
     builder = _dracut(tmp_path, loader)
 
     def build(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
-        assert cmd == ["dracut", "--force", str(image), "6.1.1"]
+        assert Path(cmd[0]).name == "dracut" and cmd[1:] == ["--force", str(image), "6.1.1"]
         image.write_bytes(b"replacement")
         entry.write_bytes(entry.read_bytes().replace(b"vmlinuz-6.1.1", b"vmlinuz-6.1.2"))
         return subprocess.CompletedProcess(cmd, 0, b"", b"")

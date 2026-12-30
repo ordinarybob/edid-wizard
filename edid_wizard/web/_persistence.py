@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable
 from contextlib import suppress
@@ -11,9 +12,9 @@ from flask import Flask, Response, abort, g, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 from .. import _polkit, persist, system
-from .._errors import PersistError
+from .._errors import ConfirmGateError, PersistError
 from .._naming import validate_connector
-from ..persist._state import validate_delivery
+from ..persist._state import admin_cli, validate_delivery
 from ._http import (
     DELIVERY,
     Reviews,
@@ -23,6 +24,8 @@ from ._http import (
     flag,
     group_entries,
     hex_data,
+    is_permission_error,
+    is_unlaunched_polkit_error,
     matches,
     privilege_or_polkit,
     use_polkit,
@@ -150,20 +153,73 @@ def _polkit_preflight_group(
     return raw_plan, planned
 
 
+def _polkit_preflight_removal(installations: list[tuple[str, str]]) -> str:
+    removals = [
+        {"connector": connector, "installation_id": installation_id}
+        for connector, installation_id in installations
+    ]
+    helper_data = _polkit.invoke_preflight_removal_helper(removals)
+    raw_plan = helper_data.get("plan_sha256") or helper_data.get("plan") or helper_data.get("review_sha256")
+    if not isinstance(raw_plan, str) or not re.fullmatch("[0-9a-f]{64}", raw_plan):
+        raise _polkit.PolkitHelperError(
+            "Polkit helper returned an invalid removal preflight plan.",
+            status_code=502,
+            code="polkit_protocol_error",
+        )
+    return raw_plan
+
+
+def _summarize_install_errors(errors: Any) -> str:
+    if isinstance(errors, (list, tuple)) and errors:
+        parts = [str(item).splitlines()[0].strip() for item in errors[:3] if str(item).strip()]
+        if parts:
+            summary = "; ".join(parts)
+            if len(summary) > 300:
+                summary = summary[:297].rstrip() + "..."
+            return f"Installation failed: {summary}"
+    return "Installation failed. Check its status and recovery details."
+
+
 def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
     @app.get("/api/installations")
     def api_installations() -> Response:
         try:
             return jsonify(connectors=persist.list_installations())
         except PermissionError:
-            abort(403, "Cannot read installation records. Check access with edid-wizard persist-status.")
+            g.needs_sudo = True
+            abort(403, f"Cannot read installation records. Check access with sudo {admin_cli()} persist-status.")
         except (OSError, PersistError):
-            abort(409, "Cannot verify all installation records. Check them with edid-wizard persist-status.")
+            abort(409, f"Cannot verify all installation records. Check them with sudo {admin_cli()} persist-status.")
+
+    @app.post("/api/installations/verify")
+    def api_installations_verify() -> Response:
+        if request.content_length or request.get_data():
+            body()
+        is_root = bool(hasattr(os, "geteuid") and os.geteuid() == 0)
+        if not is_root and use_polkit():
+            helper_data = _polkit.invoke_list_installations_helper()
+            connectors = helper_data.get("connectors")
+            if not isinstance(connectors, list):
+                raise _polkit.PolkitHelperError(
+                    "Polkit helper returned an invalid installation inventory.",
+                    status_code=502,
+                    code="polkit_protocol_error",
+                )
+            return jsonify(connectors=connectors)
+        try:
+            return jsonify(connectors=persist.list_installations())
+        except PermissionError:
+            g.needs_sudo = True
+            abort(403, f"Cannot read installation records. Check access with sudo {admin_cli()} persist-status.")
+        except (OSError, PersistError):
+            abort(409, f"Cannot verify all installation records. Check them with sudo {admin_cli()} persist-status.")
 
     @app.route("/api/persist-status", methods=["GET", "POST"])
     def api_persist_status() -> Response:
+        elevate = False
         if request.method == "POST":
-            data = body("connector", optional=("loaded_hex",))
+            data = body("connector", optional=("loaded_hex", "elevate"))
+            elevate = flag(data, "elevate")
         else:
             if len(request.args.getlist("connector")) != 1:
                 raise ValueError("Expected exactly one connector")
@@ -171,6 +227,9 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
         connector = data["connector"]
         validate_connector(connector)
         loaded = hex_data(data, "loaded_hex").hex() if "loaded_hex" in data else None
+        if elevate and use_polkit():
+            status_data = _polkit.invoke_persist_status_helper(connector, loaded_hex=loaded)
+            return jsonify(**{**status_data, "connector": connector})
         return jsonify(connector=connector, **persist.get_persistence_status(connector, loaded_hex=loaded))
 
     @app.post("/api/persist")
@@ -207,12 +266,39 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
             raise ValueError("One-shot requires udev and cannot be combined with grace")
         delivery = reviews.check(data, device=True)
         original, candidate = delivery.original, delivery.candidate
-        owner = validate_delivery(connector, original, candidate)
-        if owner and not dry and expected != owner:
-            abort(409, "Review the active installation again before replacing it.")
         via_polkit = False
         if not dry:
             via_polkit = privilege_or_polkit("persist")
+        owner: str | None = None
+        owner_deferred = False
+        try:
+            owner = validate_delivery(connector, original, candidate)
+        except (PermissionError, PersistError) as exc:
+            if isinstance(exc, ConfirmGateError) or not is_permission_error(exc):
+                raise
+            if dry:
+                if not use_polkit():
+                    g.needs_sudo = True
+                    abort(
+                        403,
+                        "Cannot verify the installation or its backup. "
+                        f"Check access with sudo {admin_cli()} persist-status {connector}.",
+                    )
+                owner_deferred = True
+            elif via_polkit:
+                owner_res = _polkit.invoke_validate_delivery_helper(connector, original.hex(), candidate.hex())
+                raw_owner = owner_res.get("replacement_id")
+                if raw_owner is not None and not isinstance(raw_owner, str):
+                    raise _polkit.PolkitHelperError(
+                        "Polkit helper returned an invalid replacement installation ID.",
+                        status_code=502,
+                        code="polkit_protocol_error",
+                    ) from exc
+                owner = raw_owner
+            else:
+                raise
+        if owner and not dry and expected != owner:
+            abort(409, "Review the active installation again before replacing it.")
         with trials.reserve(connector):
             if system.read_edid_from_drm(connector) != original:
                 abort(409, "The display changed since preview. Read the connector again.")
@@ -235,17 +321,33 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                     helper_payload["review_sha256"] = supplied
                 try:
                     persist_result = _polkit.invoke_persist_helper("persist", helper_payload)
-                except _polkit.PolkitCancelledError:
-                    raise
-                except BaseException:
-                    with suppress(HTTPException):
-                        reviews.check(data, device=True, consume=True)
+                except BaseException as exc:
+                    if not is_unlaunched_polkit_error(exc):
+                        with suppress(HTTPException):
+                            reviews.check(data, device=True, consume=True)
                     raise
                 with suppress(HTTPException):
                     reviews.check(data, device=True, consume=True)
                 return jsonify(**persist_result), 200
             req_grace, req_once = grace, once
             if dry:
+                def _invoke_preflight_persist() -> tuple[Response, int]:
+                    preview_payload: dict[str, Any] = {
+                        "connector": connector,
+                        "original_hex": original.hex(),
+                        "candidate_hex": candidate.hex(),
+                        "method": method,
+                        "explicit_mode": explicit_mode,
+                        "grace": req_grace,
+                        "oneshot": req_once,
+                        "allow_untested": allow_untested,
+                        "allow_single_display_unsupervised": allow_single,
+                        "expected_owner": owner,
+                    }
+                    return jsonify(**_polkit.invoke_live_recovery_helper("preflight_persist", preview_payload)), 200
+
+                if owner_deferred:
+                    return _invoke_preflight_persist()
                 try:
                     resolved, loader, image, recovery = persist.preflight_install(connector, method)
                     if not explicit_mode:
@@ -266,9 +368,12 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                             connector, candidate, resolved, grace=grace, oneshot=once, expected_original=original,
                             bootloader=loader, initramfs=image,
                         )
-                    except PermissionError:
-                        if use_polkit():
+                    except (PermissionError, PersistError) as exc:
+                        if isinstance(exc, ConfirmGateError) or not is_permission_error(exc):
                             raise
+                        if use_polkit():
+                            return _invoke_preflight_persist()
+                        g.needs_sudo = True
                         abort(403, "Cannot verify the installation or its backup. Run the check as an administrator.")
                     if owner and previous != owner:
                         abort(409, "The active installation changed. Read the connector again.")
@@ -276,22 +381,15 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                         connector, original, candidate, previous=previous, method=resolved, grace=grace, oneshot=once,
                         loader=loader, image=image, recovery=recovery,
                     )
-                except PermissionError:
-                    if not use_polkit():
+                except (PermissionError, PersistError) as exc:
+                    if isinstance(exc, ConfirmGateError) or not is_permission_error(exc):
                         raise
-                    preview_payload: dict[str, Any] = {
-                        "connector": connector,
-                        "original_hex": original.hex(),
-                        "candidate_hex": candidate.hex(),
-                        "method": method,
-                        "explicit_mode": explicit_mode,
-                        "grace": req_grace,
-                        "oneshot": req_once,
-                        "allow_untested": allow_untested,
-                        "allow_single_display_unsupervised": allow_single,
-                        "expected_owner": owner,
-                    }
-                    return jsonify(**_polkit.invoke_live_recovery_helper("preflight_persist", preview_payload)), 200
+                    if not use_polkit():
+                        g.needs_sudo = True
+                        raise PermissionError(
+                            f"Cannot verify the installation. Run sudo {admin_cli()} persist-status {connector}."
+                        ) from exc
+                    return _invoke_preflight_persist()
                 details: dict[str, Any] = {
                     "connector": connector, "dry_run": True, "method": resolved, "grace": grace, "oneshot": once,
                     "planned_paths": list(plan.paths), "recovery_entry": recovery,
@@ -347,8 +445,11 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 raise ValueError("No supported installation method was found")
             details.update(_result(result), pending_confirmation=result.success and (once or grace))
             if not result.success:
-                details.update(code="install_failed", request_id=g.request_id,
-                               error="Installation failed. Check its status and recovery details.")
+                details.update(
+                    code="install_failed",
+                    request_id=g.request_id,
+                    error=_summarize_install_errors(result.errors),
+                )
                 return jsonify(**details), 500
             return jsonify(**details), 200
 
@@ -388,17 +489,30 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 if system.read_edid_from_drm(edit.connector) != edit.original:
                     abort(409, f"The display on {edit.connector} changed. Read it again.")
             polkit_planned: list[dict[str, Any]] | None = None
-            if via_polkit:
-                plan, polkit_planned = _polkit_preflight_group(edits, previous_ids, removals)
+            if not dry and via_polkit:
+                stored_plan = reviews.lookup_group_plan(supplied)
+                if stored_plan is None or not matches(
+                    supplied,
+                    reviews.group_review(entries, stored_plan, removals=removals, record=False),
+                ):
+                    abort(409, "The reviewed group changed. Check all displays again.")
+                plan = stored_plan
             else:
                 try:
                     plan = persist.preflight_group(edits, previous_ids=previous_ids, **options)
-                except PermissionError:
-                    if not use_polkit():
+                except (PermissionError, PersistError) as exc:
+                    if isinstance(exc, ConfirmGateError) or not is_permission_error(exc):
                         raise
+                    if not use_polkit():
+                        g.needs_sudo = True
+                        if isinstance(exc, PermissionError):
+                            raise
+                        raise PermissionError(
+                            f"Cannot verify group installations. Run sudo {admin_cli()} persist-status."
+                        ) from exc
                     plan, polkit_planned = _polkit_preflight_group(edits, previous_ids, removals)
-            review = reviews.group_review(entries, plan, removals=removals)
             if dry:
+                review = reviews.group_review(entries, plan, removals=removals)
                 planned = polkit_planned if polkit_planned is not None else [
                     {
                         "connector": edit.connector,
@@ -409,8 +523,10 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                     for edit in edits
                 ]
                 return jsonify(review_sha256=review, displays=planned, **echo)
-            if not matches(supplied, review):
-                abort(409, "The reviewed group changed. Check all displays again.")
+            if not via_polkit:
+                review = reviews.group_review(entries, plan, removals=removals, record=False)
+                if not matches(supplied, review):
+                    abort(409, "The reviewed group changed. Check all displays again.")
             if via_polkit:
                 reviews.check_many(entries, consume=False)
                 group_payload: dict[str, Any] = {
@@ -432,16 +548,18 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                     ]
                 try:
                     group_result = _polkit.invoke_persist_helper("persist_group", group_payload)
-                except _polkit.PolkitCancelledError:
-                    raise
-                except BaseException:
-                    with suppress(HTTPException):
-                        reviews.check_many(entries, consume=True)
+                except BaseException as exc:
+                    if not is_unlaunched_polkit_error(exc):
+                        with suppress(HTTPException):
+                            reviews.check_many(entries, consume=True)
+                        reviews.consume_group_plan(supplied)
                     raise
                 with suppress(HTTPException):
                     reviews.check_many(entries, consume=True)
+                reviews.consume_group_plan(supplied)
                 return jsonify(**group_result)
             reviews.check_many(entries, consume=True)
+            reviews.consume_group_plan(supplied)
             results = persist.install_group(
                 edits, previous_ids=previous_ids, review_sha256=plan, confirm=True, **options,
             )
@@ -465,7 +583,27 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
         if supplied is not None:
             via_polkit = privilege_or_polkit("unpersist")
         with trials.reserve(connectors):
-            plan = persist.preflight_removal(installations)
+            try:
+                plan = persist.preflight_removal(installations)
+            except (PermissionError, PersistError) as exc:
+                if isinstance(exc, ConfirmGateError) or not is_permission_error(exc):
+                    raise
+                if not use_polkit():
+                    g.needs_sudo = True
+                    if isinstance(exc, PermissionError):
+                        raise
+                    raise PermissionError(
+                        f"Cannot read installation records. Check access with sudo {admin_cli()} persist-status."
+                    ) from exc
+                if supplied is not None and via_polkit:
+                    stored_removal_plan = reviews.lookup_removal_plan(supplied)
+                    plan = (
+                        stored_removal_plan
+                        if stored_removal_plan is not None
+                        else _polkit_preflight_removal(installations)
+                    )
+                else:
+                    plan = _polkit_preflight_removal(installations)
             if supplied is None:
                 review = reviews.removal_review(installations, plan, None)
                 return jsonify(installations=rows, review_sha256=review)
@@ -479,11 +617,10 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 }
                 try:
                     removal_result = _polkit.invoke_persist_helper("unpersist_group", removal_payload)
-                except _polkit.PolkitCancelledError:
-                    raise
-                except BaseException:
-                    with suppress(HTTPException):
-                        reviews.removal_review(installations, plan, supplied, consume=True)
+                except BaseException as exc:
+                    if not is_unlaunched_polkit_error(exc):
+                        with suppress(HTTPException):
+                            reviews.removal_review(installations, plan, supplied, consume=True)
                     raise
                 with suppress(HTTPException):
                     reviews.removal_review(installations, plan, supplied, consume=True)

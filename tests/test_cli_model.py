@@ -1132,3 +1132,11 @@ def test_model_actions_require_explicit_preview_and_digest_before_discovery(room
     for args in (room.install_args, room.remove_args):
         for flags in ([], ["--confirm"], ["--review-sha256", "a" * 64], ["--confirm", "--dry-run"]):
             assert main([*args, *flags]) == 64
+
+
+def test_default_roots_uses_effective_firmware_dir(monkeypatch, tmp_path):
+    ostree_fw = str(tmp_path / "etc" / "edid-wizard" / "firmware")
+    monkeypatch.setattr(_cli_model, "Paths", _paths.Paths)
+    monkeypatch.setattr(_cli_model, "effective_firmware_dir", lambda path: ostree_fw)
+    roots = _cli_model._default_roots()
+    assert roots.firmware == ostree_fw

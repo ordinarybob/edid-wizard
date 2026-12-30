@@ -1315,3 +1315,154 @@ def test_interrupted_journal_blocks_batch_but_leaves_unrelated_disconnected_owne
     assert page.locator(f'#guided-remove-group-list input[value="{ALT}"]').is_enabled()
     assert not page.locator("#guided-remove-group-list input:checked").count()
     assert not screen.bodies("/api/unpersist") and not screen.bodies("/api/confirm")
+
+
+def test_access_limited_shows_polkit_verify_deadline_and_confirm_fallback(display_page):  # noqa: F811
+    model, p = display_page, display_page.page
+    limited = _record(
+        pending_confirmation=True, apply_verified=False, state_label="access_limited",
+        verification_access_limited=True, access_notes=["Backup archive requires administrator access."],
+        issues=[], grace_deadline_seconds=420,
+    )
+    verified = _record(
+        pending_confirmation=True, apply_verified=True, state_label="active_matches_persisted",
+        verification_access_limited=False, access_notes=[], issues=[], grace_deadline_seconds=420,
+    )
+    model.status[PORT] = limited
+    model.read()
+    _status(p, "access_limited")
+    summary_body = p.locator("#status-summary-body").inner_text()
+    assert "Backup archive requires administrator access." in summary_body
+    assert "Verify with Polkit" in summary_body
+    assert p.locator("#status-persisted").inner_text() == "systemd · trial"
+    assert not any(body.get("elevate") for body in model.bodies(STATUS))
+
+    p.locator("#status-manage-btn").click()
+    verify_btn = p.locator("#guided-verify-polkit-btn")
+    assert verify_btn.is_visible() and verify_btn.is_enabled()
+    assert p.locator("#guided-confirm-btn").is_disabled()
+    notice = p.locator("#guided-recovery-notice").inner_text()
+    assert "Backup archive requires administrator access." in notice
+    assert "Verify with Polkit" in notice
+    assert "420 s" in notice and "60-second warning" in notice
+    p.locator("#guided-recovery-details summary").click()
+    assert f"sudo {admin_cli()} confirm {PORT} --installation-id {RECORD} --confirm" in (
+        p.locator("#guided-recovery-details code").all_inner_texts()
+    )
+
+    model.failures[STATUS] = (403, {"error": "Authentication was cancelled. No changes were made.",
+                                    "code": "polkit_cancelled"})
+    verify_btn.click()
+    p.locator("#status-text", has_text="Authentication was cancelled. No changes were made.").wait_for()
+    assert not p.locator("#warning-text").text_content()
+    assert p.locator("#modal-root").is_hidden()
+    assert verify_btn.is_visible() and verify_btn.is_enabled()
+    elevated = [body for body in model.bodies(STATUS) if body.get("elevate")]
+    assert elevated == [{"connector": PORT, "loaded_hex": DISPLAY.hex(), "elevate": True}]
+
+    del model.failures[STATUS]
+    model.replies[STATUS] = lambda body: {
+        "connector": body["connector"], **(verified if body.get("elevate") else limited),
+    }
+    verify_btn.click()
+    p.locator("#guided-confirm-btn:enabled").wait_for()
+    assert verify_btn.is_hidden()
+    _status(p, "trial_ready")
+    assert "420 s" in p.locator("#guided-recovery-details").inner_text()
+
+
+def test_verify_polkit_recovers_from_403_installations_listing(display_page):  # noqa: F811
+    model, p = display_page, display_page.page
+    model.failures["/api/installations"] = (403, {"error": "Cannot list installations"})
+    model.status[OWNER] = _record(
+        pending_confirmation=True, apply_verified=False, state_label="access_limited",
+        verification_access_limited=True, access_notes=["Backup access restricted."], issues=[],
+    )
+
+    def verify_list(body):
+        model.failures.pop("/api/installations", None)
+        return {"connectors": [OWNER]}
+
+    model.replies["/api/installations/verify"] = verify_list
+    p.evaluate("EDIDWIZ.statusBar.refresh()")
+    p.locator("#guided-heading-5").click()
+    verify_btn = p.locator("#guided-verify-polkit-btn")
+    assert verify_btn.is_visible() and verify_btn.is_enabled()
+    verify_btn.click()
+    p.locator(f'#guided-recovery-select option[value="{OWNER}"]').wait_for(state="attached")
+    assert model.bodies("/api/installations/verify") == [{}]
+    assert not any(body.get("elevate") for body in model.bodies(STATUS))
+
+
+def test_install_failed_surfaces_errors_and_rollback_details(display_page):  # noqa: F811
+    model = display_page
+    _installer(model)
+    p = _edit(model)
+    p.locator("#guided-persist-btn").click()
+    p.locator("#persist-check").click()
+    p.locator("#persist-confirm").wait_for()
+    model.failures[PERSIST] = (500, {
+        "error": "Installation failed. Check its status and recovery details.",
+        "code": "install_failed",
+        "rolled_back": True,
+        "errors": ["initramfs rebuild exited 1", "missing edid firmware"],
+    })
+    p.locator("#persist-confirm").click()
+    alert = p.get_by_role("alertdialog")
+    alert.wait_for()
+    text = alert.inner_text()
+    assert "Rollback reported" in text
+    assert "initramfs rebuild exited 1" in text
+    assert "missing edid firmware" in text
+
+
+@pytest.mark.parametrize("cancel_stage", ["none", "dry_run", "confirm"])
+def test_group_boot_review_discloses_deadline_and_handles_polkit_cancel_calmly(display_page, cancel_stage):  # noqa: F811
+    model, p = display_page, display_page.page
+    route = "/api/persist-group"
+    for connector in (PORT, ALT):
+        p.evaluate("""async name => {
+            const w = EDIDWIZ.workspace;
+            await w.loadConnector(name);
+            await w.commit(await w.prepare([{type: "set_base_features", params: {gamma: 2.4}}]));
+        }""", connector)
+    p.locator("#drafts-btn").click()
+    boxes = p.locator("#modal-root[open] .workspace-draft input[type=checkbox]")
+    boxes.nth(0).check()
+    boxes.nth(1).check()
+    p.locator("#drafts-review").click()
+    p.locator("#check-group-boot").wait_for()
+
+    if cancel_stage == "dry_run":
+        model.failures[route] = (403, {"error": "Authentication was cancelled. No changes were made.",
+                                       "code": "polkit_cancelled"})
+        p.locator("#check-group-boot").click()
+        p.locator("#status-text", has_text="Authentication was cancelled. No changes were made.").wait_for()
+        assert not p.locator("#warning-text").text_content()
+        assert p.locator("#modal-root").is_hidden()
+        return
+
+    digest = "ab" * 32
+    model.replies[route] = lambda body: {
+        "review_sha256": digest,
+        "displays": [
+            {"connector": name, "paths": [f"/simulated/{name}.bin", f"/simulated/{name}.service"]}
+            for name in (PORT, ALT)
+        ],
+    }
+    p.locator("#check-group-boot").click()
+    p.locator("#confirm-group-boot").wait_for()
+    dialog_text = p.locator("#modal-body").inner_text()
+    assert "There is no countdown." not in dialog_text
+    assert "5-minute (300 s)" in dialog_text and "60-second warning" in dialog_text
+
+    if cancel_stage == "confirm":
+        model.failures[route] = (403, {"error": "Authentication was cancelled. No changes were made.",
+                                       "code": "polkit_cancelled"})
+        p.locator("#confirm-group-boot").click()
+        p.locator("#status-text", has_text="Authentication was cancelled. No changes were made.").wait_for()
+        assert not p.locator("#warning-text").text_content()
+        assert p.locator("#modal-root").is_hidden()
+    else:
+        p.keyboard.press("Escape")
+        p.locator("#modal-root").wait_for(state="hidden")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import shlex
 import sys
@@ -163,7 +164,7 @@ def cmd_write(args: argparse.Namespace) -> int:
 
     if trial:
         assert seconds is not None and word is not None
-        trial_extra: dict[str, Any] = {"trial_timeout": float(seconds) + 45.0}
+        trial_extra: dict[str, Any] = {"trial_timeout": float(seconds)}
         if clear_q:
             trial_extra["clear_quarantine"] = True
         with system.write_trial(
@@ -256,7 +257,7 @@ def cmd_write_group(args: argparse.Namespace) -> int:
         print(review_hint(review))
         return preview_exit(args)
     with system.write_group_trial(
-        edits, confirm=True, backup_dir=args.backup_dir, trial_timeout=float(seconds) + 45.0,
+        edits, confirm=True, backup_dir=args.backup_dir, trial_timeout=float(seconds),
     ) as (snapshots, keep):
         for snapshot in snapshots:
             print(snapshot.connector)
@@ -565,7 +566,12 @@ def _reprobe_group(
         raise UsageError("An interactive terminal is required to test staged overrides")
     kept = True
     paths = {}
-    with system.reprobe_group(reviews, confirm=True, backup_dir=backup) as (refreshed, snapshots, keep):
+    reprobe_extra: dict[str, Any] = {}
+    if trial and "trial_timeout" in inspect.signature(system.reprobe_group).parameters:
+        reprobe_extra["trial_timeout"] = float(seconds)
+    with system.reprobe_group(
+        reviews, confirm=True, backup_dir=backup, **reprobe_extra,
+    ) as (refreshed, snapshots, keep):
         for snapshot in snapshots:
             path = str(snapshot.backup_path.absolute())
             paths[snapshot.connector] = path
@@ -662,6 +668,7 @@ def cmd_reprobe(args: argparse.Namespace) -> int:
         with system.write_trial(
             connector, staged, confirm=True, activate=True, backup_dir=args.backup_dir,
             expected_original=current.original, expected_override=staged, reprobe=reviewed,
+            trial_timeout=float(seconds),
         ) as (snapshot, keep):
             path = str(snapshot.backup_path.absolute())
             if as_json:

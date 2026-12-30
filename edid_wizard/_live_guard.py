@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import subprocess
-import sys
+import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -19,6 +19,13 @@ logger = get_logger(__name__)
 
 DEFAULT_RUNTIME_DIR = "/run/edid-wizard"
 DEFAULT_VOLATILE_RULES_DIR = "/run/udev/rules.d"
+_DISCONNECT_DEBOUNCE_SECONDS = 0.25
+
+
+def _validate_udev_token(label: str, value: str) -> str:
+    if not value or any(ch.isspace() or ch in {'"', "'", "\\", "\0"} for ch in value):
+        raise ValueError(f"Unsafe {label} for udev rule (contains whitespace or metacharacters): {value!r}")
+    return value
 
 
 def _resolve_dirs(
@@ -67,15 +74,18 @@ def render_live_guard_rule(
 ) -> str:
     validate_connector(connector)
     card = extract_card_number(connector)
-    pkg_root = str(Path(__file__).resolve().parents[1])
+    pkg_root = _validate_udev_token("pkg_root", str(Path(__file__).resolve().parents[1]))
+    safe_python = _validate_udev_token("python_path", python_path)
+    safe_runtime_dir = _validate_udev_token("runtime_dir", os.path.abspath(runtime_dir))
+    safe_rules_dir = _validate_udev_token("volatile_rules_dir", os.path.abspath(volatile_rules_dir))
     cmd = (
-        f"/usr/bin/env PYTHONPATH={pkg_root} {python_path} -s -B -m edid_wizard _live-udev-guard {connector} "
-        f"--runtime-dir={os.path.abspath(runtime_dir)} "
-        f"--volatile-rules-dir={os.path.abspath(volatile_rules_dir)}"
+        f"/usr/bin/env PYTHONPATH={pkg_root} {safe_python} -s -B -m edid_wizard _live-udev-guard {connector} "
+        f"--runtime-dir={safe_runtime_dir} "
+        f"--volatile-rules-dir={safe_rules_dir}"
     )
     return (
         "# Volatile EDID Wizard live override disconnect/swap guard (auto-cleared on reboot)\n"
-        f'ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card{card}", RUN+="{cmd}"\n'
+        f'ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card{card}", ENV{{HOTPLUG}}=="1", RUN+="{cmd}"\n'
     )
 
 
@@ -116,11 +126,14 @@ def arm_live_override_guard(
             from .persist._state import boot_python
 
             interpreter = boot_python()
-        except Exception:
-            candidate = os.path.abspath(sys.executable)
-            if not Path(candidate).is_file():
-                return False
-            interpreter = candidate
+        except Exception as exc:
+            logger.warning(
+                "Skipping volatile live-override udev guard for %s because the interpreter or package path "
+                "is not trusted for root hotplug execution: %s",
+                connector,
+                exc,
+            )
+            return False
 
     identity_hex = system._display_identity(original).hex()
     applied_identity_hex = system._display_identity(applied).hex()
@@ -138,12 +151,16 @@ def arm_live_override_guard(
         )
         + "\n"
     ).encode("utf-8")
-    rule_body = render_live_guard_rule(
-        connector,
-        interpreter,
-        runtime_dir=str(run_root),
-        volatile_rules_dir=str(rules_root),
-    ).encode("utf-8")
+    try:
+        rule_body = render_live_guard_rule(
+            connector,
+            interpreter,
+            runtime_dir=str(run_root),
+            volatile_rules_dir=str(rules_root),
+        ).encode("utf-8")
+    except ValueError as exc:
+        logger.warning("Skipping volatile live-override udev guard for %s: %s", connector, exc)
+        return False
     try:
         (run_root / "live").mkdir(parents=True, exist_ok=True)
         rules_root.mkdir(parents=True, exist_ok=True)
@@ -230,21 +247,34 @@ def run_live_udev_guard(
             return "retained"
 
         if status_bytes == b"disconnected\n":
-            endpoint.send(None)
-            disarm_live_override_guard(
-                connector, runtime_dir=str(run_root), volatile_rules_dir=str(rules_root), reload_rules=False,
-            )
-            return "cleared-on-disconnect"
+            time.sleep(_DISCONNECT_DEBOUNCE_SECONDS)
+            try:
+                status_bytes = _read_file(status_path, 64)
+            except (OSError, ValueError):
+                return "retained"
+            if status_bytes == b"disconnected\n":
+                recheck_slot = endpoint.read()
+                if recheck_slot is None or hashlib.sha256(recheck_slot).hexdigest() != applied_sha256:
+                    disarm_live_override_guard(
+                        connector, runtime_dir=str(run_root), volatile_rules_dir=str(rules_root), reload_rules=False,
+                    )
+                    return "superseded"
+                endpoint.send(None)
+                disarm_live_override_guard(
+                    connector, runtime_dir=str(run_root), volatile_rules_dir=str(rules_root), reload_rules=False,
+                )
+                return "cleared-on-disconnect"
 
         if status_bytes == b"connected\n":
             reported = endpoint.recovery_property()
             if reported:
                 allowed_ids = {baseline_identity, str(state.get("applied_identity_hex", baseline_identity))}
+                reported_id: str | None
                 try:
                     reported_id = system._display_identity(reported).hex()
                 except ValueError:
-                    reported_id = baseline_identity
-                if reported_id not in allowed_ids:
+                    reported_id = None
+                if reported_id is None or reported_id not in allowed_ids:
                     endpoint.send(None)
                     with suppress(OSError, ValueError):
                         endpoint.detect(None, expected_current=(reported, b""))
@@ -254,5 +284,5 @@ def run_live_udev_guard(
                         volatile_rules_dir=str(rules_root),
                         reload_rules=False,
                     )
-                    return "cleared-on-identity-change"
+                    return "cleared-on-identity-change" if reported_id is not None else "cleared-on-unreadable-edid"
     return "retained"

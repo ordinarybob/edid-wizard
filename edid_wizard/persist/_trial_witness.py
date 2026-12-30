@@ -76,6 +76,8 @@ def has_live_trial_witness(
         return False
     try:
         data = json.loads(path.read_bytes().decode("utf-8"))
+    except PermissionError:
+        raise
     except (OSError, UnicodeDecodeError, ValueError):
         return False
     return (

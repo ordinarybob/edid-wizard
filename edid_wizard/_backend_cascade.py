@@ -33,16 +33,22 @@ def probing_backends(
     *,
     on_probe_error: _ErrCb | None = None,
     on_construct_error: _ErrCb | None = None,
+    propagate_permission_errors: bool = False,
 ) -> Iterator[B]:
     """Yield an instance of every backend class whose probe() returns True.
 
-    Probe + constructor exceptions are swallowed; the hooks let callers
-    log at whatever level they want. Order matches ``backends``.
+    Probe + constructor exceptions are swallowed by default; the hooks let
+    callers log at whatever level they want. Set
+    ``propagate_permission_errors=True`` on preflight paths so
+    ``PermissionError`` can trigger privilege escalation (e.g. Polkit).
+    Order matches ``backends``.
     """
     for cls in backends:
         try:
             probed = cls.probe()
         except Exception as err:  # noqa: BLE001 — defensive
+            if propagate_permission_errors and isinstance(err, PermissionError):
+                raise
             if on_probe_error is not None:
                 on_probe_error(cls, err)
             continue
@@ -51,6 +57,8 @@ def probing_backends(
         try:
             yield cls()
         except Exception as err:  # noqa: BLE001 — defensive
+            if propagate_permission_errors and isinstance(err, PermissionError):
+                raise
             if on_construct_error is not None:
                 on_construct_error(cls, err)
             continue
@@ -61,6 +69,7 @@ def first_probing_backend(
     *,
     on_probe_error: _ErrCb | None = None,
     on_construct_error: _ErrCb | None = None,
+    propagate_permission_errors: bool = False,
 ) -> B | None:
     """Return the first backend instance whose probe() returns True.
 
@@ -71,6 +80,7 @@ def first_probing_backend(
         backends,
         on_probe_error=on_probe_error,
         on_construct_error=on_construct_error,
+        propagate_permission_errors=propagate_permission_errors,
     ):
         return backend
     return None

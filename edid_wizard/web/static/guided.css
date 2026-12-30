@@ -42,9 +42,9 @@
 #persist-status-bar #status-summary-body { color: var(--text-secondary); }
 #persist-status-bar #status-cell-summary { border-left: 3px solid var(--accent); }
 #persist-status-bar[data-state-label="status_fetch_failed"] #status-cell-summary,
-#persist-status-bar[data-state-label="access_limited"] #status-cell-summary,
 #persist-status-bar[data-state-label="mismatch_needs_investigation"] #status-cell-summary,
 #persist-status-bar[data-state-label="unbound"] #status-cell-summary { border-left-color: var(--error); }
+#persist-status-bar[data-state-label="access_limited"] #status-cell-summary,
 #persist-status-bar[data-state-label^="trial_"] #status-cell-summary { border-left-color: var(--warning); }
 #persist-status-bar[data-state-label="active_matches_persisted"] #status-cell-summary { border-left-color: var(--success); }
 #status-manage-btn { align-self: center; min-height: 2.35rem; white-space: normal; }

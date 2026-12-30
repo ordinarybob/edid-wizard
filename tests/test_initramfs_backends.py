@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -30,11 +29,11 @@ def _completed(returncode: int = 0, stdout: bytes = b"", stderr: bytes = b"") ->
 
 class TestDracutProbe:
     def test_probe_present(self) -> None:
-        with patch.object(shutil, "which", return_value="/usr/sbin/dracut"):
+        with patch("edid_wizard._subprocess.find_executable", return_value="/usr/sbin/dracut"):
             assert DracutBackend.probe() is True
 
     def test_probe_absent(self) -> None:
-        with patch.object(shutil, "which", return_value=None):
+        with patch("edid_wizard._subprocess.find_executable", return_value=None):
             assert DracutBackend.probe() is False
 
 
@@ -43,10 +42,13 @@ class TestDracutRegenerate:
         backend = DracutBackend(conf_d=str(tmp_path / "conf"))
         image = tmp_path / "initramfs-6.12.img"
         assert backend.bind_images((image,))
-        with patch(
-            "edid_wizard._initramfs_backends._run",
-            return_value=_completed(0),
-        ) as mock_run:
+        with (
+            patch.object(images._subproc, "find_executable", side_effect=lambda name: name),
+            patch(
+                "edid_wizard._initramfs_backends._run",
+                return_value=_completed(0),
+            ) as mock_run,
+        ):
             backend.regenerate()
         assert mock_run.call_args.args[0] == ["dracut", "--force", str(image), "6.12"]
 
@@ -110,16 +112,19 @@ class TestDracutRegisterFirmware:
 
 class TestUpdateInitramfsBackend:
     def test_probe_present(self) -> None:
-        with patch.object(shutil, "which", return_value="/usr/sbin/update-initramfs"):
+        with patch("edid_wizard._subprocess.find_executable", return_value="/usr/sbin/update-initramfs"):
             assert UpdateInitramfsBackend.probe() is True
 
     def test_regenerate_invokes_selected_kernel(self, tmp_path: Path) -> None:
         backend = UpdateInitramfsBackend(hooks_dir=str(tmp_path / "hooks"))
         assert backend.bind_images((tmp_path / "initrd.img-6.12",))
-        with patch(
-            "edid_wizard._initramfs_backends._run",
-            return_value=_completed(0),
-        ) as mock_run:
+        with (
+            patch.object(images._subproc, "find_executable", side_effect=lambda name: name),
+            patch(
+                "edid_wizard._initramfs_backends._run",
+                return_value=_completed(0),
+            ) as mock_run,
+        ):
             backend.regenerate()
         assert mock_run.call_args.args[0] == ["update-initramfs", "-u", "-k", "6.12", "-b", str(tmp_path)]
 
@@ -148,7 +153,7 @@ class TestUpdateInitramfsBackend:
 
 class TestMkinitcpioBackend:
     def test_probe_present(self) -> None:
-        with patch.object(shutil, "which", return_value="/usr/bin/mkinitcpio"):
+        with patch("edid_wizard._subprocess.find_executable", return_value="/usr/bin/mkinitcpio"):
             assert MkinitcpioBackend.probe() is True
 
     def test_regenerate_invokes_selected_preset(self, tmp_path: Path) -> None:
@@ -159,10 +164,13 @@ class TestMkinitcpioBackend:
         preset = tmp_path / "linux.preset"
         preset.write_text(f'PRESETS=("default")\ndefault_image="{image.as_posix()}"\n')
         assert backend.bind_images((image,))
-        with patch(
-            "edid_wizard._initramfs_backends._run",
-            return_value=_completed(0),
-        ) as mock_run:
+        with (
+            patch.object(images._subproc, "find_executable", side_effect=lambda name: name),
+            patch(
+                "edid_wizard._initramfs_backends._run",
+                return_value=_completed(0),
+            ) as mock_run,
+        ):
             backend.regenerate()
         assert mock_run.call_args.args[0] == ["mkinitcpio", "-p", str(preset)]
 
@@ -232,7 +240,7 @@ class TestMkinitcpioBackend:
 
 class TestBoosterBackend:
     def test_probe_present(self) -> None:
-        with patch.object(shutil, "which", return_value="/usr/bin/booster"):
+        with patch("edid_wizard._subprocess.find_executable", return_value="/usr/bin/booster"):
             assert BoosterBackend.probe() is True
 
     def test_regenerate_invokes_booster_build(self, tmp_path: Path) -> None:
@@ -242,10 +250,13 @@ class TestBoosterBackend:
         (modules / "6.12").mkdir(parents=True)
         (modules / "6.12" / "pkgbase").write_text("linux\n")
         backend = BoosterBackend(config_path=str(config), modules_dir=str(modules))
-        with patch(
-            "edid_wizard._initramfs_backends._run",
-            return_value=_completed(0),
-        ) as mock_run:
+        with (
+            patch.object(images._subproc, "find_executable", side_effect=lambda name: name),
+            patch(
+                "edid_wizard._initramfs_backends._run",
+                return_value=_completed(0),
+            ) as mock_run,
+        ):
             with pytest.raises(InitramfsRegenerateError, match="selected output"):
                 backend.regenerate()
             mock_run.assert_not_called()
@@ -1178,3 +1189,71 @@ class TestBoosterIsFirmwareFileRegistered:
         )
         backend = BoosterBackend(config_path=str(cfg))
         assert backend.is_firmware_file_registered(_FW_PATH) is True
+
+class TestE4InitramfsFixes:
+    def test_e4_6_sbin_resolution_in_probe_and_regenerate(self, tmp_path: Path) -> None:
+        image = tmp_path / "initrd.img-6.8.0-45-generic"
+        backend = UpdateInitramfsBackend(hooks_dir=str(tmp_path / "hooks"))
+        assert backend.bind_images((image,))
+        with patch.object(images._subproc, "find_executable", return_value="/usr/sbin/update-initramfs"):
+            assert UpdateInitramfsBackend.probe() is True
+            with patch.object(images, "_run", return_value=_completed(0)) as mock_run:
+                backend.regenerate()
+        assert mock_run.call_args.args[0][0] == "/usr/sbin/update-initramfs"
+
+    def test_e4_16_dracut_opensuse_debian_and_pop_os_update_initramfs(self, tmp_path: Path) -> None:
+        # openSUSE and Debian/Ubuntu dracut image names.
+        dracut = DracutBackend(conf_d=str(tmp_path / "dracut.conf.d"))
+        suse_img = tmp_path / "initrd-6.11.0-1-default"
+        deb_img = tmp_path / "initrd.img-6.8.0-45-generic"
+        assert dracut.bind_images((suse_img,))
+        assert dracut.target_kernel_releases() == ("6.11.0-1-default",)
+        assert dracut.bind_images((deb_img,))
+        assert dracut.target_kernel_releases() == ("6.8.0-45-generic",)
+
+        # Pop!_OS unversioned /EFI/Pop_OS-<uuid>/initrd.img paired with kernel HdrS header.
+        pop_dir = tmp_path / "EFI" / "Pop_OS-1234"
+        pop_dir.mkdir(parents=True)
+        pop_kernel = pop_dir / "vmlinuz.efi"
+        buf = bytearray(0x600)
+        buf[0x1F1] = 2
+        buf[0x202:0x206] = b"HdrS"
+        buf[0x20E:0x210] = (0x100).to_bytes(2, "little")
+        ver = b"6.9.3-76060903-generic (pop@build)\x00"
+        buf[0x300 : 0x300 + len(ver)] = ver
+        pop_kernel.write_bytes(bytes(buf))
+        pop_initrd = pop_dir / "initrd.img"
+        pop_initrd.write_bytes(b"initrd")
+        loader = Mock(spec=BootloaderBackend)
+        loader.boot_targets.return_value = (BootTarget(pop_kernel, pop_initrd, ()),)
+        update = UpdateInitramfsBackend(hooks_dir=str(tmp_path / "hooks"))
+        selected = images.select_image_backend(loader, [dracut, update])
+        assert selected is update
+        assert selected.target_kernel_releases() == ("6.9.3-76060903-generic",)
+
+    def test_e4_21_specific_errors_for_mkinitcpio_booster_and_selection(self, tmp_path: Path) -> None:
+        image = tmp_path / "linux.img"
+        preset = tmp_path / "linux.preset"
+        preset.write_text(
+            f'PRESETS=("default")\ndefault_image="{image.as_posix()}"\ndefault_uki="/efi/linux.efi"\n',
+            encoding="utf-8",
+        )
+        mk = MkinitcpioBackend(
+            conf_path=str(tmp_path / "mk.conf"),
+            conf_d=str(tmp_path / "mk.conf.d"),
+            presets_dir=str(tmp_path),
+        )
+        with pytest.raises(InitramfsRegenerateError, match="default_uki"):
+            mk.bind_images((image,))
+
+        booster_cfg = tmp_path / "booster.yaml"
+        booster_cfg.write_text("extra_files:\n  - /etc/foo\n", encoding="utf-8")
+        booster = BoosterBackend(config_path=str(booster_cfg))
+        with pytest.raises(InitramfsRegenerateError, match="extra_files: /path/a,/path/b"):
+            booster.register_firmware_file(_FW_PATH)
+
+        missing = tmp_path / "missing-initrd.img"
+        loader = Mock(spec=BootloaderBackend)
+        loader.boot_targets.return_value = (BootTarget(tmp_path / "vmlinuz", missing, ()),)
+        with pytest.raises(NoSupportedInitramfsError, match="missing-initrd.img"):
+            images.select_image_backend(loader, [DracutBackend(conf_d=str(tmp_path / "dr"))])

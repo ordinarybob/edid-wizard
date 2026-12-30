@@ -393,7 +393,7 @@ Architecture: all
 Maintainer: edid-wizard contributors <edid-wizard@users.noreply.github.com>
 Installed-Size: ${INSTALLED_SIZE_KB}
 Depends: python3 (>= 3.10), python3-flask (>= 3.0)
-Recommends: polkitd | policykit-1
+Recommends: pkexec, polkitd | policykit-1
 Homepage: https://github.com/ordinarybob/edid-wizard
 Description: Inspect and edit EDIDs and manage display overrides on Linux
  EDID Wizard inspects, validates, and edits display EDID binaries and

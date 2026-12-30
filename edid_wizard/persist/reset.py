@@ -21,7 +21,7 @@ from ._io import (
     regular_file,
     service_enabled,
 )
-from ._paths import Paths
+from ._paths import FIRMWARE_DIR, Paths, effective_firmware_dir
 from ._state import _MAX_STATE_ENTRIES, Installation, _state_entries, digest, read_installation
 from .firmware import FirmwareTarget
 from .oneshot import confirmed_oneshot, witnessed
@@ -219,9 +219,16 @@ def _review(
     return ResetReport(tuple(entries), key), verified
 
 
+def _default_roots() -> Paths:
+    resolved_fw = effective_firmware_dir(FIRMWARE_DIR)
+    if resolved_fw != FIRMWARE_DIR:
+        return Paths(firmware=resolved_fw)
+    return Paths()
+
+
 def preflight_reset_all(*, roots: Paths | None = None) -> ResetReport:
     """Read-only inventory. An unsafe or interrupted owner prevents approval of the set."""
-    roots = roots or Paths()
+    roots = roots or _default_roots()
     return _review(roots, _inventory(roots))[0]
 
 
@@ -232,7 +239,7 @@ def reset_all(*, confirm: bool = False, review_sha256: str, roots: Paths | None 
     if confirm is not True or not isinstance(review_sha256, str) or not re.fullmatch("[0-9a-f]{64}", review_sha256):
         raise ConfirmGateError("Reset requires explicit confirmation and the digest from reset-all --dry-run")
     require_root("reset-all")
-    roots = roots or Paths()
+    roots = roots or _default_roots()
     names = _inventory(roots)
     # Lock existing connectors in group order. A new connector is never authorized
     # by this digest. Avoid creating a directory or lock on an empty machine.

@@ -333,7 +333,11 @@ def test_update_initramfs_binds_each_local_release_once_and_rolls_back_both(tmp_
         (tmp_path / f"initrd.img-{release}").write_bytes(b"new contents")
         return subprocess.CompletedProcess(cmd, int(release == NEW), b"", b"failed on second image")
 
-    with patch.object(images, "_run", side_effect=build), pytest.raises(InitramfsRegenerateError, match="second image"):
+    with (
+        patch.object(images._subproc, "find_executable", side_effect=lambda name: name),
+        patch.object(images, "_run", side_effect=build),
+        pytest.raises(InitramfsRegenerateError, match="second image"),
+    ):
         selected.regenerate()
     assert rebuilt == [OLD, NEW]
     assert {name: (tmp_path / name).read_bytes() for name in original} == original

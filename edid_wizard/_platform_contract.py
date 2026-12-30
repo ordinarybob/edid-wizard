@@ -18,7 +18,9 @@ LIMINE_CONF_CANDIDATES: tuple[str, ...] = (
     "/boot/limine.conf",
     "/boot/limine/limine.conf",
     "/boot/efi/limine.conf",
+    "/boot/efi/limine/limine.conf",
     "/efi/limine.conf",
+    "/efi/limine/limine.conf",
 )
 REFIND_LINUX_CONF_PATH = "/boot/refind_linux.conf"
 REFIND_CONF_CANDIDATES: tuple[str, ...] = (

@@ -71,7 +71,20 @@ def atomic_write(
                     if owner is not None and (staged.st_uid, staged.st_gid) != owner:
                         os.fchown(fd, *owner)
                     if stat.S_IMODE(staged.st_mode) != mode:
-                        os.fchmod(fd, mode)
+                        try:
+                            os.fchmod(fd, mode)
+                        except OSError as exc:
+                            # On vfat ESPs mounted with umask=0077 (without quiet), fchmod can
+                            # raise EPERM/EOPNOTSUPP even for root and files present mode 0o700
+                            # (owner rwx). Tolerate only when creating a new file whose mode adds
+                            # at most owner-execute (0o100) and zero group/other/special bits —
+                            # never weaken a 0o600 secret.
+                            if not (
+                                original is None
+                                and exc.errno in (errno.EPERM, errno.EOPNOTSUPP)
+                                and (stat.S_IMODE(staged.st_mode) & ~(mode | 0o100)) == 0
+                            ):
+                                raise
                 os.fsync(fd)
                 stream.seek(0)
                 if stream.read(len(data) + 1) != data:

@@ -1146,10 +1146,10 @@ class TestAutoSelectMethod:
             raise FileNotFoundError("not found")
 
         monkeypatch.setattr(subprocess, "run", side_effect)
-        # shutil.which returns None for every bootloader/initramfs tool
+        # find_executable returns None for every bootloader/initramfs tool
         # in the unit-test env, so the cascades will all fail.
         monkeypatch.setattr(
-            "edid_wizard._bootloader_backends.shutil.which",
+            "edid_wizard._subprocess.find_executable",
             lambda name: None,
         )
         monkeypatch.setattr(

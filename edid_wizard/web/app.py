@@ -11,6 +11,7 @@ from flask import Flask, Response, abort, g, jsonify, render_template, request, 
 
 from .. import _extra_bootloaders, _immutable, _polkit, _signal, editor, interchange, persist, system
 from .._errors import PersistError
+from .._logging import get_logger
 from .._naming import validate_connector
 from ..diff import compare_documents
 from ..format import hex_dump
@@ -31,9 +32,11 @@ from ._http import (
     flag,
     group_entries,
     hex_data,
+    is_permission_error,
     owner,
     privilege_or_polkit,
     protect,
+    use_polkit,
 )
 from ._http import LocalRequestHandler as LocalRequestHandler
 from ._http import privilege as privilege
@@ -431,6 +434,7 @@ def _trial_response(trial: Trial, decision: str = "status", *, wait: bool = Fals
 
 
 _PROFILE_BASELINE = "Open an independent original EDID to resolve or export checked default blocks."
+logger = get_logger(__name__)
 
 
 def _host_environment_info() -> dict[str, Any] | None:
@@ -490,8 +494,19 @@ def create_app() -> Flask:
             # independently verified replacement is a separate action.
             try:
                 replacement = validate_delivery(connector, original, edid.raw)
-            except (OSError, ValueError, PersistError):
+            except (OSError, ValueError, PersistError) as exc:
                 replacement = None
+                if is_permission_error(exc):
+                    logger.warning("Cannot check replacement owner on %s without administrator access", connector)
+                    review["replacement_check_limited"] = True
+                    review["replacement_check_error"] = (
+                        "Administrator verification is required to check this edit against the saved original."
+                    )
+                elif not isinstance(exc, ValueError):
+                    logger.warning("Replacement check failed on %s: %s", connector, type(exc).__name__)
+                    review["replacement_check_error"] = (
+                        "Could not check whether this edit can replace the active installation."
+                    )
             if replacement:
                 review["replacement_id"] = replacement
         prior = None
@@ -571,8 +586,10 @@ def create_app() -> Flask:
 
     @app.get("/api/capabilities")
     def api_capabilities() -> Response:
+        polkit_info = _polkit.polkit_status()
         return jsonify(
             polkit_available=_polkit.is_polkit_available(),
+            polkit_reason=polkit_info.reason,
             is_root=bool(hasattr(os, "geteuid") and os.geteuid() == 0),
             can_shutdown=callable(app.config.get("EDID_WIZARD_SHUTDOWN")),
             host_environment=_host_environment_info(),
@@ -626,7 +643,13 @@ def create_app() -> Flask:
     def api_override_status() -> Response:
         data = source_request()
         connector = data["connector"]
-        current = system.override_status(connector, allow_empty=True)
+        try:
+            current = system.override_status(connector, allow_empty=True)
+        except PermissionError:
+            if use_polkit():
+                return jsonify(**_polkit.invoke_override_status_helper(connector, sha256=data.get("sha256")))
+            g.needs_sudo = True
+            raise
         result = current.summary(connector)
         if "sha256" in data:
             if current.override is None or result["override_sha256"] != data["sha256"]:
@@ -640,7 +663,34 @@ def create_app() -> Flask:
         data = source_request(installation=True)
         connector = data["connector"]
         # Only the status check knows whether the backup and its owner still verify.
-        state = persist.get_persistence_status(connector, include_pre_install=True)
+        try:
+            state = persist.get_persistence_status(connector, include_pre_install=True)
+        except (PermissionError, PersistError) as exc:
+            if not is_permission_error(exc):
+                raise
+            if use_polkit():
+                return jsonify(
+                    **_polkit.invoke_installation_original_helper(
+                        connector, data["installation_id"], data["sha256"],
+                    )
+                )
+            g.needs_sudo = True
+            if isinstance(exc, PermissionError):
+                raise
+            raise PermissionError("Administrator access is required to read the saved backup.") from exc
+        if not state.get("pre_install_hex") and (
+            state.get("state_label") == "access_limited"
+            or state.get("backup_access_limited")
+            or state.get("owner_unreadable")
+        ):
+            if use_polkit():
+                return jsonify(
+                    **_polkit.invoke_installation_original_helper(
+                        connector, data["installation_id"], data["sha256"],
+                    )
+                )
+            g.needs_sudo = True
+            raise PermissionError("Administrator access is required to read the saved backup.")
         if (not state.get("pre_install_hex") or state["installation_id"] != data["installation_id"]
                 or state["pre_install_sha256"] != data["sha256"]):
             abort(409, "The installation changed or its backup is unavailable. Refresh the installation status.")

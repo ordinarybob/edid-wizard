@@ -46,12 +46,19 @@ def _compute_state_label(
     return "persisted_pending_reboot"
 
 
-def _status_baseline(record: Installation, issues: list[str]) -> tuple[bytes | None, bool | None]:
+def _add_note(target: list[str], message: str) -> None:
+    if message not in target:
+        target.append(message)
+
+
+def _status_baseline(
+    record: Installation, issues: list[str], access_notes: list[str],
+) -> tuple[bytes | None, bool | None]:
     try:
         return record.baseline(), True
     except PersistError as error:
         if isinstance(error.__cause__, PermissionError):
-            issues.append("Cannot verify the backup. Run persist-status as administrator.")
+            _add_note(access_notes, "Cannot verify the backup. Run persist-status as administrator.")
             return None, None
         issues.append(str(error))
         return None, False
@@ -74,6 +81,7 @@ def get_persistence_status(
 
     validate_connector(connector)
     issues: list[str] = []
+    access_notes: list[str] = []
     firmware_dir = effective_firmware_dir(firmware_dir)
     roots = Paths(state=state_dir, firmware=firmware_dir, overrides=edid_dir, rules=rules_dir, services=service_dir)
     record = None
@@ -189,16 +197,27 @@ def get_persistence_status(
     releases: tuple[str, ...] = ()
     managed_fw = bool(record and record.method == "firmware" and not record.rehearsal)
     runtime: bool | None = None
+    fw_access_limited = False
+    recovery_access_limited = False
     if managed_fw:
         # A hotplug or a second GPU can invalidate a previously unique selector.
         try:
             check_firmware_selector(connector)
+        except PermissionError:
+            fw_access_limited = True
+            _add_note(access_notes, "Cannot verify firmware selector. Run persist-status as administrator.")
         except (OSError, ValueError) as exc:
             issues.append(str(exc))
         try:
             runtime = running_firmware_mapping(arg)
             if runtime is not None and current is not None and runtime != current:
                 issues.append("The running DRM firmware selection differs from the boot command line")
+        except PermissionError:
+            fw_access_limited = True
+            _add_note(
+                access_notes,
+                "Cannot verify the running DRM firmware parameter. Run persist-status as administrator.",
+            )
         except OSError as exc:
             issues.append(f"Cannot verify the running DRM firmware parameter: {exc}")
     try:
@@ -214,32 +233,58 @@ def get_persistence_status(
             loader = _resolve_status_bootloader_backend()
             builder = _resolve_status_initramfs_backend()
     except Exception as exc:
-        issues.append(f"Cannot resolve the installed firmware backends: {exc}")
+        if isinstance(exc, PermissionError) or isinstance(exc.__cause__, PermissionError):
+            fw_access_limited = True
+            _add_note(
+                access_notes,
+                "Cannot inspect bootloader or boot image files. Run persist-status as administrator.",
+            )
+        else:
+            issues.append(f"Cannot resolve the installed firmware backends: {exc}")
     if loader:
         try:
             future = loader.has_kernel_arg(arg)
         except Exception as exc:
-            issues.append(f"Unknown next-boot mapping: {exc}")
+            if isinstance(exc, PermissionError) or isinstance(exc.__cause__, PermissionError):
+                fw_access_limited = True
+                _add_note(access_notes, "Unknown next-boot mapping. Run persist-status as administrator.")
+            else:
+                issues.append(f"Unknown next-boot mapping: {exc}")
         try:
             recovery = bool(loader.has_recovery_entry())
         except Exception as exc:
-            issues.append(f"Unknown recovery status: {exc}")
+            if isinstance(exc, PermissionError) or isinstance(exc.__cause__, PermissionError):
+                recovery_access_limited = True
+                _add_note(access_notes, "Unknown recovery status. Run persist-status as administrator.")
+            else:
+                issues.append(f"Unknown recovery status: {exc}")
     if builder:
         try:
             snippet = builder.is_firmware_file_registered(str(fw))
             if managed_fw and snippet and has_fw:
                 image = builder.verify_firmware_file(str(fw))
         except Exception as exc:
-            issues.append(f"Cannot verify firmware image: {exc}")
+            if isinstance(exc, PermissionError) or isinstance(exc.__cause__, PermissionError):
+                fw_access_limited = True
+                _add_note(access_notes, "Cannot verify firmware image. Run persist-status as administrator.")
+            else:
+                issues.append(f"Cannot verify firmware image: {exc}")
     if managed_fw and has_fw and releases:
         try:
             _check_search_order(fw, releases, builder)
         except PersistError as exc:
-            issues.append(str(exc))
+            if isinstance(exc.__cause__, PermissionError):
+                fw_access_limited = True
+                _add_note(access_notes, "Cannot check firmware search order. Run persist-status as administrator.")
+            else:
+                issues.append(str(exc))
     ready = bool(managed_fw and has_fw and future and snippet and image and persisted and kernel_support)
-    if managed_fw and not ready:
+    if managed_fw and not ready and not (
+        fw_access_limited and has_fw and persisted and kernel_support is True
+        and future is not False and snippet is not False and image is not False
+    ):
         issues.append("Next-boot firmware configuration or image could not be verified")
-    if managed_fw and loader and loader.supports_recovery_entry and not recovery:
+    if managed_fw and loader and loader.supports_recovery_entry and not recovery and not recovery_access_limited:
         issues.append("Firmware recovery entry could not be verified")
     if current and not has_fw and not unmanaged_firmware_issue:
         issues.append("The running kernel has a mapping but no stored firmware file was verified")
@@ -268,7 +313,7 @@ def get_persistence_status(
     elif record:
         # Read the recovery archive after service checks. A group replacement
         # also depends on its predecessor's archive throughout the trial.
-        baseline, backup_verified = _status_baseline(record, issues)
+        baseline, backup_verified = _status_baseline(record, issues, access_notes)
     if record and persisted and not record.rehearsal:
         try:
             installed = bytes.fromhex(persisted)
@@ -283,7 +328,11 @@ def get_persistence_status(
                 system.validate_connector_candidate(connector, baseline, installed)
         except PermissionError:
             active = False
-            issues.append("Cannot verify the live EDID with current permissions. Run persist-status as administrator.")
+            _add_note(
+                access_notes,
+                "Cannot verify the debugfs override slot with current permissions. "
+                "Run persist-status as administrator.",
+            )
         except (OSError, ValueError) as exc:
             active = False
             issues.append(f"Cannot verify the installed EDID and display: {exc}")
@@ -307,8 +356,10 @@ def get_persistence_status(
     try:
         members = pending_group(roots)
     except PermissionError:
-        if restricted not in issues:
-            issues.append(restricted)
+        _add_note(
+            access_notes,
+            "Cannot inspect the group transaction journal. Run persist-status as administrator.",
+        )
         if present(roots.journal("group")):
             transaction_pending = True
             group_recovery_path = str(roots.journal("group"))
@@ -328,13 +379,24 @@ def get_persistence_status(
         if reload_id:
             issues.append(f"Previous files restored. Retry the failed service reload for {connector}.")
         else:
-            transaction_pending = True
-            issues.append(f"Operation in progress or interrupted. Recovery record: {roots.journal(connector)}")
+            journal_path = roots.journal(connector)
+            try:
+                with journal_path.open("rb"):
+                    pass
+            except PermissionError:
+                _add_note(
+                    access_notes,
+                    f"Cannot inspect transaction journal {journal_path}. Run persist-status as administrator.",
+                )
+                transaction_pending = True
+            else:
+                transaction_pending = True
+                issues.append(f"Operation in progress or interrupted. Recovery record: {journal_path}")
 
     # A DRM or kernel lookup can outlive the current archive or the previous
     # generation required for recovery. Recheck before offering the original.
     if record and not record.rehearsal and not issues:
-        baseline, backup_verified = _status_baseline(record, issues)
+        baseline, backup_verified = _status_baseline(record, issues, access_notes)
     if record and record.oneshot:
         pending = record.activation != "confirmed"
         try:
@@ -358,13 +420,25 @@ def get_persistence_status(
                 else:
                     # A competing writer or firmware mapping can appear during display and service checks.
                     record.check_live_writer()
+        except PermissionError:
+            _add_note(
+                access_notes,
+                "Cannot recheck the installation with current permissions. Run persist-status as administrator.",
+            )
         except (OSError, ValueError, PersistError) as exc:
-            issues.append(f"Cannot recheck the installation: {exc}")
+            if isinstance(exc.__cause__, PermissionError):
+                _add_note(
+                    access_notes,
+                    "Cannot recheck the installation with current permissions. Run persist-status as administrator.",
+                )
+            else:
+                issues.append(f"Cannot recheck the installation: {exc}")
 
-    valid = bool(record and not issues and not record.rehearsal)
+    valid = bool(record and not issues and not access_notes and not record.rehearsal)
     # Never offer a backup from an incomplete, changing or unconfirmed installation.
     pre_install = baseline if valid and not pending and not transaction_pending and not reload_id else None
-    if owner_unreadable and issues == [restricted]:
+    verification_access_limited = bool(access_notes and not issues)
+    if (owner_unreadable and issues == [restricted]) or verification_access_limited:
         label = "access_limited"
     elif issues:
         label = "mismatch_needs_investigation"
@@ -373,6 +447,11 @@ def get_persistence_status(
         label = "oneshot_consumed"
     else:
         label = _compute_state_label(persisted, effective if active else None, loaded_hex)
+    grace_deadline: dict[str, int] = {}
+    if record and record.grace and pending:
+        from .grace import _deadline_seconds
+
+        grace_deadline["grace_deadline_seconds"] = _deadline_seconds()
     host_env_dict: dict[str, Any] | None
     try:
         host_env_dict = detect_host_environment().to_dict()
@@ -399,6 +478,9 @@ def get_persistence_status(
         **({"pre_install_hex": pre_install.hex()} if include_pre_install and pre_install is not None else {}),
         "backup_path": str(record.backup) if record and not record.rehearsal else None,
         "issues": issues,
+        "access_notes": access_notes,
+        "verification_access_limited": verification_access_limited,
+        **grace_deadline,
         "firmware_edid": has_fw,
         "firmware_edid_path": str(fw) if has_fw else None,
         "firmware_kernel_arg_current_boot": current,

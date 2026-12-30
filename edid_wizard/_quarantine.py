@@ -108,12 +108,23 @@ def check_not_quarantined(
         return
     digest = hashlib.sha256(candidate).hexdigest()
     reason = "previous activation failure"
+    permission_denied = False
     try:
         data = json.loads(path.read_bytes().decode("utf-8"))
-        if isinstance(data, dict) and data.get("candidate_sha256") == digest and isinstance(data.get("reason"), str):
-            reason = data["reason"]
+        if isinstance(data, dict) and data.get("candidate_sha256") == digest:
+            raw_reason = data.get("reason")
+            if isinstance(raw_reason, str):
+                reason = raw_reason
+    except PermissionError:
+        permission_denied = True
     except (OSError, UnicodeDecodeError, ValueError):
         pass
+    if permission_denied:
+        raise ValueError(
+            f"Candidate EDID {digest[:16]} is quarantined on {connector}, and the quarantine marker at {path} "
+            "requires administrator privileges (sudo) to inspect its failure reason. "
+            "Re-run with sudo to inspect it, or pass --clear-quarantine to test again."
+        )
     raise ValueError(
         f"Candidate EDID {digest[:16]} is quarantined on {connector} after {reason}. "
         "Review timings and link limits before retrying, or pass --clear-quarantine to test again."

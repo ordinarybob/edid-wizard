@@ -11,7 +11,6 @@
         const running = new Set(["starting", "pending", "keeping", "reverting"]);
         const signalStates = new Set(["pending", "kept", "reverted"]);
         const finishedSignalStates = new Set(["kept", "reverted", "failed"]);
-        const polkitCancelledTitle = "Authentication cancelled";
         const polkitCancelledMessage = "Authentication was cancelled. No changes were made.";
         const messages = {
             starting: "Waiting for Linux to report the new EDID.",
@@ -49,9 +48,8 @@
             return error?.data?.code === "polkit_cancelled";
         }
 
-        async function showPolkitCancelled() {
+        function showPolkitCancelled() {
             notify(polkitCancelledMessage);
-            await ui.dialog({title: polkitCancelledTitle, message: polkitCancelledMessage});
         }
 
         function hasSignalData(item) {
@@ -210,7 +208,7 @@
             } catch (error) {
                 if (isPolkitCancelled(error)) {
                     cancelled = true;
-                    await showPolkitCancelled();
+                    showPolkitCancelled();
                     return;
                 }
                 if (submitted) error.message += " Check the picture and current state before making another change.";
@@ -510,7 +508,7 @@
                 await mutation("/api/trial", {trial_id: id, decision, shortcut});
             } catch (error) {
                 if (isPolkitCancelled(error)) {
-                    await showPolkitCancelled();
+                    showPolkitCancelled();
                     return;
                 }
                 throw error;
@@ -621,7 +619,16 @@
                 });
             }
 
-            const plan = await post(route, {...payload, dry_run: true});
+            let plan;
+            try {
+                plan = await post(route, {...payload, dry_run: true});
+            } catch (error) {
+                if (isPolkitCancelled(error)) {
+                    showPolkitCancelled();
+                    return;
+                }
+                throw error;
+            }
             checkGroup(sources, removals);
             const review_sha256 = plan?.review_sha256;
             if (typeof review_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(review_sha256))
@@ -665,11 +672,12 @@
                 wide: true, content,
                 message: "No display changes now. " + (mixed ? "Removing an override stops it loading at startup. " +
                     "Earlier installations will not be restored for removed overrides. Existing backups stay unchanged. " : "") +
-                    "On the first boot that runs recovery, check each picture and keep each trial separately. " +
+                    "On the first boot that runs recovery, a 5-minute (300 s) confirmation deadline timer starts automatically " +
+                    "(with a 60-second warning) and reboots into recovery if a trial is not kept. " +
+                    "Check each picture and keep each trial separately before it expires. " +
                     "On a later boot, recovery attempts to remove unconfirmed " +
                     "new installations." + (replacing ? " For unconfirmed replacements, recovery attempts to restore " +
-                    "the previous configuration. Removing a trial yourself does not restore it." : "") +
-                    " There is no countdown.",
+                    "the previous configuration. Removing a trial yourself does not restore it." : ""),
                 actions: [{label: "Cancel", value: null},
                     {label: mixed ? "Apply startup changes" : replacing ? "Replace and install trials" : "Install next-boot trials",
                         id: "confirm-group-boot", value: "install", danger: true, disabled: !approved()}],
@@ -688,7 +696,7 @@
             } catch (error) {
                 if (isPolkitCancelled(error)) {
                     cancelled = true;
-                    await showPolkitCancelled();
+                    showPolkitCancelled();
                     return;
                 }
                 error.message += " Check every connector in Installations before trying again.";
@@ -784,7 +792,7 @@
                 await mutation("/api/write-group", {displays, confirm: true, timeout_seconds: durationSeconds()}, sources);
             } catch (error) {
                 if (isPolkitCancelled(error)) {
-                    await showPolkitCancelled();
+                    showPolkitCancelled();
                     return;
                 }
                 throw error;
@@ -816,7 +824,7 @@
                 await mutation("/api/write", {...payload, connector, confirm: true, timeout_seconds: durationSeconds()}, source);
             } catch (error) {
                 if (isPolkitCancelled(error)) {
-                    await showPolkitCancelled();
+                    showPolkitCancelled();
                     return;
                 }
                 throw error;

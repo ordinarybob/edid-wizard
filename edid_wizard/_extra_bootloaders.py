@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import stat
 import subprocess
 from contextlib import suppress
@@ -43,10 +42,10 @@ _REFIND_MENU_BODY = "timeout 10"
 _LIMINE_KV_RE = re.compile(r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)([ \t]*:[ \t]*)([^\r\n]*)(\r?\n)?$")
 _LIMINE_LOCAL_URI_RE = re.compile(r"^(?:boot\(\):)?(/.*)$", re.IGNORECASE)
 _LIMINE_FOREIGN_URI_RE = re.compile(r"^[A-Za-z0-9_]+\([^)]*\):/.*$")
+_LIMINE_HASH_RE = re.compile(r"#([0-9a-fA-F]{128})$")
 _REFIND_STANZA_RE = re.compile(
     r'^([ \t]*)"([^"\r\n]+)"([ \t]+)"([^"\r\n]*)"([ \t]*(?:#[^\r\n]*)?)(\r?\n)?$'
 )
-_BOOTCTL_SECTION_RE = re.compile(r"^\s*(?:Current Boot Loader|Boot Loader)\s*:", re.I)
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
@@ -68,49 +67,75 @@ def _is_regular_file(path: Path) -> bool:
     return stat.S_ISREG(st.st_mode)
 
 
-def _is_readable_regular_file(path: Path) -> bool:
+def _is_readable_regular_file(path: Path, *, propagate_permission: bool = False) -> bool:
     """Return True iff `path` is a readable non-symlink regular file."""
-    if not _is_regular_file(path):
+    try:
+        st = path.lstat()
+    except PermissionError:
+        if propagate_permission:
+            raise
+        return False
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
         return False
     try:
         with path.open("rb"):
             return True
+    except PermissionError:
+        if propagate_permission:
+            raise
+        return False
     except OSError:
         return False
 
 
-def _is_nonempty_readable_regular_file(path: Path) -> bool:
-    """Return True iff `path` is a non-symlink, readable, non-empty regular file."""
+def _probe_nonempty_readable_regular_file(path: Path) -> tuple[bool, PermissionError | None]:
+    """Check whether `path` is a non-symlink, readable, non-empty regular file."""
     try:
         st = path.lstat()
         if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
-            return False
+            return False, None
         with path.open("rb") as fh:
-            return bool(fh.read(1))
+            return bool(fh.read(1)), None
+    except PermissionError as exc:
+        return False, exc
     except OSError:
-        return False
+        return False, None
 
 
-def _sbctl_keys_enrolled(sbctl_bin: str) -> bool:
-    """Return True iff `sbctl status --json` confirms keys are enrolled and Secure Boot is active."""
+def _probe_sbctl_enrollment(sbctl_bin: str) -> tuple[bool, PermissionError | None]:
+    """Return `(enrolled, permission_error)` from `sbctl status --json`."""
     if not sbctl_bin:
-        return False
+        return False, None
     try:
         result = _run([sbctl_bin, "status", "--json"])
+    except PermissionError as exc:
+        return False, exc
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        return False, None
     if result.returncode != 0:
-        return False
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        if _bb._is_permission_error_text(stderr):
+            return False, PermissionError(f"sbctl status requires administrator privileges: {stderr}")
+        return False, None
     try:
         data = json.loads(result.stdout)
     except (ValueError, TypeError):
-        return False
-    return (
+        return False, None
+    enrolled = (
         isinstance(data, dict)
         and data.get("installed") is True
         and data.get("setup_mode") is False
         and data.get("secure_boot") is True
     )
+    return enrolled, None
+
+
+def _sbctl_keys_enrolled(sbctl_bin: str) -> bool:
+    """Return True iff `sbctl status --json` confirms keys are enrolled and Secure Boot is active."""
+    enrolled, _ = _probe_sbctl_enrollment(sbctl_bin)
+    return enrolled
 
 
 def _require_regular_file(path: Path, label: str) -> None:
@@ -119,6 +144,8 @@ def _require_regular_file(path: Path, label: str) -> None:
         st = path.lstat()
     except FileNotFoundError as exc:
         raise BootloaderInvocationError(f"{label} does not exist: {path}") from exc
+    except PermissionError:
+        raise
     except OSError as exc:
         raise BootloaderInvocationError(f"Cannot inspect {label} {path}: {exc}") from exc
     if stat.S_ISLNK(st.st_mode):
@@ -131,37 +158,18 @@ def _read_regular_text(path: Path, label: str) -> str:
     _require_regular_file(path, label)
     try:
         return path.read_bytes().decode("utf-8")
+    except PermissionError:
+        raise
     except (OSError, UnicodeError) as exc:
         raise BootloaderInvocationError(f"Cannot read {label} {path}: {exc}") from exc
 
 
 def _bootctl_loader_product() -> str | None:
     """Extract the active boot loader Product string from `bootctl status`, or None."""
-    try:
-        result = _run(["bootctl", "status"])
-    except OSError:
-        return None
-    except subprocess.TimeoutExpired as exc:
-        output: bytes | str = exc.stdout or b""
-    else:
-        output = result.stdout
-    text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output
-    in_section = False
-    for line in text.splitlines():
-        if _BOOTCTL_SECTION_RE.match(line):
-            in_section = True
-            continue
-        if in_section:
-            stripped = line.strip()
-            if not stripped:
-                in_section = False
-                continue
-            if stripped.lower().startswith("product:"):
-                product = stripped.split(":", 1)[1].strip()
-                return product or None
-            if re.match(r"^[A-Z][A-Za-z ]+:", line):
-                in_section = False
-    return None
+    status = _bb._parse_bootctl_status(runner=_run)
+    if status.permission_denied and not status.product:
+        raise PermissionError("Cannot inspect active boot loader via bootctl status: permission denied")
+    return status.product
 
 
 def _active_loader_product(efivars_root: str = "/sys/firmware/efi/efivars") -> str | None:
@@ -209,22 +217,45 @@ def detect_secure_boot(efivars_root: str = "/sys/firmware/efi/efivars") -> bool 
     return None
 
 
+def _probe_uki_signer(
+    *,
+    sbctl_bin: str | None = None,
+    sbctl_key_dirs: tuple[str, ...] = _DEFAULT_SBCTL_KEY_DIRS,
+) -> tuple[str | None, PermissionError | None]:
+    """Return `("sbctl", None)` when keys are readable, or `(None, perm_err)` if blocked."""
+    sbctl = sbctl_bin if sbctl_bin is not None else _subproc.find_executable("sbctl")
+    if not sbctl:
+        return None, None
+    perm_error: PermissionError | None = None
+    for directory in sbctl_key_dirs:
+        key_dir = Path(directory) / "db"
+        key_ok, key_err = _probe_nonempty_readable_regular_file(key_dir / "db.key")
+        if key_err is not None:
+            perm_error = perm_error or key_err
+            continue
+        pem_ok, pem_err = _probe_nonempty_readable_regular_file(key_dir / "db.pem")
+        if pem_err is not None:
+            perm_error = perm_error or pem_err
+            continue
+        if key_ok and pem_ok:
+            return "sbctl", None
+    return None, perm_error
+
+
 def detect_uki_signer(
     *,
     sbctl_bin: str | None = None,
     sbctl_key_dirs: tuple[str, ...] = _DEFAULT_SBCTL_KEY_DIRS,
 ) -> str | None:
-    """Return `"sbctl"` when sbctl and readable non-empty signing keys (`db/db.key`, `db/db.pem`) exist."""
-    sbctl = sbctl_bin if sbctl_bin is not None else shutil.which("sbctl")
-    if not sbctl:
-        return None
-    for directory in sbctl_key_dirs:
-        key_dir = Path(directory) / "db"
-        if _is_nonempty_readable_regular_file(key_dir / "db.key") and _is_nonempty_readable_regular_file(
-            key_dir / "db.pem"
-        ):
-            return "sbctl"
-    return None
+    """Return `"sbctl"` when sbctl and readable non-empty signing keys (`db/db.key`, `db/db.pem`) exist.
+
+    Raises `PermissionError` when `sbctl` is installed but key directories/files
+    cannot be read with current privileges (rather than misreporting absent keys).
+    """
+    signer, perm_error = _probe_uki_signer(sbctl_bin=sbctl_bin, sbctl_key_dirs=sbctl_key_dirs)
+    if signer is None and perm_error is not None:
+        raise perm_error
+    return signer
 
 
 def assess_uki_safety(
@@ -235,7 +266,7 @@ def assess_uki_safety(
 ) -> SecureBootState:
     """Assess whether rebuilding a UKI on this host is safe under UEFI Secure Boot."""
     sb = detect_secure_boot(efivars_root)
-    signer = detect_uki_signer(sbctl_bin=sbctl_bin, sbctl_key_dirs=sbctl_key_dirs)
+    signer, key_perm_error = _probe_uki_signer(sbctl_bin=sbctl_bin, sbctl_key_dirs=sbctl_key_dirs)
     if sb is False:
         return SecureBootState(
             enabled=False,
@@ -244,13 +275,27 @@ def assess_uki_safety(
             reason="UEFI Secure Boot is disabled; UKI rebuild is safe with a paired recovery image.",
         )
     if sb is True and signer == "sbctl":
-        resolved_sbctl = sbctl_bin if sbctl_bin is not None else shutil.which("sbctl")
-        if resolved_sbctl and _sbctl_keys_enrolled(resolved_sbctl):
+        resolved_sbctl = sbctl_bin if sbctl_bin is not None else _subproc.find_executable("sbctl")
+        enrolled, enroll_perm_error = (
+            _probe_sbctl_enrollment(resolved_sbctl) if resolved_sbctl else (False, None)
+        )
+        if enrolled:
             return SecureBootState(
                 enabled=True,
                 uki_signer=signer,
                 can_rebuild_uki=True,
                 reason=f"UEFI Secure Boot is active with verified {signer} signing keys.",
+            )
+        if enroll_perm_error is not None:
+            return SecureBootState(
+                enabled=True,
+                uki_signer=signer,
+                can_rebuild_uki=False,
+                reason=(
+                    "UEFI Secure Boot is active and sbctl signing keys were detected, "
+                    "but sbctl enrollment status cannot be verified without administrator privileges "
+                    f"({enroll_perm_error}). Run as administrator to verify."
+                ),
             )
         return SecureBootState(
             enabled=True,
@@ -259,7 +304,18 @@ def assess_uki_safety(
             reason=(
                 "UEFI Secure Boot is active, but sbctl signing keys are not enrolled in firmware "
                 "(or sbctl status could not confirm enrollment). Enroll your sbctl keys first, "
-                "or use --method systemd / --method udev."
+                "or (if kernel_lockdown is inactive) use --method systemd / --method udev."
+            ),
+        )
+    if sb is True and key_perm_error is not None:
+        return SecureBootState(
+            enabled=True,
+            uki_signer="sbctl",
+            can_rebuild_uki=False,
+            reason=(
+                "UEFI Secure Boot is enabled and sbctl is installed, but signing keys cannot be verified "
+                f"without administrator privileges ({key_perm_error}). Run as administrator to verify "
+                "sbctl signing capability."
             ),
         )
     if sb is True:
@@ -270,7 +326,8 @@ def assess_uki_safety(
             reason=(
                 "UEFI Secure Boot is enabled and no configured UKI signing tool (such as sbctl) was found. "
                 "Rebuilding an unsigned UKI would fail Secure Boot verification. "
-                "Use --method systemd or --method udev instead."
+                "Configure sbctl (or disable Secure Boot); if kernel_lockdown is inactive, "
+                "--method systemd or --method udev avoids rebuilding the UKI."
             ),
         )
     return SecureBootState(
@@ -279,8 +336,8 @@ def assess_uki_safety(
         can_rebuild_uki=False,
         reason=(
             "Could not determine UEFI Secure Boot state. "
-            "Refusing UKI rebuild to avoid an unbootable image; "
-            "use --method systemd or --method udev instead."
+            "Refusing UKI rebuild to avoid an unbootable image "
+            "(if kernel_lockdown is inactive, --method systemd or --method udev avoids rebuilding the UKI)."
         ),
     )
 
@@ -310,6 +367,9 @@ class _LimineEntry:
     header_idx: int
     end_idx: int
     in_recovery: bool
+    depth: int = 1
+    is_group: bool = False
+    menu_path: tuple[str, ...] = ()
     protocol: str | None = None
     kernel_paths: list[str] = field(default_factory=list)
     module_paths: list[str] = field(default_factory=list)
@@ -340,6 +400,7 @@ def _parse_limine_entries(text: str, path: Path) -> list[_LimineEntry]:
     entries: list[_LimineEntry] = []
     current: _LimineEntry | None = None
     in_recovery = False
+    path_stack: list[tuple[int, str]] = []
 
     for idx, line in enumerate(lines):
         stripped = line.strip()
@@ -348,26 +409,39 @@ def _parse_limine_entries(text: str, path: Path) -> list[_LimineEntry]:
                 current.end_idx = idx
                 current = None
             in_recovery = True
+            path_stack.clear()
             continue
         if stripped == _RECOVERY_END:
             if current is not None:
                 current.end_idx = idx
                 current = None
             in_recovery = False
+            path_stack.clear()
             continue
         if stripped in (_MENU_BEGIN, _MENU_END) or not stripped or stripped.startswith("#"):
             continue
         if line.lstrip().startswith("/"):
             if current is not None:
                 current.end_idx = idx
-            raw_title = stripped.lstrip("/")
-            if raw_title.startswith("+"):
+            stripped_left = line.lstrip().rstrip("\r\n")
+            depth = len(stripped_left) - len(stripped_left.lstrip("/"))
+            raw_title = stripped_left[depth:]
+            is_group = raw_title.startswith("+")
+            if is_group:
                 raw_title = raw_title[1:]
+            name = raw_title.strip()
+            while path_stack and path_stack[-1][0] >= depth:
+                path_stack.pop()
+            menu_path = tuple(part for _, part in path_stack) + (name,)
+            path_stack.append((depth, name))
             current = _LimineEntry(
-                name=raw_title.strip(),
+                name=name,
                 header_idx=idx,
                 end_idx=len(lines),
                 in_recovery=in_recovery,
+                depth=depth,
+                is_group=is_group,
+                menu_path=menu_path,
             )
             entries.append(current)
             continue
@@ -445,8 +519,58 @@ def _rewrite_limine_menu_block(text: str, path: Path, *, active: bool) -> str:
     return updated_prefix + suffix
 
 
-def _parse_limine_default_entry(text: str, path: Path) -> int | None:
-    """Parse top-level 1-based `default_entry:` from global keys before the first `/` entry."""
+def _split_limine_entry_path(raw: str) -> tuple[tuple[str, ...], int | None]:
+    """Split a Limine v8+ slash-separated `default_entry:` path and optional `#N` duplicate suffix."""
+    text = raw.strip()
+    dup_idx: int | None = None
+    parts: list[str] = []
+    buf: list[str] = []
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if ch == "\\" and i + 1 < length:
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "/":
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            i += 1
+            continue
+        if ch == "#" and i + 1 < length and text[i + 1 :].isdigit():
+            dup_idx = int(text[i + 1 :])
+            break
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return tuple(parts), dup_idx
+
+
+def _limine_visible_entries(non_recovery: list[_LimineEntry]) -> tuple[list[_LimineEntry], set[int]]:
+    """Return Limine v8+ visible entries in menu order plus header indices that are directories."""
+    dir_headers: set[int] = set()
+    for idx, entry in enumerate(non_recovery):
+        if entry.is_group or (idx + 1 < len(non_recovery) and non_recovery[idx + 1].depth > entry.depth):
+            dir_headers.add(entry.header_idx)
+    visible: list[_LimineEntry] = []
+    stack: list[tuple[int, bool]] = []
+    for entry in non_recovery:
+        while stack and stack[-1][0] >= entry.depth:
+            stack.pop()
+        if all(expanded for _, expanded in stack):
+            visible.append(entry)
+        if entry.header_idx in dir_headers:
+            stack.append((entry.depth, entry.is_group))
+    return visible, dir_headers
+
+
+def _parse_limine_default_entry(text: str, path: Path) -> int | str | None:
+    """Parse top-level `default_entry:` (1-based index or v8+ path) before the first `/` entry."""
     raw_value: str | None = None
     for line in text.splitlines():
         stripped = line.strip()
@@ -460,13 +584,17 @@ def _parse_limine_default_entry(text: str, path: Path) -> int | None:
             raw_value = match[4].strip()
     if raw_value is None:
         return None
-    try:
+    if re.fullmatch(r"-?\d+", raw_value):
         index = int(raw_value)
-    except ValueError as exc:
-        raise BootloaderInvocationError(f"Invalid default_entry value {raw_value!r} in {path}") from exc
-    if index < 1:
-        raise BootloaderInvocationError(f"Out-of-range default_entry {index} in {path} (must be >= 1)")
-    return index
+        if index < 1:
+            raise BootloaderInvocationError(f"Out-of-range default_entry {index} in {path} (must be >= 1)")
+        return index
+    if "/" in raw_value:
+        return raw_value
+    raise BootloaderInvocationError(
+        f"Invalid default_entry value {raw_value!r} in {path}; "
+        "expected a 1-based integer index or slash-separated entry path"
+    )
 
 
 def _limine_cmdline_identity(rows: list[str]) -> tuple[str, str]:
@@ -493,16 +621,32 @@ def _limine_cmdline_identity(rows: list[str]) -> tuple[str, str]:
     return root, subvol_key
 
 
-def _resolve_limine_uri(boot_root: Path, raw: str) -> str:
+def _split_limine_uri_hash(raw: str) -> tuple[str, str | None]:
+    """Split an optional Limine `#<128-hex-blake2b>` integrity hash suffix from a URI."""
     token = raw.strip().split()[0] if raw.strip() else ""
+    if "#" not in token:
+        return token, None
+    match = _LIMINE_HASH_RE.search(token)
+    if not match:
+        raise BootloaderInvocationError(
+            f"Invalid Limine URI integrity hash in {raw!r}; "
+            "expected <uri>#<128-hex-blake2b> (e.g. boot():/vmlinuz-linux#<blake2b>)"
+        )
+    return token[: match.start()], match[1].lower()
+
+
+def _resolve_limine_uri(boot_root: Path, raw: str) -> str:
+    token, _ = _split_limine_uri_hash(raw)
     match = _LIMINE_LOCAL_URI_RE.fullmatch(token)
     if not match:
         if _LIMINE_FOREIGN_URI_RE.fullmatch(token):
             raise BootloaderInvocationError(
                 f"Refusing Limine URI with foreign volume prefix {raw!r}; "
-                "only local boot():/... or /... paths are supported"
+                "only local boot():/... or /... paths (with optional #<blake2b>) are supported"
             )
-        raise BootloaderInvocationError(f"Cannot resolve Limine image URI {raw!r}")
+        raise BootloaderInvocationError(
+            f"Cannot resolve Limine image URI {raw!r}; expected boot():/<path> or /<path>"
+        )
     rel = "/" + match[1].lstrip("/")
     if rel.startswith("/boot/") and boot_root.name == "boot" and not (boot_root / rel.lstrip("/")).exists():
         rel = rel.removeprefix("/boot")
@@ -533,20 +677,38 @@ class LimineBackend(_bb._BootAdapter):
             return True
         if _is_competing_loader_for_limine(product):
             return False
-        return any(_is_readable_regular_file(Path(candidate)) for candidate in LIMINE_CONF_CANDIDATES)
+        perm_error: PermissionError | None = None
+        for candidate in LIMINE_CONF_CANDIDATES:
+            try:
+                if _is_readable_regular_file(Path(candidate), propagate_permission=True):
+                    return True
+            except PermissionError as exc:
+                perm_error = perm_error or exc
+        if perm_error is not None:
+            raise perm_error
+        return False
 
     def _resolve_config_path(self) -> Path:
         if self._config_path_override is not None:
             return Path(self._config_path_override)
+        perm_error: PermissionError | None = None
         for candidate in LIMINE_CONF_CANDIDATES:
             path = Path(candidate)
-            if _is_readable_regular_file(path):
-                return path
+            try:
+                if _is_readable_regular_file(path, propagate_permission=True):
+                    return path
+            except PermissionError as exc:
+                perm_error = perm_error or exc
+        if perm_error is not None:
+            raise perm_error
         for candidate in LIMINE_CONF_CANDIDATES:
             path = Path(candidate)
             if path.is_symlink():
                 raise BootloaderInvocationError(f"Refusing to operate on symlink Limine config: {path}")
-        raise BootloaderInvocationError("No readable Limine configuration file found")
+        raise BootloaderInvocationError(
+            "No readable Limine configuration file found "
+            f"(searched: {', '.join(LIMINE_CONF_CANDIDATES)})"
+        )
 
     def _resolve_boot_root(self, config_path: Path | None = None) -> Path:
         if self._boot_root_override is not None:
@@ -574,22 +736,24 @@ class LimineBackend(_bb._BootAdapter):
             return entries
         try:
             proc_cmdline = self._proc_cmdline_path.read_bytes().decode("utf-8", errors="replace").strip()
+        except PermissionError:
+            raise
         except OSError as exc:
             raise BootloaderInvocationError(
-                "Limine config contains entries for multiple OS roots or Btrfs snapshots "
-                "that cannot be uniquely matched to the running system."
+                f"Limine config {path} contains entries for multiple OS roots or Btrfs snapshots "
+                f"and {self._proc_cmdline_path} could not be read: {exc}"
             ) from exc
         live_identity = _limine_cmdline_identity([proc_cmdline])
         if not any(live_identity):
             raise BootloaderInvocationError(
-                "Limine config contains entries for multiple OS roots or Btrfs snapshots "
-                "that cannot be uniquely matched to the running system."
+                f"Limine config {path} contains entries for multiple OS roots or Btrfs snapshots, "
+                f"and {self._proc_cmdline_path} ({proc_cmdline!r}) has no root=/subvol= identity."
             )
         matched = [e for e, ident in zip(entries, identities, strict=True) if ident == live_identity]
         if not matched:
             raise BootloaderInvocationError(
-                "Limine config contains entries for multiple OS roots or Btrfs snapshots "
-                "that cannot be uniquely matched to the running system."
+                f"Limine config {path} contains entries for multiple OS roots or Btrfs snapshots "
+                f"({sorted(set(identities))!r}) that do not match the running system ({live_identity!r})."
             )
         return matched
 
@@ -599,23 +763,54 @@ class LimineBackend(_bb._BootAdapter):
     def _primary_linux_entry(self, text: str, path: Path) -> _LimineEntry:
         all_entries = _parse_limine_entries(text, path)
         linux_entries = self._select_linux_entries(all_entries, path)
-        default_idx = _parse_limine_default_entry(text, path)
-        if default_idx is None:
+        default_sel = _parse_limine_default_entry(text, path)
+        if default_sel is None:
             return linux_entries[0]
         non_recovery = [e for e in all_entries if not e.in_recovery]
-        if default_idx > len(non_recovery):
+        visible, dir_headers = _limine_visible_entries(non_recovery)
+        if isinstance(default_sel, int):
+            if default_sel > len(visible):
+                raise BootloaderInvocationError(
+                    f"Limine default_entry {default_sel} is out of range for {path} "
+                    f"(found {len(visible)} visible entries)"
+                )
+            selected = visible[default_sel - 1]
+            label = str(default_sel)
+        else:
+            target_path, dup_idx = _split_limine_entry_path(default_sel)
+            matches = [e for e in non_recovery if e.menu_path == target_path]
+            if dup_idx is not None:
+                if dup_idx < 1 or dup_idx > len(matches):
+                    raise BootloaderInvocationError(
+                        f"Limine default_entry {default_sel!r} is out of range for {path} "
+                        f"(matched {len(matches)} entries)"
+                    )
+                selected = matches[dup_idx - 1]
+            elif len(matches) == 1:
+                selected = matches[0]
+            elif not matches:
+                raise BootloaderInvocationError(
+                    f"Limine default_entry {default_sel!r} was not found in {path}"
+                )
+            else:
+                raise BootloaderInvocationError(
+                    f"Limine default_entry {default_sel!r} matches {len(matches)} entries in {path}; "
+                    "append #<N> to disambiguate"
+                )
+            label = repr(default_sel)
+        if selected.header_idx in dir_headers and selected.protocol is None:
             raise BootloaderInvocationError(
-                f"Limine default_entry {default_idx} is out of range for {path} "
-                f"(found {len(non_recovery)} entries)"
+                f"Limine default_entry {label} ({selected.name!r}) points to a directory/group header, "
+                f"not a Linux entry (use a child entry index or path such as '{'/'.join(selected.menu_path)}/<entry>')"
             )
-        selected = non_recovery[default_idx - 1]
         if selected.protocol != "linux":
             raise BootloaderInvocationError(
-                f"Limine default_entry {default_idx} ({selected.name!r}) is not a Linux entry"
+                f"Limine default_entry {label} ({selected.name!r}) is not a Linux entry "
+                f"(protocol={selected.protocol!r})"
             )
         if selected not in linux_entries:
             raise BootloaderInvocationError(
-                f"Limine default_entry {default_idx} ({selected.name!r}) does not match the running system"
+                f"Limine default_entry {label} ({selected.name!r}) does not match the running system"
             )
         return selected
 
@@ -667,6 +862,16 @@ class LimineBackend(_bb._BootAdapter):
         cfg = self._resolve_config_path()
         text = _read_regular_text(cfg, "Limine config")
         self._plan_edit(text, cfg, arg, remove=False, preflight=True)
+        for entry in self._linux_entries(text, cfg):
+            for mod in entry.module_paths:
+                _, digest = _split_limine_uri_hash(mod)
+                if digest is not None:
+                    raise BootloaderInvocationError(
+                        f"Limine entry {entry.name!r} in {cfg} has a BLAKE2b integrity hash on "
+                        f"module_path {mod!r}. Rebuilding the initramfs invalidates that hash and "
+                        "would prevent booting; update hashes with your Limine hook or remove the "
+                        "#<blake2b> suffix before installing firmware."
+                    )
         self._primary_linux_entry(text, cfg)
 
     def add_kernel_arg(self, arg: str) -> None:
@@ -852,7 +1057,10 @@ def _parse_refind_stanzas(text: str, path: Path) -> list[_RefindStanza]:
             continue
         match = _REFIND_STANZA_RE.match(line)
         if not match:
-            raise BootloaderInvocationError(f"Malformed stanza line {idx + 1} in {path}")
+            raise BootloaderInvocationError(
+                f"Malformed stanza line {idx + 1} in {path}: {stripped!r}; "
+                'expected \'<label>\' \'<kernel options>\' using double quotes ("Label" "options")'
+            )
         indent, label, sep, options, tail, eol = match.groups()
         stanzas.append(
             _RefindStanza(
@@ -935,7 +1143,7 @@ class RefindBackend(_bb._BootAdapter):
     def probe(cls, *, efivars_root: str = "/sys/firmware/efi/efivars") -> bool:
         product = _active_loader_product(efivars_root)
         return bool(product and "refind" in product.casefold()) and _is_readable_regular_file(
-            Path(REFIND_LINUX_CONF_PATH)
+            Path(REFIND_LINUX_CONF_PATH), propagate_permission=True,
         )
 
     def _resolve_refind_conf_path(self) -> Path | None:
@@ -1117,7 +1325,8 @@ class RefindBackend(_bb._BootAdapter):
             if "%v" in stanza.options:
                 raise BootloaderInvocationError(
                     f"rEFInd stanza {stanza.label!r} in {self._linux_conf_path} "
-                    "uses unsupported dynamic %v macro"
+                    "uses unsupported dynamic %v macro; replace %v with an explicit kernel version "
+                    "in initrd= (e.g. initrd=\\initramfs-<kver>.img)"
                 )
             initrd_rels: list[str] = []
             for _, _, word in _bb._kernel_tokens([stanza.options]):
@@ -1126,13 +1335,14 @@ class RefindBackend(_bb._BootAdapter):
                     if not val:
                         raise BootloaderInvocationError(
                             f"rEFInd stanza {stanza.label!r} in {self._linux_conf_path} "
-                            "has an empty initrd= option"
+                            "has an empty initrd= option; set initrd=\\initramfs-<kver>.img"
                         )
                     initrd_rels.append(_resolve_refind_initrd_rel(self._boot_root, val))
             if not initrd_rels:
                 raise BootloaderInvocationError(
                     f"rEFInd stanza {stanza.label!r} in {self._linux_conf_path} "
-                    "omits an explicit initrd= option"
+                    "omits an explicit initrd= option; add initrd=\\initramfs-<kver>.img "
+                    "(and any microcode image) so the embedded EDID loads at boot"
                 )
             kernel_rel = _guess_refind_kernel_rel(self._boot_root, initrd_rels)
             first = _bb._firmware_directory([stanza.options]) == "/lib/firmware"
@@ -1159,7 +1369,8 @@ class RefindBackend(_bb._BootAdapter):
             if uncovered:
                 raise BootloaderInvocationError(
                     f"Found additional kernel(s) in {self._boot_root} ({', '.join(uncovered)}) "
-                    f"not covered by explicit initrd= stanzas in {self._linux_conf_path.name}."
+                    f"not covered by explicit initrd= stanzas in {self._linux_conf_path.name}; "
+                    "add a stanza with initrd= for each kernel or remove unused kernels."
                 )
         return tuple(targets)
 

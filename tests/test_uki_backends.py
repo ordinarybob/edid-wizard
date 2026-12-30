@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import struct
 import subprocess
 from pathlib import Path
@@ -451,13 +450,14 @@ class TestUkiBootBackend:
         default_be = uki.UkiBootBackend(uki_path=str(efi))
         assert default_be._cmdline_dir == Path("/etc/cmdline.d")
         assert default_be._cmdline_dropin_path() == Path("/etc/cmdline.d") / UKI_CMDLINE_DROPIN_NAME
-        with patch.object(shutil, "which", return_value="/usr/bin/sbctl"):
+        with patch("edid_wizard._subprocess.find_executable", return_value="/usr/bin/sbctl"):
             assert default_be._resolve_sbctl_bin() == "/usr/bin/sbctl"
 
         # 3. Secure Boot ON + sbctl keys + enrolled + sbctl verify exit 0 -> preflight passes.
         be_sb_ok = uki.UkiBootBackend(
             uki_path=str(efi),
             cmdline_dir=str(cmdline_d),
+            builder_cmd=["mkinitcpio", "-P"],
             efivars_root=str(efivars),
             sbctl_bin="/usr/bin/sbctl",
             sbctl_key_dirs=(str(keys),),
@@ -498,6 +498,7 @@ class TestUkiBootBackend:
         be_sb_off = uki.UkiBootBackend(
             uki_path=str(efi),
             cmdline_dir=str(cmdline_d),
+            builder_cmd=["mkinitcpio", "-P"],
             efivars_root=str(efivars),
             sbctl_bin="",
             sbctl_key_dirs=(str(no_keys),),
@@ -698,7 +699,7 @@ class TestUkiBootBackend:
         # Exercise _same_path and _parse_mkinitcpio_preset_ukis helpers directly.
         assert uki._same_path(efi, efi) is True
         assert uki._same_path(efi, Path(efi.parent / "." / efi.name)) is True
-        assert uki._parse_mkinitcpio_preset_ukis(tmp_path / "missing.preset") == ((), False)
+        assert uki._parse_mkinitcpio_preset_ukis(tmp_path / "missing.preset") == ((), [])
 
         # Single matching preset with default + fallback UKIs -> targeted mkinitcpio -p <preset>.
         preset = preset_dir / "linux.preset"
@@ -725,9 +726,9 @@ class TestUkiBootBackend:
         def only_dr(name: str) -> str | None:
             return "/usr/bin/dracut" if name == "dracut" else None
 
-        with patch.object(shutil, "which", side_effect=only_mk):
+        with patch("edid_wizard._subprocess.find_executable", side_effect=only_mk):
             cmd, target_ukis = be_mk._resolve_builder_cmd(efi)
-        assert cmd == ["mkinitcpio", "-p", "linux"]
+        assert cmd == ["/usr/bin/mkinitcpio", "-p", "linux"]
         assert target_ukis == (efi, fallback_efi)
 
         # rebuild_and_sign() runs targeted preset AND signs ALL preset UKIs under Secure Boot ON.
@@ -739,13 +740,13 @@ class TestUkiBootBackend:
             return _completed(0)
 
         with (
-            patch.object(shutil, "which", side_effect=only_mk),
+            patch("edid_wizard._subprocess.find_executable", side_effect=only_mk),
             patch.object(extra_bl, "_run", return_value=_sbctl_enrolled_proc()),
             patch.object(uki, "_run", side_effect=fake_mk_rebuild),
         ):
             be_mk.rebuild_and_sign()
         assert sign_calls == [
-            ["mkinitcpio", "-p", "linux"],
+            ["/usr/bin/mkinitcpio", "-p", "linux"],
             ["/usr/bin/sbctl", "sign", "-s", str(efi)],
             ["/usr/bin/sbctl", "sign", "-s", str(fallback_efi)],
         ]
@@ -753,7 +754,7 @@ class TestUkiBootBackend:
         # transaction() snapshots AND rolls back ALL preset UKIs (both default and fallback) on signing failure.
         def fail_second_sign(run_cmd: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[bytes]:
             del timeout
-            if run_cmd == ["mkinitcpio", "-p", "linux"]:
+            if run_cmd == ["/usr/bin/mkinitcpio", "-p", "linux"]:
                 _write_standard_uki(efi, cmdline=f"root=UUID=1234 {ARG_HDMI}")
                 _write_standard_uki(fallback_efi, cmdline=f"root=UUID=1234 {ARG_HDMI}")
                 return _completed(0)
@@ -762,7 +763,7 @@ class TestUkiBootBackend:
             return _completed(0)
 
         with (
-            patch.object(shutil, "which", side_effect=only_mk),
+            patch("edid_wizard._subprocess.find_executable", side_effect=only_mk),
             patch.object(extra_bl, "_run", return_value=_sbctl_enrolled_proc()),
             patch.object(uki, "_run", side_effect=fail_second_sign),
             pytest.raises(BootloaderInvocationError, match="fallback sign failed"),
@@ -782,7 +783,7 @@ class TestUkiBootBackend:
             encoding="utf-8",
         )
         with (
-            patch.object(shutil, "which", side_effect=only_mk),
+            patch("edid_wizard._subprocess.find_executable", side_effect=only_mk),
             pytest.raises(BootloaderInvocationError, match="Multiple mkinitcpio presets"),
         ):
             be_mk._resolve_builder_cmd(efi)
@@ -796,7 +797,7 @@ class TestUkiBootBackend:
             encoding="utf-8",
         )
         with (
-            patch.object(shutil, "which", side_effect=only_mk),
+            patch("edid_wizard._subprocess.find_executable", side_effect=only_mk),
             pytest.raises(BootloaderInvocationError, match="dynamic or unresolvable"),
         ):
             be_mk._resolve_builder_cmd(efi)
@@ -804,7 +805,7 @@ class TestUkiBootBackend:
         # 0 matching presets is rejected.
         preset.unlink()
         with (
-            patch.object(shutil, "which", side_effect=only_mk),
+            patch("edid_wizard._subprocess.find_executable", side_effect=only_mk),
             pytest.raises(BootloaderInvocationError, match="No mkinitcpio preset"),
         ):
             be_mk._resolve_builder_cmd(efi)
@@ -820,36 +821,36 @@ class TestUkiBootBackend:
             kernel_cmdline_file=str(kernel_cmdline),
         )
         with (
-            patch.object(shutil, "which", side_effect=only_mk),
-            pytest.raises(BootloaderInvocationError, match="/etc/kernel/cmdline takes precedence"),
+            patch("edid_wizard._subprocess.find_executable", side_effect=only_mk),
+            pytest.raises(BootloaderInvocationError, match=r"kernel-cmdline takes precedence"),
         ):
             be_kcmd._resolve_builder_cmd(efi)
 
         # dracut targeted rebuild uses --force --uefi --kver <kver> <efi> from .uname or .linux.
-        with patch.object(shutil, "which", side_effect=only_dr):
+        with patch("edid_wizard._subprocess.find_executable", side_effect=only_dr):
             dr_cmd, dr_ukis = be_mk._resolve_builder_cmd(efi)
-        assert dr_cmd == ["dracut", "--force", "--uefi", "--kver", "6.12.8-arch1-1", str(efi)]
+        assert dr_cmd == ["/usr/bin/dracut", "--force", "--uefi", "--kver", "6.12.8-arch1-1", str(efi)]
         assert dr_ukis == (efi,)
 
         efi_linux_only = tmp_path / "linux-only.efi"
         _write_standard_uki(efi_linux_only, uname=None, linux_release="6.12.5-zen1-1")
-        with patch.object(shutil, "which", side_effect=only_dr):
+        with patch("edid_wizard._subprocess.find_executable", side_effect=only_dr):
             dr_cmd2, dr_ukis2 = be_mk._resolve_builder_cmd(efi_linux_only)
-        assert dr_cmd2 == ["dracut", "--force", "--uefi", "--kver", "6.12.5-zen1-1", str(efi_linux_only)]
+        assert dr_cmd2 == ["/usr/bin/dracut", "--force", "--uefi", "--kver", "6.12.5-zen1-1", str(efi_linux_only)]
         assert dr_ukis2 == (efi_linux_only,)
 
         # dracut rejects UKI without extractable kver in .uname or .linux.
         efi_no_kver = tmp_path / "no-kver.efi"
         _write_standard_uki(efi_no_kver, uname=None, linux_release=None)
         with (
-            patch.object(shutil, "which", side_effect=only_dr),
+            patch("edid_wizard._subprocess.find_executable", side_effect=only_dr),
             pytest.raises(BootloaderInvocationError, match="Cannot determine kernel version"),
         ):
             be_mk._resolve_builder_cmd(efi_no_kver)
 
         # No supported builder or empty explicit builder_cmd is rejected.
         with (
-            patch.object(shutil, "which", return_value=None),
+            patch("edid_wizard._subprocess.find_executable", return_value=None),
             pytest.raises(BootloaderInvocationError, match="No supported UKI builder"),
         ):
             be_mk._resolve_builder_cmd(efi)
@@ -915,13 +916,13 @@ class TestUkiInitramfsBackend:
 
         with (
             patch.object(uki.UkiBootBackend, "probe", return_value=True),
-            patch.object(shutil, "which", side_effect=only_mk),
+            patch("edid_wizard._subprocess.find_executable", side_effect=only_mk),
         ):
             assert uki.UkiInitramfsBackend.probe() is True
 
         with (
             patch.object(uki.UkiBootBackend, "probe", return_value=True),
-            patch.object(shutil, "which", return_value=None),
+            patch("edid_wizard._subprocess.find_executable", return_value=None),
         ):
             assert uki.UkiInitramfsBackend.probe() is False
 
@@ -1157,3 +1158,162 @@ class TestUkiInitramfsBackend:
         )
         with pytest.raises(NoSupportedInitramfsError):
             ib.require_matching_loader(other_uki_loader, uki_img)
+
+
+class TestE4UkiFixes:
+    def test_e4_1_uki_permission_error_propagation(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        efivars = tmp_path / "efivars"
+        efivars.mkdir()
+        _write_secure_boot(efivars, True)
+        keys = _make_sbctl_keys(tmp_path / "keys")
+        efi = tmp_path / "arch-linux.efi"
+        _write_standard_uki(efi)
+
+        # bootctl list permission denied propagates from _discover_active_uki.
+        with (
+            patch.object(uki, "_run", return_value=_completed(1, stderr=b"Permission denied")),
+            pytest.raises(PermissionError),
+        ):
+            uki._discover_active_uki()
+
+        # Unreadable sbctl key file escalates to PermissionError in UkiBootBackend.preflight.
+        be = uki.UkiBootBackend(
+            uki_path=str(efi),
+            cmdline_dir=str(tmp_path / "cmdline.d"),
+            builder_cmd=["mkinitcpio", "-P"],
+            efivars_root=str(efivars),
+            sbctl_bin="/usr/bin/sbctl",
+            sbctl_key_dirs=(str(keys),),
+        )
+        real_open = Path.open
+
+        def deny_key(self: Path, *args, **kwargs):
+            if self.name == "db.key":
+                raise PermissionError("root only")
+            return real_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", deny_key)
+        with pytest.raises(PermissionError, match="root only"):
+            be.preflight(ARG_HDMI)
+        monkeypatch.setattr(Path, "open", real_open)
+
+        # sbctl verify permission denied propagates PermissionError.
+        with (
+            patch.object(extra_bl, "_run", return_value=_sbctl_enrolled_proc()),
+            patch.object(uki, "_run", return_value=_completed(1, stderr=b"Permission denied")),
+            pytest.raises(PermissionError),
+        ):
+            be.preflight(ARG_HDMI)
+
+    def test_e4_3_uki_xbootldr_loader_conf_resolution(self, tmp_path: Path, caplog) -> None:
+        esp = tmp_path / "efi"
+        (esp / "loader").mkdir(parents=True)
+        esp_loader = esp / "loader" / "loader.conf"
+        esp_loader.write_text("timeout 0\n", encoding="utf-8")
+        efi = tmp_path / "boot" / "EFI" / "Linux" / "arch-linux.efi"
+        _write_standard_uki(efi)
+
+        be = uki.UkiBootBackend(efivars_root=str(tmp_path / "efivars"))
+        list_payload = json.dumps([{"type": "type2", "isDefault": True, "path": str(efi)}]).encode("utf-8")
+
+        def fake_bootctl(cmd: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[bytes]:
+            del timeout
+            if "--print-esp-path" in cmd:
+                return _completed(0, f"{esp}\n".encode())
+            return _completed(0, list_payload)
+
+        with patch.object(uki, "_run", side_effect=fake_bootctl):
+            assert be._resolve_loader_conf_path() == esp_loader
+
+        # Missing loader.conf warns when unhiding is active.
+        esp_loader.unlink()
+        with (
+            patch.object(uki, "_run", side_effect=fake_bootctl),
+            be._changes() as files,
+            caplog.at_level("WARNING", logger="edid_wizard._uki_backends"),
+        ):
+            be._sync_loader_timeout(files, active=True)
+        assert any("not found" in rec.message for rec in caplog.records)
+
+    def test_e4_8_preflight_builder_mixed_fallback_and_dracut_cmdline(self, tmp_path: Path) -> None:
+        efivars = tmp_path / "efivars"
+        efivars.mkdir()
+        _write_secure_boot(efivars, False)
+        efi = tmp_path / "arch-linux.efi"
+        _write_standard_uki(efi, uname="6.12.8-arch1-1")
+        preset_dir = tmp_path / "mkinitcpio.d"
+        preset_dir.mkdir()
+        cmdline_d = tmp_path / "cmdline.d"
+        kcmd = tmp_path / "kernel-cmdline"
+        kcmd.write_text("root=UUID=1234 rw\n", encoding="utf-8")
+
+        be = uki.UkiBootBackend(
+            uki_path=str(efi),
+            cmdline_dir=str(cmdline_d),
+            efivars_root=str(efivars),
+            mkinitcpio_preset_dir=str(preset_dir),
+            kernel_cmdline_file=str(kcmd),
+        )
+        img = uki.UkiInitramfsBackend(be)
+
+        def both_builders(name: str) -> str | None:
+            if name == "mkinitcpio":
+                return "/usr/bin/mkinitcpio"
+            if name == "dracut":
+                return "/usr/bin/dracut"
+            return None
+
+        # Mixed host with no matching mkinitcpio preset falls back to dracut for BOTH adapters,
+        # and passes --kernel-cmdline from kernel_cmdline_file when cmdline_dir has no other drop-in.
+        with patch.object(uki._subproc, "find_executable", side_effect=both_builders):
+            cmd, target_ukis = be._resolve_builder_cmd(efi)
+            assert cmd == [
+                "/usr/bin/dracut",
+                "--force",
+                "--uefi",
+                "--kver",
+                "6.12.8-arch1-1",
+                "--kernel-cmdline",
+                "root=UUID=1234 rw",
+                str(efi),
+            ]
+            assert target_ukis == (efi,)
+            assert img._resolve_builder() == "dracut"
+            # preflight() calls _resolve_builder_cmd() and succeeds.
+            be.preflight(ARG_HDMI)
+
+            # When another *.conf exists in cmdline_dir, dracut does not override it with kernel_cmdline_file.
+            cmdline_d.mkdir(parents=True, exist_ok=True)
+            (cmdline_d / "10-user.conf").write_text("root=UUID=other rw\n", encoding="utf-8")
+            cmd2, _ = be._resolve_builder_cmd(efi)
+            assert "--kernel-cmdline" not in cmd2
+
+        # Unmatched mkinitcpio preset (no dracut) fails during preflight(), not only transaction().
+        def only_mk(name: str) -> str | None:
+            return "/usr/bin/mkinitcpio" if name == "mkinitcpio" else None
+
+        with (
+            patch.object(uki._subproc, "find_executable", side_effect=only_mk),
+            pytest.raises(BootloaderInvocationError, match=str(kcmd.name)),
+        ):
+            be.preflight(ARG_HDMI)
+
+    def test_e4_15_preflight_checks_esp_free_space(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        import types
+
+        efivars = tmp_path / "efivars"
+        efivars.mkdir()
+        _write_secure_boot(efivars, False)
+        efi = tmp_path / "arch-linux.efi"
+        _write_standard_uki(efi)
+        be = uki.UkiBootBackend(
+            uki_path=str(efi),
+            cmdline_dir=str(tmp_path / "cmdline.d"),
+            builder_cmd=["mkinitcpio", "-P"],
+            efivars_root=str(efivars),
+        )
+        monkeypatch.setattr(
+            uki.os, "statvfs", lambda _p: types.SimpleNamespace(f_bavail=1, f_frsize=512), raising=False,
+        )
+        with pytest.raises(BootloaderInvocationError, match="Insufficient free space"):
+            be.preflight(ARG_HDMI)

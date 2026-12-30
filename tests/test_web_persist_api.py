@@ -350,3 +350,246 @@ def test_no_confirm_without_pending_installation(client, monkeypatch):
         "installation_id": INSTALLATION_ID, "installed_method": "udev", "pending_confirmation": False,
     })
     assert client.post("/api/confirm", json=data).status_code == 409
+
+
+def _enable_unprivileged_polkit(monkeypatch, *, available: bool = True, reason: str = "ready") -> None:
+    import os
+
+    from edid_wizard import _polkit
+    from edid_wizard._polkit_contract import PolkitStatus
+
+    status = PolkitStatus(available=available, reason=reason)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(_polkit, "is_polkit_available", lambda **kw: available)
+    monkeypatch.setattr(_polkit, "polkit_status", lambda **kw: status)
+    monkeypatch.setattr(system, "require_root", lambda action: (_ for _ in ()).throw(PermissionError("root needed")))
+
+
+def test_persist_status_elevate_opt_in_and_installations_verify(client, monkeypatch, proposed):
+    from edid_wizard import _polkit
+
+    _enable_unprivileged_polkit(monkeypatch, available=True)
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        persist,
+        "get_persistence_status",
+        lambda connector, *, loaded_hex=None: {"state_label": "access_limited", "issues": []},
+    )
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_persist_status_helper",
+        lambda connector, *, loaded_hex=None, include_pre_install=False: (
+            calls.append(("status", (connector, loaded_hex, include_pre_install)))
+            or {"connector": connector, "state_label": "active", "apply_verified": True, "issues": []}
+        ),
+        raising=False,
+    )
+
+    passive_get = client.get("/api/persist-status", query_string={"connector": CONNECTOR})
+    assert passive_get.status_code == 200 and passive_get.json["state_label"] == "access_limited"
+    passive_post = client.post("/api/persist-status", json={"connector": CONNECTOR, "elevate": False})
+    assert passive_post.status_code == 200 and passive_post.json["state_label"] == "access_limited"
+    assert not calls
+
+    elevated = client.post(
+        "/api/persist-status",
+        json={"connector": CONNECTOR, "loaded_hex": proposed["edid_hex"], "elevate": True},
+    )
+    assert elevated.status_code == 200 and elevated.json["state_label"] == "active"
+    assert elevated.json["connector"] == CONNECTOR
+    assert calls == [("status", (CONNECTOR, proposed["edid_hex"], False))]
+
+    monkeypatch.setattr(persist, "list_installations", lambda: (_ for _ in ()).throw(PermissionError("0600 journal")))
+    passive_list = client.get("/api/installations")
+    assert passive_list.status_code == 403 and passive_list.json["needs_sudo"] is True
+    assert "sudo " in passive_list.json["error"] and "persist-status" in passive_list.json["error"]
+
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_list_installations_helper",
+        lambda: calls.append(("list", None)) or {"connectors": [CONNECTOR]},
+        raising=False,
+    )
+    verified = client.post("/api/installations/verify", json={})
+    assert verified.status_code == 200 and verified.json == {"connectors": [CONNECTOR]}
+    assert calls[-1] == ("list", None)
+
+
+def test_persist_validate_delivery_permission_error_elevates_cleanly(client, monkeypatch, proposed):
+    from edid_wizard import _polkit
+    from edid_wizard._errors import PersistError
+    from edid_wizard.web import _persistence
+
+    _enable_unprivileged_polkit(monkeypatch, available=True)
+    monkeypatch.setattr(system, "read_edid_from_drm", lambda connector: bytes.fromhex(proposed["original_hex"]))
+
+    def wrapped_deny(*args):
+        raise PersistError("backup locked") from PermissionError("denied")
+
+    monkeypatch.setattr(_persistence, "validate_delivery", wrapped_deny)
+    live_calls: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_live_recovery_helper",
+        lambda op, payload, **kw: (
+            live_calls.append((op, payload))
+            or {"connector": CONNECTOR, "dry_run": True, "review_sha256": "a" * 64}
+        ),
+    )
+    dry = client.post("/api/persist", json={**proposed, "dry_run": True, "confirm": False})
+    assert dry.status_code == 200 and live_calls[-1][0] == "preflight_persist"
+
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_validate_delivery_helper",
+        lambda connector, active_hex, candidate_hex: {"replacement_id": INSTALLATION_ID},
+        raising=False,
+    )
+    persist_calls: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_persist_helper",
+        lambda op, payload, **kw: persist_calls.append((op, payload)) or {"success": True, "action": "configured"},
+    )
+    mismatch = client.post("/api/persist", json={**proposed, "previous_installation_id": "1" * 32})
+    assert mismatch.status_code == 409 and not persist_calls
+    ok = client.post("/api/persist", json={**proposed, "previous_installation_id": INSTALLATION_ID})
+    assert ok.status_code == 200 and persist_calls[-1][0] == "persist"
+
+
+def test_persist_group_confirm_avoids_duplicate_preflight_and_unpersist_group_elevates(client, monkeypatch, lg_g4_raw):
+    from edid_wizard import _polkit
+    from edid_wizard._errors import PersistError
+
+    _enable_unprivileged_polkit(monkeypatch, available=True)
+    monkeypatch.setattr("edid_wizard.web.app.read_edid_from_drm", lambda connector: lg_g4_raw)
+    monkeypatch.setattr(system, "read_edid_from_drm", lambda connector: lg_g4_raw)
+    first = client.post("/api/read/" + CONNECTOR).json
+    second = client.post("/api/read/card0-DP-1").json
+    displays = [
+        {**delivery(first), "connector": CONNECTOR},
+        {**delivery(second), "connector": "card0-DP-1"},
+    ]
+    live_ops: list[str] = []
+    persist_ops: list[str] = []
+    plan_sha = "b" * 64
+
+    def wrapped_deny(*args, **kw):
+        raise PersistError("0600 backup") from PermissionError("denied")
+
+    monkeypatch.setattr(persist, "preflight_group", wrapped_deny)
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_live_recovery_helper",
+        lambda op, payload, **kw: live_ops.append(op) or {"plan_sha256": plan_sha, "displays": []},
+    )
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_persist_helper",
+        lambda op, payload, **kw: persist_ops.append(op) or {"success": True},
+    )
+
+    dry = client.post("/api/persist-group", json={"displays": displays, "dry_run": True})
+    assert dry.status_code == 200 and live_ops == ["preflight_group"]
+    confirm = client.post(
+        "/api/persist-group",
+        json={"displays": displays, "confirm": True, "review_sha256": dry.json["review_sha256"]},
+    )
+    assert confirm.status_code == 200
+    assert live_ops == ["preflight_group"]
+    assert persist_ops == ["persist_group"]
+
+    installations = [
+        {"connector": CONNECTOR, "installation_id": "1" * 32},
+        {"connector": "card0-DP-1", "installation_id": "2" * 32},
+    ]
+    removal_calls: list[object] = []
+    monkeypatch.setattr(persist, "preflight_removal", wrapped_deny)
+    monkeypatch.setattr(
+        _polkit,
+        "invoke_preflight_removal_helper",
+        lambda removals: removal_calls.append(removals) or {"plan_sha256": "c" * 64},
+        raising=False,
+    )
+    r_dry = client.post("/api/unpersist-group", json={"installations": installations, "dry_run": True})
+    assert r_dry.status_code == 200 and len(removal_calls) == 1
+    r_ok = client.post(
+        "/api/unpersist-group",
+        json={"installations": installations, "confirm": True, "review_sha256": r_dry.json["review_sha256"]},
+    )
+    assert r_ok.status_code == 200
+    assert len(removal_calls) == 1
+    assert persist_ops[-1] == "unpersist_group"
+
+
+def test_unlaunched_polkit_preserves_tickets_and_timeout_consumes(client, monkeypatch, proposed):
+    from edid_wizard import _polkit
+    from edid_wizard._polkit_contract import PolkitHelperError
+
+    _enable_unprivileged_polkit(monkeypatch, available=True, reason="pkexec_missing")
+    monkeypatch.setattr(system, "read_edid_from_drm", lambda connector: bytes.fromhex(proposed["original_hex"]))
+
+    attempts = {"n": 0}
+
+    def raise_unlaunched(op, payload, **kw):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise PolkitHelperError("pkexec missing", status_code=503, code="polkit_not_launched")
+        if attempts["n"] == 2:
+            raise PolkitHelperError(
+                "Popen failed", status_code=503, code="polkit_unavailable", payload={"launched": False},
+            )
+        raise PolkitHelperError("Timed out", status_code=504, code="polkit_timeout")
+
+    monkeypatch.setattr(_polkit, "invoke_persist_helper", raise_unlaunched)
+    first = client.post("/api/persist", json=proposed)
+    assert first.status_code == 503 and first.json["needs_sudo"] is True
+    assert first.json["polkit_reason"] == "pkexec_missing"
+    second = client.post("/api/persist", json=proposed)
+    assert second.status_code == 503 and second.json["needs_sudo"] is True
+    third = client.post("/api/persist", json=proposed)
+    assert third.status_code == 504 and "needs_sudo" not in third.json
+    fourth = client.post("/api/persist", json=proposed)
+    assert fourth.status_code == 409
+
+
+def test_http_failure_preserves_actionable_diagnostics_and_direct_install_errors(client, monkeypatch, proposed):
+    import errno
+
+    from edid_wizard._errors import BootloaderInvocationError, InitramfsRegenerateError
+    from edid_wizard.web import _http
+
+    status_ref, data_ref = _http.failure(
+        BootloaderInvocationError("SteamOS immutable root refuses firmware persistence.")
+    )
+    assert status_ref == 409 and data_ref["code"] == "unsupported_backend"
+    assert "SteamOS immutable" in data_ref["error"]
+
+    status_boot, data_boot = _http.failure(
+        BootloaderInvocationError("grub2-mkconfig: exit 12: grub2-mkconfig -o /boot/grub.cfg\nraw stderr")
+    )
+    assert status_boot == 500 and data_boot["code"] == "bootloader_error"
+    assert data_boot["exit_code"] == 12 and "raw stderr" not in data_boot["error"]
+
+    status_init, data_init = _http.failure(InitramfsRegenerateError("Multiple mkinitcpio presets found."))
+    assert status_init == 409 and "mkinitcpio" in data_init["error"]
+
+    status_os, data_os = _http.failure(OSError(errno.ENOSPC, "No space left on device"))
+    assert status_os == 500 and data_os["errno"] == "ENOSPC" and "ENOSPC" in data_os["error"]
+
+    status_link, data_link = _http.failure(OSError("DRM link_status=Bad after activation"))
+    assert status_link == 500 and "link_status=Bad" in data_link["error"]
+
+    status_priv, data_priv = _http.failure(BootloaderInvocationError("private-message"))
+    assert status_priv == 500 and "private-message" not in data_priv["error"]
+
+    monkeypatch.setattr(persist, "preflight_install", lambda *a: ("systemd", None, None, False))
+    monkeypatch.setattr(
+        persist,
+        "install_systemd_override",
+        lambda *a, **kw: persist.InstallResult(
+            False, Path("/etc/edid.service"), "configured", errors=["dracut failed"],
+        ),
+    )
+    failed = client.post("/api/persist", json={**proposed, "method": "systemd"})
+    assert failed.status_code == 500 and "dracut failed" in failed.json["error"]

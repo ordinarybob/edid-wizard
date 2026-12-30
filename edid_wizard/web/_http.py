@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -13,7 +14,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from threading import Lock
-from typing import Any
+from typing import Any, TypeVar
 
 from flask import Flask, Response, abort, g, jsonify, request, session
 from werkzeug.exceptions import HTTPException
@@ -63,16 +64,20 @@ _SAFE_POLKIT_ERROR_KEYS: frozenset[str] = frozenset({
     "cleared",
     "connector",
     "dry_run",
+    "errno",
     "errors",
     "exit_code",
     "grace",
+    "hint",
     "installation_id",
+    "launched",
     "method",
     "oneshot",
     "path",
     "paths",
     "pending_confirmation",
     "planned_paths",
+    "polkit_reason",
     "recovery_command",
     "recovery_entry",
     "recovery_preview_command",
@@ -82,6 +87,109 @@ _SAFE_POLKIT_ERROR_KEYS: frozenset[str] = frozenset({
     "rolled_back",
     "trigger_fired",
 })
+_EXIT_CODE_RE = re.compile(r":\s*exit\s+(\d+)\b")
+_REDACT_PATH_RE = re.compile(r"/(?:home|root|tmp|var/tmp|private)/[^\s'\",;:)\]]+")
+_SECRET_TERM_RE = re.compile(
+    r"\b(?:password|passwd|secret|token|cookie|authorization|csrf|api[_-]?key|private[_-]?key)\b",
+    re.IGNORECASE,
+)
+_DIAGNOSTIC_TERM_RE = re.compile(
+    r"(?:link[_ -]status|drm\.edid_firmware|\bdrm\b|\bedid\b|override|reprobe|baseline|readback|"
+    r"\bforce\b|rollback|recovery|watchdog|symlink|bootloader|initramfs|\buki\b|sbctl|\bbls\b|"
+    r"grub(?:by|2)?|systemd-boot|limine|refind|dracut|mkinitcpio|booster|update-initramfs|"
+    r"rpm-ostree|ostree|steamos|immutable|read-only|cmdline|preset|rescue|firmware|\besp\b|\befi\b|"
+    r"/boot|/etc/|/lib/firmware|/usr/lib/firmware|/sys/|exit\s+\d+|timed\s+out|executable\s+not\s+found|"
+    r"permission|no\s+space|disk\s+full|kernel|unsigned|disagree|multiple|conflict|not\s+found|"
+    r"unavailable|unsupported|refus|invalid|mismatch|missing|changed|connected|disconnected|empty|"
+    r"lockdown|secure\s+boot)",
+    re.IGNORECASE,
+)
+_PERMISSION_DIAGNOSTIC_RE = re.compile(
+    r"(?:lockdown|debugfs|administrator|backup|install-polkit|sudo)",
+    re.IGNORECASE,
+)
+_REFUSAL_TERM_RE = re.compile(
+    r"\b(?:immutable|read-only|steamos|ostree|rpm-ostree|unsupported|refus\w*|unsigned|multiple|"
+    r"disagree\w*|rescue|overrides\s+/etc/cmdline\.d|manual\s+drm\.edid_firmware|no\s+preset|"
+    r"dynamic\s+preset|already\s+exists|conflict\w*)\b",
+    re.IGNORECASE,
+)
+_ERRNO_MESSAGES: dict[int, str] = {
+    errno.ENOSPC: "Not enough disk space to complete the operation (ENOSPC). Free space and check status.",
+    errno.EROFS: "The target filesystem is read-only (EROFS). Check mount options or host immutability.",
+    errno.EACCES: "Permission was denied by the operating system (EACCES). Check permissions before retrying.",
+    errno.EPERM: "The operating system did not permit this operation (EPERM). Check lockdown or privileges.",
+    errno.ELOOP: "Refused a symbolic link while accessing a system path (ELOOP).",
+    errno.ESTALE: "A file changed during the operation (ESTALE). Refresh status and try again.",
+    errno.EBUSY: "The target device or file is busy (EBUSY). Retry after other operations finish.",
+    errno.ENOENT: "A required display or system file was not found (ENOENT).",
+    errno.ENODEV: "The target display device is unavailable (ENODEV). Check the cable connection.",
+    errno.ETIMEDOUT: "The system operation timed out (ETIMEDOUT). Check the current display state.",
+    errno.ENAMETOOLONG: "A target path exceeded the operating system limit (ENAMETOOLONG).",
+}
+_T = TypeVar("_T")
+_MAX_DIAGNOSTIC_LEN = 400
+
+
+def is_permission_error(exc: BaseException) -> bool:
+    """Return True for direct PermissionError or PersistError wrapping one."""
+    return isinstance(exc, PermissionError) or isinstance(exc.__cause__, PermissionError)
+
+
+def is_unlaunched_polkit_error(exc: BaseException) -> bool:
+    """Return True only when Polkit definitely did not launch the privileged helper."""
+    if isinstance(exc, _polkit.PolkitCancelledError):
+        return True
+    if isinstance(exc, _polkit.PolkitHelperError):
+        return exc.code == "polkit_not_launched" or (
+            exc.code == "polkit_unavailable" and exc.payload.get("launched") is False
+        )
+    return False
+
+
+def _safe_polkit_reason() -> str | None:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return None
+    try:
+        return _polkit.polkit_status().reason
+    except Exception:
+        return None
+
+
+def _safe_diagnostic_message(
+    exc: BaseException,
+    *,
+    default: str,
+    pattern: re.Pattern[str] = _DIAGNOSTIC_TERM_RE,
+) -> str:
+    """Preserve curated domain diagnostics while stripping raw stderr and private paths."""
+    raw = str(exc)
+    if not raw:
+        return default
+    first_line = raw.splitlines()[0].strip()
+    if not first_line or _SECRET_TERM_RE.search(first_line):
+        return default
+    trusted = bool(getattr(exc, "public", False) or getattr(exc, "user_safe", False))
+    if not trusted and not pattern.search(first_line):
+        return default
+    filename = getattr(exc, "filename", None)
+    if isinstance(filename, (str, bytes)):
+        fn_text = os.fsdecode(filename)
+        if fn_text:
+            first_line = first_line.replace(fn_text, "<path>")
+    cleaned = _REDACT_PATH_RE.sub("<path>", first_line)
+    if len(cleaned) > _MAX_DIAGNOSTIC_LEN:
+        cleaned = cleaned[: _MAX_DIAGNOSTIC_LEN - 3].rstrip() + "..."
+    return cleaned
+
+
+def _extract_exit_code(exc: BaseException) -> int | None:
+    raw_code = getattr(exc, "returncode", None)
+    if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        return raw_code
+    first_line = str(exc).splitlines()[0] if str(exc) else ""
+    match = _EXIT_CODE_RE.search(first_line)
+    return int(match.group(1)) if match else None
 
 
 class LocalRequestHandler(WSGIRequestHandler):
@@ -196,6 +304,9 @@ class Reviews:
     def __init__(self) -> None:
         self._key = secrets.token_bytes(32)
         self._tickets: dict[str, tuple[str, str, str | None]] = {}
+        self._group_plans: dict[str, str] = {}
+        self._removal_plans: dict[str, str] = {}
+        self._recovery_approvals: dict[str, dict[str, Any]] = {}
         self._lock = Lock()
 
     def origin(
@@ -235,26 +346,59 @@ class Reviews:
             self._tickets[token] = binding
         return token
 
+    @staticmethod
+    def _remember_mapping(store: dict[str, _T], token: str, value: _T) -> None:
+        if len(store) >= MAX_PLAN_BYTES // (4 * 128):
+            del store[next(iter(store))]
+        store[token] = value
+
     def removal_review(
         self, installations: list[tuple[str, str]], plan: str, supplied: str | None, *, consume: bool = True,
     ) -> str:
         """Issue or consume a single review without requiring a connected display."""
         targets = [f"{connector}:{identifier}" for connector, identifier in installations]
         message = "\n".join(["unpersist-group", owner(), plan, *targets]).encode("ascii")
-        return self._single_use(
+        token = self._single_use(
             "unpersist-group", message, supplied,
             "The removal review is stale, different or already used. Check all installations again.",
             consume=consume,
         )
+        with self._lock:
+            if supplied is None:
+                self._remember_mapping(self._removal_plans, token, plan)
+            elif consume:
+                self._removal_plans.pop(token, None)
+        return token
+
+    def lookup_removal_plan(self, supplied: str | None) -> str | None:
+        """Return the server-held removal plan digest bound to a preview review token."""
+        if not isinstance(supplied, str):
+            return None
+        with self._lock:
+            return self._removal_plans.get(supplied)
 
     def recovery_review(self, plan: dict[str, Any], supplied: str | None, *, consume: bool = True) -> str:
         """Only the owning session may confirm this exact retained snapshot and live state."""
         message = encode_json(["trial-recovery", owner(), plan])
-        return self._single_use(
+        token = self._single_use(
             "trial-recovery", message, supplied,
             "The recovery review changed or was already used. Review the display again.",
             consume=consume,
         )
+        with self._lock:
+            if supplied is None:
+                self._remember_mapping(self._recovery_approvals, token, dict(plan))
+            elif consume:
+                self._recovery_approvals.pop(token, None)
+        return token
+
+    def lookup_recovery_approval(self, supplied: str | None) -> dict[str, Any] | None:
+        """Return the server-held recovery approval dict bound to a preview review token."""
+        if not isinstance(supplied, str):
+            return None
+        with self._lock:
+            stored = self._recovery_approvals.get(supplied)
+            return dict(stored) if stored is not None else None
 
     def _single_use(
         self, scope: str, message: bytes, supplied: str | None, stale: str, *, consume: bool = True,
@@ -274,13 +418,36 @@ class Reviews:
         return self.check_many([data], device=device, consume=consume)[0]
 
     def group_review(
-        self, entries: list[dict[str, Any]], plan: str, *, removals: Sequence[tuple[str, str]] = (),
+        self,
+        entries: list[dict[str, Any]],
+        plan: str,
+        *,
+        removals: Sequence[tuple[str, str]] = (),
+        record: bool = True,
     ) -> str:
         """Bind the preview to ordered single-use tickets, explicit removals and the backend plan."""
         tokens = [data["review_token"] for data in entries]
         targets = [f"remove:{connector}:{identifier}" for connector, identifier in removals]
         message = "\n".join(["persist-group", plan, *tokens, *targets]).encode("ascii")
-        return hmac.digest(self._key, message, "sha256").hex()
+        review = hmac.digest(self._key, message, "sha256").hex()
+        if record:
+            with self._lock:
+                self._remember_mapping(self._group_plans, review, plan)
+        return review
+
+    def lookup_group_plan(self, supplied: str | None) -> str | None:
+        """Return the server-held group plan digest bound to a preview review digest."""
+        if not isinstance(supplied, str):
+            return None
+        with self._lock:
+            return self._group_plans.get(supplied)
+
+    def consume_group_plan(self, supplied: str | None) -> None:
+        """Drop a cached group plan binding after committing or aborting post-launch."""
+        if not isinstance(supplied, str):
+            return
+        with self._lock:
+            self._group_plans.pop(supplied, None)
 
     def device_edits(self, entries: list[dict[str, Any]]) -> list[system.DisplayEdit]:
         edits = []
@@ -381,6 +548,12 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
             for key in _SAFE_POLKIT_ERROR_KEYS:
                 if key in exc.payload:
                     extra[key] = exc.payload[key]
+        if is_unlaunched_polkit_error(exc):
+            extra["needs_sudo"] = True
+            if "polkit_reason" not in extra:
+                reason = _safe_polkit_reason()
+                if reason is not None:
+                    extra["polkit_reason"] = reason
     elif isinstance(exc, (OverrideRollbackError, PersistenceRollbackError)):
         code, message = "rollback_failed", str(exc)
         extra["rollback_failed"] = True
@@ -395,15 +568,35 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
         status, code, message = 409, "unsupported_backend", str(exc)
     elif isinstance(exc, PermissionError):
         status, code = 403, "permission_denied"
-        message = "Access denied. Check permissions and inspect the current state before retrying."
+        message = _safe_diagnostic_message(
+            exc,
+            default="Access denied. Check permissions and inspect the current state before retrying.",
+            pattern=_PERMISSION_DIAGNOSTIC_RE,
+        )
     elif isinstance(exc, FileNotFoundError):
         status, code, message = 404, "not_found", "The selected display or required system file is unavailable."
     elif isinstance(exc, (BlockingIOError, TimeoutError)):
         status, code, message = 409, "busy", "This operation is busy or timed out. Check its status."
-    elif isinstance(exc, BootloaderInvocationError):
-        code, message = "bootloader_error", "The bootloader operation failed. Check installation and recovery status."
-    elif isinstance(exc, InitramfsRegenerateError):
-        code, message = "initramfs_error", "The boot image operation failed. Check installation and recovery status."
+    elif isinstance(exc, (BootloaderInvocationError, InitramfsRegenerateError)):
+        is_bootloader = isinstance(exc, BootloaderInvocationError)
+        default_msg = (
+            "The bootloader operation failed. Check installation and recovery status."
+            if is_bootloader
+            else "The boot image operation failed. Check installation and recovery status."
+        )
+        message = _safe_diagnostic_message(exc, default=default_msg)
+        exit_code = _extract_exit_code(exc)
+        if exit_code is not None:
+            extra["exit_code"] = exit_code
+        is_refusal = (
+            exit_code is None
+            and "timed out" not in message.lower()
+            and bool(_REFUSAL_TERM_RE.search(message))
+        )
+        if is_refusal:
+            status, code = 409, "unsupported_backend"
+        else:
+            code = "bootloader_error" if is_bootloader else "initramfs_error"
     elif isinstance(exc, subprocess.TimeoutExpired):
         status, code = 504, "backend_timeout"
         message = "A system command timed out. Check the current state before retrying."
@@ -412,7 +605,26 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
         if isinstance(exc, subprocess.CalledProcessError):
             extra["exit_code"] = exc.returncode
     elif isinstance(exc, OSError):
-        code, message = "system_error", "A system operation failed. Check the current display state."
+        code = "system_error"
+        default_os = "A system operation failed. Check the current display state."
+        if exc.errno is not None:
+            errno_name = errno.errorcode.get(exc.errno, str(exc.errno))
+            extra["errno"] = errno_name
+            if exc.errno in (errno.EIO, errno.EINVAL):
+                message = _safe_diagnostic_message(
+                    exc,
+                    default=f"A system I/O operation failed ({errno_name}). Check the current display state.",
+                )
+            else:
+                message = _ERRNO_MESSAGES.get(
+                    exc.errno,
+                    _safe_diagnostic_message(
+                        exc,
+                        default=f"A system operation failed ({errno_name}). Check the current display state.",
+                    ),
+                )
+        else:
+            message = _safe_diagnostic_message(exc, default=default_os)
     elif isinstance(exc, ValueError):
         status, code, message = 400, "invalid_request", str(exc)
     elif isinstance(exc, PersistError):
@@ -518,6 +730,14 @@ def protect(app: Flask) -> None:
         ):
             details["needs_sudo"] = True
             details["error"] = "This operation requires administrator access. Nothing was applied."
+            reason = _safe_polkit_reason()
+            if reason is not None:
+                details["polkit_reason"] = reason
+        elif status == 403 and getattr(g, "needs_sudo", False) and not isinstance(exc, _polkit.PolkitCancelledError):
+            details["needs_sudo"] = True
+            reason = _safe_polkit_reason()
+            if reason is not None:
+                details["polkit_reason"] = reason
         return jsonify(**details, status=status, success=False, request_id=getattr(g, "request_id", None)), status
 
     @app.after_request

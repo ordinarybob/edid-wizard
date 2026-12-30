@@ -68,10 +68,17 @@ def check_removal_directory(path: Path) -> None:
     except RuntimeError as exc:
         raise PersistError(f"Cannot resolve installation directory {path}") from exc
     # On merged-usr systems /lib is a distribution link to /usr/lib.
-    if actual != path and not (
-        path == Path("/lib/firmware/edid") and actual == Path("/usr/lib/firmware/edid")
+    # On OSTree/rpm-ostree systems /usr/local is a distribution link to /var/usrlocal.
+    allowed_link = (
+        path == Path("/lib/firmware/edid")
+        and actual == Path("/usr/lib/firmware/edid")
         and Path("/lib").resolve() == Path("/usr/lib")
-    ):
+    ) or (
+        path == Path("/usr/local/sbin")
+        and actual == Path("/var/usrlocal/sbin")
+        and Path("/usr/local").resolve() == Path("/var/usrlocal")
+    )
+    if actual != path and not allowed_link:
         raise PersistError(f"Refusing a linked installation directory: {path}")
     try:
         info = path.stat()

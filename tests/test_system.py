@@ -775,3 +775,22 @@ class TestOptionalBackupDirectory:
         # backup_dir parameter exists and defaults to None.
         assert "backup_dir" in sig.parameters
         assert sig.parameters["backup_dir"].default is None
+
+
+class TestE1LinkStatusAndForceContracts:
+    def test_read_connector_link_status_sysfs_and_host_fallback(self, tmp_path, monkeypatch):
+        conn_dir = tmp_path / "card0-HDMI-A-1"
+        conn_dir.mkdir()
+        (conn_dir / "link-status").write_text("Bad\n", encoding="ascii")
+        assert system.read_connector_link_status("card0-HDMI-A-1", drm_base=str(tmp_path)) == "Bad"
+        (conn_dir / "link_status").write_text("Good\n", encoding="ascii")
+        assert system.read_connector_link_status("card0-HDMI-A-1", drm_base=str(tmp_path)) == "Good"
+        monkeypatch.setattr(system.os, "open", lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError("no dri")))
+        assert system.read_connector_link_status("card99-HDMI-A-1", drm_base="/sys/class/drm") is None
+
+    def test_check_force_reports_observed_value_and_video_hint(self, tmp_path):
+        node = _target(tmp_path, "card0-HDMI-A-1")
+        node.with_name("force").write_bytes(b"on\n")
+        endpoint = system._Endpoint("card0-HDMI-A-1", str(tmp_path / "drm"), node, -1, (0, 0))
+        with pytest.raises(ValueError, match=r"observed force='on'.*video="):
+            endpoint.check_force()

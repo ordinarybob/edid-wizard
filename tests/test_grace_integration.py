@@ -273,8 +273,8 @@ def test_install_trial_keep_or_revert(lab, method, keep):
 
 
 @pytest.mark.parametrize(("change", "reason"), [
-    ("other-mapping", "^The kernel-install hook and current BLS entries disagree$"),
-    ("absent-mapping", "^The kernel-install hook and current BLS entries disagree$"),
+    ("other-mapping", "^The kernel-install hook .*and current BLS entries disagree"),
+    ("absent-mapping", "^The kernel-install hook .*and current BLS entries disagree"),
     ("absent-registration", "ownership"),
     ("second-card", "Ambiguous firmware selector"),
     ("prefix", "Ambiguous firmware selector"),
@@ -342,3 +342,110 @@ def test_first_firmware_trial_can_be_removed_when_a_new_connector_aliases_it(lab
     assert not lab.loader.args and not lab.image.registered and not lab.image.images
     assert not trial.path.exists() and not lab.roots.record(PORT).exists()
     assert all(not p.exists() for p in lab.roots.grace_files(PORT))
+
+
+def test_grace_deadline_default_warning_and_recheck(lab, monkeypatch, caplog):
+    from edid_wizard.persist import grace
+
+    assert grace.GRACE_CONFIRM_DEADLINE_SECONDS == 300
+    trial = lab.install("systemd", display_variant(), install_grace=True)
+    assert lab.reboot(trial) == "record-test-boot"
+    reboots: list[str] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(grace.shutil, "which", lambda _name: None)
+
+    assert grace.run_grace_deadline(
+        PORT,
+        installation_id=trial.installation_id,
+        state_dir=lab.roots.state,
+        reboot_runner=lambda: reboots.append("now"),
+        sleep_fn=sleeps.append,
+    ) == "reboot-triggered"
+    assert sleeps == [] and reboots == ["now"]
+
+    # Fresh trial: warning fires, user confirms during warning window -> no reboot.
+    witness = Path(lab.roots.state) / f"deadline-reboot-{PORT}-{trial.installation_id}.witness"
+    witness.unlink()
+    reboots.clear()
+
+    def confirm_during_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        lab.roots.record(PORT).unlink()
+
+    with caplog.at_level("WARNING"):
+        outcome = grace.run_grace_deadline(
+            PORT,
+            installation_id=trial.installation_id,
+            state_dir=lab.roots.state,
+            reboot_runner=lambda: reboots.append("late"),
+            warn_seconds=60,
+            sleep_fn=confirm_during_sleep,
+        )
+    assert outcome == "already-resolved"
+    assert sleeps == [60] and reboots == [] and not witness.exists()
+    assert any("60 seconds" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.parametrize("failure_mode", ["regenerate", "arg_unknown"])
+def test_emergency_quarantine_preserves_firmware_state_on_failure(lab, monkeypatch, failure_mode):
+    from edid_wizard.persist import _manage, _state, grace
+
+    lab.install("firmware", display_variant(), install_grace=True)
+    record = _state.read_installation(PORT, lab.roots.state)
+    assert record is not None
+    lock_acquired: list[bool] = []
+    real_lock = _manage._firmware_lock
+
+    def spy_lock(roots, *, wait=False):
+        assert wait is True
+        lock_acquired.append(True)
+        return real_lock(roots, wait=wait)
+
+    remembered: list[tuple[str, ...]] = []
+    monkeypatch.setattr(_manage, "_firmware_lock", spy_lock)
+    monkeypatch.setattr(
+        grace, "remember_firmware_registrations",
+        lambda _image, paths: remembered.append(tuple(paths)),
+    )
+    if failure_mode == "regenerate":
+        lab.image.fail = RuntimeError("initramfs boom")
+    else:
+        monkeypatch.setattr(grace, "has_stored_kernel_arg", lambda _loader, _arg: None)
+
+    outcome = grace.emergency_quarantine_to_native(
+        PORT, lab.roots, record, reason="tier-1 failed",
+    )
+    assert outcome == "quarantined-incomplete"
+    assert lock_acquired == [True]
+    assert remembered
+    assert record.record.exists()
+    assert all(p.exists() for p in lab.roots.grace_files(PORT) if p.name != f"test-bootid-{PORT}")
+    reason = (Path(lab.roots.state) / f"quarantined-{PORT}-{record.installation_id}" / "reason.txt").read_text()
+    expected_msg = "initramfs boom" if failure_mode == "regenerate" else "Cannot determine stored kernel arg"
+    assert expected_msg in reason
+
+
+def test_finish_boot2_firmware_recovery_fails_safe_on_probe_error(lab, monkeypatch, caplog):
+    from edid_wizard.persist import _state, grace
+
+    lab.install("firmware", display_variant(), install_grace=True)
+    record = _state.read_installation(PORT, lab.roots.state)
+    assert record is not None
+    reboots: list[str] = []
+    monkeypatch.setattr(system, "apply_emergency_baseline_edid", lambda *a, **kw: False)
+
+    def broken_probe(_arg):
+        raise RuntimeError("sysfs unreadable")
+
+    monkeypatch.setattr("edid_wizard.persist._kernel.running_firmware_mapping", broken_probe)
+    with caplog.at_level("ERROR"):
+        grace._finish_boot2_firmware_recovery(
+            PORT,
+            record,
+            DISPLAY,
+            drm_base=str(lab.kernel_root),
+            debug_base=str(lab.kernel_root),
+            reboot_runner=lambda: reboots.append("reboot"),
+        )
+    assert reboots == ["reboot"]
+    assert any("assuming mapping is still active" in rec.getMessage() for rec in caplog.records)

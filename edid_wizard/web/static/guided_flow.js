@@ -28,10 +28,21 @@
     const oneShotChoice = "Check the picture. To let udev apply the override again on later display events and boots, " +
         "choose Keep installation and confirm before rebooting. Otherwise the trial ends at reboot.";
     const trialHints = {
-        grace: "Check the picture on the first boot that runs the recovery service. Unless you keep the trial then, the service tries to restore the previous setup on a later boot.",
+        grace: "On the first boot that runs the recovery service, a 5-minute (300 s) confirmation deadline timer starts automatically (with a 60-second warning). Check the picture and keep the trial before it expires, or it reboots into recovery and tries to restore the previous setup.",
         oneshot: "Installing starts the trial now. There is no countdown. " + oneShotChoice,
         permanent: "Save without automatic recovery. Manual removal will not restore an earlier installation.",
     };
+    const isAccessLimited = record =>
+        Boolean(record && (record.state_label === "access_limited" || record.verification_access_limited === true));
+    function graceDeadlineSeconds(record) {
+        const value = Number(record?.grace_deadline_seconds);
+        return Number.isFinite(value) && value > 0 ? Math.round(value) : 300;
+    }
+    function graceDisclosure(record) {
+        const seconds = graceDeadlineSeconds(record);
+        const duration = seconds % 60 === 0 ? `${seconds / 60}-minute (${seconds} s)` : `${seconds} s`;
+        return `On the first boot running recovery, a ${duration} confirmation deadline timer starts automatically (with a 60-second warning) and reboots into recovery if the trial is not kept.`;
+    }
     let active = 1;
     let working = false;
     let lastRevision = null;
@@ -408,6 +419,10 @@
         } else if (record.installed_method === "udev") {
             labels.push(["Device rule present", state(record.udev_rule)]);
         }
+        if (record.pending_confirmation && !record.udev_oneshot) {
+            const seconds = graceDeadlineSeconds(record);
+            labels.push(["Confirmation deadline", `${seconds} s from first recovery boot (60 s warning before auto-reboot)`]);
+        }
         return pairs(labels);
     }
 
@@ -416,18 +431,25 @@
         if (record.error) return record.error;
         if (record.transaction_pending) return record.issues.join(" ") || "Resolve the pending operation first.";
         if (record.service_reload_id) return "The previous files were restored. Retry the systemd reload to finish recovery.";
+        if (isAccessLimited(record)) {
+            const notes = Array.isArray(record.access_notes) && record.access_notes.length
+                ? record.access_notes.join(" ")
+                : (record.issues?.join(" ") || "Backup or system verification needs administrator access.");
+            const pendingNote = record.pending_confirmation && !record.udev_oneshot ? " " + graceDisclosure(record) : "";
+            return notes + " Choose Verify with Polkit to check this installation, or use the terminal instructions below." + pendingNote;
+        }
         if (record.issues?.length) return "Review these issues before taking action. " + record.issues.join(" ");
         if (!record.installation_id) return "This installation is no longer available. Refresh its status.";
         if (!record.pending_confirmation) return status().verified(record) ?
             "Linux reports the installed EDID. No confirmation is pending." :
             "Saved. The EDID reported by Linux could not be verified against this installation.";
         if (status().verified(record)) return "Linux reports the installed EDID. " +
-            (record.udev_oneshot ? oneShotChoice : "Keep it only after checking the picture.");
+            (record.udev_oneshot ? oneShotChoice : "Keep it only after checking the picture. " + graceDisclosure(record));
         if (record.state_label === "oneshot_consumed")
             return "This one-shot trial has already run and cannot apply again. Remove the installation before trying again.";
         if (record.udev_oneshot) return "One-shot application has not been verified on this boot.";
-        return record.trial_boot_id ? "A trial boot was recorded. The installed EDID has not been verified." :
-            "Restart for the trial, check the picture, then return here during that boot.";
+        return (record.trial_boot_id ? "A trial boot was recorded. The installed EDID has not been verified." :
+            "Restart for the trial, check the picture, then return here during that boot.") + " " + graceDisclosure(record);
     }
 
     function selectedRemovals() {
@@ -641,11 +663,18 @@
         selector.value = currentOwner || "";
         // Explain an unowned conflict without treating the connector as an installation.
         const bound = !names.length && w().readyForDevice() ? bar.status(w().snapshot().origin.connector) : null;
-        const conflict = bound?.error || (bound?.issues?.length && !bound.installation_id);
+        const conflict = bound?.error || isAccessLimited(bound) || (bound?.issues?.length && !bound.installation_id);
         const record = bar.status(currentOwner) || (conflict ? bound : null);
         const busy = working || bar.loading();
         selector.disabled = busy || !names.length;
         get("guided-recovery-refresh").disabled = busy;
+        const canVerifyPolkit = Boolean(
+            (bar.problem() && (typeof bar.problemStatus !== "function" || bar.problemStatus() === 403)) ||
+            isAccessLimited(record)
+        );
+        const verifyBtn = get("guided-verify-polkit-btn");
+        verifyBtn.hidden = !canVerifyPolkit;
+        verifyBtn.disabled = busy || !canVerifyPolkit;
         const reload = record?.connector === currentOwner && !record.transaction_pending && record.service_reload_id;
         get("guided-reload-btn").hidden = !reload;
         get("guided-reload-btn").disabled = busy || !reload;
@@ -681,10 +710,11 @@
             if (reload) {
                 details.append(commandHelp(currentOwner, {recovery: reload}));
             } else if (available) {
-                const help = commandHelp(currentOwner, null, recoveryId, ready);
+                const showConfirmHelp = Boolean(record.pending_confirmation && record.state_label !== "oneshot_consumed");
+                const help = commandHelp(currentOwner, null, recoveryId, showConfirmHelp);
                 help.open = Boolean(previousOpen);
                 details.append(checks(record), help);
-            } else if (bar.problem() || record?.error || record?.issues?.length) {
+            } else if (bar.problem() || record?.error || record?.issues?.length || isAccessLimited(record)) {
                 details.append(commandHelp(currentOwner || record?.connector, null));
             }
             shownRecord = record;
@@ -752,8 +782,11 @@
             }
             resolved = {...options, method: plan.method};
             const content = element("div", null, "guided-install-review");
+            const trialNote = resolved.grace && plan.grace_deadline_seconds
+                ? graceDisclosure(plan)
+                : trialHints[resolved.grace ? "grace" : resolved.oneshot ? "oneshot" : "permanent"];
             content.append(element("p", descriptions[resolved.method]),
-                element("p", trialHints[resolved.grace ? "grace" : resolved.oneshot ? "oneshot" : "permanent"]),
+                element("p", trialNote),
                 pairs([["Target", connector], ["Method", resolved.method], ["EDID SHA-256", reference.data.review.sha256],
                     ["Replaces installation", plan.previous_installation_id],
                     ["Bootloader recovery support", plan.method === "firmware" ? (plan.recovery_entry ? "Yes" : "No") : ""]]));
@@ -802,7 +835,7 @@
             summary.append(element("p", matching ? recoveryText(record) :
                 "The current status could not verify this installation. Refresh before taking another action."));
             summary.append(commandHelp(connector, null, matching ? result.installation_id : "",
-                matching && record.pending_confirmation && status().verified(record)));
+                matching && record.pending_confirmation && record.state_label !== "oneshot_consumed"));
             if (document.body.classList.contains("quick-fix-mode")) openStep(5);
             await w().dialog({title: "Installed for " + connector, content: summary});
         } catch (error) {
@@ -820,6 +853,22 @@
             const details = element("div");
             if (attempted && !error.data?.needs_sudo) {
                 details.append(element("p", "Check the installation status before trying again. Do not assume the request was undone."));
+            }
+            if (attempted && error.data?.rolled_back === true) {
+                details.append(element("p", "Rollback reported that the installer restored the previous files. Verify the status before trying again."));
+            } else if (attempted && error.data?.rolled_back === false) {
+                details.append(element("p", "Rollback was not confirmed. Check the installation status before making further changes.", "workspace-warning"));
+            } else if (attempted && Array.isArray(error.data?.rolled_back) && error.data.rolled_back.length) {
+                details.append(element("p", "Rolled back: " + error.data.rolled_back.map(item => String(item)).join(", ")));
+            }
+            const installErrors = Array.isArray(error.data?.errors)
+                ? error.data.errors.map(item => String(item ?? "").trim()).filter(Boolean)
+                : [];
+            if (installErrors.length) {
+                details.append(element("h3", "Reported errors"));
+                const list = element("ul", null, "guided-paths");
+                for (const item of installErrors) list.append(element("li", item));
+                details.append(list);
             }
             const locked = error.data?.code === "kernel_lockdown";
             let hint = resolved;
@@ -903,7 +952,7 @@
             await w().dialog({
                 title: "Check installation for " + connector, message: error.message,
                 content: commandHelp(connector, null, available ? id : "",
-                    available && latest.pending_confirmation && status().verified(latest)), error: true,
+                    available && latest.pending_confirmation && latest.state_label !== "oneshot_consumed"), error: true,
             });
             return;
         }
@@ -1060,6 +1109,12 @@
         });
         click("guided-remove-group-review", "Reviewing selected installations\u2026", removeGroup);
         click("guided-recovery-refresh", "Checking installations…", () => status().refresh());
+        click("guided-verify-polkit-btn", "Verifying installation with Polkit…", async () => {
+            const target = isAccessLimited(shownRecord)
+                ? (shownRecord.connector || currentOwner || null)
+                : (currentOwner && isAccessLimited(status().status(currentOwner)) ? currentOwner : null);
+            await status().verifyWithPolkit(target);
+        });
         click("guided-open-saved-btn", "Checking the saved EDID…", openSavedCopy);
         click("guided-open-original-btn", "Checking the pre-install EDID…", () => openSavedCopy(true));
         click("guided-confirm-btn", "Checking the trial…", () => recover(false));

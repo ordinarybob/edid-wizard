@@ -6,9 +6,9 @@ import json
 import os
 import re
 import shlex
-import shutil
+import stat
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple, Protocol, runtime_checkable
@@ -43,6 +43,10 @@ _LOADER_MENU_END = "# END edid-wizard managed recovery menu"
 _LOADER_MENU_BODY = "timeout 10"
 _GRUBENV_PATH = "/boot/grub2/grubenv"
 _GRUBENV_SAVED_KEY = "edid_wizard_saved_menu_auto_hide"
+_FEDORA_EFI_GRUB_DIR = Path("/boot/efi/EFI/fedora")
+_BOOTCTL_SECTION_RE = re.compile(r"^\s*(?:Current Boot Loader|Boot Loader)\s*:", re.I)
+_KERNELOPTS_RE = re.compile(r"\$\{?kernelopts\}?")
+_DEFAULT_GRUB_VAR_RE = re.compile(r"\$\{?GRUB_CMDLINE_LINUX_DEFAULT\}?")
 
 # Recovery-entry filename suffix for BLS backends. Sibling of the
 # regular entry, e.g. <machine-id>-<kver>.conf gets a paired
@@ -106,39 +110,117 @@ def _loader_choice(product: str) -> bool | None:
     return None
 
 
-def _bootctl_status_loader_section_says_systemd_boot() -> bool | None:
-    """Only the active loader's Product line can identify a competing loader."""
+def _is_permission_error_text(text: str) -> bool:
+    """Return True when subprocess stderr indicates an OS permission failure."""
+    cf = text.casefold()
+    return any(
+        marker in cf
+        for marker in (
+            "permission denied",
+            "access denied",
+            "operation not permitted",
+            "requires root",
+            "must be root",
+        )
+    )
+
+
+class _BootctlStatus(NamedTuple):
+    product: str | None
+    complete: bool
+    permission_denied: bool
+
+
+def _parse_bootctl_status(
+    *,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[bytes]] | None = None,
+) -> _BootctlStatus:
+    """Parse active boot loader Product from `bootctl status`, distinguishing permission errors."""
+    exec_run = runner if runner is not None else _run
+    tool = _subproc.find_executable("bootctl") or "bootctl"
     try:
-        result = _run(["bootctl", "status"])
+        result = exec_run([tool, "status"])
+    except PermissionError:
+        return _BootctlStatus(None, False, True)
     except FileNotFoundError:
-        return False
+        return _BootctlStatus(None, False, False)
+    except OSError:
+        return _BootctlStatus(None, False, False)
     except subprocess.TimeoutExpired as exc:
-        output, complete = exc.stdout or b"", False
+        output: bytes | str = exc.stdout or b""
+        complete = False
+        permission_denied = False
     else:
-        output, complete = result.stdout, result.returncode == 0
+        output = result.stdout
+        complete = result.returncode == 0
+        stderr = (result.stderr or b"").decode("utf-8", errors="replace") if isinstance(result.stderr, bytes) else (
+            str(result.stderr or "")
+        )
+        permission_denied = (not complete) and _is_permission_error_text(stderr)
     text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output
-    lines = text.splitlines()
     in_loader_section = False
-    section_re = re.compile(r"^\s*(Current Boot Loader|Boot Loader)\s*:", re.I)
-    for line in lines:
-        if section_re.match(line):
+    product: str | None = None
+    for line in text.splitlines():
+        if _BOOTCTL_SECTION_RE.match(line):
             in_loader_section = True
             continue
         if in_loader_section:
             stripped = line.strip()
             if not stripped:
-                # Blank line ends the section.
                 in_loader_section = False
                 continue
-            if stripped.startswith(("Product:", "product:")):
-                # bootctl prints the active product before later checks can fail.
-                # Partial output can veto GRUB but cannot select systemd-boot.
-                choice = _loader_choice(stripped.split(":", 1)[1])
-                return None if choice is True and not complete else choice
-            # New section without finding Product → fail-safe False.
+            if stripped.lower().startswith("product:"):
+                product = stripped.split(":", 1)[1].strip() or None
+                break
             if re.match(r"^[A-Z][A-Za-z ]+:", line):
                 in_loader_section = False
-    return False
+    return _BootctlStatus(product, complete, permission_denied)
+
+
+def _bootctl_esp_path(
+    *,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[bytes]] | None = None,
+) -> Path | None:
+    """Return the active ESP mount point from `bootctl --print-esp-path`, or None if unavailable."""
+    exec_run = runner if runner is not None else _run
+    tool = _subproc.find_executable("bootctl") or "bootctl"
+    try:
+        result = exec_run([tool, "--print-esp-path"])
+    except PermissionError:
+        raise
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        stderr = (
+            result.stderr.decode("utf-8", errors="replace").strip()
+            if isinstance(result.stderr, bytes)
+            else str(result.stderr or "").strip()
+        )
+        if _is_permission_error_text(stderr):
+            raise PermissionError(f"Cannot query ESP path via bootctl: {stderr}")
+        return None
+    raw = (
+        result.stdout.decode("utf-8", errors="replace").strip()
+        if isinstance(result.stdout, bytes)
+        else str(result.stdout or "").strip()
+    )
+    if not raw or not Path(raw).is_absolute():
+        return None
+    return Path(raw)
+
+
+def _bootctl_status_loader_section_says_systemd_boot() -> bool | None:
+    """Only the active loader's Product line can identify a competing loader."""
+    status = _parse_bootctl_status()
+    if status.product is None:
+        if status.permission_denied:
+            raise PermissionError("Cannot inspect active boot loader via bootctl status: permission denied")
+        return False
+    choice = _loader_choice(status.product)
+    if choice is True and status.permission_denied:
+        return True
+    # Partial output can veto GRUB but cannot select systemd-boot.
+    return None if choice is True and not status.complete else choice
 
 
 def _active_loader_is_systemd_boot(
@@ -333,8 +415,11 @@ def _firmware_directory(rows: list[str], *, grub: bool = False) -> str:
 def _check_firmware_options(rows: list[str], *, grub: bool = False) -> None:
     """The live firmware_class parameter cannot establish a future entry's search order."""
     _check_init_edid(rows, grub=grub)
-    if _firmware_directory(rows, grub=grub) not in ("", "/lib/firmware"):
-        raise BootloaderInvocationError(_FIRMWARE_PATH_ERROR)
+    directory = _firmware_directory(rows, grub=grub)
+    if directory not in ("", "/lib/firmware"):
+        raise BootloaderInvocationError(
+            f"{_FIRMWARE_PATH_ERROR} (detected firmware_class.path={directory!r})"
+        )
 
 
 def _selected_mapping(values: list[str], selector: str | None) -> str | None:
@@ -377,8 +462,14 @@ def _firmware_peer_paths(values: list[str], requested: list[str]) -> set[str]:
 
 def _check_selectors(values: list[str]) -> None:
     for item in values:
-        if ":" in item and not _mapping_effective(values, item):
-            raise BootloaderInvocationError(f"Ambiguous EDID selector for {item}")
+        if ":" in item:
+            selector = item.partition(":")[0]
+            winner = _selected_mapping(values, selector)
+            if winner != item:
+                raise BootloaderInvocationError(
+                    f"Ambiguous EDID selector for {item!r}: shadowed by earlier matching entry "
+                    f"{winner!r} (DRM matches the first prefix in order, e.g. DP-1 before DP-10)"
+                )
 
 
 def kernel_arg_present(options: str, arg: str, *, grub: bool = False) -> bool:
@@ -522,10 +613,18 @@ def _check_call(cmd: list[str], context: str) -> bytes:
         result = _run(cmd)
     except subprocess.TimeoutExpired as exc:
         raise BootloaderInvocationError(f"{context}: timed out after {_SUBPROCESS_TIMEOUT}s") from exc
+    except PermissionError:
+        raise
     except OSError as exc:
         raise BootloaderInvocationError(f"{context}: cannot run {cmd[0]}: {exc}") from exc
     if result.returncode != 0:
-        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        stderr = (
+            result.stderr.decode("utf-8", errors="replace").strip()
+            if isinstance(result.stderr, bytes)
+            else str(result.stderr or "").strip()
+        )
+        if _is_permission_error_text(stderr):
+            raise PermissionError(f"{context}: permission denied: {' '.join(cmd)}: {stderr}")
         raise BootloaderInvocationError(f"{context}: exit {result.returncode}: {stderr}")
     return result.stdout
 
@@ -565,8 +664,18 @@ def _boot_target(root: Path, kernel: str, initrds: list[str], *, canonical_first
     # Only an identified early image can be excluded from regeneration. A
     # substring in a directory or release name does not identify microcode.
     paths = tuple(_image_path(root, value) for value in initrds)
-    if not paths or paths[-1].name in _MICROCODE or any(p.name not in _MICROCODE for p in paths[:-1]):
-        raise BootloaderInvocationError(f"Ambiguous or missing initrd for {kernel}")
+    if not paths:
+        raise BootloaderInvocationError(f"Ambiguous or missing initrd for {kernel}: no initrd line found")
+    if paths[-1].name in _MICROCODE:
+        raise BootloaderInvocationError(
+            f"Ambiguous or missing initrd for {kernel}: final image {paths[-1].name!r} is microcode, not initramfs"
+        )
+    non_ucode = [p.name for p in paths[:-1] if p.name not in _MICROCODE]
+    if non_ucode:
+        raise BootloaderInvocationError(
+            f"Ambiguous or missing initrd for {kernel}: unrecognized leading initrd image(s) "
+            f"{', '.join(non_ucode)} in {initrds!r}"
+        )
     return BootTarget(_image_path(root, kernel), paths[-1], paths[:-1], canonical_first)
 
 
@@ -575,26 +684,83 @@ def _grubby_matches(value: str, rows: list[str], *, initrd: bool = False) -> boo
     def paths(lines: list[str]) -> list[str]:
         return [v for line in lines for v in line.split() if not (initrd and v == "$tuned_initrd")]
 
-    reported = [Path(v.removeprefix("/boot/").lstrip("/")) for v in paths([value])]
-    return reported == [Path(v.lstrip("/")) for v in paths(rows)]
+    def normalize(raw: str) -> Path:
+        return Path(raw.removeprefix("/boot/").lstrip("/"))
+
+    reported = [normalize(v) for v in paths([value])]
+    return reported == [normalize(v) for v in paths(rows)]
 
 
 def _fields(text: str, name: str) -> list[str]:
     return re.findall(rf"(?im)^[ \t]*{name}[ \t]+([^\r\n]+)", text)
 
 
-def _entry_identity(text: str) -> tuple[str, str, str]:
+def _entry_identity(text: str, *, options_rows: list[str] | None = None) -> tuple[str, str, str]:
     machines = {value.strip() for value in _fields(text, "machine-id")}
     roots: set[str] = set()
     subvolumes: set[str] = set()
-    for _, _, word in _kernel_tokens(_fields(text, "options")):
+    rows = _fields(text, "options") if options_rows is None else options_rows
+    for _, _, word in _kernel_tokens(rows):
         if word.startswith("root="):
             roots.add(word)
         elif word.startswith("rootflags="):
             subvolumes.add(word)
     if any(len(values) > 1 for values in (machines, roots, subvolumes)):
-        raise BootloaderInvocationError("Conflicting machine or root parameters in boot entry")
+        raise BootloaderInvocationError(
+            f"Conflicting machine or root parameters in boot entry "
+            f"(machine-id={sorted(machines)!r}, root={sorted(roots)!r}, rootflags={sorted(subvolumes)!r})"
+        )
     return next(iter(machines), ""), next(iter(roots), ""), next(iter(subvolumes), "")
+
+
+def _expand_kernelopts(rows: list[str], kernelopts: str | None) -> list[str]:
+    """Expand literal `$kernelopts` / `${kernelopts}` in BLS options rows when present."""
+    if not any(_KERNELOPTS_RE.search(row) for row in rows):
+        return rows
+    if kernelopts is None:
+        raise BootloaderInvocationError(
+            "BLS entry uses options $kernelopts, but kernelopts could not be resolved from grubenv."
+        )
+    return [_KERNELOPTS_RE.sub(lambda _: kernelopts, row) for row in rows]
+
+
+def _resolve_fedora_grub_target(
+    path: Path,
+    *,
+    label: str,
+    allowed_root: Path | None = None,
+) -> Path:
+    """Allow legacy Fedora UEFI symlinks `/boot/grub2/{grubenv,grub.cfg}` to `/boot/efi/EFI/fedora/`."""
+    if not path.is_symlink():
+        return path
+    root = allowed_root if allowed_root is not None else _FEDORA_EFI_GRUB_DIR
+    if path.name not in ("grubenv", "grub.cfg") or path.parent.name != "grub2":
+        raise BootloaderInvocationError(f"Refusing to operate on symlink {label}: {path}")
+    link_stat = path.lstat()
+    try:
+        resolved = path.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise BootloaderInvocationError(f"Dangling symlink {label}: {path}") from exc
+    except RuntimeError as exc:
+        raise BootloaderInvocationError(f"Symlink loop for {label}: {path}") from exc
+    try:
+        root_resolved = root.resolve()
+    except OSError as exc:
+        raise BootloaderInvocationError(f"Refusing to operate on symlink {label}: {path}") from exc
+    if not resolved.is_relative_to(root_resolved) or resolved.name != path.name:
+        raise BootloaderInvocationError(
+            f"Refusing to operate on symlink {label}: {path} points to {resolved}, outside {root_resolved}"
+        )
+    target_stat = resolved.lstat()
+    if not stat.S_ISREG(target_stat.st_mode):
+        raise BootloaderInvocationError(
+            f"Refusing to operate on symlink {label}: resolved target {resolved} is not a regular file"
+        )
+    if os.name == "posix" and (link_stat.st_uid != 0 or target_stat.st_uid != 0):
+        raise BootloaderInvocationError(
+            f"Refusing to operate on symlink {label}: {path} or target {resolved} is not root-owned"
+        )
+    return resolved
 
 
 def _edit_entry(text: str, arg: str, *, remove: bool) -> str:
@@ -728,9 +894,11 @@ def _render_kernel_install_plugin(
         + f"OPTION = {_OPTION.pattern!r}\n"
         + f"PATH_KEYS = {_FIRMWARE_PATH_KEYS!r}\nPATH_ERROR = {_FIRMWARE_PATH_ERROR!r}\n"
         + r"""
+import errno
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -871,9 +1039,25 @@ def stage(target, data, *, backup=False):
                     src, dst = target.stat(), os.fstat(f.fileno())
                     if (src.st_uid, src.st_gid) != (dst.st_uid, dst.st_gid):
                         os.fchown(f.fileno(), src.st_uid, src.st_gid)
-                shutil.copystat(target, temp)
+                try:
+                    shutil.copystat(target, temp)
+                except OSError as exc:
+                    if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP):
+                        raise
             else:
-                os.fchmod(f.fileno(), target.stat().st_mode & 0o777 if target.exists() else 0o644)
+                creating = not target.exists()
+                desired = 0o644 if creating else target.stat().st_mode & 0o777
+                current_mode = stat.S_IMODE(os.fstat(f.fileno()).st_mode)
+                if current_mode != desired:
+                    try:
+                        os.fchmod(f.fileno(), desired)
+                    except OSError as exc:
+                        if not (
+                            creating
+                            and exc.errno in (errno.EPERM, errno.EOPNOTSUPP)
+                            and (current_mode & ~(desired | 0o100)) == 0
+                        ):
+                            raise
             os.fsync(f.fileno())
         return Path(temp)
     except BaseException:
@@ -985,10 +1169,14 @@ class _BLSRecoveryMixin(_BootAdapter):
             return Path(self._entries_dir_override)
         if isinstance(self, GrubbyBackend):
             return Path("/boot/loader/entries")
-        root = _check_call(["bootctl", "--print-boot-path"], "Resolve BLS root").decode().strip()
+        bootctl = _subproc.find_executable("bootctl") or "bootctl"
+        root = _check_call([bootctl, "--print-boot-path"], "Resolve BLS root").decode().strip()
         if not root or not Path(root).is_absolute():
-            raise BootloaderInvocationError("Cannot identify absolute boot root")
+            raise BootloaderInvocationError(f"Cannot identify absolute boot root (got {root!r})")
         return Path(root) / "loader" / "entries"
+
+    def _expanded_entry_options(self, text: str) -> list[str]:
+        return _fields(text, "options")
 
     def _default_entry(self, entries: dict[Path, str], *, check_options: bool = False) -> Path:
         directory = next(iter(entries)).parent
@@ -996,7 +1184,11 @@ class _BLSRecoveryMixin(_BootAdapter):
             return directory / self._selected_entry
         if self._entries_dir_override is not None:
             # An explicitly supplied root has no relationship with the host's bootctl.
-            if len({_entry_identity(text) for text in entries.values()}) > 1:
+            identities = {
+                _entry_identity(text, options_rows=self._expanded_entry_options(text))
+                for text in entries.values()
+            }
+            if len(identities) > 1:
                 raise BootloaderInvocationError("Multiple installations. Specify selected_entry")
             return next(iter(entries))
         if isinstance(self, GrubbyBackend):
@@ -1010,7 +1202,10 @@ class _BLSRecoveryMixin(_BootAdapter):
                     p for p, text in entries.items() if kernel and _grubby_matches(kernel, _fields(text, "linux"))
                 ]
                 if len(matches) != 1:
-                    raise BootloaderInvocationError("Cannot identify the default grubby BLS entry")
+                    raise BootloaderInvocationError(
+                        f"Cannot identify the default grubby BLS entry for kernel={kernel!r} "
+                        f"(matched {len(matches)} entries in {directory})"
+                    )
                 selected = matches[0]
             if selected in entries:
                 if "kernel" in fields and not _grubby_matches(kernel, _fields(entries[selected], "linux")):
@@ -1020,16 +1215,18 @@ class _BLSRecoveryMixin(_BootAdapter):
                 ):
                     raise BootloaderInvocationError("The grubby default and its BLS entry disagree on initrd paths")
                 options = fields.get("args")
-                actual = _effective_mappings(_fields(entries[selected], "options"))
+                expanded = self._expanded_entry_options(entries[selected])
+                actual = _effective_mappings(expanded)
                 if options is None or _effective_mappings([options]) != actual:
                     raise BootloaderInvocationError("The grubby default and its BLS entry disagree on EDID mappings")
                 if check_options:
                     # grubby can report an expanded value absent from the literal BLS rows.
                     _check_firmware_options([options])
-                    if _firmware_directory([options]) != _firmware_directory(_fields(entries[selected], "options")):
+                    if _firmware_directory([options]) != _firmware_directory(expanded):
                         raise BootloaderInvocationError("grubby and its BLS entry disagree on firmware_class.path")
             return selected
-        raw = _check_call(["bootctl", "list", "--json=short"], "Resolve default boot entry")
+        bootctl = _subproc.find_executable("bootctl") or "bootctl"
+        raw = _check_call([bootctl, "list", "--json=short"], "Resolve default boot entry")
         try:
             listing = json.loads(raw)
         except ValueError as exc:
@@ -1047,12 +1244,22 @@ class _BLSRecoveryMixin(_BootAdapter):
 
     def _entries(self, *, required: bool = True, check_options: bool = False) -> dict[Path, str]:
         directory = self._resolve_entries_dir()
-        if not directory.is_dir():
+        try:
+            with os.scandir(directory) as it:
+                conf_paths = sorted(
+                    (Path(entry.path) for entry in it if entry.name.endswith(".conf")),
+                    key=lambda p: p.name,
+                )
+        except FileNotFoundError:
             if not required:
                 return {}
-            raise BootloaderInvocationError(f"BLS entries dir does not exist: {directory}")
+            raise BootloaderInvocationError(f"BLS entries dir does not exist: {directory}") from None
+        except NotADirectoryError:
+            raise BootloaderInvocationError(f"BLS entries dir is not a directory: {directory}") from None
+        except PermissionError:
+            raise
         entries = {}
-        for path in sorted(directory.glob("*.conf")):
+        for path in conf_paths:
             if path.name.startswith(".") or path.name.endswith(_BLS_RECOVERY_SUFFIX) or path.is_symlink():
                 continue
             text = _text(path)
@@ -1067,20 +1274,30 @@ class _BLSRecoveryMixin(_BootAdapter):
             raise BootloaderInvocationError(f"Default entry {selected} is not an editable Linux entry")
         if _BLS_RESCUE.search(selected.name):
             raise BootloaderInvocationError("Refusing to change the distribution's rescue kernel")
-        identity = _entry_identity(entries[selected])
+        identity = _entry_identity(entries[selected], options_rows=self._expanded_entry_options(entries[selected]))
         machine, root, subvol = identity
         if self._entries_dir_override is None:
             local = _text(Path("/etc/machine-id")).strip()
             _, live_root, live_subvol = _entry_identity("options " + _text(Path("/proc/cmdline")))
-            if (
-                (machine and machine != local)
-                or (root and live_root and root != live_root)
-                or (subvol and live_subvol and subvol != live_subvol)
-                or (subvol != live_subvol and any(key in (subvol or live_subvol) for key in ("subvol=", "subvolid=")))
-                or (not machine and not (root and root == live_root))
-            ):
+            mismatch_reasons: list[str] = []
+            if machine and machine != local:
+                mismatch_reasons.append(f"entry machine-id {machine!r} != /etc/machine-id {local!r}")
+            if root and live_root and root != live_root:
+                mismatch_reasons.append(f"entry {root!r} != /proc/cmdline {live_root!r}")
+            if subvol and live_subvol and subvol != live_subvol:
+                mismatch_reasons.append(f"entry {subvol!r} != /proc/cmdline {live_subvol!r}")
+            elif subvol != live_subvol and any(key in (subvol or live_subvol) for key in ("subvol=", "subvolid=")):
+                mismatch_reasons.append(
+                    f"Btrfs subvolume mismatch (entry {subvol!r} vs /proc/cmdline {live_subvol!r})"
+                )
+            if not machine and not (root and root == live_root):
+                mismatch_reasons.append(
+                    f"entry omits machine-id and root={root!r} does not match /proc/cmdline root={live_root!r}"
+                )
+            if mismatch_reasons:
                 raise BootloaderInvocationError(
-                    f"Cannot tie default boot entry {selected.name} to the current installation"
+                    f"Cannot tie default boot entry {selected.name} to the current installation: "
+                    + "; ".join(mismatch_reasons)
                 )
         # Keep the default first so switching to another local kernel changes
         # the bound selection even if the set of editable entries is unchanged.
@@ -1088,7 +1305,7 @@ class _BLSRecoveryMixin(_BootAdapter):
         for path, text in entries.items():
             if _BLS_RESCUE.search(path.name):
                 continue
-            candidate = _entry_identity(text)
+            candidate = _entry_identity(text, options_rows=self._expanded_entry_options(text))
             if candidate == identity:
                 local_entries[path] = text
                 continue
@@ -1104,11 +1321,16 @@ class _BLSRecoveryMixin(_BootAdapter):
                 )
         # A counted and an uncounted entry can alias the same stable sibling.
         # Never let one kernel overwrite another kernel's recovery options.
-        siblings = {self._sibling(path) for path in local_entries}
-        if len(siblings) != len(local_entries) or any(
-            self._sibling(p) in siblings for p in entries.keys() - local_entries.keys()
-        ):
-            raise BootloaderInvocationError("Multiple BLS entries share a recovery file")
+        by_sibling: dict[Path, list[Path]] = {}
+        for path in entries:
+            by_sibling.setdefault(self._sibling(path), []).append(path)
+        local_siblings = {self._sibling(path) for path in local_entries}
+        for sibling, colliding in by_sibling.items():
+            if sibling in local_siblings and len(colliding) > 1:
+                names = ", ".join(sorted(p.name for p in colliding))
+                raise BootloaderInvocationError(
+                    f"Multiple BLS entries share a recovery file {sibling.name}: {names}"
+                )
         return local_entries
 
     def boot_targets(self) -> tuple[BootTarget, ...]:
@@ -1122,14 +1344,24 @@ class _BLSRecoveryMixin(_BootAdapter):
                 raise BootloaderInvocationError(f"Ambiguous Linux kernel for {path.name}")
             # Type #1 paths are relative to the boot partition with or without
             # the leading slash. Fedora's grubby can append $tuned_initrd.
+            # On single-partition layouts where /boot is not a separate mount,
+            # BLS entries carry a /boot/ prefix relative to /.
             kernel = "/" + kernels[0].strip().lstrip("/")
             initrds = [
                 "/" + value.lstrip("/")
                 for line in _fields(text, "initrd") for value in line.split()
                 if not (isinstance(self, GrubbyBackend) and value == "$tuned_initrd")
             ]
-            first = _firmware_directory(_fields(text, "options")) == "/lib/firmware"
-            targets.append(_boot_target(root, kernel, initrds, canonical_first=first))
+            target_root = root
+            if (
+                root.name == "boot"
+                and kernel.startswith("/boot/")
+                and not (root / kernel.lstrip("/")).exists()
+                and (root.parent / kernel.lstrip("/")).exists()
+            ):
+                target_root = root.parent
+            first = _firmware_directory(self._expanded_entry_options(text)) == "/lib/firmware"
+            targets.append(_boot_target(target_root, kernel, initrds, canonical_first=first))
         return tuple(targets)
 
     @staticmethod
@@ -1162,22 +1394,26 @@ class _BLSRecoveryMixin(_BootAdapter):
                 lines.append(line)
         return "".join(lines)
 
-    @staticmethod
-    def _managed(entries: dict[Path, str]) -> tuple[str, ...]:
+    def _managed(self, entries: dict[Path, str]) -> tuple[str, ...]:
         # One hook feeds every future kernel. A union could silently adopt a
         # mapping from a single old kernel or publish two owners of a selector.
-        versions = {
-            tuple(dict.fromkeys(
-                v for v in _effective_mappings(_fields(text, "options")) if _WIZARD_MAPPING.fullmatch(v)
+        by_entry = {
+            path.name: tuple(dict.fromkeys(
+                v for v in _effective_mappings(self._expanded_entry_options(text)) if _WIZARD_MAPPING.fullmatch(v)
             ))
-            for text in entries.values()
+            for path, text in entries.items()
         }
+        versions = set(by_entry.values())
         if len({frozenset(version) for version in versions}) > 1:
-            raise BootloaderInvocationError("Local BLS entries disagree on managed EDID mappings")
+            detail = ", ".join(f"{name}={list(vals)!r}" for name, vals in by_entry.items())
+            raise BootloaderInvocationError(
+                f"Local BLS entries disagree on managed EDID mappings: {detail}"
+            )
         return min(versions, default=())
 
     def _hook(self, entries: dict[Path, str]) -> str:
-        identity = _entry_identity(next(iter(entries.values())))
+        first_text = next(iter(entries.values()))
+        identity = _entry_identity(first_text, options_rows=self._expanded_entry_options(first_text))
         return _render_kernel_install_plugin(_EDID, self._managed(entries), identity=identity)
 
     def _check_sibling(self, path: Path, text: str) -> Path:
@@ -1196,24 +1432,46 @@ class _BLSRecoveryMixin(_BootAdapter):
                 # Compare the pre-edit generation, including when removing the
                 # last visible mapping. Older hooks predate the identity field.
                 header = _text(self._plugin).splitlines()
-                identity = _entry_identity(next(iter(entries.values())))
-                if header[2:3] != [f"MAPPINGS = {managed!r}"] or header[3:4] not in (
-                    [f"IDENTITY = {identity!r}"], [f"OWNED = {_WIZARD_MAPPING.pattern!r}"],
+                first_text = next(iter(entries.values()))
+                identity = _entry_identity(first_text, options_rows=self._expanded_entry_options(first_text))
+                expected_mappings = f"MAPPINGS = {managed!r}"
+                expected_identities = (
+                    f"IDENTITY = {identity!r}",
+                    f"OWNED = {_WIZARD_MAPPING.pattern!r}",
+                )
+                if header[2:3] != [expected_mappings] or header[3:4] not in (
+                    [expected_identities[0]],
+                    [expected_identities[1]],
                 ):
-                    raise BootloaderInvocationError("The kernel-install hook and current BLS entries disagree")
+                    raise BootloaderInvocationError(
+                        f"The kernel-install hook ({self._plugin}) and current BLS entries disagree "
+                        f"(hook lines={header[2:4]!r}, expected={[expected_mappings, expected_identities[0]]!r})"
+                    )
         requested = _mappings(arg) if arg.startswith((_EDID, _EDID_ALIAS)) else []
         if not remove and (preflight or any(_WIZARD_MAPPING.fullmatch(item) for item in requested)):
             selectors = {v.split(":", 1)[0] for v in requested if ":" in v}
             for text in entries.values():
-                rows = _fields(text, "options")
+                rows = self._expanded_entry_options(text)
                 _check_firmware_options(rows)
                 for item in _effective_mappings(rows):
                     if item.split(":", 1)[0] in selectors and item not in requested:
                         raise BootloaderInvocationError(f"Conflicting existing mapping {item}")
+        if remove and requested:
+            for path, text in entries.items():
+                literal_mappings = set(_effective_mappings(_fields(text, "options")))
+                expanded_mappings = set(_effective_mappings(self._expanded_entry_options(text)))
+                in_kernelopts = [
+                    item for item in requested if item in expanded_mappings and item not in literal_mappings
+                ]
+                if in_kernelopts:
+                    raise BootloaderInvocationError(
+                        f"Cannot remove {', '.join(in_kernelopts)} from {path.name} because it is defined "
+                        "inside grubenv kernelopts ($kernelopts); edit kernelopts in grubenv directly."
+                    )
         plan = {p: _edit_entry(t, arg, remove=remove) for p, t in entries.items()}
         if self._managed(plan) and remove:
             for text in plan.values():
-                _check_firmware_options(_fields(text, "options"))
+                _check_firmware_options(self._expanded_entry_options(text))
         return plan
 
     def preflight(self, arg: str) -> None:
@@ -1330,6 +1588,24 @@ class _BLSRecoveryMixin(_BootAdapter):
             return False
 
 
+def _grub_bls_disabled(grub_default_path: Path = Path("/etc/default/grub")) -> bool:
+    """Return True when `/etc/default/grub` explicitly sets `GRUB_ENABLE_BLSCFG=false`."""
+    try:
+        text = _text(grub_default_path)
+    except PermissionError:
+        raise
+    except (OSError, UnicodeError):
+        return False
+    matches = re.findall(r"(?m)^[ \t]*(?:export[ \t]+)?GRUB_ENABLE_BLSCFG=(.*)$", text)
+    if not matches:
+        return False
+    try:
+        value = _grub_literal("GRUB_ENABLE_BLSCFG", matches[-1]).strip().casefold()
+    except BootloaderInvocationError:
+        return False
+    return value in {"false", "0", "no"}
+
+
 class GrubbyBackend(_BLSRecoveryMixin):
     """Use grubby for discovery and verification, never update unrelated kernels."""
 
@@ -1360,7 +1636,25 @@ class GrubbyBackend(_BLSRecoveryMixin):
 
     @classmethod
     def probe(cls) -> bool:
-        return shutil.which("grubby") is not None and _active_loader_is_systemd_boot() is False
+        if _subproc.find_executable("grubby") is None or _active_loader_is_systemd_boot() is not False:
+            return False
+        if _grub_bls_disabled():
+            return False
+        try:
+            return Path("/boot/loader/entries").is_dir()
+        except PermissionError:
+            # Root-only /boot/loader/entries (0700) exists; let preflight escalate to Polkit.
+            return True
+        except OSError:
+            return False
+
+    def _expanded_entry_options(self, text: str) -> list[str]:
+        rows = _fields(text, "options")
+        if not any(_KERNELOPTS_RE.search(row) for row in rows):
+            return rows
+        grubenv = self._resolved_grubenv_path()
+        env = _read_grubenv_vars(grubenv, editenv_bin=self._editenv_bin) if grubenv is not None else {}
+        return _expand_kernelopts(rows, env.get("kernelopts"))
 
     def _resolved_grubenv_path(self) -> Path | None:
         if self._grubenv_override is not None:
@@ -1403,16 +1697,17 @@ class GrubbyBackend(_BLSRecoveryMixin):
         updated = _rewrite_grub_menu_block(text, active=active, force_visible=hidden_by_env)
         if updated == text:
             return
-        mkconfig = self._mkconfig_bin if self._mkconfig_bin is not None else shutil.which("grub2-mkconfig")
+        mkconfig = (
+            self._mkconfig_bin if self._mkconfig_bin is not None else _subproc.find_executable("grub2-mkconfig")
+        )
         grub_cfg = self._resolved_grub_cfg_path()
         if not mkconfig or grub_cfg is None:
             return
-        if grub_cfg.is_symlink():
-            raise BootloaderInvocationError(f"Refusing to operate on symlink GRUB config: {grub_cfg}")
+        resolved_cfg = _resolve_fedora_grub_target(grub_cfg, label="GRUB config")
         files.write(grub_default, updated)
-        files.remember(grub_cfg)
+        files.remember(resolved_cfg)
         _check_call(
-            [mkconfig, "-o", str(grub_cfg)],
+            [mkconfig, "-o", str(resolved_cfg)],
             "Regenerate GRUB config for visible recovery menu",
         )
 
@@ -1430,7 +1725,8 @@ class GrubbyBackend(_BLSRecoveryMixin):
 
     @staticmethod
     def _grubby_default() -> dict[str, str]:
-        raw = _check_call(["grubby", "--info=DEFAULT"], "grubby default entry").decode()
+        grubby_bin = _subproc.find_executable("grubby") or "grubby"
+        raw = _check_call([grubby_bin, "--info=DEFAULT"], "grubby default entry").decode()
         fields = {}
         lines = iter(raw.splitlines())
         for line in lines:
@@ -1451,7 +1747,7 @@ class GrubbyBackend(_BLSRecoveryMixin):
         return fields
 
     def has_kernel_arg(self, arg: str, *, for_removal: bool = False) -> bool | None:
-        if self._entries_dir_override is None and shutil.which("grubby") is None:
+        if self._entries_dir_override is None and _subproc.find_executable("grubby") is None:
             return None
         return super().has_kernel_arg(arg, for_removal=for_removal)
 
@@ -1464,20 +1760,39 @@ class SystemdBootBackend(_BLSRecoveryMixin):
         return _active_loader_is_systemd_boot() is True
 
     def supports_oneshot_entry(self) -> bool:
-        return shutil.which("bootctl") is not None
+        return _subproc.find_executable("bootctl") is not None
 
     def arm_oneshot_recovery(self, entry_id: str) -> bool:
-        if not entry_id or not self.supports_oneshot_entry():
+        bootctl = _subproc.find_executable("bootctl")
+        if not entry_id or not bootctl:
             return False
-        res = _run(["bootctl", "set-oneshot", entry_id])
+        res = _run([bootctl, "set-oneshot", entry_id])
         return res.returncode == 0
 
     def _loader_conf_path(self) -> Path:
+        if self._entries_dir_override is None:
+            esp = _bootctl_esp_path()
+            if esp is not None:
+                return esp / "loader" / "loader.conf"
         return self._resolve_entries_dir().parent / "loader.conf"
+
+    def preflight(self, arg: str) -> None:
+        super().preflight(arg)
+        loader_conf = self._loader_conf_path()
+        if loader_conf.is_symlink():
+            raise BootloaderInvocationError(f"Refusing to operate on symlink loader config: {loader_conf}")
 
     def _sync_loader_timeout(self, files: BootFiles, *, active: bool) -> None:
         loader_conf = self._loader_conf_path()
-        if loader_conf.is_symlink() or not loader_conf.is_file():
+        if loader_conf.is_symlink():
+            raise BootloaderInvocationError(f"Refusing to operate on symlink loader config: {loader_conf}")
+        if not loader_conf.is_file():
+            if active:
+                logger.warning(
+                    "systemd-boot loader config %s not found; cannot ensure boot menu is visible "
+                    "during firmware trial.",
+                    loader_conf,
+                )
             return
         text = _text(loader_conf)
         _marker_block.assert_paired_markers(
@@ -1568,6 +1883,33 @@ def _parse_grubenv_output(text: str) -> dict[str, str]:
     return env
 
 
+def _read_grubenv_vars(
+    grubenv_path: Path,
+    *,
+    editenv_bin: str | None = None,
+) -> dict[str, str]:
+    """Read key/value pairs from `grubenv`, tolerating canonical Fedora UEFI symlinks."""
+    resolved = _resolve_fedora_grub_target(grubenv_path, label="GRUB environment block")
+    if not resolved.is_file():
+        return {}
+    tool = editenv_bin if editenv_bin is not None else _subproc.find_executable("grub2-editenv")
+    if not tool:
+        return {}
+    raw = _check_call([tool, str(resolved), "list"], "Read GRUB environment block")
+    return _parse_grubenv_output(raw.decode("utf-8", errors="replace"))
+
+
+def _grubenv_menu_auto_hide(
+    grubenv_path: Path,
+    *,
+    editenv_bin: str | None = None,
+) -> str | None:
+    """Return `menu_auto_hide` from `grubenv`, or None if absent/unreadable tool."""
+    env = _read_grubenv_vars(grubenv_path, editenv_bin=editenv_bin)
+    value = env.get("menu_auto_hide", "").strip()
+    return value or None
+
+
 def _sync_grubenv_menu(
     files: BootFiles,
     *,
@@ -1576,21 +1918,20 @@ def _sync_grubenv_menu(
     editenv_bin: str | None = None,
 ) -> bool:
     """Unhide or restore Fedora/RHEL GRUB `menu_auto_hide` in `grubenv`."""
-    tool = editenv_bin if editenv_bin is not None else shutil.which("grub2-editenv")
+    tool = editenv_bin if editenv_bin is not None else _subproc.find_executable("grub2-editenv")
     if not tool:
         return False
-    if grubenv_path.is_symlink():
-        raise BootloaderInvocationError(f"Refusing to operate on symlink GRUB environment block: {grubenv_path}")
-    if not grubenv_path.is_file():
+    resolved = _resolve_fedora_grub_target(grubenv_path, label="GRUB environment block")
+    if not resolved.is_file():
         return False
-    raw = _check_call([tool, str(grubenv_path), "list"], "Read GRUB environment block")
+    raw = _check_call([tool, str(resolved), "list"], "Read GRUB environment block")
     env = _parse_grubenv_output(raw.decode("utf-8", errors="replace"))
     saved = env.get(_GRUBENV_SAVED_KEY)
     if active:
         current = env.get("menu_auto_hide", "").strip()
         if current in {"1", "2"}:
-            files.remember(grubenv_path)
-            cmd = [tool, str(grubenv_path), "set", "menu_auto_hide=0"]
+            files.remember(resolved)
+            cmd = [tool, str(resolved), "set", "menu_auto_hide=0"]
             if saved is None:
                 cmd.append(f"{_GRUBENV_SAVED_KEY}={current}")
             _check_call(cmd, "Unhide GRUB recovery menu in grubenv")
@@ -1598,14 +1939,14 @@ def _sync_grubenv_menu(
         return saved in {"1", "2"}
     if saved is None:
         return False
-    files.remember(grubenv_path)
+    files.remember(resolved)
     if saved in {"1", "2"}:
         _check_call(
-            [tool, str(grubenv_path), "set", f"menu_auto_hide={saved}"],
+            [tool, str(resolved), "set", f"menu_auto_hide={saved}"],
             "Restore GRUB menu_auto_hide in grubenv",
         )
     _check_call(
-        [tool, str(grubenv_path), "unset", _GRUBENV_SAVED_KEY],
+        [tool, str(resolved), "unset", _GRUBENV_SAVED_KEY],
         "Clear saved GRUB menu marker in grubenv",
     )
     return False
@@ -1692,6 +2033,37 @@ def _rewrite_managed_block(text: str, args: list[str]) -> str:
     )
 
 
+def _grub_default_dropins(grub_default_path: Path) -> list[tuple[Path, str]]:
+    """Read `/etc/default/grub.d/*.cfg` (or sibling `<name>.d/*.cfg`) in lexical order."""
+    dropin_dir = grub_default_path.with_name(grub_default_path.name + ".d")
+    try:
+        with os.scandir(dropin_dir) as it:
+            paths = sorted(
+                (Path(entry.path) for entry in it if entry.name.endswith(".cfg")),
+                key=lambda p: p.name,
+            )
+    except FileNotFoundError:
+        return []
+    except NotADirectoryError:
+        return []
+    except PermissionError:
+        raise
+    result: list[tuple[Path, str]] = []
+    for path in paths:
+        if path.is_symlink():
+            raise BootloaderInvocationError(f"Refusing to read symlink GRUB drop-in: {path}")
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_bytes().decode("utf-8")
+        except PermissionError:
+            raise
+        except (OSError, UnicodeError) as exc:
+            raise BootloaderInvocationError(f"Cannot read GRUB drop-in {path}: {exc}") from exc
+        result.append((path, text))
+    return result
+
+
 def _grub_section(text: str, generator: str) -> re.Match[str]:
     sections = list(re.finditer(
         rf"(?ms)^### BEGIN [^\n]*/{re.escape(generator)} ###\s*$"
@@ -1699,7 +2071,9 @@ def _grub_section(text: str, generator: str) -> re.Match[str]:
         text,
     ))
     if len(sections) != 1:
-        raise BootloaderInvocationError(f"Expected one {generator} section of generated grub.cfg")
+        raise BootloaderInvocationError(
+            f"Expected one {generator} section of generated grub.cfg (found {len(sections)})"
+        )
     return sections[0]
 
 
@@ -1713,7 +2087,10 @@ def _menu_entries(section: str) -> list[tuple[str, str, str]]:
         linux = list(re.finditer(r"(?m)^[ \t]*linux(?:efi|16)?[ \t]+([^\r\n]+)", body))
         initrd = list(re.finditer(r"(?m)^[ \t]*initrd(?:efi|16)?[ \t]+([^\r\n]+)", body))
         if len(linux) != 1 or len(initrd) != 1 or linux[0].start() > initrd[0].start():
-            raise BootloaderInvocationError(f"Cannot verify kernel or initrd for {header}")
+            raise BootloaderInvocationError(
+                f"Cannot verify kernel or initrd for {header} "
+                f"(found {len(linux)} linux lines and {len(initrd)} initrd lines)"
+            )
         entries.append((header.rstrip("\r"), linux[0][1].strip(), initrd[0][1].strip()))
     if not entries:
         raise BootloaderInvocationError("No regular Linux entries in generated GRUB menu")
@@ -1779,7 +2156,7 @@ def _selected_grub_entry(menu: str, wanted: str, local: re.Match[str]) -> str:
         if re.search(r"\{[ \t]*(?:#.*)?$", header):
             parents.append(row.start(1))
     if len(parents) != 1:
-        raise BootloaderInvocationError("Incomplete GRUB menu")
+        raise BootloaderInvocationError(f"Incomplete GRUB menu (unclosed submenu depth {len(parents) - 1})")
     parent = -1
     # GRUB escapes a literal '>' in a title by doubling it.
     for component in wanted.replace(">>", "\0").split(">"):
@@ -1791,10 +2168,15 @@ def _selected_grub_entry(menu: str, wanted: str, local: re.Match[str]) -> str:
         else:
             matches = [row for row in siblings if value and value in _grub_names(row[1])]
         if len(matches) != 1:
-            raise BootloaderInvocationError(f"Cannot identify selected GRUB entry {wanted}")
+            raise BootloaderInvocationError(
+                f"Cannot identify selected GRUB entry {wanted!r} at component {value!r} "
+                f"(matched {len(matches)} of {len(siblings)} siblings)"
+            )
         parent, header = matches[0]
     if not local.start(1) <= parent < local.end(1) or not header.startswith("menuentry"):
-        raise BootloaderInvocationError("GRUB default is not a local Linux boot entry")
+        raise BootloaderInvocationError(
+            f"GRUB default {wanted!r} ({header!r}) is not a local Linux boot entry"
+        )
     return header
 
 
@@ -1826,9 +2208,13 @@ class _DefaultGrubMixin(_BootAdapter):
 
     @staticmethod
     def _discover_grub_cfg() -> str:
-        paths = [p for p in ("/boot/grub/grub.cfg", "/boot/grub2/grub.cfg") if Path(p).is_file()]
+        candidates = ("/boot/grub/grub.cfg", "/boot/grub2/grub.cfg")
+        paths = [p for p in candidates if Path(p).is_file()]
         if len(paths) != 1:
-            raise BootloaderInvocationError("Cannot determine a single installed grub.cfg")
+            raise BootloaderInvocationError(
+                f"Cannot determine a single installed grub.cfg "
+                f"(searched {', '.join(candidates)}; found {paths!r})"
+            )
         return paths[0]
 
     def _regen_cmd(self) -> list[str]:
@@ -1843,13 +2229,24 @@ class _DefaultGrubMixin(_BootAdapter):
     def _normal_menu(self) -> list[tuple[str, str, str]]:
         cfg = Path(self.grub_cfg_path)
         menu = _text(cfg)
-        section = _grub_section(menu, "10_linux")
+        try:
+            section = _grub_section(menu, "10_linux")
+        except BootloaderInvocationError:
+            if re.search(r"(?m)^### BEGIN [^\n]*/10_linux_zfs ###\s*$", menu):
+                raise BootloaderInvocationError(
+                    f"Ubuntu ZFS-root GRUB menu ({cfg}, 10_linux_zfs) is not supported for automatic "
+                    "firmware persistence because ZFS dataset/snapshot boot entries cannot be safely "
+                    "cloned into recovery entries."
+                ) from None
+            raise
         entries = _menu_entries(section[1])
         env = _text(cfg.with_name("grubenv"))
         wanted = _grub_default(menu, self._read_default(), env)
         selected = _selected_grub_entry(menu, wanted, section)
         if sum(header == selected for header, _, _ in entries) != 1:
-            raise BootloaderInvocationError("GRUB default is not a unique regular Linux boot entry")
+            raise BootloaderInvocationError(
+                f"GRUB default {wanted!r} in {cfg} is not a unique regular Linux boot entry"
+            )
         return sorted(entries, key=lambda row: row[0] != selected)
 
     def boot_targets(self) -> tuple[BootTarget, ...]:
@@ -1884,8 +2281,16 @@ class _DefaultGrubMixin(_BootAdapter):
         self._render_default(arg, remove=False, require_menu=True)
         path = self._grub_d_recovery_path()
         _check_owned(path)
-        if not os.access(path.with_name("10_linux"), os.X_OK):
-            raise BootloaderInvocationError("An executable local GRUB 10_linux generator is required")
+        linux_gen = path.with_name("10_linux")
+        zfs_gen = path.with_name("10_linux_zfs")
+        if not os.access(linux_gen, os.X_OK):
+            if zfs_gen.exists():
+                raise BootloaderInvocationError(
+                    f"Ubuntu ZFS-root GRUB generator ({zfs_gen}) is not supported for automatic "
+                    "firmware persistence because ZFS dataset/snapshot boot entries cannot be safely "
+                    "cloned into recovery entries."
+                )
+            raise BootloaderInvocationError(f"An executable local GRUB 10_linux generator is required ({linux_gen})")
         if self._grub_d_dir == _GRUB_D_DIR and not os.access("/usr/bin/python3", os.X_OK):
             raise BootloaderInvocationError("GRUB recovery generator requires /usr/bin/python3")
 
@@ -1917,7 +2322,7 @@ class _DefaultGrubMixin(_BootAdapter):
                 _check_firmware_options([linux], grub=True)
 
     def supports_oneshot_entry(self) -> bool:
-        if shutil.which("grub-reboot") is None:
+        if _subproc.find_executable("grub-reboot") is None:
             return False
         try:
             defaults = re.findall(r"(?m)^[ \t]*(?:export[ \t]+)?GRUB_DEFAULT=(.*)$", self._read_default())
@@ -1926,16 +2331,48 @@ class _DefaultGrubMixin(_BootAdapter):
             return False
 
     def arm_oneshot_recovery(self, entry_id: str) -> bool:
-        if not entry_id or not self.supports_oneshot_entry():
+        grub_reboot = _subproc.find_executable("grub-reboot")
+        if not entry_id or not grub_reboot or not self.supports_oneshot_entry():
             return False
-        res = _run(["grub-reboot", entry_id])
+        res = _run([grub_reboot, entry_id])
         return res.returncode == 0
+
+    def _check_grub_dropins(self) -> None:
+        for dropin_path, dropin_text in _grub_default_dropins(Path(self.grub_default_path)):
+            for m in re.finditer(
+                r"(?m)^[ \t]*(?:export[ \t]+)?(GRUB_CMDLINE_LINUX(?:_DEFAULT)?)=(.*)$",
+                dropin_text,
+            ):
+                name = m[1]
+                literal = _grub_literal(name, m[2])
+                if name == "GRUB_CMDLINE_LINUX_DEFAULT" and not _DEFAULT_GRUB_VAR_RE.search(literal):
+                    raise BootloaderInvocationError(
+                        f"GRUB drop-in {dropin_path} sets {name}={literal!r} without preserving "
+                        f"$GRUB_CMDLINE_LINUX_DEFAULT, which would override edid-wizard's managed arguments. "
+                        f"Edit or remove {dropin_path} before installing firmware."
+                    )
+                cleaned = _DEFAULT_GRUB_VAR_RE.sub("", literal)
+                _check_firmware_options([cleaned], grub=True)
+                for _, _, word in _kernel_tokens([cleaned], grub=True):
+                    if name == "GRUB_CMDLINE_LINUX" and word == "--":
+                        raise BootloaderInvocationError(
+                            f"GRUB drop-in {dropin_path} sets GRUB_CMDLINE_LINUX={literal!r} containing '--', "
+                            "which passes all normal-entry options to init."
+                        )
+                    if word.startswith(_EDID):
+                        raise BootloaderInvocationError(
+                            f"GRUB drop-in {dropin_path} configures {word!r} in {name}, "
+                            "outside edid-wizard's managed GRUB options."
+                        )
 
     def _render_default(self, arg: str, *, remove: bool, require_menu: bool = False) -> tuple[str, str]:
         text = self._read_default()
         current = _extract_managed_args(text)
-        if any(not _ARG.fullmatch(word) for word in current):
-            raise BootloaderInvocationError("Invalid managed GRUB option")
+        bad_current = [word for word in current if not _ARG.fullmatch(word)]
+        if bad_current:
+            raise BootloaderInvocationError(
+                f"Invalid managed GRUB option(s) in {self.grub_default_path}: {', '.join(repr(w) for w in bad_current)}"
+            )
         original = " ".join(current)
         result = _edit_options([original], arg, remove=remove)[0]
         # An unsupported directory in the old menu may conceal the peer's
@@ -1949,13 +2386,15 @@ class _DefaultGrubMixin(_BootAdapter):
             for i, _, word in _kernel_tokens(rows, grub=True):
                 if i == 0 and word == "--":
                     raise BootloaderInvocationError(
-                        "GRUB_CMDLINE_LINUX passes all normal-entry options to init. "
-                        "Move -- and its init arguments to GRUB_CMDLINE_LINUX_DEFAULT."
+                        f"GRUB_CMDLINE_LINUX in {self.grub_default_path} contains '--' and passes all "
+                        "normal-entry options to init. Move '--' and its init arguments to GRUB_CMDLINE_LINUX_DEFAULT."
                     )
                 if word.startswith(_EDID):
                     raise BootloaderInvocationError(
-                        "Found a manually configured EDID value outside the managed GRUB options"
+                        f"Found a manually configured EDID value ({word!r}) in {self.grub_default_path} "
+                        "outside the managed GRUB options"
                     )
+            self._check_grub_dropins()
         if not remove and set(_effective_mappings(current)).difference(_effective_mappings([result])):
             raise BootloaderInvocationError("Conflicting existing EDID mapping in managed GRUB options")
         if remove and result == original:
@@ -2044,27 +2483,27 @@ class _DefaultGrubMixin(_BootAdapter):
 class UpdateGrubBackend(_DefaultGrubMixin):
     @classmethod
     def probe(cls) -> bool:
-        return shutil.which("update-grub") is not None and _active_loader_is_systemd_boot() is False
+        return _subproc.find_executable("update-grub") is not None and _active_loader_is_systemd_boot() is False
 
     @staticmethod
     def _discover_grub_cfg() -> str:
         return "/boot/grub/grub.cfg"
 
     def _regen_cmd(self) -> list[str]:
-        return ["update-grub"]
+        return [_subproc.find_executable("update-grub") or "update-grub"]
 
 
 class GrubMkconfigBackend(_DefaultGrubMixin):
     @classmethod
     def probe(cls) -> bool:
         return (
-            shutil.which("grub-mkconfig") is not None
-            and shutil.which("update-grub") is None
+            _subproc.find_executable("grub-mkconfig") is not None
+            and _subproc.find_executable("update-grub") is None
             and _active_loader_is_systemd_boot() is False
         )
 
     def _regen_cmd(self) -> list[str]:
-        return ["grub-mkconfig", "-o", self.grub_cfg_path]
+        return [_subproc.find_executable("grub-mkconfig") or "grub-mkconfig", "-o", self.grub_cfg_path]
 
 
 class FirmwareMappings(NamedTuple):
@@ -2098,14 +2537,27 @@ def expected_firmware_mappings(
                 loader._files.remember(path)
                 loader._files.remember(loader._sibling(path))
             loader._files.remember(loader._plugin)
+            if isinstance(loader, SystemdBootBackend):
+                loader_conf = loader._loader_conf_path()
+                if loader_conf.is_symlink():
+                    raise BootloaderInvocationError(f"Refusing to operate on symlink loader config: {loader_conf}")
+                if loader_conf.is_file():
+                    loader._files.remember(loader_conf)
             if isinstance(loader, GrubbyBackend):
-                for path in (
-                    loader._resolved_grubenv_path(),
-                    loader._resolved_grub_default_path(),
-                    loader._resolved_grub_cfg_path(),
+                for label, path in (
+                    ("GRUB environment block", loader._resolved_grubenv_path()),
+                    ("GRUB defaults", loader._resolved_grub_default_path()),
+                    ("GRUB config", loader._resolved_grub_cfg_path()),
                 ):
-                    if path is not None and not path.is_symlink() and path.is_file():
-                        loader._files.remember(path)
+                    if path is None:
+                        continue
+                    resolved = (
+                        _resolve_fedora_grub_target(path, label=label)
+                        if label in ("GRUB environment block", "GRUB config")
+                        else path
+                    )
+                    if not resolved.is_symlink() and resolved.is_file():
+                        loader._files.remember(resolved)
     elif isinstance(loader, _DefaultGrubMixin):
         _, planned = loader._render_default(arg, remove=remove, require_menu=True)
         defaults = Path(loader.grub_default_path)
@@ -2159,8 +2611,11 @@ def expected_firmware_mappings(
             for path in (efi, loader.recovery_uki_path(), loader._cmdline_dropin_path()):
                 loader._files.remember(path)
             loader_conf = loader._resolve_loader_conf_path()
-            if loader_conf is not None and not loader_conf.is_symlink() and loader_conf.is_file():
-                loader._files.remember(loader_conf)
+            if loader_conf is not None:
+                if loader_conf.is_symlink():
+                    raise BootloaderInvocationError(f"Refusing to operate on symlink loader config: {loader_conf}")
+                if loader_conf.is_file():
+                    loader._files.remember(loader_conf)
     else:
         return None
 

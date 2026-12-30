@@ -504,7 +504,7 @@ def validate_delivery(connector: str, active: bytes, candidate: bytes) -> str | 
     system.validate_driver_capacity(connector, candidate)
     try:
         validate_candidate(active, candidate)
-    except ValueError:
+    except ValueError as validation_error:
         owner = read_installation(connector)
         if (
             not owner or owner.method not in {"systemd", "udev"} or owner.grace
@@ -513,10 +513,18 @@ def validate_delivery(connector: str, active: bytes, candidate: bytes) -> str | 
             or regular_file(owner.roots.journal(connector)) is not None or connector in pending_group(owner.roots)
         ):
             raise
-        owner.check_live_writer()
-        original = owner.baseline()
-        if not owner.matches_active(active, baseline=original):
+        try:
+            owner.check_live_writer()
+            original = owner.baseline()
+            matches = owner.matches_active(active, baseline=original)
+        except PermissionError:
             raise
+        except PersistError as exc:
+            if isinstance(exc.__cause__, PermissionError):
+                raise PermissionError(str(exc.__cause__) or str(exc)) from exc
+            raise
+        if not matches:
+            raise validation_error
         validate_candidate(original, candidate)
         return owner.installation_id
     return None

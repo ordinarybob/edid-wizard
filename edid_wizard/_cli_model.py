@@ -33,7 +33,7 @@ from .modifier.transfer import _TIMING_DESCRIPTORS, copy_model_resolutions
 from .parser import parse_edid
 from .persist import _io, _manage, reset
 from .persist._io import connector_lock, encode_json
-from .persist._paths import Paths
+from .persist._paths import FIRMWARE_DIR, Paths, effective_firmware_dir
 from .persist._state import Installation, admin_cli, boot_id, digest
 from .persist.firmware import FirmwareTarget
 from .validation import validate_candidate
@@ -474,6 +474,13 @@ def cmd_export_model(args: argparse.Namespace) -> int:
     return EX_OK
 
 
+def _default_roots() -> Paths:
+    fw_dir = effective_firmware_dir(FIRMWARE_DIR)
+    if fw_dir != FIRMWARE_DIR:
+        return Paths(firmware=fw_dir)
+    return Paths()
+
+
 @command
 def cmd_model(args: argparse.Namespace) -> int:
     """The original selects a model. It never substitutes for a live read or a verified backup."""
@@ -484,7 +491,7 @@ def cmd_model(args: argparse.Namespace) -> int:
         system.require_root(args.command)
     installing = args.command == "persist-model"
     model, original, candidate, defaults = _sources(args, installing=installing)
-    roots = Paths()
+    roots = _default_roots()
     matches, blocked = _discover(roots, model, installing)
     method = getattr(args, "method", "auto")
     joint = len(matches) > 1 and all(not peer.owner or peer.owner.method == "systemd" for peer in matches)

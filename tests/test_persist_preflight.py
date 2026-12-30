@@ -26,6 +26,7 @@ def _forbid(*args, **kwargs):
 def roots(tmp_path, monkeypatch):
     roots = Paths(**{field.name: str(tmp_path / field.name) for field in fields(Paths)})
     monkeypatch.setattr(_paths, "uses_systemd_udev", lambda: True)
+    monkeypatch.setattr("edid_wizard.persist.cascade.find_executable", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(_manage, "boot_python", lambda: "/simulated/python")
     monkeypatch.setattr(_manage, "connector_lock", _forbid)
     monkeypatch.setattr(_manage, "Transaction", _forbid)
@@ -186,3 +187,52 @@ def test_cli_discovery_includes_unplugged_owners_and_retains_active_status(roots
     assert [entry["connector"] for entry in report["connectors"]] == ([PORT] if denied else [PORT, "card1-DP-2"])
     assert bool(report["discovery_error"]) == denied
     assert "private state directory" not in str(report)
+
+
+def test_udev_grace_preflight_requires_systemctl_and_active_systemd(roots, monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(persist, "detect_lockdown_mode", lambda: None)
+    monkeypatch.setattr(persist, "probe_debugfs_writable", lambda _path: True)
+    monkeypatch.setattr(persist, "_run", lambda _cmd: subprocess.CompletedProcess(_cmd, 0, "", ""))
+
+    monkeypatch.setattr("edid_wizard.persist.cascade.find_executable", lambda _name: None)
+    with pytest.raises(ValueError, match="requires systemd.*--oneshot"):
+        persist.preflight_install(PORT, "udev", grace=True)
+    with pytest.raises(ValueError, match="requires systemd.*--oneshot"):
+        _check("udev", grace=True)
+
+    monkeypatch.setattr("edid_wizard.persist.cascade.find_executable", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(_paths, "uses_systemd_udev", lambda: False)
+    with pytest.raises(ValueError, match="requires systemd.*--oneshot"):
+        persist.preflight_install(PORT, "udev", grace=True)
+    with pytest.raises(ValueError, match="requires systemd.*--oneshot"):
+        _check("udev", grace=True)
+
+
+def test_cascade_propagates_permission_error(monkeypatch):
+    from edid_wizard.persist import cascade
+
+    monkeypatch.setattr(persist, "detect_lockdown_mode", lambda: None)
+    monkeypatch.setattr(persist, "probe_debugfs_writable", lambda _path: True)
+
+    def denied(_cmd):
+        raise PermissionError("exec denied")
+
+    monkeypatch.setattr(persist, "_run", denied)
+    with pytest.raises(PermissionError, match="exec denied"):
+        persist.auto_select_method(PORT)
+
+    monkeypatch.setattr(persist, "detect_lockdown_mode", lambda: "integrity")
+
+    class _DeniedBootloader:
+        @classmethod
+        def probe(cls) -> bool:
+            return True
+
+        def __init__(self) -> None:
+            raise PermissionError("boot entry denied")
+
+    monkeypatch.setattr(cascade, "_BOOTLOADER_BACKEND_CASCADE", (_DeniedBootloader,))
+    with pytest.raises(PermissionError, match="boot entry denied"):
+        persist.firmware_backends()

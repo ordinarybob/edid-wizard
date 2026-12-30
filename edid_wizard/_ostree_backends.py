@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 from collections.abc import Iterator
@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from . import _initramfs_backends as _ib
 from . import _subprocess as _subproc
 from ._boot_files import BootRollbackError, Reversible
 from ._bootloader_backends import (
@@ -29,12 +30,13 @@ from ._bootloader_backends import (
     _check_selectors,
     _effective_mappings,
     _firmware_peer_paths,
+    _grubenv_menu_auto_hide,
+    _is_permission_error_text,
     _mappings,
     _sync_grubenv_menu,
     kernel_arg_present,
 )
 from ._errors import BootloaderInvocationError, InitramfsRegenerateError
-from ._initramfs_backends import _assert_safe_firmware_path
 from ._logging import get_logger
 from ._platform_contract import OSTREE_FIRMWARE_DIR, OSTREE_MARKER_PATH
 from .layout import MAX_EDID
@@ -46,6 +48,9 @@ _INITRAMFS_TIMEOUT: float = 300.0
 _LIB_FIRMWARE_EDID_DIR = "/lib/firmware/edid"
 _DROPIN_PREFIX = "90-edid-wizard-"
 _DROPIN_SUFFIX = ".conf"
+_INITRAMFS_OWNER_MARKER = ".edid-wizard-initramfs-state"
+_OWNER_ENABLED_BY_WIZARD = "enabled-by-edid-wizard"
+_OWNER_PRE_EXISTING = "pre-existing"
 _EDID_MAPPING_RE = re.compile(r"\A[A-Za-z0-9_.-]+:edid/[A-Za-z0-9._-]+\.bin\Z", re.ASCII)
 _SAFE_FILENAME_RE = re.compile(r"\A[A-Za-z0-9._-]+\.bin\Z", re.ASCII)
 
@@ -55,15 +60,19 @@ def _run(cmd: list[str], *, timeout: float = _SUBPROCESS_TIMEOUT) -> subprocess.
     return _subproc.run(cmd, timeout=timeout)
 
 
-def _run_boot(cmd: list[str], context: str) -> bytes:
+def _run_boot(cmd: list[str], context: str, *, timeout: float = _SUBPROCESS_TIMEOUT) -> bytes:
     try:
-        result = _run(cmd, timeout=_SUBPROCESS_TIMEOUT)
+        result = _run(cmd, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        raise BootloaderInvocationError(f"{context}: timed out after {_SUBPROCESS_TIMEOUT}s") from exc
+        raise BootloaderInvocationError(f"{context}: timed out after {timeout}s") from exc
+    except PermissionError:
+        raise
     except OSError as exc:
         raise BootloaderInvocationError(f"{context}: cannot run {cmd[0]}: {exc}") from exc
     if result.returncode != 0:
         stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        if _is_permission_error_text(stderr):
+            raise PermissionError(f"{context}: permission denied: {' '.join(cmd)}: {stderr}")
         raise BootloaderInvocationError(f"{context}: exit {result.returncode}: {stderr}")
     return result.stdout
 
@@ -73,10 +82,14 @@ def _run_initramfs(cmd: list[str], context: str, *, timeout: float = _INITRAMFS_
         result = _run(cmd, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise InitramfsRegenerateError(f"{context}: timed out after {timeout}s") from exc
+    except PermissionError:
+        raise
     except OSError as exc:
         raise InitramfsRegenerateError(f"{context}: cannot run {cmd[0]}: {exc}") from exc
     if result.returncode != 0:
         stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        if _is_permission_error_text(stderr):
+            raise PermissionError(f"{context}: permission denied: {' '.join(cmd)}: {stderr}")
         raise InitramfsRegenerateError(f"{context}: exit {result.returncode}: {stderr}")
     return result.stdout
 
@@ -172,13 +185,22 @@ def _check_no_conflicting_mapping(rows: list[str], requested: list[str]) -> None
 def _validate_edid_arg(arg: str) -> list[str]:
     """Validate canonical ``drm.edid_firmware=<conn>:edid/<file>.bin`` kernel argument."""
     if not isinstance(arg, str) or not arg.startswith(_EDID) or not _ARG.fullmatch(arg):
-        raise BootloaderInvocationError(f"Unsupported rpm-ostree EDID kernel argument: {arg!r}")
+        raise BootloaderInvocationError(
+            f"Unsupported rpm-ostree EDID kernel argument: {arg!r}; "
+            "expected drm.edid_firmware=<connector>:edid/<file>.bin"
+        )
     requested = _mappings(arg)
     if not requested:
-        raise BootloaderInvocationError(f"Empty rpm-ostree EDID kernel argument: {arg!r}")
+        raise BootloaderInvocationError(
+            f"Empty rpm-ostree EDID kernel argument: {arg!r}; "
+            "expected drm.edid_firmware=<connector>:edid/<file>.bin"
+        )
     for item in requested:
         if not _EDID_MAPPING_RE.fullmatch(item) or ".." in item:
-            raise BootloaderInvocationError(f"Invalid EDID connector mapping in {arg!r}: {item!r}")
+            raise BootloaderInvocationError(
+                f"Invalid EDID connector mapping in {arg!r}: {item!r}; "
+                "expected <connector>:edid/<file>.bin"
+            )
     _check_selectors(requested)
     return requested
 
@@ -208,7 +230,7 @@ class RpmOstreeBootBackend(Reversible):
 
     @classmethod
     def probe(cls) -> bool:
-        return Path(OSTREE_MARKER_PATH).exists() and shutil.which("rpm-ostree") is not None
+        return Path(OSTREE_MARKER_PATH).exists() and _subproc.find_executable("rpm-ostree") is not None
 
     def _kargs_tokens(self) -> list[str]:
         raw = _run_boot([self.rpm_ostree_bin, "kargs"], "Read rpm-ostree kargs")
@@ -237,10 +259,11 @@ class RpmOstreeBootBackend(Reversible):
         return deployment
 
     def _check_tokens_for_edit(self, tokens: list[str], *, check_firmware_path: bool) -> list[str]:
-        if any(tok.startswith(_EDID_ALIAS) for tok in tokens):
+        aliases = [tok for tok in tokens if tok.startswith(_EDID_ALIAS)]
+        if aliases:
             raise BootloaderInvocationError(
-                "Conflicting drm.edid-firmware= argument found in rpm-ostree kargs. "
-                "Remove or convert it to drm.edid_firmware= before proceeding."
+                f"Conflicting drm.edid-firmware= argument(s) found in rpm-ostree kargs ({', '.join(aliases)}). "
+                "Remove or convert to drm.edid_firmware= before proceeding."
             )
         rows = _tokens_as_rows(tokens)
         if check_firmware_path:
@@ -255,7 +278,7 @@ class RpmOstreeBootBackend(Reversible):
         edid_tokens = [tok for tok in _pre_init_tokens(tokens) if tok.startswith(_EDID)]
         if len(edid_tokens) > 1:
             raise BootloaderInvocationError(
-                "Multiple drm.edid_firmware= arguments found in rpm-ostree kargs. "
+                f"Multiple drm.edid_firmware= arguments found in rpm-ostree kargs ({', '.join(edid_tokens)}). "
                 "Consolidate them into a single argument before proceeding."
             )
         return edid_tokens
@@ -264,42 +287,32 @@ class RpmOstreeBootBackend(Reversible):
         cur_edid = [tok for tok in self._kargs_tokens() if tok.startswith(_EDID)]
         if cur_edid == pre_edid:
             return
+        flags: list[str]
         if not pre_edid:
-            for tok in cur_edid:
-                _run_boot([self.rpm_ostree_bin, "kargs", f"--delete-if-present={tok}"], "Revert rpm-ostree kargs")
-            return
-        if len(pre_edid) == 1 and not cur_edid:
-            _run_boot([self.rpm_ostree_bin, "kargs", f"--append-if-missing={pre_edid[0]}"], "Revert rpm-ostree kargs")
-            return
-        if len(pre_edid) == 1 and len(cur_edid) == 1:
+            flags = [f"--delete-if-present={tok}" for tok in cur_edid]
+        elif len(pre_edid) == 1 and not cur_edid:
+            flags = [f"--append-if-missing={pre_edid[0]}"]
+        elif len(pre_edid) == 1 and len(cur_edid) == 1:
             cur_val = cur_edid[0][len(_EDID) :]
             pre_val = pre_edid[0][len(_EDID) :]
             if cur_val and pre_val:
-                _run_boot(
-                    [self.rpm_ostree_bin, "kargs", f"--replace={_EDID}{cur_val}={pre_val}"],
-                    "Revert rpm-ostree kargs",
-                )
+                flags = [f"--replace={_EDID}{cur_val}={pre_val}"]
             elif not cur_val:
-                _run_boot(
-                    [self.rpm_ostree_bin, "kargs", f"--replace={_EDID}{pre_val}"],
-                    "Revert rpm-ostree kargs",
-                )
+                flags = [f"--replace={_EDID}{pre_val}"]
             else:
-                _run_boot(
-                    [self.rpm_ostree_bin, "kargs", f"--delete-if-present={cur_edid[0]}"],
-                    "Revert rpm-ostree kargs",
-                )
-                _run_boot(
-                    [self.rpm_ostree_bin, "kargs", f"--append-if-missing={pre_edid[0]}"],
-                    "Revert rpm-ostree kargs",
-                )
+                flags = [f"--delete-if-present={cur_edid[0]}", f"--append-if-missing={pre_edid[0]}"]
+        else:
+            flags = [
+                *(f"--delete-if-present={tok}" for tok in cur_edid if tok not in pre_edid),
+                *(f"--append-if-missing={tok}" for tok in pre_edid if tok not in cur_edid),
+            ]
+        if not flags:
             return
-        for tok in cur_edid:
-            if tok not in pre_edid:
-                _run_boot([self.rpm_ostree_bin, "kargs", f"--delete-if-present={tok}"], "Revert rpm-ostree kargs")
-        for tok in pre_edid:
-            if tok not in cur_edid:
-                _run_boot([self.rpm_ostree_bin, "kargs", f"--append-if-missing={tok}"], "Revert rpm-ostree kargs")
+        _run_boot(
+            [self.rpm_ostree_bin, "kargs", *flags],
+            "Revert rpm-ostree kargs",
+            timeout=_INITRAMFS_TIMEOUT,
+        )
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -351,6 +364,7 @@ class RpmOstreeBootBackend(Reversible):
             _run_boot(
                 [self.rpm_ostree_bin, "kargs", f"--append-if-missing={_EDID}{new_val}"],
                 "Append rpm-ostree EDID karg",
+                timeout=_INITRAMFS_TIMEOUT,
             )
             return
 
@@ -358,7 +372,11 @@ class RpmOstreeBootBackend(Reversible):
         if new_val == old_val:
             return
         replace_spec = f"--replace={_EDID}{old_val}={new_val}" if old_val else f"--replace={_EDID}{new_val}"
-        _run_boot([self.rpm_ostree_bin, "kargs", replace_spec], "Update rpm-ostree EDID karg")
+        _run_boot(
+            [self.rpm_ostree_bin, "kargs", replace_spec],
+            "Update rpm-ostree EDID karg",
+            timeout=_INITRAMFS_TIMEOUT,
+        )
 
     def remove_kernel_arg(self, arg: str) -> None:
         requested = _validate_edid_arg(arg)
@@ -380,11 +398,13 @@ class RpmOstreeBootBackend(Reversible):
             _run_boot(
                 [self.rpm_ostree_bin, "kargs", f"--replace={_EDID}{old_val}={new_val}"],
                 "Update rpm-ostree EDID karg",
+                timeout=_INITRAMFS_TIMEOUT,
             )
         else:
             _run_boot(
                 [self.rpm_ostree_bin, "kargs", f"--delete-if-present={old_token}"],
                 "Remove rpm-ostree EDID karg",
+                timeout=_INITRAMFS_TIMEOUT,
             )
 
     def has_kernel_arg(self, arg: str) -> bool | None:
@@ -435,7 +455,14 @@ class RpmOstreeBootBackend(Reversible):
 
     def has_recovery_entry(self) -> bool:
         try:
-            return _booted_deployment(self._status_json()) is not None
+            if _booted_deployment(self._status_json()) is None:
+                return False
+            grubenv = self._resolved_grubenv_path()
+            if grubenv is not None:
+                hidden = _grubenv_menu_auto_hide(grubenv, editenv_bin=self._editenv_bin)
+                if hidden in {"1", "2"}:
+                    return False
+            return True
         except (BootloaderInvocationError, OSError, ValueError):
             return False
 
@@ -467,11 +494,13 @@ class RpmOstreeInitramfsBackend(Reversible):
         rpm_ostree_bin: str = "rpm-ostree",
         firmware_staging_dir: str = OSTREE_FIRMWARE_DIR,
         dracut_conf_dir: str = "/etc/dracut.conf.d",
+        boot_ostree_dir: str = "/boot/ostree",
     ) -> None:
         self.ostree_marker = ostree_marker
         self.rpm_ostree_bin = rpm_ostree_bin
         self.firmware_staging_dir = firmware_staging_dir
         self.dracut_conf_dir = dracut_conf_dir
+        self._boot_ostree_dir = Path(boot_ostree_dir)
         self._staging_dir_posix = PurePosixPath(Path(firmware_staging_dir).as_posix()).as_posix().rstrip("/")
         self._in_transaction = False
         self._tx_prior_initramfs: tuple[bool, list[str]] | None = None
@@ -479,7 +508,7 @@ class RpmOstreeInitramfsBackend(Reversible):
 
     @classmethod
     def probe(cls) -> bool:
-        return Path(OSTREE_MARKER_PATH).exists() and shutil.which("rpm-ostree") is not None
+        return Path(OSTREE_MARKER_PATH).exists() and _subproc.find_executable("rpm-ostree") is not None
 
     def _validate_firmware_path(self, path: str) -> str:
         """Validate ``path`` and return its safe ``<name>.bin`` basename."""
@@ -490,16 +519,16 @@ class RpmOstreeInitramfsBackend(Reversible):
 
         filename: str | None = None
         if path.startswith(f"{_LIB_FIRMWARE_EDID_DIR}/"):
-            _assert_safe_firmware_path(path)
+            _ib._assert_safe_firmware_path(path)
             filename = path.removeprefix(f"{_LIB_FIRMWARE_EDID_DIR}/")
         elif path.startswith(f"{OSTREE_FIRMWARE_DIR}/"):
             candidate = path.removeprefix(f"{OSTREE_FIRMWARE_DIR}/")
-            _assert_safe_firmware_path(f"{_LIB_FIRMWARE_EDID_DIR}/{candidate}")
+            _ib._assert_safe_firmware_path(f"{_LIB_FIRMWARE_EDID_DIR}/{candidate}")
             filename = candidate
         elif self._staging_dir_posix and path.startswith(f"{self._staging_dir_posix}/"):
             candidate = path.removeprefix(f"{self._staging_dir_posix}/")
             if "/" not in candidate:
-                _assert_safe_firmware_path(f"{_LIB_FIRMWARE_EDID_DIR}/{candidate}")
+                _ib._assert_safe_firmware_path(f"{_LIB_FIRMWARE_EDID_DIR}/{candidate}")
                 filename = candidate
 
         if filename is None or not _SAFE_FILENAME_RE.fullmatch(filename) or ".." in filename:
@@ -538,9 +567,61 @@ class RpmOstreeInitramfsBackend(Reversible):
             except (OSError, UnicodeError) as exc:
                 raise InitramfsRegenerateError(f"Cannot read dracut drop-in {entry}: {exc}") from exc
             if actual_body != expected_body:
-                raise InitramfsRegenerateError(f"Unrecognized content in dracut drop-in {entry}")
+                raise InitramfsRegenerateError(
+                    f"Unrecognized content in dracut drop-in {entry}: "
+                    f"expected {expected_body!r}, got {actual_body!r}"
+                )
             includes.append((self._staged_path_str(filename), f"{_LIB_FIRMWARE_EDID_DIR}/{filename}"))
         return includes
+
+    def _owner_marker_path(self) -> Path:
+        return Path(self.dracut_conf_dir) / _INITRAMFS_OWNER_MARKER
+
+    def _read_owner_marker(self) -> str | None:
+        marker = self._owner_marker_path()
+        if marker.is_symlink():
+            raise InitramfsRegenerateError(f"Refusing to read symlink initramfs ownership marker {marker}")
+        try:
+            return marker.read_bytes().decode("utf-8").strip()
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError) as exc:
+            raise InitramfsRegenerateError(f"Cannot read initramfs ownership marker {marker}: {exc}") from exc
+
+    def _has_foreign_dracut_conf(self) -> bool:
+        conf_dir = Path(self.dracut_conf_dir)
+        try:
+            with os.scandir(conf_dir) as it:
+                return any(
+                    entry.name.endswith(_DROPIN_SUFFIX) and not entry.name.startswith(_DROPIN_PREFIX)
+                    for entry in it
+                )
+        except FileNotFoundError:
+            return False
+
+    def _should_disable_initramfs(self, *, enabled: bool, existing_args: list[str], user_args: list[str]) -> bool:
+        if not enabled:
+            return True
+        if self._has_foreign_dracut_conf():
+            return False
+        marker_state = self._read_owner_marker()
+        if marker_state == _OWNER_PRE_EXISTING:
+            return False
+        if marker_state == _OWNER_ENABLED_BY_WIZARD:
+            return True
+        return len(existing_args) != len(user_args)
+
+    def _deployment_initramfs_path(self, deployment: dict[str, Any]) -> tuple[Path | None, str]:
+        osname = deployment.get("osname")
+        bootcsum = deployment.get("bootcsum")
+        kver = deployment.get("kernel-version")
+        if not (isinstance(osname, str) and osname and isinstance(bootcsum, str) and bootcsum):
+            return None, ""
+        release = kver.strip() if isinstance(kver, str) and kver.strip() else _host_kernel_release()
+        dep_dir = self._boot_ostree_dir / f"{osname}-{bootcsum}"
+        if not dep_dir.is_dir():
+            return None, release
+        return dep_dir / f"initramfs-{release}.img", release
 
     def _status_json(self) -> dict[str, Any]:
         raw = _run_initramfs(
@@ -703,24 +784,55 @@ class RpmOstreeInitramfsBackend(Reversible):
     def regenerate(self) -> None:
         includes = self._registered_includes()
         if self._in_transaction and self._tx_prior_initramfs is not None and not self._tx_regenerated:
-            _, existing_args = self._tx_prior_initramfs
+            enabled, existing_args = self._tx_prior_initramfs
         else:
             enabled, existing_args = self._read_initramfs_state()
             if self._in_transaction and self._tx_prior_initramfs is None:
                 self._tx_prior_initramfs = (enabled, list(existing_args))
         user_args = self._strip_managed_includes(existing_args)
-        if not includes and not user_args:
-            cmd = [self.rpm_ostree_bin, "initramfs", "--disable"]
-        else:
-            combined_args = list(user_args)
-            for staged_path, target_path in includes:
-                combined_args.extend(["--include", staged_path, target_path])
-            cmd = [self.rpm_ostree_bin, "initramfs", "--enable", *(f"--arg={arg}" for arg in combined_args)]
-        _run_initramfs(cmd, "rpm-ostree initramfs regenerate")
-        if self._in_transaction:
-            self._tx_regenerated = True
+        marker = self._owner_marker_path()
+        marker_state = self._read_owner_marker()
+        with self._changes() as files:
+            if not includes and not user_args:
+                if self._should_disable_initramfs(
+                    enabled=enabled,
+                    existing_args=existing_args,
+                    user_args=user_args,
+                ):
+                    cmd = [self.rpm_ostree_bin, "initramfs", "--disable"]
+                else:
+                    logger.warning(
+                        "Keeping rpm-ostree initramfs regeneration enabled after removing the last EDID "
+                        "drop-in because initramfs regeneration was pre-existing or other %s/*.conf "
+                        "drop-ins exist.",
+                        self.dracut_conf_dir,
+                    )
+                    cmd = [self.rpm_ostree_bin, "initramfs", "--enable"]
+                if marker_state is not None:
+                    files.remove(marker)
+            else:
+                if includes and marker_state is None:
+                    if not enabled:
+                        files.write(marker, f"{_OWNER_ENABLED_BY_WIZARD}\n")
+                    elif len(existing_args) == len(user_args):
+                        files.write(marker, f"{_OWNER_PRE_EXISTING}\n")
+                elif not includes and marker_state is not None:
+                    files.remove(marker)
+                combined_args = list(user_args)
+                for staged_path, target_path in includes:
+                    combined_args.extend(["--include", staged_path, target_path])
+                cmd = [self.rpm_ostree_bin, "initramfs", "--enable", *(f"--arg={arg}" for arg in combined_args)]
+            _run_initramfs(cmd, "rpm-ostree initramfs regenerate")
+            if self._in_transaction:
+                self._tx_regenerated = True
 
-    def verify_firmware_file(self, path: str) -> bool | None:
+    def verify_firmware_file(
+        self,
+        path: str,
+        *,
+        expected_bytes: bytes | None = None,
+        expected_sha256: str | None = None,
+    ) -> bool | None:
         filename = self._validate_firmware_path(path)
         try:
             parsed = self._status_json()
@@ -729,10 +841,11 @@ class RpmOstreeInitramfsBackend(Reversible):
         target = _target_initramfs_deployment(parsed)
         if target is None:
             return None
+        target_path = f"{_LIB_FIRMWARE_EDID_DIR}/{filename}"
         in_deployment = _deployment_initramfs_enabled(target) and _deployment_has_include(
             target,
             self._staged_path_str(filename),
-            f"{_LIB_FIRMWARE_EDID_DIR}/{filename}",
+            target_path,
         )
         if not in_deployment:
             return False
@@ -741,10 +854,41 @@ class RpmOstreeInitramfsBackend(Reversible):
         staged_file = self._staged_path(filename)
         try:
             st = staged_file.lstat()
+            if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_EDID:
+                return None
+            with staged_file.open("rb") as fh:
+                staged_bytes = fh.read(MAX_EDID + 1)
         except OSError:
             return None
-        if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_EDID:
+        if len(staged_bytes) != st.st_size or not 0 < len(staged_bytes) <= MAX_EDID:
             return None
+        if expected_bytes is not None and staged_bytes != expected_bytes:
+            return None
+        if expected_sha256 is not None and hashlib.sha256(staged_bytes).hexdigest() != expected_sha256.lower():
+            return None
+        source_path = Path(path)
+        if source_path != staged_file and source_path.is_file():
+            try:
+                if source_path.read_bytes() != staged_bytes:
+                    return None
+            except OSError:
+                return None
+        initrd_path, release = self._deployment_initramfs_path(target)
+        if initrd_path is not None:
+            if not initrd_path.is_file():
+                return False
+            try:
+                actual = _ib._image_members(initrd_path, {target_path}.__contains__, release or "0")
+                managed = actual.canonical.get(target_path)
+                if managed is None:
+                    return False
+                if actual.selected(target_path, canonical_first=False) != managed:
+                    return None
+                if managed != staged_bytes:
+                    return None
+            except _ib._INSPECTION_ERRORS as exc:
+                logger.warning("Cannot verify %s in OSTree initramfs %s: %s", target_path, initrd_path, exc)
+                return None
         return True
 
 

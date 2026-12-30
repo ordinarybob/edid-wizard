@@ -270,3 +270,96 @@ def test_one_shot_and_rehearsal_never_imply_next_boot_delivery_under_dry_run(
     assert not (tmp_path / "preview.rules").exists()
     assert cli.main([*args, "--grace", "--rehearse"]) == 64
     assert "--rehearse and --dry-run are mutually exclusive" in caplog.text
+
+
+def test_reprobe_single_and_group_forward_grace_to_trial_timeout(monitor, tmp_path, monkeypatch, capsys):
+    import io
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    raw = document()
+    staged = document(2)
+    monitor(A, raw)
+    monitor(B, raw)
+    monkeypatch.setattr(system, "require_root", lambda op: None)
+    fake_stdin = io.StringIO()
+    monkeypatch.setattr(fake_stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdin", fake_stdin)
+    monkeypatch.setattr(system, "await_confirmation", lambda seconds, word: True)
+
+    def make_review(name):
+        status = system.OverrideStatus(True, raw, staged)
+        return system.ReprobeReview(name, (1, 1), (2, 2), status)
+
+    monkeypatch.setattr(system, "review_reprobe", make_review)
+    seen: list[tuple[str, float | None]] = []
+
+    @contextmanager
+    def fake_write_trial(connector, data, *, trial_timeout=90.0, **kw):
+        seen.append(("single", trial_timeout))
+        snap = system.OverrideSnapshot(connector, raw, staged, Path("/mock/s.bin"), staged, activate=True)
+        yield snap, lambda: None
+
+    @contextmanager
+    def fake_reprobe_group(reviews, *, trial_timeout=90.0, **kw):
+        seen.append(("group", trial_timeout))
+        snaps = [
+            system.OverrideSnapshot(r.connector, raw, staged, Path("/mock/g.bin"), staged, activate=True)
+            for r in reviews
+        ]
+        yield tuple(r.current for r in reviews), snaps, lambda: None
+
+    monkeypatch.setattr(system, "write_trial", fake_write_trial)
+    monkeypatch.setattr(system, "reprobe_group", fake_reprobe_group)
+
+    backup_dir = str(tmp_path / "backups")
+    assert cli.main(["reprobe", A, "--grace", "120", "--backup-dir", backup_dir, "--dry-run", "--json"]) == 0
+    single_review = json.loads(capsys.readouterr().out)["review_sha256"]
+    assert cli.main([
+        "reprobe", A, "--grace", "120", "--backup-dir", backup_dir,
+        "--review-sha256", single_review, "--confirm", "--json",
+    ]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["reprobe", A, B, "--grace", "120", "--backup-dir", backup_dir, "--dry-run", "--json"]) == 0
+    group_review = json.loads(capsys.readouterr().out)["review_sha256"]
+    assert cli.main([
+        "reprobe", A, B, "--grace", "120", "--backup-dir", backup_dir,
+        "--review-sha256", group_review, "--confirm", "--json",
+    ]) == 0
+    assert seen == [("single", 120.0), ("group", 120.0)]
+
+
+def test_cmd_gui_notifies_desktop_without_tty_and_hides_launch_token(monkeypatch):
+    import argparse
+    import io
+    import subprocess
+    from types import SimpleNamespace
+
+    non_tty = io.StringIO()
+    monkeypatch.setattr(non_tty, "isatty", lambda: False)
+    monkeypatch.setattr(sys, "stderr", non_tty)
+
+    sent: list[list[str]] = []
+    monkeypatch.setattr(cli, "find_executable", lambda name: f"/usr/bin/{name}" if name == "zenity" else None)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: sent.append(cmd) or SimpleNamespace(returncode=0),
+    )
+
+    secret_token = "t" * 32
+    monkeypatch.setattr(
+        "werkzeug.serving.make_server",
+        lambda *a, **kw: SimpleNamespace(
+            server_port=5056, serve_forever=lambda: None, server_close=lambda: None,
+        ),
+    )
+    monkeypatch.setattr("webbrowser.open", lambda url: False)
+
+    with pytest.raises(OSError, match="interactive terminal"):
+        cli.cmd_gui.__wrapped__(
+            argparse.Namespace(port=0, no_browser=False, auth_token=secret_token, insecure_no_auth=False),
+        )
+    assert len(sent) == 1 and sent[0][0] == "/usr/bin/zenity"
+    assert secret_token not in " ".join(sent[0])

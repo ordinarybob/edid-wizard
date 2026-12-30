@@ -55,10 +55,23 @@ __all__ = [
 ]
 
 _MAX_DECISION_LINE_BYTES = 4096
+_MAX_ERROR_DETAIL_CHARS = 360
+_MAX_SESSION_ENV_VALUE_CHARS = 4096
 _CANONICAL_BACKUP_DIR = "/var/lib/edid-wizard/backups"
 _HEX_32_RE = re.compile(r"\A[0-9a-f]{32}\Z")
 _HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _HEX_BYTES_RE = re.compile(r"\A[0-9a-fA-F]+\Z")
+_ALLOWED_SESSION_ENV: frozenset[str] = frozenset({
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "SWAYSOCK",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CURRENT_DESKTOP",
+})
 
 
 class _HelperStatusError(Exception):
@@ -170,6 +183,29 @@ def _sha256_hex(value: Any, *, field: str = "review_sha256") -> str:
     return value
 
 
+def _optional_sha256(data: dict[str, Any], field: str) -> str | None:
+    if field not in data or data[field] is None:
+        return None
+    return _sha256_hex(data[field], field=field)
+
+
+def _optional_sha256_or_empty(data: dict[str, Any], field: str) -> str | None:
+    if field not in data or data[field] is None:
+        return None
+    value = data[field]
+    if value == "":
+        return ""
+    return _sha256_hex(value, field=field)
+
+
+def _clean_error_detail(exc: BaseException, *, max_chars: int = _MAX_ERROR_DETAIL_CHARS) -> str:
+    text = str(exc)
+    cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 3].rstrip() + "..."
+    return cleaned
+
+
 def _serialize_install_result(result: persist.InstallResult) -> dict[str, Any]:
     return {
         "success": result.success,
@@ -239,16 +275,34 @@ def _failure_details(exc: BaseException) -> tuple[int, str, str, dict[str, Any]]
     if isinstance(exc, (BlockingIOError, TimeoutError)):
         return 409, "busy", "This operation is busy or timed out. Check its status.", {}
     if isinstance(exc, BootloaderInvocationError):
-        return 500, "bootloader_error", "The bootloader operation failed. Check installation and recovery status.", {}
+        detail = _clean_error_detail(exc)
+        msg = (
+            f"The bootloader operation failed: {detail}"
+            if detail
+            else "The bootloader operation failed. Check installation and recovery status."
+        )
+        return 500, "bootloader_error", msg, {}
     if isinstance(exc, InitramfsRegenerateError):
-        return 500, "initramfs_error", "The boot image operation failed. Check installation and recovery status.", {}
+        detail = _clean_error_detail(exc)
+        msg = (
+            f"The boot image operation failed: {detail}"
+            if detail
+            else "The boot image operation failed. Check installation and recovery status."
+        )
+        return 500, "initramfs_error", msg, {}
     if isinstance(exc, subprocess.TimeoutExpired):
         return 504, "backend_timeout", "A system command timed out. Check the current state before retrying.", {}
     if isinstance(exc, subprocess.SubprocessError):
         extra = {"exit_code": exc.returncode} if isinstance(exc, subprocess.CalledProcessError) else {}
         return 500, "backend_failed", "A system command failed. Check installation and recovery status.", extra
     if isinstance(exc, OSError):
-        return 500, "system_error", "A system operation failed. Check the current display state.", {}
+        detail = _clean_error_detail(exc)
+        msg = (
+            f"A system operation failed: {detail}"
+            if detail
+            else "A system operation failed. Check the current display state."
+        )
+        return 500, "system_error", msg, {}
     if isinstance(exc, ValueError):
         return 400, "invalid_request", str(exc), {}
     if isinstance(exc, PersistError):
@@ -443,12 +497,19 @@ def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
         "pending_confirmation": result.success and (once or grace),
     }
     if not result.success:
-        raise _HelperStatusError(
-            500,
-            "install_failed",
-            "Installation failed. Check its status and recovery details.",
-            details,
+        summary = "; ".join(
+            " ".join("".join(ch if ch.isprintable() else " " for ch in str(err)).split())
+            for err in result.errors[:2]
+            if str(err).strip()
         )
+        if len(summary) > _MAX_ERROR_DETAIL_CHARS:
+            summary = summary[: _MAX_ERROR_DETAIL_CHARS - 3].rstrip() + "..."
+        message = (
+            f"Installation failed: {summary}. Check installation and recovery status."
+            if summary
+            else "Installation failed. Check its status and recovery details."
+        )
+        raise _HelperStatusError(500, "install_failed", message, details)
     return details
 
 
@@ -1043,16 +1104,152 @@ def _handle_preflight_group(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _handle_persist_status(payload: dict[str, Any]) -> dict[str, Any]:
+    data = _fields(payload, ("connector",), ("loaded_hex", "include_pre_install"))
+    connector = data["connector"]
+    validate_connector(connector)
+    loaded_hex: str | None = None
+    if "loaded_hex" in data and data["loaded_hex"] is not None:
+        loaded_hex = _decode_edid_hex(data, "loaded_hex").hex()
+    include_pre_install = _flag(data, "include_pre_install", default=False)
+    status = persist.get_persistence_status(
+        connector,
+        loaded_hex=loaded_hex,
+        include_pre_install=include_pre_install,
+    )
+    return {"connector": connector, **status}
+
+
+def _handle_list_installations(payload: dict[str, Any]) -> dict[str, Any]:
+    _fields(payload, ())
+    return {"connectors": persist.list_installations()}
+
+
+def _handle_installation_original(payload: dict[str, Any]) -> dict[str, Any]:
+    data = _fields(payload, ("connector", "installation_id", "sha256"))
+    connector = data["connector"]
+    validate_connector(connector)
+    installation_id = _installation_id(data["installation_id"])
+    expected_sha256 = _sha256_hex(data["sha256"], field="sha256")
+    state = persist.get_persistence_status(connector, include_pre_install=True)
+    if (
+        not state.get("pre_install_hex")
+        or state.get("installation_id") != installation_id
+        or state.get("pre_install_sha256") != expected_sha256
+    ):
+        raise _HelperStatusError(
+            409,
+            "confirmation_refused",
+            "The installation changed or its backup is unavailable. Refresh the installation status.",
+        )
+    return {
+        "connector": connector,
+        "installation_id": state["installation_id"],
+        "sha256": state["pre_install_sha256"],
+        "edid_hex": state["pre_install_hex"],
+    }
+
+
+def _handle_override_status(payload: dict[str, Any]) -> dict[str, Any]:
+    data = _fields(payload, ("connector",), ("sha256",))
+    connector = data["connector"]
+    validate_connector(connector)
+    expected_sha256 = _optional_sha256(data, "sha256")
+    current = system.override_status(connector, allow_empty=True)
+    result: dict[str, Any] = current.summary(connector)
+    if expected_sha256 is not None:
+        if current.override is None or result["override_sha256"] != expected_sha256:
+            raise _HelperStatusError(
+                409,
+                "confirmation_refused",
+                "The temporary override changed or was cleared. Check the display sources again.",
+            )
+        from .parser import parse_edid
+
+        parse_edid(current.override)
+        result["override_hex"] = current.override.hex()
+    return result
+
+
+def _handle_validate_delivery(payload: dict[str, Any]) -> dict[str, Any]:
+    data = _fields(payload, ("connector", "active_hex", "candidate_hex"))
+    connector = data["connector"]
+    validate_connector(connector)
+    active = _decode_edid_hex(data, "active_hex")
+    candidate = _decode_edid_hex(data, "candidate_hex")
+    return {"replacement_id": validate_delivery(connector, active, candidate)}
+
+
+def _handle_preflight_removal(payload: dict[str, Any]) -> dict[str, Any]:
+    data = _fields(payload, ("removals",))
+    entries = _removal_entries(data["removals"], minimum=2)
+    review_sha256 = persist.preflight_removal(entries)
+    return {
+        "review_sha256": review_sha256,
+        "removals": [{"connector": name, "installation_id": ident} for name, ident in entries],
+    }
+
+
+def _verify_recovery_hashes(
+    saved: system.OverrideSnapshot,
+    current: system.OverrideStatus,
+    *,
+    expected_candidate: str | None,
+    expected_original: str | None,
+    expected_override: str | None,
+) -> None:
+    if expected_candidate is not None and (
+        not saved.activate or not hmac.compare_digest(digest(saved.applied), expected_candidate)
+    ):
+        raise _HelperStatusError(
+            409,
+            "confirmation_refused",
+            "The original trial backup changed. Check the recorded backup files.",
+        )
+    if expected_original is not None:
+        actual_original = digest(current.original) if current.original else ""
+        if not hmac.compare_digest(actual_original, expected_original):
+            raise _HelperStatusError(
+                409,
+                "confirmation_refused",
+                "The current display changed since review. Review recovery again.",
+            )
+    if expected_override is not None:
+        actual_override = digest(current.override) if current.override is not None else ""
+        if not hmac.compare_digest(actual_override, expected_override):
+            raise _HelperStatusError(
+                409,
+                "confirmation_refused",
+                "The current override changed since review. Review recovery again.",
+            )
+
+
 def _handle_restore_override(payload: dict[str, Any]) -> dict[str, Any]:
     data = _fields(
         payload,
         ("connector", "backup_path", "metadata_sha256"),
-        ("verify_returned", "activate"),
+        (
+            "verify_returned",
+            "activate",
+            "expected_override_sha256",
+            "expected_original_sha256",
+            "expected_candidate_sha256",
+        ),
     )
     connector = data["connector"]
     saved = _load_verified_snapshot(connector, data["backup_path"], data["metadata_sha256"])
     activate = _flag(data, "activate", default=False)
+    expected_candidate = _optional_sha256(data, "expected_candidate_sha256")
+    expected_original = _optional_sha256_or_empty(data, "expected_original_sha256")
+    expected_override = _optional_sha256_or_empty(data, "expected_override_sha256")
     current = system.review_restore_override(saved, activate=activate)
+    _verify_recovery_hashes(
+        saved,
+        current,
+        expected_candidate=expected_candidate,
+        expected_original=expected_original,
+        expected_override=expected_override,
+    )
     prior_slot = current.override == saved.previous
     returned = prior_slot and current.original == saved.original
     if "verify_returned" in data:
@@ -1086,9 +1283,16 @@ def _handle_restore_override(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_bypass_override(payload: dict[str, Any]) -> dict[str, Any]:
-    data = _fields(payload, ("connector", "backup_path", "metadata_sha256"))
+    data = _fields(
+        payload,
+        ("connector", "backup_path", "metadata_sha256"),
+        ("expected_override_sha256", "expected_original_sha256", "expected_candidate_sha256"),
+    )
     connector = data["connector"]
     saved = _load_verified_snapshot(connector, data["backup_path"], data["metadata_sha256"])
+    expected_candidate = _optional_sha256(data, "expected_candidate_sha256")
+    expected_original = _optional_sha256_or_empty(data, "expected_original_sha256")
+    expected_override = _optional_sha256_or_empty(data, "expected_override_sha256")
     bypass = system.review_bypass(connector)
     if bypass.endpoint != saved.endpoint:
         raise _HelperStatusError(
@@ -1096,6 +1300,13 @@ def _handle_bypass_override(payload: dict[str, Any]) -> dict[str, Any]:
             "confirmation_refused",
             "The trial connector changed. Review the display again.",
         )
+    _verify_recovery_hashes(
+        saved,
+        bypass.current,
+        expected_candidate=expected_candidate,
+        expected_original=expected_original,
+        expected_override=expected_override,
+    )
     observed, backup = system.bypass_override(bypass, confirm=True, retained=saved)
     return {
         "connector": connector,
@@ -1108,8 +1319,65 @@ def _handle_bypass_override(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _authoritative_invoker_uid() -> int | None:
+    for env_key in ("PKEXEC_UID", "SUDO_UID"):
+        raw = os.environ.get(env_key)
+        if not raw:
+            continue
+        try:
+            uid = int(raw.strip())
+        except ValueError:
+            continue
+        if uid > 0:
+            return uid
+    return None
+
+
+def _parse_trial_options(data: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
+    auth_uid = _authoritative_invoker_uid()
+    session_uid: int | None = None
+    if "session_uid" in data and data["session_uid"] is not None:
+        raw_uid = data["session_uid"]
+        if type(raw_uid) is not int or raw_uid <= 0:
+            raise ValueError("session_uid must be a positive integer.")
+        if auth_uid is not None and raw_uid != auth_uid:
+            raise ValueError("session_uid must match the invoking user.")
+        session_uid = raw_uid
+    if auth_uid is not None:
+        session_uid = auth_uid
+
+    filtered_env: dict[str, str] | None = None
+    if "session_env" in data and data["session_env"] is not None:
+        raw_env = data["session_env"]
+        if not isinstance(raw_env, dict):
+            raise ValueError("session_env must be a JSON object mapping strings to strings.")
+        filtered_env = {}
+        for key, value in raw_env.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise ValueError("session_env keys and values must be strings.")
+            if "\x00" in value or len(value) > _MAX_SESSION_ENV_VALUE_CHARS:
+                raise ValueError(f"Invalid value for session_env key {key!r}.")
+            if key in _ALLOWED_SESSION_ENV:
+                filtered_env[key] = value
+
+    session_context: dict[str, Any] | None = None
+    if session_uid is not None or filtered_env is not None:
+        session_context = {}
+        if session_uid is not None:
+            session_context["session_uid"] = session_uid
+        if filtered_env is not None:
+            session_context["session_env"] = filtered_env
+
+    clear_quarantine = _flag(data, "clear_quarantine", default=False)
+    return session_context, clear_quarantine
+
+
 def _parse_trial_edits(op: str, payload: dict[str, Any]) -> tuple[list[system.DisplayEdit], int]:
-    data = _fields(payload, ("edits",), ("timeout_seconds",))
+    data = _fields(
+        payload,
+        ("edits",),
+        ("timeout_seconds", "session_uid", "session_env", "clear_quarantine"),
+    )
     raw_edits = data["edits"]
     if not isinstance(raw_edits, list):
         raise ValueError("edits must be a list of display edits.")
@@ -1154,13 +1422,21 @@ def _enter_live_trial(
     op: str,
     edits: list[system.DisplayEdit],
     timeout_seconds: int,
+    *,
+    session_context: dict[str, Any] | None = None,
+    clear_quarantine: bool = False,
 ) -> Iterator[tuple[list[system.OverrideSnapshot], Callable[[], None]]]:
-    watchdog_timeout = max(float(timeout_seconds) + 45.0, 90.0)
+    watchdog_timeout = float(timeout_seconds)
     if op == "write_trial":
         edit = edits[0]
+        params = inspect.signature(system.write_trial).parameters
         extra: dict[str, Any] = {}
-        if "trial_timeout" in inspect.signature(system.write_trial).parameters:
+        if "trial_timeout" in params:
             extra["trial_timeout"] = watchdog_timeout
+        if session_context is not None and "session_context" in params:
+            extra["session_context"] = session_context
+        if clear_quarantine and "clear_quarantine" in params:
+            extra["clear_quarantine"] = True
         with system.write_trial(
             edit.connector,
             edit.candidate,
@@ -1172,9 +1448,14 @@ def _enter_live_trial(
         ) as (snapshot, keep):
             yield [snapshot], keep
     else:
+        params = inspect.signature(system.write_group_trial).parameters
         extra = {}
-        if "trial_timeout" in inspect.signature(system.write_group_trial).parameters:
+        if "trial_timeout" in params:
             extra["trial_timeout"] = watchdog_timeout
+        if session_context is not None and "session_context" in params:
+            extra["session_context"] = session_context
+        if clear_quarantine and "clear_quarantine" in params:
+            extra["clear_quarantine"] = True
         with system.write_group_trial(edits, confirm=True, **extra) as result:
             yield result
 
@@ -1308,11 +1589,48 @@ def handle_live_session(
             _emit(stdout_stream, {"ok": True, "event": "result", "data": result})
             return 0
 
+        if op == "persist_status":
+            result = _handle_persist_status(payload)
+            _emit(stdout_stream, {"ok": True, "event": "result", "data": result})
+            return 0
+
+        if op == "list_installations":
+            result = _handle_list_installations(payload)
+            _emit(stdout_stream, {"ok": True, "event": "result", "data": result})
+            return 0
+
+        if op == "installation_original":
+            result = _handle_installation_original(payload)
+            _emit(stdout_stream, {"ok": True, "event": "result", "data": result})
+            return 0
+
+        if op == "override_status":
+            result = _handle_override_status(payload)
+            _emit(stdout_stream, {"ok": True, "event": "result", "data": result})
+            return 0
+
+        if op == "validate_delivery":
+            result = _handle_validate_delivery(payload)
+            _emit(stdout_stream, {"ok": True, "event": "result", "data": result})
+            return 0
+
+        if op == "preflight_removal":
+            result = _handle_preflight_removal(payload)
+            _emit(stdout_stream, {"ok": True, "event": "result", "data": result})
+            return 0
+
         edits, timeout_seconds = _parse_trial_edits(op, payload)
+        session_context, clear_quarantine = _parse_trial_options(payload)
         signals_before = {edit.connector: _safe_read_live_signal(edit.connector) for edit in edits}
         retain = False
 
-        with _enter_live_trial(op, edits, timeout_seconds) as (snapshots, keep):
+        with _enter_live_trial(
+            op,
+            edits,
+            timeout_seconds,
+            session_context=session_context,
+            clear_quarantine=clear_quarantine,
+        ) as (snapshots, keep):
             signals_payload: dict[str, dict[str, Any]] = {}
             for edit in edits:
                 before = signals_before.get(edit.connector)

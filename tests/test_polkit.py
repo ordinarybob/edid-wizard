@@ -17,7 +17,12 @@ from typing import Any
 import pytest
 
 from edid_wizard import _cli_linux, _polkit, _polkit_helper, cli, persist, system
-from edid_wizard._errors import ConfirmGateError, PersistError
+from edid_wizard._errors import (
+    BootloaderInvocationError,
+    ConfirmGateError,
+    InitramfsRegenerateError,
+    PersistError,
+)
 from edid_wizard._polkit import (
     PolkitLiveTrialSession,
     install_polkit,
@@ -877,15 +882,35 @@ def test_invoke_persist_helper_success_and_error_mapping(monkeypatch):
         "payload": {"connector": PORT, "installation_id": "a" * 32},
     }
 
-    # Exit 126 / 127 -> PolkitCancelledError.
-    for exit_code in (126, 127):
-        monkeypatch.setattr(
-            subprocess,
-            "Popen",
-            lambda cmd, code=exit_code, **kw: _FakeOneshotPopen(cmd, stdout=b"", returncode=code),
-        )
-        with pytest.raises(PolkitCancelledError):
-            invoke_persist_helper("confirm", {"connector": PORT}, helper_path="/h", pkexec_path="/p")
+    # Exit 126 -> PolkitCancelledError; exit 127 -> PolkitHelperError(polkit_auth_failed).
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, **kw: _FakeOneshotPopen(cmd, stdout=b"", returncode=126),
+    )
+    with pytest.raises(PolkitCancelledError):
+        invoke_persist_helper("confirm", {"connector": PORT}, helper_path="/h", pkexec_path="/p")
+
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, **kw: _FakeOneshotPopen(
+            cmd,
+            stdout=b"",
+            stderr=b"Error executing command: no authentication agent\n",
+            returncode=127,
+        ),
+    )
+    with pytest.raises(PolkitHelperError) as auth_fail:
+        invoke_persist_helper("confirm", {"connector": PORT}, helper_path="/h", pkexec_path="/p")
+    assert auth_fail.value.status_code == 500
+    assert auth_fail.value.code == "polkit_auth_failed"
+    assert "no authentication agent" in str(auth_fail.value)
+    assert "sudo" in str(auth_fail.value)
+    assert auth_fail.value.payload == {
+        "exit_code": 127,
+        "stderr": "Error executing command: no authentication agent",
+    }
 
     # Structured ok=False -> PolkitHelperError with status_code and code.
     err_body = (
@@ -920,6 +945,8 @@ def test_invoke_persist_helper_success_and_error_mapping(monkeypatch):
         invoke_persist_helper("confirm", {"connector": PORT}, helper_path="/h", pkexec_path="/p", timeout=1.0)
     assert timeout_info.value.status_code == 504
     assert timeout_info.value.code == "polkit_timeout"
+    assert "authentication prompt may still be open" in str(timeout_info.value)
+    assert timeout_info.value.payload.get("auth_prompt_may_be_open") is True
 
     # Disallowed operation rejected locally before spawning.
     with pytest.raises(ValueError):
@@ -937,23 +964,38 @@ def test_polkit_live_trial_session_lifecycle_and_errors(monkeypatch):
     ])
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: proc)
     with PolkitLiveTrialSession(helper_path="/h", pkexec_path="/p") as sess:
-        started = sess.start([edit], 15)
+        started = sess.start(
+            [edit],
+            15,
+            session_uid=1000,
+            session_env={"WAYLAND_DISPLAY": "wayland-0"},
+        )
         assert started == pending_data
         finished = sess.decide("keep")
         assert finished == {"state": "kept"}
     stdin_lines = [json.loads(line) for line in proc.stdin.written.decode("utf-8").splitlines() if line.strip()]
     assert stdin_lines[0]["op"] == "write_trial"
+    assert stdin_lines[0]["payload"]["session_uid"] == 1000
+    assert stdin_lines[0]["payload"]["session_env"] == {"WAYLAND_DISPLAY": "wayland-0"}
     assert stdin_lines[1] == {"command": "keep"}
 
-    # Cancelled authentication (exit 126 / 127) -> PolkitCancelledError
-    for code in (126, 127):
-        cancelled_proc = _FakePopen([], returncode=code)
-        monkeypatch.setattr(subprocess, "Popen", lambda *a, p=cancelled_proc, **kw: p)
-        with (
-            pytest.raises(PolkitCancelledError),
-            PolkitLiveTrialSession(helper_path="/h", pkexec_path="/p") as sess,
-        ):
-            sess.start([edit], 15)
+    # Cancelled authentication (exit 126) -> PolkitCancelledError; exit 127 -> polkit_auth_failed
+    cancelled_proc = _FakePopen([], returncode=126)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, p=cancelled_proc, **kw: p)
+    with (
+        pytest.raises(PolkitCancelledError),
+        PolkitLiveTrialSession(helper_path="/h", pkexec_path="/p") as sess,
+    ):
+        sess.start([edit], 15)
+
+    auth_err_proc = _FakePopen([], returncode=127)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, p=auth_err_proc, **kw: p)
+    with (
+        pytest.raises(PolkitHelperError) as auth_err,
+        PolkitLiveTrialSession(helper_path="/h", pkexec_path="/p") as sess,
+    ):
+        sess.start([edit], 15)
+    assert auth_err.value.status_code == 500 and auth_err.value.code == "polkit_auth_failed"
 
     # Structured error on start -> PolkitHelperError with status_code and code
     err_proc = _FakePopen(
@@ -1746,3 +1788,453 @@ def test_handle_persist_request_unpersist_confirm_and_retry_reload(monkeypatch):
     )
     assert rr_res == {"success": True, "connector": PORT, "action": "service_reloaded"}
     assert reload_calls == [(PORT, "d" * 64, True)]
+
+
+def test_polkit_status_setuid_and_non_usr_prefix_hint(tmp_path, monkeypatch):
+    policy_dir, libexec_dir, fake_pkexec = _setup_valid_polkit(tmp_path, monkeypatch)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+    orig_stat = Path.stat
+
+    def non_setuid_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        res = orig_stat(self, *args, **kwargs)
+        if self == fake_pkexec:
+            return os.stat_result((
+                stat.S_IFREG | 0o755,
+                res.st_ino,
+                res.st_dev,
+                res.st_nlink,
+                0,
+                0,
+                res.st_size,
+                res.st_atime,
+                res.st_mtime,
+                res.st_ctime,
+            ))
+        return res
+
+    monkeypatch.setattr(Path, "stat", non_setuid_stat)
+    no_suid = polkit_status(
+        policy_dir=str(policy_dir),
+        libexec_dir=str(libexec_dir),
+        pkexec_path=str(fake_pkexec),
+        check_root_trust=True,
+    )
+    assert no_suid.available is False and no_suid.reason == "pkexec_not_setuid"
+    assert no_suid.pkexec_path is None
+
+    # Restore stat and verify non-/usr prefix hint when system helpers exist.
+    monkeypatch.setattr(Path, "stat", orig_stat)
+    venv_libexec = tmp_path / "venv" / "libexec"
+    monkeypatch.setattr(_polkit, "default_libexec_dir", lambda python_path=None: venv_libexec)
+    monkeypatch.setattr(_polkit, "_SYSTEM_LIBEXEC_DIR", libexec_dir)
+    hinted = polkit_status(
+        policy_dir=str(policy_dir),
+        libexec_dir=None,
+        pkexec_path=str(fake_pkexec),
+        check_root_trust=False,
+    )
+    assert hinted.available is False and hinted.reason == "helpers_in_system_prefix"
+
+
+def test_invoke_new_live_inspection_and_preflight_helpers(monkeypatch):
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> _FakeOneshotPopen:
+        body = json.dumps({"ok": True, "event": "result", "data": {"ok_marker": True}}) + "\n"
+        proc = _FakeOneshotPopen(cmd, stdout=body.encode("utf-8"), returncode=0)
+
+        def record_comm(input: bytes | None = None, timeout: float | None = None) -> tuple[bytes, bytes]:
+            assert input is not None
+            parsed = json.loads(input.decode("utf-8"))
+            captured.append((parsed["op"], parsed["payload"]))
+            return body.encode("utf-8"), b""
+
+        proc.communicate = record_comm  # type: ignore[method-assign]
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    inst_id = "ab" * 16
+    sha = "cd" * 32
+    kwargs = {"helper_path": "/h", "pkexec_path": "/p"}
+
+    assert _polkit.invoke_persist_status_helper(PORT, loaded_hex=DISPLAY.hex(), include_pre_install=True, **kwargs) == {
+        "ok_marker": True
+    }
+    assert _polkit.invoke_list_installations_helper(**kwargs) == {"ok_marker": True}
+    assert _polkit.invoke_installation_original_helper(PORT, inst_id, sha, **kwargs) == {"ok_marker": True}
+    assert _polkit.invoke_override_status_helper(PORT, sha256=sha, **kwargs) == {"ok_marker": True}
+    assert _polkit.invoke_validate_delivery_helper(PORT, DISPLAY.hex(), DISPLAY.hex(), **kwargs) == {
+        "ok_marker": True
+    }
+    assert _polkit.invoke_preflight_removal_helper(
+        [{"connector": PORT, "installation_id": inst_id}, {"connector": "card0-DP-1", "installation_id": "ef" * 16}],
+        **kwargs,
+    ) == {"ok_marker": True}
+
+    assert captured == [
+        (
+            "persist_status",
+            {"connector": PORT, "include_pre_install": True, "loaded_hex": DISPLAY.hex()},
+        ),
+        ("list_installations", {}),
+        ("installation_original", {"connector": PORT, "installation_id": inst_id, "sha256": sha}),
+        ("override_status", {"connector": PORT, "sha256": sha}),
+        ("validate_delivery", {"connector": PORT, "active_hex": DISPLAY.hex(), "candidate_hex": DISPLAY.hex()}),
+        (
+            "preflight_removal",
+            {
+                "removals": [
+                    {"connector": PORT, "installation_id": inst_id},
+                    {"connector": "card0-DP-1", "installation_id": "ef" * 16},
+                ]
+            },
+        ),
+    ]
+
+    with pytest.raises(ValueError):
+        _polkit.invoke_installation_original_helper(PORT, "bad", sha, **kwargs)
+    with pytest.raises(ValueError):
+        _polkit.invoke_override_status_helper(PORT, sha256="bad", **kwargs)
+    with pytest.raises(ValueError):
+        _polkit.invoke_persist_status_helper("../bad", **kwargs)
+
+
+def test_handle_live_session_new_inspection_and_preflight_ops(monkeypatch):
+    candidate = display_variant(130)
+    inst_id = "12" * 16
+    other_id = "34" * 16
+    pre_sha = digest(DISPLAY)
+    cand_sha = digest(candidate)
+
+    # 1. persist_status
+    status_calls: list[tuple[str, str | None, bool]] = []
+
+    def fake_status(
+        connector: str,
+        *,
+        loaded_hex: str | None = None,
+        include_pre_install: bool = False,
+    ) -> dict[str, Any]:
+        status_calls.append((connector, loaded_hex, include_pre_install))
+        return {
+            "installation_id": inst_id,
+            "pre_install_sha256": pre_sha,
+            "pre_install_hex": DISPLAY.hex() if include_pre_install else None,
+            "state_label": "active_matches_persisted",
+        }
+
+    monkeypatch.setattr(persist, "get_persistence_status", fake_status)
+    out = io.StringIO()
+    assert (
+        _polkit_helper.handle_live_session(
+            "persist_status",
+            {"connector": PORT, "loaded_hex": candidate.hex(), "include_pre_install": True},
+            stdin_stream=io.StringIO(""),
+            stdout_stream=out,
+        )
+        == 0
+    )
+    msg = json.loads(out.getvalue().strip())
+    assert msg["ok"] is True and msg["data"]["connector"] == PORT
+    assert msg["data"]["installation_id"] == inst_id
+    assert status_calls == [(PORT, candidate.hex(), True)]
+
+    # 2. list_installations
+    monkeypatch.setattr(persist, "list_installations", lambda: [PORT, "card0-DP-1"])
+    out = io.StringIO()
+    assert (
+        _polkit_helper.handle_live_session(
+            "list_installations",
+            {},
+            stdin_stream=io.StringIO(""),
+            stdout_stream=out,
+        )
+        == 0
+    )
+    assert json.loads(out.getvalue().strip())["data"] == {"connectors": [PORT, "card0-DP-1"]}
+
+    # 3. installation_original (success + 409 mismatch)
+    out = io.StringIO()
+    assert (
+        _polkit_helper.handle_live_session(
+            "installation_original",
+            {"connector": PORT, "installation_id": inst_id, "sha256": pre_sha},
+            stdin_stream=io.StringIO(""),
+            stdout_stream=out,
+        )
+        == 0
+    )
+    assert json.loads(out.getvalue().strip())["data"] == {
+        "connector": PORT,
+        "installation_id": inst_id,
+        "sha256": pre_sha,
+        "edid_hex": DISPLAY.hex(),
+    }
+
+    out = io.StringIO()
+    assert (
+        _polkit_helper.handle_live_session(
+            "installation_original",
+            {"connector": PORT, "installation_id": inst_id, "sha256": "0" * 64},
+            stdin_stream=io.StringIO(""),
+            stdout_stream=out,
+        )
+        == 1
+    )
+    err = json.loads(out.getvalue().strip())
+    assert err["status_code"] == 409 and err["code"] == "confirmation_refused"
+
+    # 4. override_status (summary + verified override_hex + 409 mismatch)
+    monkeypatch.setattr(
+        system,
+        "override_status",
+        lambda conn, allow_empty=False: system.OverrideStatus(True, DISPLAY, candidate),
+    )
+    out = io.StringIO()
+    assert (
+        _polkit_helper.handle_live_session(
+            "override_status",
+            {"connector": PORT, "sha256": cand_sha},
+            stdin_stream=io.StringIO(""),
+            stdout_stream=out,
+        )
+        == 0
+    )
+    ov_data = json.loads(out.getvalue().strip())["data"]
+    assert ov_data["override_sha256"] == cand_sha and ov_data["override_hex"] == candidate.hex()
+
+    out = io.StringIO()
+    assert (
+        _polkit_helper.handle_live_session(
+            "override_status",
+            {"connector": PORT, "sha256": "f" * 64},
+            stdin_stream=io.StringIO(""),
+            stdout_stream=out,
+        )
+        == 1
+    )
+    assert json.loads(out.getvalue().strip())["status_code"] == 409
+
+    # 5. validate_delivery
+    monkeypatch.setattr(_polkit_helper, "validate_delivery", lambda conn, act, cand: inst_id)
+    out = io.StringIO()
+    assert (
+        _polkit_helper.handle_live_session(
+            "validate_delivery",
+            {"connector": PORT, "active_hex": DISPLAY.hex(), "candidate_hex": candidate.hex()},
+            stdin_stream=io.StringIO(""),
+            stdout_stream=out,
+        )
+        == 0
+    )
+    assert json.loads(out.getvalue().strip())["data"] == {"replacement_id": inst_id}
+
+    # 6. preflight_removal
+    monkeypatch.setattr(persist, "preflight_removal", lambda items: "9" * 64)
+    out = io.StringIO()
+    assert (
+        _polkit_helper.handle_live_session(
+            "preflight_removal",
+            {
+                "removals": [
+                    {"connector": PORT, "installation_id": inst_id},
+                    {"connector": "card0-DP-1", "installation_id": other_id},
+                ]
+            },
+            stdin_stream=io.StringIO(""),
+            stdout_stream=out,
+        )
+        == 0
+    )
+    assert json.loads(out.getvalue().strip())["data"] == {
+        "review_sha256": "9" * 64,
+        "removals": [
+            {"connector": PORT, "installation_id": inst_id},
+            {"connector": "card0-DP-1", "installation_id": other_id},
+        ],
+    }
+
+
+def test_helper_failure_details_and_install_failed_preserve_actionable_text(monkeypatch):
+    _, code, msg, _ = _polkit_helper._failure_details(BootloaderInvocationError("grub-mkconfig exited 1"))
+    assert code == "bootloader_error" and "grub-mkconfig exited 1" in msg
+
+    _, code, msg, _ = _polkit_helper._failure_details(InitramfsRegenerateError("dracut permission denied"))
+    assert code == "initramfs_error" and "dracut permission denied" in msg
+
+    _, code, msg, _ = _polkit_helper._failure_details(OSError(errno.ENOSPC, "No space left on device"))
+    assert code == "system_error" and "No space left on device" in msg
+
+    candidate = display_variant(130)
+    monkeypatch.setattr(system, "read_edid_from_drm", lambda conn: DISPLAY)
+    monkeypatch.setattr(_polkit_helper, "validate_delivery", lambda conn, orig, cand: None)
+    monkeypatch.setattr(persist, "preflight_install", lambda conn, method: ("systemd", None, None, False))
+    monkeypatch.setattr(persist, "planned_paths", lambda *a, **kw: [Path("/etc/systemd/system/edid.service")])
+    monkeypatch.setattr(
+        persist,
+        "install_systemd_override",
+        lambda *a, **kw: persist.InstallResult(
+            False,
+            Path("/etc/systemd/system/edid.service"),
+            "configured",
+            errors=["systemctl enable failed: access denied"],
+        ),
+    )
+    with pytest.raises(_polkit_helper._HelperStatusError) as exc_info:
+        _polkit_helper.handle_persist_request(
+            "persist",
+            {
+                "connector": PORT,
+                "original_hex": DISPLAY.hex(),
+                "candidate_hex": candidate.hex(),
+                "method": "systemd",
+                "grace": True,
+            },
+        )
+    assert exc_info.value.code == "install_failed"
+    assert "systemctl enable failed" in str(exc_info.value)
+
+
+def test_helper_restore_and_bypass_inline_hash_checks(tmp_path, monkeypatch):
+    candidate = display_variant(130)
+    backup_root = tmp_path / "backups"
+    backup_root.mkdir()
+    backup_root.chmod(0o755)
+    monkeypatch.setattr(system, "_DEFAULT_BACKUP_DIR", str(backup_root))
+
+    bin_path = backup_root / "trial.bin"
+    bin_path.write_bytes(DISPLAY)
+    bin_path.chmod(0o644)
+    sidecar = bin_path.with_suffix(".override.json")
+    sidecar.write_text("{}\n", encoding="utf-8")
+    sidecar.chmod(0o644)
+
+    snapshot = system.OverrideSnapshot(
+        connector=PORT,
+        original=DISPLAY,
+        previous=None,
+        backup_path=bin_path,
+        applied=candidate,
+        endpoint=(10, 20),
+        activate=True,
+    )
+    current = system.OverrideStatus(True, DISPLAY, candidate, endpoint=snapshot.endpoint)
+    monkeypatch.setattr(system, "load_override_snapshot", lambda path: snapshot)
+    monkeypatch.setattr(system, "review_restore_override", lambda saved, activate=False: current)
+    monkeypatch.setattr(system, "restore_override", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        system,
+        "review_bypass",
+        lambda conn: system.BypassReview(PORT, snapshot.endpoint, current, True, None, (1, 2)),
+    )
+    monkeypatch.setattr(system, "bypass_override", lambda *a, **kw: (current, bin_path))
+
+    res = _polkit_helper._handle_restore_override({
+        "connector": PORT,
+        "backup_path": str(bin_path),
+        "metadata_sha256": snapshot.metadata_sha256,
+        "expected_candidate_sha256": digest(candidate),
+        "expected_original_sha256": digest(DISPLAY),
+        "expected_override_sha256": digest(candidate),
+    })
+    assert res["recovery_verified"] is True
+
+    with pytest.raises(_polkit_helper._HelperStatusError) as mismatch:
+        _polkit_helper._handle_restore_override({
+            "connector": PORT,
+            "backup_path": str(bin_path),
+            "metadata_sha256": snapshot.metadata_sha256,
+            "expected_override_sha256": "0" * 64,
+        })
+    assert mismatch.value.status_code == 409 and mismatch.value.code == "confirmation_refused"
+
+    b_res = _polkit_helper._handle_bypass_override({
+        "connector": PORT,
+        "backup_path": str(bin_path),
+        "metadata_sha256": snapshot.metadata_sha256,
+        "expected_candidate_sha256": digest(candidate),
+        "expected_original_sha256": digest(DISPLAY),
+        "expected_override_sha256": digest(candidate),
+    })
+    assert b_res["recovery_verified"] is True
+
+
+def test_helper_trial_session_context_and_clear_quarantine_validation(tmp_path, monkeypatch):
+    candidate = display_variant(130)
+    snapshot = system.OverrideSnapshot(
+        connector=PORT,
+        original=DISPLAY,
+        previous=None,
+        backup_path=tmp_path / "b.bin",
+        applied=candidate,
+        activate=True,
+    )
+    captured: list[dict[str, Any]] = []
+
+    @contextmanager
+    def fake_write_trial(
+        connector: str,
+        data: bytes,
+        *,
+        confirm: bool,
+        activate: bool,
+        expected_original: bytes,
+        expected_override: bytes | None = None,
+        trial_timeout: float | None = None,
+        session_context: dict[str, Any] | None = None,
+        clear_quarantine: bool = False,
+    ):
+        captured.append({
+            "trial_timeout": trial_timeout,
+            "session_context": session_context,
+            "clear_quarantine": clear_quarantine,
+        })
+        yield snapshot, lambda: None
+
+    monkeypatch.setattr(system, "write_trial", fake_write_trial)
+    monkeypatch.setattr(_polkit_helper, "_read_live_signal", lambda conn: None)
+
+    out = io.StringIO()
+    rc = _polkit_helper.handle_live_session(
+        "write_trial",
+        {
+            "edits": [
+                {
+                    "connector": PORT,
+                    "original_hex": DISPLAY.hex(),
+                    "candidate_hex": candidate.hex(),
+                }
+            ],
+            "timeout_seconds": 15,
+            "session_uid": 1000,
+            "session_env": {
+                "WAYLAND_DISPLAY": "wayland-1",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+                "LD_PRELOAD": "/evil.so",
+                "PATH": "/tmp",
+            },
+            "clear_quarantine": True,
+        },
+        stdin_stream=io.StringIO('{"command":"undo"}\n'),
+        stdout_stream=out,
+    )
+    assert rc == 0
+    assert captured == [{
+        "trial_timeout": 15.0,
+        "session_context": {
+            "session_uid": 1000,
+            "session_env": {
+                "WAYLAND_DISPLAY": "wayland-1",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+            },
+        },
+        "clear_quarantine": True,
+    }]
+
+    for bad_uid in (True, 0, -1, "1000"):
+        with pytest.raises(ValueError, match="session_uid"):
+            _polkit_helper._parse_trial_options({"session_uid": bad_uid})
+
+    with pytest.raises(ValueError, match="session_env"):
+        _polkit_helper._parse_trial_options({"session_env": {"DISPLAY": ":0\x00bad"}})

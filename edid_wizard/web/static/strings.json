@@ -33,7 +33,7 @@
   },
   "access_limited": {
     "headline": "Installation access limited",
-    "body": "Run persist-status as administrator to check saved overrides. You can still inspect the current EDID."
+    "body": "Choose Verify with Polkit under Installations to check saved overrides, or run sudo persist-status as administrator in a terminal. You can still inspect the current EDID."
   },
   "mismatch_needs_investigation": {
     "headline": "Check installation",
@@ -45,7 +45,7 @@
   },
   "trial_ready": {
     "headline": "Check the picture",
-    "body": "Linux reports the installed EDID. Keep or remove this trial under Installations."
+    "body": "Linux reports the installed EDID. Keep or remove this trial under Installations before the boot confirmation timer expires (auto-reboots into recovery after a 60-second warning)."
   },
   "oneshot_consumed": {
     "headline": "One-shot trial already used",
@@ -53,7 +53,7 @@
   },
   "trial_waiting": {
     "headline": "Trial awaiting verification",
-    "body": "Keep is available once Linux reports the installed EDID and the trial checks pass."
+    "body": "Keep is available once Linux reports the installed EDID and the trial checks pass. Keep a next-boot trial before the boot confirmation timer expires (auto-reboots into recovery after a 60-second warning)."
   },
   "checking": {
     "headline": "Checking status",

@@ -117,5 +117,12 @@ def test_status_distinguishes_access_from_missing_recovery(delivery, monkeypatch
     assert status["backup_verified"] is (None if damage == "denied" else False)
     assert status["installation_id"] == result.installation_id and status["backup_path"] == str(path)
     assert status["persisted_hex"] == display_variant().hex()
-    assert not status["apply_verified"] and status["state_label"] == "mismatch_needs_investigation"
-    assert any("backup" in message.lower() for message in status["issues"])
+    assert not status["apply_verified"]
+    if damage == "denied":
+        assert status["state_label"] == "access_limited"
+        assert status["verification_access_limited"] is True
+        assert not status["issues"]
+        assert any("backup" in message.lower() for message in status["access_notes"])
+    else:
+        assert status["state_label"] == "mismatch_needs_investigation"
+        assert any("backup" in message.lower() for message in status["issues"])

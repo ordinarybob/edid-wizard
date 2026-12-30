@@ -7,15 +7,17 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 
 from .. import system
 from .._atomic import atomic_write
-from .._bootloader_backends import has_stored_kernel_arg
+from .._bootloader_backends import expected_firmware_mappings, has_stored_kernel_arg
 from .._errors import ConfirmGateError, PersistError
+from .._initramfs_backends import remember_firmware_registrations
 from .._logging import get_logger
 from .._naming import validate_connector
 from ._io import (
@@ -40,7 +42,7 @@ from ._result import InstallResult
 from ._state import Installation, boot_id, boot_python, checked_path, read_installation, reject_conflicts, valid_boot_id
 
 logger = get_logger(__name__)
-GRACE_CONFIRM_DEADLINE_SECONDS = 180
+GRACE_CONFIRM_DEADLINE_SECONDS = 300
 
 
 def _current_boot_id() -> str:
@@ -381,11 +383,13 @@ def _arm_grace_deadline_timer(
     if systemd_run is None:
         return False
     interpreter = python or os.path.abspath(sys.executable)
+    effective_warn = 60 if seconds > 60 else 0
+    arm_seconds = max(1, seconds - effective_warn)
     cmd = [
         systemd_run,
         "--quiet",
         "--collect",
-        f"--on-active={seconds}s",
+        f"--on-active={arm_seconds}s",
         f"--unit={_deadline_unit_name(connector)}",
         interpreter,
         "-I",
@@ -434,12 +438,33 @@ def _cancel_grace_deadline_timer(
     return completed.returncode == 0
 
 
+def _send_deadline_warning(connector: str, installation_id: str, seconds_left: int) -> None:
+    message = (
+        f"EDID Wizard: unconfirmed display trial on {connector} (installation {installation_id[:8]}) "
+        f"will reboot into recovery in {seconds_left} seconds unless confirmed."
+    )
+    logger.warning("%s", message)
+    for cmd in (
+        ["wall", message],
+        ["notify-send", "EDID Wizard trial expiring", message],
+    ):
+        tool = shutil.which(cmd[0])
+        if tool is None:
+            continue
+        try:
+            subprocess.run([tool, *cmd[1:]], capture_output=True, text=True, timeout=5.0, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("Best-effort deadline warning via %s failed: %s", cmd[0], exc)
+
+
 def run_grace_deadline(
     connector: str,
     *,
     installation_id: str,
     state_dir: str = GRACE_STATE_DIR,
     reboot_runner: Callable[[], None] | None = None,
+    warn_seconds: int | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> str:
     """Auto-reboot an unconfirmed Boot-1 trial into Boot-2 recovery when the deadline expires."""
     from . import require_root
@@ -447,18 +472,37 @@ def run_grace_deadline(
     validate_connector(connector)
     require_root("run_grace_deadline")
     roots = Paths(state=state_dir)
-    with connector_lock(connector, roots):
-        record = read_installation(connector, state_dir)
-        if not record or not record.grace or record.rehearsal or record.installation_id != installation_id:
-            return "already-resolved"
-        if _verify_marker(record) != boot_id():
-            return "not-trial-boot"
-        witness = Path(roots.state) / f"deadline-reboot-{connector}-{installation_id}.witness"
-        if regular_file(witness) is not None:
-            return "already-rebooted"
-        atomic_write(witness, encode_json({
-            "connector": connector, "installation_id": installation_id, "boot": boot_id(),
-        }), mode=0o600)
+    witness = Path(roots.state) / f"deadline-reboot-{connector}-{installation_id}.witness"
+    if warn_seconds is None:
+        effective_warn = 60 if reboot_runner is None and _deadline_seconds() > 60 else 0
+    else:
+        effective_warn = max(0, warn_seconds)
+
+    def _check_pending(write_witness: bool) -> str | None:
+        with connector_lock(connector, roots):
+            record = read_installation(connector, state_dir)
+            if not record or not record.grace or record.rehearsal or record.installation_id != installation_id:
+                return "already-resolved"
+            if _verify_marker(record) != boot_id():
+                return "not-trial-boot"
+            if regular_file(witness) is not None:
+                return "already-rebooted"
+            if write_witness:
+                atomic_write(witness, encode_json({
+                    "connector": connector, "installation_id": installation_id, "boot": boot_id(),
+                }), mode=0o600)
+        return None
+
+    if effective_warn > 0:
+        state = _check_pending(write_witness=False)
+        if state is not None:
+            return state
+        _send_deadline_warning(connector, installation_id, effective_warn)
+        sleep_fn(effective_warn)
+
+    state = _check_pending(write_witness=True)
+    if state is not None:
+        return state
     logger.warning(
         "Trial boot for %s installation %s was not confirmed before deadline; triggering reboot into recovery.",
         connector,
@@ -480,21 +524,29 @@ def unwind_interrupted_journal(connector: str, roots: Paths) -> bool:
         raw = json.loads(journal.read_bytes().decode("utf-8"))
         files = raw.get("files") if isinstance(raw, dict) else None
         if isinstance(files, dict):
+            parsed_entries: list[tuple[Path, tuple[bytes, int] | None]] = []
             for path_str, entry in reversed(list(files.items())):
                 target = Path(path_str)
-                if target.is_symlink():
-                    continue
                 if entry is None:
-                    if regular_file(target) is not None:
-                        target.unlink(missing_ok=True)
+                    parsed_entries.append((target, None))
                 elif (
                     isinstance(entry, dict)
                     and isinstance(entry.get("data"), str)
                     and isinstance(entry.get("mode"), int)
                 ):
-                    data = bytes.fromhex(entry["data"])
+                    parsed_entries.append((target, (bytes.fromhex(entry["data"]), entry["mode"] & 0o777)))
+                else:
+                    return False
+            for target, payload in parsed_entries:
+                if target.is_symlink():
+                    continue
+                if payload is None:
+                    if regular_file(target) is not None:
+                        target.unlink(missing_ok=True)
+                else:
+                    data, mode = payload
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    atomic_write(target, data, mode=entry["mode"] & 0o777)
+                    atomic_write(target, data, mode=mode)
         journal.unlink(missing_ok=True)
     except (OSError, UnicodeDecodeError, ValueError, KeyError):
         return False
@@ -509,40 +561,83 @@ def emergency_quarantine_to_native(
     reason: str,
     drm_base: str = system._DRM,
     debug_base: str = system._DEBUG,
-) -> Path:
+) -> str:
     """Tier-2 boot fallback: quarantine a broken unconfirmed trial so native hardware EDID returns."""
     from .firmware import get_firmware_kernel_param
 
     quarantine_dir = Path(roots.state) / f"quarantined-{connector}-{record.installation_id}"
-    quarantine_dir.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        with suppress(OSError):
+    cleanup_errors: list[str] = []
+    firmware_failed = False
+
+    def _record_error(message: str, *, level: str = "error") -> None:
+        if level == "warning":
+            logger.warning("%s", message)
+        else:
+            logger.error("%s", message)
+        cleanup_errors.append(message)
+
+    quarantine_dir_ready = False
+    try:
+        quarantine_dir.mkdir(parents=True, exist_ok=True)
+        quarantine_dir_ready = True
+    except OSError as exc:
+        _record_error(f"Failed to create quarantine directory at {quarantine_dir}: {exc}")
+
+    if quarantine_dir_ready and os.name == "posix":
+        try:
             os.chmod(quarantine_dir, 0o700)
+        except OSError as exc:
+            _record_error(f"Failed to restrict quarantine directory permissions at {quarantine_dir}: {exc}",
+                          level="warning")
     reason_body = (
         f"connector={connector}\ninstallation_id={record.installation_id}\n"
         f"method={record.method}\nreason={reason}\n"
     )
-    atomic_write(quarantine_dir / "reason.txt", reason_body.encode(), mode=0o600)
+    if quarantine_dir_ready:
+        try:
+            atomic_write(quarantine_dir / "reason.txt", reason_body.encode(), mode=0o600)
+        except OSError as exc:
+            _record_error(f"Failed to write quarantine reason log at {quarantine_dir / 'reason.txt'}: {exc}")
 
     units_to_disable: list[str] = [roots.grace_files(connector)[-1].name]
     if record.method == "systemd":
         units_to_disable.append(record.primary[1].name)
 
     if record.method == "firmware":
-        try:
-            from .firmware import FirmwareTarget
+        from ._manage import _firmware_lock
+        from .firmware import FirmwareTarget, _should_remove_recovery_entry
 
-            target = FirmwareTarget._select(record, None, None)
-            arg = get_firmware_kernel_param(connector)
-            if has_stored_kernel_arg(target.loader, arg):
-                target.loader.remove_kernel_arg(arg)
-                if target.loader.supports_recovery_entry:
-                    target.loader.remove_recovery_entry()
-            if target.image.is_firmware_file_registered(str(record.primary[0])):
-                target.image.unregister_firmware_file(str(record.primary[0]))
-                target.image.regenerate()
+        try:
+            with _firmware_lock(record.roots, wait=True):
+                target = FirmwareTarget._select(record, None, None)
+                arg = get_firmware_kernel_param(connector)
+                expected = expected_firmware_mappings(target.loader, arg, remove=True)
+                peers = expected.peer_paths if expected is not None else ()
+                registered = tuple(path for path in peers if target.image.is_firmware_file_registered(path))
+                remember_firmware_registrations(target.image, registered)
+                mapped = has_stored_kernel_arg(target.loader, arg)
+                if mapped is None:
+                    firmware_failed = True
+                    _record_error(
+                        f"Cannot determine stored kernel arg {arg!r} for {connector}; "
+                        "preserving firmware ownership record"
+                    )
+                elif mapped:
+                    target.loader.remove_kernel_arg(arg)
+                    if target.loader.supports_recovery_entry and _should_remove_recovery_entry(target.loader, expected):
+                        target.loader.remove_recovery_entry()
+                if not firmware_failed and target.image.is_firmware_file_registered(str(record.primary[0])):
+                    target.image.unregister_firmware_file(str(record.primary[0]))
+                    target.image.regenerate()
         except Exception as exc:
-            logger.error("Emergency firmware cleanup note for %s: %s", connector, exc)
+            firmware_failed = True
+            _record_error(f"Emergency firmware cleanup failed for {connector}: {exc}")
+
+    preserved: set[Path] = set()
+    if firmware_failed:
+        preserved.add(record.record)
+        preserved.update(roots.grace_files(connector))
+        preserved.update(record.primary)
 
     owned_paths = list(dict.fromkeys([
         *record.primary,
@@ -556,18 +651,27 @@ def emergency_quarantine_to_native(
         try:
             data = path.read_bytes()
             atomic_write(quarantine_dir / f"{idx:02d}-{path.name}", data, mode=0o600)
-            path.unlink(missing_ok=True)
-        except OSError:
-            continue
+            if path not in preserved:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            _record_error(f"Failed to quarantine {path}: {exc}")
 
     for unit_name in units_to_disable:
-        with suppress(Exception):
+        if any(path.name == unit_name for path in preserved):
+            continue
+        try:
             command("systemctl", "disable", unit_name)
-    with suppress(Exception):
+        except Exception as exc:
+            _record_error(f"Failed to disable unit {unit_name}: {exc}", level="warning")
+    try:
         command("systemctl", "daemon-reload")
+    except Exception as exc:
+        _record_error(f"Failed to reload systemd units: {exc}", level="warning")
     if record.method == "udev":
-        with suppress(Exception):
+        try:
             command("udevadm", "control", "--reload-rules")
+        except Exception as exc:
+            _record_error(f"Failed to reload udev rules: {exc}", level="warning")
 
     # Clear live debugfs slot so native EDID (or emergency baseline) takes effect immediately.
     try:
@@ -578,10 +682,31 @@ def emergency_quarantine_to_native(
                     endpoint.check_force()
                     if system.connector_connected(connector, drm_base=drm_base):
                         endpoint.detect(None, expected_current=(endpoint.recovery_property(), b""))
-                except (OSError, ValueError):
-                    pass
-    except (OSError, ValueError):
-        pass
+                except (OSError, ValueError) as exc:
+                    _record_error(
+                        f"Failed to reprobe {connector} after clearing debugfs override: {exc}",
+                        level="warning",
+                    )
+    except (OSError, ValueError) as exc:
+        _record_error(f"Failed to clear debugfs override for {connector}: {exc}", level="warning")
+
+    if cleanup_errors:
+        reason_body += "".join(f"cleanup_error={err}\n" for err in cleanup_errors)
+        try:
+            atomic_write(quarantine_dir / "reason.txt", reason_body.encode(), mode=0o600)
+        except OSError as exc:
+            logger.error("Failed to update quarantine reason log at %s: %s", quarantine_dir / "reason.txt", exc)
+
+    if firmware_failed or cleanup_errors:
+        logger.error(
+            "Emergency Tier-2 recovery for %s on %s was incomplete (%s); "
+            "preserved ownership record and grace files. Errors: %s",
+            record.installation_id,
+            connector,
+            quarantine_dir,
+            "; ".join(cleanup_errors),
+        )
+        return "quarantined-incomplete"
 
     logger.error(
         "Emergency Tier-2 recovery quarantined broken trial %s on %s to %s and restored native EDID path. Reason: %s",
@@ -590,7 +715,7 @@ def emergency_quarantine_to_native(
         quarantine_dir,
         reason,
     )
-    return quarantine_dir
+    return "quarantined-to-native"
 
 
 def _extract_safe_firmware_baseline(record: Installation) -> bytes | None:
@@ -600,10 +725,12 @@ def _extract_safe_firmware_baseline(record: Installation) -> bytes | None:
             entry = backup["files"][str(prior.primary[0])]
             return bytes.fromhex(entry["data"])
         return bytes.fromhex(backup["original"])
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to extract prior firmware baseline for %s: %s", record.connector, exc)
         try:
             return record.baseline()
-        except Exception:
+        except Exception as fallback_exc:
+            logger.error("Failed to extract fallback firmware baseline for %s: %s", record.connector, fallback_exc)
             return None
 
 
@@ -628,8 +755,14 @@ def _finish_boot2_firmware_recovery(
         return
     try:
         still_mapped = running_firmware_mapping(get_firmware_kernel_param(connector)) is True
-    except Exception:
-        still_mapped = False
+    except Exception as exc:
+        logger.error(
+            "Failed to probe running firmware mapping for %s during Boot-2 recovery; "
+            "assuming mapping is still active: %s",
+            connector,
+            exc,
+        )
+        still_mapped = True
     if not still_mapped:
         return
     witness = Path(record.roots.state) / f"firmware-reboot-{connector}-{record.installation_id}.witness"
@@ -708,11 +841,17 @@ def run_grace_revert(
             return "reverted-rehearse"
         safe_firmware_edid = _extract_safe_firmware_baseline(record) if record.method == "firmware" else None
         if emergency_fallback:
-            unwind_interrupted_journal(connector, record.roots)
+            unwound = unwind_interrupted_journal(connector, record.roots)
+            if unwound:
+                refreshed = read_installation(connector, state_dir)
+                if refreshed is None or not refreshed.grace or refreshed.installation_id != record.installation_id:
+                    _cancel_grace_deadline_timer(connector, state_dir=record.roots.state)
+                    return "reverted"
+                record = refreshed
             try:
                 remove_record(record, recovery_boot=test_boot)
             except (PersistError, ConfirmGateError, OSError, ValueError) as exc:
-                emergency_quarantine_to_native(
+                quarantine_outcome = emergency_quarantine_to_native(
                     connector, record.roots, record, reason=str(exc), drm_base=drm_base, debug_base=debug_base,
                 )
                 _cancel_grace_deadline_timer(connector, state_dir=record.roots.state)
@@ -725,7 +864,7 @@ def run_grace_revert(
                         debug_base=debug_base,
                         reboot_runner=reboot_runner,
                     )
-                return "quarantined-to-native"
+                return quarantine_outcome
             _cancel_grace_deadline_timer(connector, state_dir=record.roots.state)
             if record.method == "firmware":
                 _finish_boot2_firmware_recovery(

@@ -498,9 +498,176 @@ def test_backup_permission_loss_is_not_reported_as_corruption(lab, monkeypatch):
         report = lab.status()
         assert report["backup_verified"] is None and not report["apply_verified"]
         assert report["installation_id"] == trial.installation_id
-        assert any("as administrator" in issue for issue in report["issues"])
+        assert report["issues"] == []
+        assert report["verification_access_limited"] is True
+        assert report["state_label"] == "access_limited"
+        assert report["grace_deadline_seconds"] == 300
+        assert any("as administrator" in note for note in report["access_notes"])
     assert lab.status()["backup_verified"] is True and state(lab) == before
     assert not lab.writes
+
+
+def test_status_separates_debugfs_journal_and_boot_config_permission_errors(lab, monkeypatch):
+    trial = install(lab, data=NEXT, grace=True)
+    assert lab.reboot(trial) == "record-test-boot"
+    assert apply.apply_installed(PORT, trial.installation_id, state_dir=lab.roots.state)
+
+    def denied_override(connector):
+        raise PermissionError("debugfs denied")
+
+    with monkeypatch.context() as denied:
+        denied.setattr(system, "override_status", denied_override)
+        report = lab.status()
+        assert report["issues"] == []
+        assert report["verification_access_limited"] is True
+        assert report["state_label"] == "access_limited"
+        assert report["grace_deadline_seconds"] == 300
+        assert any("debugfs" in note for note in report["access_notes"])
+
+    journal = lab.roots.journal(PORT)
+    journal.write_bytes(b"{}")
+    real_open = Path.open
+
+    def denied_open(path, *args, **kwargs):
+        if path == journal:
+            raise PermissionError("journal denied")
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as denied:
+        denied.setattr(Path, "open", denied_open)
+        report = lab.status()
+        assert report["issues"] == []
+        assert report["verification_access_limited"] is True
+        assert report["state_label"] == "access_limited"
+        assert report["transaction_pending"] is True
+        assert any("transaction journal" in note for note in report["access_notes"])
+    journal.unlink()
+    lab.override = None
+    lab.active = DISPLAY
+
+    fw_trial = lab.install("firmware", NEXT, connector="card1-DP-2", install_grace=True)
+    assert fw_trial.success
+    real_has_arg = lab.loader.has_kernel_arg
+
+    def denied_arg(arg):
+        raise PermissionError("boot entry denied")
+
+    with monkeypatch.context() as denied:
+        denied.setattr(lab.loader, "has_kernel_arg", denied_arg)
+        monkeypatch.setattr(persist, "_resolve_status_bootloader_backend", lambda: lab.loader)
+        report = lab.status(connector="card1-DP-2")
+        assert report["issues"] == []
+        assert report["verification_access_limited"] is True
+        assert report["state_label"] == "access_limited"
+        assert any("next-boot mapping" in note.lower() for note in report["access_notes"])
+    lab.loader.has_kernel_arg = real_has_arg
+
+
+def test_status_keeps_real_integrity_issue_over_access_notes(lab, monkeypatch):
+    previous = install(lab)
+    trial = install(lab, data=NEXT, grace=True)
+    trial.path.write_bytes(EDIT)
+    read = Path.read_bytes
+
+    def restricted(path):
+        if path == previous.backup_path:
+            raise PermissionError("prior generation denied")
+        return read(path)
+
+    with monkeypatch.context() as denied:
+        denied.setattr(Path, "read_bytes", restricted)
+        report = lab.status()
+        assert report["issues"]
+        assert report["access_notes"]
+        assert report["verification_access_limited"] is False
+        assert report["state_label"] == "mismatch_needs_investigation"
+
+
+def test_validate_delivery_propagates_permission_error_directly(lab, monkeypatch):
+    owner = install(lab)
+    assert apply.apply_installed(PORT, owner.installation_id, state_dir=lab.roots.state)
+    record = _state.read_installation(PORT, lab.roots.state)
+    assert record is not None
+    monkeypatch.setattr(_state, "read_installation", lambda connector, *a, **kw: record)
+
+    def fail_validate(active, candidate):
+        raise ValueError("masked capability")
+
+    monkeypatch.setattr("edid_wizard.validation.validate_candidate", fail_validate)
+    monkeypatch.setattr(record, "check_live_writer", lambda: None)
+
+    def wrapped_backup():
+        raise PersistError("backup unavailable") from PermissionError("backup denied")
+
+    monkeypatch.setattr(record, "baseline", wrapped_backup)
+    with pytest.raises(PermissionError, match="backup denied"):
+        _state.validate_delivery(PORT, EDIT, DISPLAY)
+
+    monkeypatch.setattr(record, "baseline", lambda: DISPLAY)
+
+    def denied_matches(reported, *, baseline):
+        raise PermissionError("debugfs denied")
+
+    monkeypatch.setattr(record, "matches_active", denied_matches)
+    with pytest.raises(PermissionError, match="debugfs denied"):
+        _state.validate_delivery(PORT, EDIT, DISPLAY)
+
+
+def test_has_live_trial_witness_propagates_permission_error(tmp_path, monkeypatch):
+    from edid_wizard.persist import _trial_witness
+
+    boot = "a8540803-2f2f-4db2-b63d-6104d7fe8b40"
+    state_dir = str(tmp_path / "state")
+    assert _trial_witness.record_live_trial_witness(
+        PORT, DISPLAY, EDIT, state_dir=state_dir, current_boot=boot,
+    )
+    wpath = _trial_witness.witness_path(PORT, state_dir=state_dir)
+    real_read = Path.read_bytes
+
+    def denied_read(path):
+        if path == wpath:
+            raise PermissionError("witness denied")
+        return real_read(path)
+
+    with monkeypatch.context() as denied:
+        denied.setattr(Path, "read_bytes", denied_read)
+        with pytest.raises(PermissionError, match="witness denied"):
+            _trial_witness.has_live_trial_witness(PORT, DISPLAY, EDIT, state_dir=state_dir, current_boot=boot)
+
+    wpath.write_text("{corrupt", encoding="utf-8")
+    assert not _trial_witness.has_live_trial_witness(PORT, DISPLAY, EDIT, state_dir=state_dir, current_boot=boot)
+    wpath.unlink()
+    assert not _trial_witness.has_live_trial_witness(PORT, DISPLAY, EDIT, state_dir=state_dir, current_boot=boot)
+
+
+def test_oneshot_live_witness_only_recorded_on_confirm_and_cleaned_on_remove(lab):
+    from edid_wizard.persist import _trial_witness
+
+    trial = install(lab, oneshot=True)
+    wpath = _trial_witness.witness_path(PORT, state_dir=lab.roots.state)
+    assert not wpath.exists()
+    assert not _trial_witness.has_live_trial_witness(
+        PORT, DISPLAY, EDIT, state_dir=lab.roots.state, current_boot=lab.boot,
+    )
+
+    assert _trial_witness.record_live_trial_witness(
+        PORT, DISPLAY, EDIT, state_dir=lab.roots.state, current_boot=lab.boot,
+    )
+    assert wpath.exists()
+    assert _manage.remove(PORT, "udev", lab.roots, confirm=True, expected_installation_id=trial.installation_id)
+    assert not wpath.exists()
+    lab.override = None
+    lab.active = DISPLAY
+
+    confirmed_trial = install(lab, oneshot=True)
+    assert not wpath.exists()
+    assert persist.confirm_oneshot(
+        PORT, confirm=True, state_dir=lab.roots.state, expected_installation_id=confirmed_trial.installation_id,
+    )
+    assert wpath.exists()
+    assert _trial_witness.has_live_trial_witness(
+        PORT, DISPLAY, EDIT, state_dir=lab.roots.state, current_boot=lab.boot,
+    )
 
 
 @pytest.fixture
