@@ -25,11 +25,11 @@ The optional repository governance tests require the original checkout’s local
 
 ```bash
 python -m pip install -e ".[dev,e2e]"
-python -m playwright install chromium
+python -m playwright install chromium firefox
 bash scripts/test-e2e
 ```
 
-To use an existing Chromium-compatible executable, set `EDID_WIZARD_TEST_BROWSER` to its absolute path. The tests use a headless tab and route requests through the authenticated Flask test client. A slow emulator can use `EDID_WIZARD_BROWSER_TIMEOUT_MS=60000` to allow more time for page navigation and element waits. The default is 4500 ms. Application deadlines and explicit timeout assertions stay unchanged. Display and installation effects are isolated. No live desktop, privileged server or external listener is needed.
+(Add `--with-deps` to `playwright install` if OS browser libraries are missing.) To use existing browser executables, set `EDID_WIZARD_TEST_BROWSER` (Chromium) or `EDID_WIZARD_TEST_FIREFOX` (Firefox) to their absolute paths. The `display_page` tests use a headless tab routed through the authenticated Flask test client (default wait timeout `4500 ms`), while `tests/e2e/test_live_http_browsers.py` starts a local loopback `127.0.0.1` HTTP server tested in both Chromium and Firefox (default wait timeout `15000 ms`). A slow emulator can override `EDID_WIZARD_BROWSER_TIMEOUT_MS=60000` for page navigation and element waits. Application deadlines and explicit timeout assertions stay unchanged. Display and installation effects are isolated. No live desktop, privileged server or external listener is needed.
 
 ## Standards checks
 

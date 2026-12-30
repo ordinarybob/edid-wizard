@@ -302,7 +302,9 @@ def test_grub_shared_alias_survives_add_and_removal(loader: Adapter) -> None:
         assert loader.has_kernel_arg(KEY) is False and loader.has_kernel_arg(alias)
         assert loader.has_recovery_entry()
         assert run.call_count == 2
-    assert defaults.read_bytes() == original and script.exists()
+    updated = defaults.read_text()
+    assert boot._GRUB_MENU_BEGIN in updated and "GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=menu" in updated
+    assert boot._rewrite_grub_menu_block(updated, active=False).encode() == original and script.exists()
 
 
 def test_update_initramfs_binds_each_local_release_once_and_rolls_back_both(tmp_path: Path, loader: Adapter) -> None:

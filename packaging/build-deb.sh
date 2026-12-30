@@ -175,7 +175,7 @@ metadata = (
     "Requires-Python: >=3.10\n"
     "Description-Content-Type: text/markdown\n"
     "Provides-Extra: gui\n"
-    'Requires-Dist: flask>=3.1; extra == "gui"\n'
+    'Requires-Dist: flask>=3.0; extra == "gui"\n'
     "\n"
     + readme
 ).encode("utf-8")

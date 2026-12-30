@@ -160,7 +160,10 @@ def _confirm(parser: argparse.ArgumentParser, *, preview: bool = False) -> None:
 
 
 def _identifier(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--installation-id", metavar="ID", help="Installation ID shown by persist-status")
+    parser.add_argument(
+        "--installation-id", metavar="ID",
+        help="Installation ID shown by persist-status (optional on an interactive terminal)",
+    )
 
 
 def _logging_flags(parser: argparse.ArgumentParser) -> None:
@@ -765,14 +768,18 @@ def build_parser() -> argparse.ArgumentParser:
     _json(remove_group)
     for reviewed in (boot_group, remove_group):
         reviewed.add_argument(
-            "--review-sha256", metavar="DIGEST", action=_ReviewDigest, help="Required group digest from the dry run",
+            "--review-sha256", metavar="DIGEST", action=_ReviewDigest,
+            help="Group digest from the dry run (optional on an interactive terminal)",
         )
     reset = sub.add_parser("reset-all", help="Remove reviewed installations, including disconnected displays")
     reset.add_argument("--dry-run", action="store_true", help="List the exact installations and their review digest")
     reset.add_argument(
         "--confirm", "--yes", action="store_true", help="Remove each installation in a separate transaction",
     )
-    reset.add_argument("--review-sha256", metavar="DIGEST", action=_ReviewDigest, help="Digest from the dry run")
+    reset.add_argument(
+        "--review-sha256", metavar="DIGEST", action=_ReviewDigest,
+        help="Digest from the dry run (optional on an interactive terminal)",
+    )
     _json(reset)
     group.add_argument("--grace", type=int, default=30, metavar="SECONDS", help="Time to confirm all displays (30s)")
     group.add_argument("--confirm-word", default="KEEP", help="Trial confirmation word (default KEEP)")
@@ -814,7 +821,8 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--grace", type=int, metavar="SECONDS", help="Time to confirm all staged overrides (default 30s)")
     scan.add_argument("--backup-dir", help="Directory for the supervised trial backups")
     scan.add_argument(
-        "--review-sha256", metavar="DIGEST", action=_ReviewDigest, help="Required with --confirm after the dry run",
+        "--review-sha256", metavar="DIGEST", action=_ReviewDigest,
+        help="With --confirm, pin to the exact dry-run review digest (optional on an interactive terminal)",
     )
     _confirm(scan, preview=True)
     _json(scan)
@@ -887,7 +895,7 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--rehearse", action="store_true", help=argparse.SUPPRESS)
     install.add_argument(
         "--oneshot", action="store_true",
-        help="Start a udev trial now (default for udev when systemd is unavailable). "
+        help="Start a udev trial now (on non-systemd hosts, pass --oneshot or --no-grace explicitly). "
              "Use the separate confirm command on this boot to keep the rule for later boots",
     )
     install.add_argument(
@@ -973,7 +981,10 @@ def build_parser() -> argparse.ArgumentParser:
             "--confirm", "--yes", action="store_true",
             help="Apply the exact reviewed model plan. On failure, check each result and repeat --dry-run.",
         )
-        model.add_argument("--review-sha256", metavar="DIGEST", action=_ReviewDigest, help="Digest from the dry run")
+        model.add_argument(
+            "--review-sha256", metavar="DIGEST", action=_ReviewDigest,
+            help="Digest from the dry run (optional on an interactive terminal)",
+        )
         _json(model)
     model_install.add_argument(
         "candidate", nargs="?",
@@ -996,7 +1007,10 @@ def build_parser() -> argparse.ArgumentParser:
     _json(status)
     reload_service = sub.add_parser("retry-service-reload", help="Retry a failed rollback reload of systemd units")
     reload_service.add_argument("connector")
-    reload_service.add_argument("--recovery-id", default=None, help="Service reload ID from persist-status")
+    reload_service.add_argument(
+        "--recovery-id", default=None,
+        help="Service reload ID from persist-status (optional on an interactive terminal)",
+    )
     _confirm(reload_service, preview=True)
     _json(reload_service)
     verify = sub.add_parser("verify", help="Compare every active byte with an installation and its expected file")

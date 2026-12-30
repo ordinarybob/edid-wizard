@@ -1688,7 +1688,7 @@
                     summaryRows.push(["Replaces installation", prevLabel || plan.previous_installation_id]);
                 }
                 if (plan.method === "firmware") {
-                    summaryRows.push(["Bootloader recovery menu", plan.recovery_entry ? "10-second visible recovery boot menu" : "Not verified"]);
+                    summaryRows.push(["Bootloader recovery menu", plan.recovery_entry ? "Visible recovery boot menu (10 s floor; unhidden on rpm-ostree)" : "Not verified"]);
                 }
                 planView.append(pairs(summaryRows));
 
@@ -1699,7 +1699,7 @@
 
                 if (plan.method === "firmware") {
                     const menuNote = plan.recovery_entry
-                        ? "Recovery boot menu: A 10-second visible recovery boot menu entry is configured so you can boot without the EDID override at any time."
+                        ? "Recovery boot menu: A recovery boot menu entry is configured (at least 10 seconds on GRUB, systemd-boot, Limine, and rEFInd; unhides the menu on rpm-ostree; longer timeouts and indefinite waits stay untouched)."
                         : "Recovery boot menu: No separate bootloader recovery entry was verified. Ensure you have an independent recovery option before restarting.";
                     planView.append(element("p", menuNote));
                     if (resolved.grace) {

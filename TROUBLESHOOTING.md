@@ -3,8 +3,8 @@
 ## Blank screen after installation
 
 1. If one temporary browser trial is running and the editor tab has focus, press **F8** to request undo. Otherwise let the countdown expire. Leave the terminal or local server running so it can attempt recovery. Do not confirm a blank or unstable picture.
-2. Reach the installed system from a working display, text console or existing remote session. For firmware, choose the boot menu’s recovery option when available: **Recovery without EDID** or **Recovery … (no EDID override)** on GRUB/`systemd-boot`, **EDID Wizard Recovery** on Limine or rEFInd, the paired `*-edid-recovery.efi` image on UKI systems, or the previous OSTree deployment on `rpm-ostree` systems. While a managed firmware override is active, EDID Wizard automatically unhides and holds the boot menu for 10 seconds across all supported bootloaders—including Fedora Workstation (`menu_auto_hide`), `rpm-ostree` (Silverblue, Kinoite, Bazzite), `systemd-boot` UKI systems, GRUB, Limine and rEFInd—while keeping any longer user-configured timeout untouched, and restores your original boot menu settings cleanly when the last override is removed. The recovery entry omits the EDID mapping while leaving the saved installation intact so you can inspect or remove it cleanly.
-3. For a `persist --grace` trial (the default on systemd hosts), the first boot after installation that reaches the recovery service records the test boot and arms a confirmation deadline timer (`EDID_WIZARD_GRACE_DEADLINE_SEC`, default `180 s`, `0` disables) that reboots automatically into Boot-2 recovery if the trial stays unconfirmed. On Boot 2, the recovery service first unwinds any interrupted connector journal and attempts Tier-1 predecessor restoration or trial removal; if that fails because of a corrupted archive or validation drift, Tier-2 emergency fallback (`--emergency-fallback`) quarantines the broken trial files under `/var/lib/edid-wizard/quarantined-*` and restores native hardware EDID. For firmware trials, Boot-2 recovery immediately pushes the restored baseline EDID live into `debugfs` when unlocked, or triggers one clean reboot into the rebuilt initramfs under kernel lockdown. If recovery still cannot complete, use step 4.
+2. Reach the installed system from a working display, text console or existing remote session. For firmware, choose the boot menu’s recovery option when available: **Recovery without EDID** or **Recovery … (no EDID override)** on GRUB/`systemd-boot`, **EDID Wizard Recovery** on Limine or rEFInd, the paired `*-edid-recovery.efi` image on UKI systems, or the previous OSTree deployment on `rpm-ostree` systems. While a managed firmware override is active, EDID Wizard sets a 10-second visible boot menu on GRUB (including Fedora `menu_auto_hide`), `systemd-boot` (including UKI systems), Limine, and rEFInd whenever the menu would otherwise be hidden, skipped, or shorter than 10 seconds—leaving longer timeouts and indefinite waits (`GRUB_TIMEOUT=-1`, `menu-force`, Limine `timeout: no`, rEFInd `timeout 0`, and omitted rEFInd 20 s default) untouched—and clears `menu_auto_hide` on `rpm-ostree` (Silverblue, Kinoite, Bazzite) without rewriting static GRUB timeout. Your original boot menu settings are restored cleanly when the last override is removed. The recovery entry omits the EDID mapping while leaving the saved installation intact so you can inspect or remove it cleanly.
+3. For a `persist --grace` trial (the default on systemd hosts), the first boot after installation that reaches the recovery service records the test boot and arms a confirmation deadline timer (`EDID_WIZARD_GRACE_DEADLINE_SEC`, default `300 s` / 5 minutes with a 60-second warning, `0` disables) that reboots automatically into Boot-2 recovery if the trial stays unconfirmed. On Boot 2, the recovery service first unwinds any interrupted connector journal and attempts Tier-1 predecessor restoration or trial removal; if that fails because of a corrupted archive or validation drift, Tier-2 emergency fallback (`--emergency-fallback`) quarantines the broken trial files under `/var/lib/edid-wizard/quarantined-*` (or records `quarantined-incomplete` if cleanup cannot finish) and restores native hardware EDID. For firmware trials, Boot-2 recovery immediately pushes the restored baseline EDID live into `debugfs` when unlocked, or triggers one clean reboot into the rebuilt initramfs when locked down or live restore fails. If recovery still cannot complete, use step 4.
 4. Check the current record before removal. Run these commands from the affected installation, substituting its full connector name and root-owned executable. Verify the installation ID against the one saved at install time.
 
 ```bash
@@ -44,7 +44,7 @@ sudo "$ew" restore-override "$snapshot" --dry-run
 
 Confirm the connector, the active EDID and the staged override. Check what the backup will restore. A previous override can differ from the original EDID, and an empty previous slot calls for clearing the trial override. If the display, slot or backup pair has changed unexpectedly, stop and inspect the current state. In the browser, **Trial history → Check current state** compares each connector with the trial you selected.
 
-To proceed, paste the review digest from this preview. A changed plan requires a fresh preview. If the operation calls for `--activate`, include it in both commands.
+To proceed, paste the review digest from this preview (on an interactive terminal, `restore-override "$snapshot" --confirm` also works without `--review-sha256` or a prompt). A changed plan requires a fresh preview. If the operation calls for `--activate`, include it in both commands.
 
 ```bash
 read -r -p "Recovery review SHA-256 " review
@@ -54,7 +54,7 @@ sudo "$ew" override-status "$port"
 
 If there was no previous override, undo clears the trial override and leaves the driver to supply the EDID. When undo clears a changed, active trial, it requests a mode scan even if the original EDID returns immediately. Repeating the undo after both the native EDID and empty slot have been restored needs no further scan.
 
-**Non-DDC virtual/bridge drivers (such as Linux 6.1 with Bochs).** On non-DDC drivers (`bochs`, `bochs-drm`, `simpledrm`, `efidrm`, `vesadrm`, `offb`), clearing `edid_override` with `reset` cannot re-read physical DDC EDID. During automatic live rollback, EDID Wizard detects an empty EDID after `reset` + `detect` on a connected display and immediately replays the captured pre-trial baseline EDID into `edid_override` so desktop modes stay available instead of leaving a `0`-byte EDID. Keep the snapshot pair and reboot later when you want to return to the clean boot-time slot state.
+**Non-DDC virtual/bridge drivers (such as Linux 6.1 with Bochs).** Whenever `reset` + `detect` leaves an empty `0`-byte EDID on a connected display during automatic live rollback—including non-DDC drivers (`bochs`, `bochs-drm`, `bochs_drm`, `simpledrm`, `simple-framebuffer`, `efidrm`, `vesadrm`, `offb`, `hyperv_drm`, `vkms`) or wedged physical DDC links—EDID Wizard immediately replays the captured pre-trial baseline EDID into `edid_override` so desktop modes stay available. `persist` and `restore-override` refuse to overwrite that replayed baseline; once physical DDC recovers, run `sudo "$ew" clear-override "$port" --dry-run` (or reboot) before installing or restoring. Keep the snapshot pair for reference.
 
 For a live-write snapshot that still owns the override, restoring a previously active override checks the saved bytes against the current display and driver limits. A retry requests a fresh scan even if the EDID already matches. It skips rewriting identical override bytes.
 
@@ -76,7 +76,7 @@ From a terminal, preview the bypass and read the output before continuing.
 sudo "$ew" clear-override "$port" --rescan --dry-run
 ```
 
-Check both reported hashes and the backup destination. Use the review digest printed by this exact preview.
+Check both reported hashes and the backup destination. Use the review digest printed by this exact preview (or pass `--confirm` without `--review-sha256` on an interactive terminal and type `CONFIRM`).
 
 ```bash
 read -r -p "Bypass review SHA-256 " review
@@ -94,7 +94,7 @@ To recover several displays together, supply 2 to 16 distinct connector names in
 sudo "$ew" clear-override "$port" "$other" --rescan --dry-run
 ```
 
-Check each display, override and backup destination. Keep the same order and use the group’s review digest.
+Check each display, override and backup destination. Keep the same order and use the group’s review digest (or pass `--confirm` without `--review-sha256` on an interactive terminal).
 
 ```bash
 read -r -p "Group bypass review SHA-256 " review
@@ -115,7 +115,7 @@ A temporary override can remain in a port’s slot after the display is unplugge
 sudo "$ew" clear-override "$port" --disconnected --dry-run
 ```
 
-Check the port, override hash and backup directory. The command requires a single unforced port reporting **disconnected**. An unknown status or a cached EDID cannot establish that. Keep the port unplugged during the operation.
+Check the port, override hash and backup directory. The command requires a single unforced port reporting **disconnected**. An unknown status or a cached EDID cannot establish that. Keep the port unplugged during the operation. (In an interactive terminal, `--confirm` works without `--review-sha256`.)
 
 ```bash
 read -r -p "Disconnected port review SHA-256 " review
@@ -132,7 +132,7 @@ Startup settings can reapply the override on a later event. Check [saved install
 
 If the group record remains, keep `transaction-group.json` private and in place. It blocks new group operations and prevents startup application, removal, confirmation and automatic recovery for affected members. If another process changed a file, recovery preserves that change and can leave its service disabled. Save the reported service and backup paths. Before rebooting, have an administrator compare the recorded files and service settings with the actual files and enabled units for each member. Do not delete the record to unblock the ports.
 
-**Next-boot installations** have separate installation IDs. Open **Quick fix → Check or undo an installation** or check `persist-status` for every connector. Match each ID and backup path before using its removal command. Removing one installation leaves the others in place. For a set of managed systemd installations, [review all selected removals together](QUICKSTART.md#remove-several-systemd-installations), even with displays unplugged.
+**Next-boot installations** have separate installation IDs. Open **Installations** in the status bar or check `persist-status` for every connector. Match each ID and backup path before using its removal command. Removing one installation leaves the others in place. For a set of managed systemd installations, [review all selected removals together](QUICKSTART.md#remove-several-systemd-installations), even with displays unplugged.
 
 **Temporary group trials** use the override snapshots.
 
@@ -239,7 +239,8 @@ A forced connector blocks the scan. If the connector becomes forced during a tri
 
 If an edit exceeds 16 blocks, the app checks the driver bound to the selected card. The NVIDIA proprietary driver and `amdgpu` cannot take a larger override. If the driver cannot be identified, keep the file offline until the card and its driver are available. Do not truncate a file to force it through the check. Truncation can break references, checksums and mode declarations.
 
-**Staging can take effect immediately.** `write --stage` writes the override without requesting a mode scan. On Linux 6.1 the EDID property can change as soon as the driver accepts the write. Staging has no countdown. Keep the backup pair, check `override-status` immediately and check again after reconnecting. Use `--dry-run` to preview without writing.
+- **Live-trial candidate quarantine (`/run/edid-wizard/quarantine/`).** After a `DRM link_status=Bad` rollback or dead-man watchdog crash recovery, EDID Wizard writes `/run/edid-wizard/quarantine/<connector>-<sha16>.quarantine` and blocks retrying that candidate on the same connector until you clear it via CLI (`--clear-quarantine` on `write`, after reviewing timings and link limits) or reboot (clearing `/run`). The web UI does not expose a clear-quarantine control.
+- **Volatile live-override disconnect guard.** Committed temporary live overrides also install `/run/udev/rules.d/92-edid-wizard-live-<connector>.rules`, which automatically clears the temporary slot if the monitor is unplugged or swapped and vanishes on reboot.
 
 ## Installation or confirmation is refused
 
@@ -263,14 +264,16 @@ On SteamOS (Steam Deck) and other non-OSTree systems that mount `/usr` or `/lib/
 
 - **Do not run `steamos-readonly disable`.** Keep the root filesystem read-only.
 - **Install into `/var/opt/edid-wizard`.** Follow [SteamOS and Steam Deck safe mode](INSTALL.md#steamos-and-steam-deck-safe-mode) so the administrator CLI lives on persistent writable storage.
-- **Use `--method systemd` or `--method udev`.** Service units under `/etc/systemd/system`, rules under `/etc/udev/rules.d`, installation state under `/var/lib/edid-wizard` and the CLI under `/var/opt/edid-wizard` all stay intact across SteamOS updates.
+**Staging can take effect immediately.** `write --stage` writes the override without requesting a mode scan. On Linux 6.1 the EDID property can change as soon as the driver accepts the write. Staging has no countdown. Keep the backup pair, check `override-status` immediately and check again after reconnecting. Use `--dry-run` to preview without writing.
+
+- **Use `--method systemd` or `--method udev`.** Service units under `/etc/systemd/system`, rules under `/etc/udev/rules.d`, overrides under `/etc/edid-wizard/overrides`, installation state under `/var/lib/edid-wizard` and the CLI under `/var/opt/edid-wizard` stay off the read-only root (`--method udev` also writes its apply script under `/usr/local/sbin`, so prefer `--method systemd` if `/usr/local` is read-only or reset on updates).
 
 ## Atomic `rpm-ostree` systems (Silverblue, Kinoite, Bazzite)
 
 On `rpm-ostree` systems, both package layering (`rpm-ostree install`) and boot-time firmware changes stage a new OSTree deployment instead of modifying the running root in place.
 
 - **Reboot required.** A newly staged firmware override or removal does not take effect until you reboot into the staged deployment. Run `rpm-ostree status` to verify the pending deployment and its kernel arguments before restarting.
-- **Rolling back from a blank screen.** If a firmware trial causes a blank screen or fails to start, choose the **previous OSTree deployment** from the boot menu to boot cleanly without the EDID override. While a managed firmware override is active, EDID Wizard automatically unhides Fedora's hidden boot menu (`menu_auto_hide`) and holds the menu for 10 seconds (keeping any longer user-configured timeout untouched) so the previous deployment stays reachable at boot, restoring your original boot menu settings cleanly upon removal. From a working console you can also run `rpm-ostree rollback` to make the previous deployment the default again, then check `persist-status` before retrying or removing the installation.
+- **Rolling back from a blank screen.** If a firmware trial causes a blank screen or fails to start, choose the **previous OSTree deployment** from the boot menu to boot cleanly without the EDID override. While a managed firmware override is active, EDID Wizard automatically clears Fedora's hidden boot menu (`menu_auto_hide=0` in `grubenv`) without rewriting static GRUB timeout so the previous deployment stays reachable at boot, restoring your original `menu_auto_hide` setting cleanly upon removal. From a working console you can also run `rpm-ostree rollback` to make the previous deployment the default again, then check `persist-status` before retrying or removing the installation.
 
 ## Secure Boot and Unified Kernel Images (UKIs)
 
@@ -278,18 +281,18 @@ A Unified Kernel Image bundles the kernel, initramfs and kernel command line ins
 
 - **Why UKI firmware persistence may be refused.** When Secure Boot is enabled and no local `sbctl` signing keys are found (under `/var/lib/sbctl/keys/db` or `/usr/share/secureboot/keys/db`), or when Secure Boot state cannot be verified, EDID Wizard stops rather than creating an unbootable unsigned image.
 - **Option 1 — Use `systemd` or `udev` (no UKI rebuild required).** Preview and install with `--method systemd` or `--method udev` instead. These apply the override after boot without touching your UKI or Secure Boot keys (provided kernel lockdown permits `debugfs`).
-- **Option 2 — Configure `sbctl` signing keys.** Set up and enroll local `sbctl` keys following your distribution’s Secure Boot guide, verify `sbctl status`, and repeat the firmware dry run. When `sbctl` keys are verified (or when Secure Boot is disabled), EDID Wizard saves a paired `*-edid-recovery.efi` recovery image alongside the rebuilt UKI and signs both when Secure Boot is active.
-- **Recovering from a UKI trial.** On `systemd-boot` UKI systems, EDID Wizard automatically unhides the boot menu with a 10-second timeout (keeping any longer user-configured timeout untouched) while a managed firmware override is active, and restores your original menu setting cleanly when the last override is removed. If a rebuilt UKI produces a blank screen, select the paired `*-edid-recovery.efi` entry in your boot menu to boot without the EDID override, then check `persist-status` and run `unpersist` if needed.
+- **Option 2 — Configure `sbctl` signing keys.** Set up and enroll local `sbctl` keys following your distribution’s Secure Boot guide, verify `sbctl status --json` (and `sbctl verify`), and repeat the firmware dry run. When `sbctl` keys are enrolled (or when Secure Boot is disabled), EDID Wizard saves a paired `*-edid-recovery.efi` recovery image alongside the rebuilt UKI and signs the rebuilt UKI with `sbctl sign` when Secure Boot is active (leaving the untouched recovery copy signed as it originally was).
+- **Recovering from a UKI trial.** On `systemd-boot` UKI systems, EDID Wizard automatically raises a hidden, disabled, `0`, or `1`–`9 s` timeout in `loader.conf` to 10 seconds (skipping silently with a warning if `loader.conf` is absent; longer timeouts and `menu-force` stay untouched), and restores your original menu setting cleanly when the last override is removed. If a rebuilt UKI produces a blank screen, select the paired `*-edid-recovery.efi` entry in your boot menu to boot without the EDID override, then check `persist-status` and run `unpersist` if needed.
 
 ## Limine and rEFInd recovery entries
 
-- **Limine:** During firmware installation, EDID Wizard adds a managed recovery entry named **`EDID Wizard Recovery (<entry name>)`** (with the EDID kernel argument stripped) and adds a 10-second menu timeout block if `limine.conf` would otherwise skip, hide, or use a shorter timeout for the menu (keeping any longer user-configured timeout untouched). Select that recovery entry at boot if the screen goes blank. Removing the last EDID override automatically removes the recovery entry and managed timeout block.
-- **rEFInd:** During firmware installation, EDID Wizard adds a managed **`EDID Wizard Recovery`** stanza to `/boot/refind_linux.conf` without the EDID kernel argument and sets a 10-second menu timeout in `refind.conf` if the timeout was hidden or shorter than 10 seconds (including `0` or `-1`), while keeping any longer user-configured timeout untouched. At the rEFInd menu, highlight your Linux kernel, press **F2** (or **Tab** / **Insert**) to open its sub-options menu, and choose **EDID Wizard Recovery**.
+- **Limine:** During firmware installation, EDID Wizard adds a managed recovery entry named **`EDID Wizard Recovery (<entry name>)`** (with the EDID kernel argument stripped) and adds a 10-second menu timeout block if `limine.conf` omits `timeout:` or sets an invalid, `<= 0`, or `1`–`9 s` timeout (leaving `timeout: no` and `>= 10 s` untouched). Select that recovery entry at boot if the screen goes blank. Removing the last EDID override automatically removes the recovery entry and managed timeout block.
+- **rEFInd:** During firmware installation, EDID Wizard adds a managed **`EDID Wizard Recovery`** stanza to `/boot/refind_linux.conf` without the EDID kernel argument and sets a 10-second menu timeout in `refind.conf` if `timeout` is immediate (`< 0`), invalid, or `1`–`9 s`, while keeping `timeout 0` (indefinite wait), omitted `timeout` (rEFInd's 20 s default), and `>= 10 s` untouched. At the rEFInd menu, highlight your Linux kernel, press **F2** (or **Tab** / **Insert**) to open its sub-options menu, and choose **EDID Wizard Recovery**.
 - **Preserve managed marker blocks.** Do not hand-edit or delete the `# BEGIN edid-wizard ...` and `# END edid-wizard ...` comment markers in `limine.conf`, `refind.conf` or `/boot/refind_linux.conf`. EDID Wizard checks that those markers are intact before updating or removing entries. Ensure `limine.conf` and `/boot/refind_linux.conf` are regular files rather than symlinks.
 
 ## Save a display that fails validation
 
-Use **Save original** in the status bar for an open display. If the editor cannot open it, use a terminal to capture the exact binary from the connector. Replace the example port and choose a new filename.
+Use **File → Save original** (labeled **Save candidate** for an open model profile) for an open display. If the editor cannot open it, use a terminal to capture the exact binary from the connector. Replace the example port and choose a new filename.
 
 ```bash
 port=card1-HDMI-A-1
@@ -305,7 +308,7 @@ Before editing, reconnect the display, check the input settings and any active o
 
 ## Recover a file with damaged checksums
 
-Keep the raw capture. In **Recover file**, open a copy and check each block number, byte offset and proposed checksum. For checksum damage, **Download offline draft** is available only if correcting the outer checksums produces a complete file that passes the draft checks. This leaves your open edit and the display untouched.
+Keep the raw capture. In **File → Recover file**, open a copy and check each block number, byte offset and proposed checksum (on the CLI, `edid-wizard repair` is also available alongside `modify --repair-* --draft`, `backups --backup-dir /var/lib/edid-wizard/backups`, and `rehearse-recovery`). For checksum damage, **Download offline draft** is available only if correcting the outer checksums produces a complete file that passes the draft checks. This leaves your open edit and the display untouched.
 
 ```bash
 edid-wizard inspect "$HOME/display-capture.bin" --recovery --json
@@ -340,13 +343,13 @@ CRU 1.5.3 keeps the low 20 speaker bits. The repair repacks the affected blocks 
 
 ## Desktop authentication or signal telemetry is unavailable
 
-- **Polkit authentication cancelled or policy missing.** If one-click **Test on display** or **Review installation** reports a cancelled prompt or missing policy, install or repair the Polkit policy with `sudo /opt/edid-wizard/bin/edid-wizard install-polkit --confirm` (see [One-click desktop authentication](INSTALL.md#one-click-desktop-authentication-polkit)), or fall back to the printed terminal `sudo` command or an [administrator web session](INSTALL.md#optional-administrator-web-session).
-- **Signal telemetry fields show "Not reported".** Proprietary drivers or unprivileged paths without kernel debugfs read access may omit detailed signal telemetry (such as bit depth, color format, HDR, VRR, or DSC) and show **Not reported** in the **Active signal** strip or `edid-wizard signal`. Inspect `edid-wizard signal card1-HDMI-A-1 --json` (or run with `sudo` when debugfs access is restricted) and confirm the active mode in desktop display settings or your monitor's on-screen display.
+- **Polkit authentication cancelled or policy missing.** If one-click **Test on display** or **Review installation** (**Install** in Expert mode) reports a cancelled prompt, missing/mismatched policy, helper issue, or `pkexec` problem, preview and repair the Polkit policy with `sudo "$ew" install-polkit --dry-run` followed by `sudo "$ew" install-polkit --confirm` (using `/usr/bin/edid-wizard` on native packages, `/opt/edid-wizard/bin/edid-wizard` for manual wheel installs; unavailable on read-only `/usr` hosts such as SteamOS — see [One-click desktop authentication](INSTALL.md#one-click-desktop-authentication-polkit)). For read-only installation status checks, choose **Installations → Verify with Polkit**, or fall back to the printed terminal `sudo` command or an [administrator web session](INSTALL.md#optional-administrator-web-session).
+- **Signal telemetry fields show "Not reported".** Proprietary drivers or unprivileged paths without kernel debugfs read access may omit detailed signal telemetry (such as bit depth, color format, HDR, VRR, or DSC) and show **Not reported** in the **Active signal** strip or `edid-wizard signal`. Click **Read hardware link details** in the **Active signal** bar (when available) or inspect `edid-wizard signal card1-HDMI-A-1 --json` (with `sudo` when debugfs access is restricted), and confirm the active mode in desktop display settings or your monitor's on-screen display.
 
 ## Editing or sign-in is blocked
 
 - **No space.** Inspect **Expert → Extensions**. A base descriptor requires its own free slot. A full CTA collection cannot accommodate another timing. Use a compatible extension with space or remove an unwanted record after reviewing its references.
 - **Unsupported timing or ambiguous record.** Use `inspect --json` to find the physical extension, record index, unresolved references and warnings. Correct the affected record. A draft is an offline design option only.
 - **Destination exists.** Choose a fresh filename. The CLI protects existing files and symlink destinations.
-- **Session expired or port busy.** Start a fresh `edid-wizard gui --port 0 --no-browser` session from an interactive terminal. Use its private link and read the target again. An old tab cannot authorize the new server.
+- **Session expired, origin blocked, or port busy.** If launched from the desktop icon, open **More → Stop server** in any open EDID Wizard tab before re-launching (or check browser privacy settings if sending `Origin: null` / mismatched origin). From a terminal, start a fresh `edid-wizard gui --port 0 --no-browser` session and use its private link. An old tab cannot authorize the new server.
 - **Browser disconnected during a trial.** Reopen the same session and check **Display trial active** or **Trial history**. If the outcome is unknown, choose **Recheck trials**. Read the result before attempting another write. If the server stopped unexpectedly, check `override-status` and the recorded snapshot from the terminal.

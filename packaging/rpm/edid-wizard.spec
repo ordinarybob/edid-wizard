@@ -106,7 +106,7 @@ metadata = (
     "Requires-Python: >=3.10\n"
     "Description-Content-Type: text/markdown\n"
     "Provides-Extra: gui\n"
-    'Requires-Dist: flask>=3.1; extra == "gui"\n'
+    'Requires-Dist: flask>=3.0; extra == "gui"\n'
     "\n"
     + readme
 ).encode("utf-8")
@@ -335,7 +335,7 @@ chmod 0644 %{buildroot}%{_datadir}/applications/edid-wizard.desktop
 %attr(0644,root,root) %{_datadir}/applications/edid-wizard.desktop
 
 %changelog
-* Tue Dec 30 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.6.0-1
+* Wed Dec 30 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.6.0-1
 - Redesign Quick fix workspace with single-row header, inline guided editors, and live previews
 - Unify Expert mode into Organizer with collapsible Inspector and Hex Dump panes and Undo
 - Improve validation clarity, HDMI 2.1 link checks, nominal ±0.5 Hz refresh matching, and CLI ergonomics

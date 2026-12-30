@@ -3694,8 +3694,8 @@ def validate_candidate_report(
         else:
             add("drm_mode_issue", err, tier="structural_integrity")
 
-    # D3.8: surface signal-stress checks consistently in validate_candidate_report;
-    # owner decision makes sub-floor blanking trial_confirmable for supervised timed trials only.
+    # Surface signal-stress errors as trial_confirmable while live activation
+    # remains fail-closed until supervised-trial override confirmation is wired.
     from .diagnostics import assess_signal_stress
 
     for finding in assess_signal_stress(before, after):

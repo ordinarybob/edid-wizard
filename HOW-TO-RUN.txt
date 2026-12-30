@@ -15,15 +15,18 @@ From this source directory, use Python 3.10 or newer:
     python -m pip install ".[gui]"
     edid-wizard gui
 
-Choose Identify displays and check the full connector name, product ID
-and monitor name. Display sources shows the current EDID, temporary
-override and startup installation separately. Choose Read display.
-In the status bar, choose Save original, then Download original. Store
-edid-original.bin privately. Linux may already be applying an override.
-To compare a saved edit with the connected display, choose Review file
-for display and then Compare file. Review the changes before applying
-them to the browser copy.
-Keep the launch link private. Stop the server with the Stop server button
+On a single-display setup, the editor reads it automatically. On
+multi-display setups, choose Identify displays, check the full connector
+name, product ID and monitor name, and choose Read display. Display
+sources and Open file sit directly in Quick fix (or under File in
+Expert mode). Display sources shows the current EDID, temporary override
+and startup installation separately. In the File menu, choose Save
+original, then Download original. Store edid-original.bin privately.
+Linux may already be applying an override. To compare a saved edit with
+the connected display, choose File → Review file for display and then
+Compare file. Review the changes before applying them to the browser
+copy.
+Keep the launch link private. Stop the server with More → Stop server
 in the web editor (or Ctrl+C in its terminal). For native package, wheel,
 rpm-ostree, SteamOS safe mode (/var/opt/edid-wizard), administrator access
 or manual Polkit setup (install-polkit), see INSTALL.md.

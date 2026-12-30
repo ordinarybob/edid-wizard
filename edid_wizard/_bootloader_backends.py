@@ -1822,7 +1822,7 @@ class SystemdBootBackend(_BLSRecoveryMixin):
 
 
 def _loader_needs_visible_menu(bare_text: str) -> bool:
-    """Return True when systemd-boot loader.conf hides or skips the boot menu."""
+    """Return True when systemd-boot loader.conf hides, skips, or sets timeout < 10 s."""
     effective: str | None = None
     for line in bare_text.splitlines():
         stripped = line.split("#", 1)[0].strip()
@@ -1836,12 +1836,12 @@ def _loader_needs_visible_menu(bare_text: str) -> bool:
     if effective == "menu-force":
         return False
     try:
-        return int(effective) <= 0
+        return int(effective) < 10
     except ValueError:
         return True
 
 
-def _grub_needs_visible_menu(bare_text: str, *, min_timeout: int = 1) -> bool:
+def _grub_needs_visible_menu(bare_text: str, *, min_timeout: int = 10) -> bool:
     """Return True when /etc/default/grub hides the menu or sets too short a timeout."""
     timeout: str | None = None
     style: str | None = None
@@ -1953,6 +1953,7 @@ def _sync_grubenv_menu(
 
 
 def _rewrite_grub_menu_block(text: str, *, active: bool, force_visible: bool = False) -> str:
+    del force_visible
     _marker_block.assert_paired_markers(
         text,
         begin=_GRUB_MENU_BEGIN,
@@ -1962,7 +1963,7 @@ def _rewrite_grub_menu_block(text: str, *, active: bool, force_visible: bool = F
     )
     bare = _marker_block.rewrite_block(text, begin=_GRUB_MENU_BEGIN, end=_GRUB_MENU_END, body="")
     bare_no_args = _marker_block.rewrite_block(bare, begin=_GRUB_DEFAULT_BEGIN, end=_GRUB_DEFAULT_END, body="")
-    min_timeout = 10 if force_visible else 1
+    min_timeout = 10
     body = _GRUB_MENU_BODY if (active and _grub_needs_visible_menu(bare_no_args, min_timeout=min_timeout)) else ""
     return _marker_block.rewrite_block(text, begin=_GRUB_MENU_BEGIN, end=_GRUB_MENU_END, body=body)
 

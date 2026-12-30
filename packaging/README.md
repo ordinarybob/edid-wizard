@@ -10,8 +10,8 @@ All three distro packages install the same root-owned layout:
 
 | Path | Mode | Purpose |
 | --- | --- | --- |
-| `/usr/bin/edid-wizard` | `0755` | CLI and web GUI launcher (`#!/usr/bin/python3`) |
-| System Python site-packages (`edid_wizard/` + `.dist-info`) | `0644` | Python package, `py.typed`, SVG icon, and web assets |
+| `/usr/bin/edid-wizard` | `0755` | CLI and web GUI launcher (`#!/usr/bin/python3`; `%{python3}` on RPM) |
+| System Python site-packages (`edid_wizard/` + `.dist-info`) | `0644` files / `0755` dirs | Python package, `py.typed`, SVG icon, and web assets |
 | `/usr/libexec/edid-wizard/edid-wizard-live-helper` | `0755` | Scoped Polkit live-trial helper wrapper |
 | `/usr/libexec/edid-wizard/edid-wizard-persist-helper` | `0755` | Scoped Polkit startup-persistence helper wrapper |
 | `/usr/share/polkit-1/actions/io.github.ordinarybob.edid-wizard.policy` | `0644` | Freedesktop PolicyKit policy generated from `edid_wizard._polkit` |
@@ -21,7 +21,10 @@ All three distro packages install the same root-owned layout:
 The Polkit helpers and policy XML are generated during package staging directly
 via `edid_wizard._polkit.render_helper_script` and
 `edid_wizard._polkit.render_polkit_policy` so packaged policy and wrapper paths
-never drift from the application runtime checks.
+never drift from the application runtime checks. Distros also place license/doc
+files at their standard paths (`/usr/share/doc/edid-wizard/copyright` in `.deb`,
+`%license LICENSE` and `%doc README.md` in `.rpm`,
+`/usr/share/licenses/edid-wizard/LICENSE` in Arch).
 
 ## Debian / Ubuntu (`.deb`)
 
@@ -32,15 +35,15 @@ Requirements: `python3` and `dpkg-deb` (works completely offline).
 bash packaging/build-deb.sh
 
 # Or pass explicit source, output directory, and prebuilt wheel
-bash packaging/build-deb.sh . ./dist ./dist/edid_wizard-0.5.0-py3-none-any.whl
+bash packaging/build-deb.sh . ./dist ./dist/edid_wizard-<version>-py3-none-any.whl
 ```
 
 Inspect and install:
 
 ```bash
-dpkg-deb --info ./dist/edid-wizard_0.5.0-1_all.deb
-dpkg-deb --contents ./dist/edid-wizard_0.5.0-1_all.deb
-sudo apt install ./dist/edid-wizard_0.5.0-1_all.deb
+dpkg-deb --info ./dist/edid-wizard_<version>-1_all.deb
+dpkg-deb --contents ./dist/edid-wizard_<version>-1_all.deb
+sudo apt install ./dist/edid-wizard_<version>-1_all.deb
 ```
 
 ## Fedora / RPM (`.rpm`)
@@ -62,16 +65,16 @@ across Fedora, RHEL, and openSUSE.
 bash packaging/build-rpm.sh
 
 # Or pass an explicit source tarball
-bash packaging/build-rpm.sh . ./dist ./dist/edid_wizard-0.5.0.tar.gz
+bash packaging/build-rpm.sh . ./dist ./dist/edid_wizard-<version>.tar.gz
 ```
 
 Inspect and install:
 
 ```bash
-rpm -qpi ./dist/edid-wizard-0.5.0-1*.noarch.rpm
-rpm -qlp ./dist/edid-wizard-0.5.0-1*.noarch.rpm
-rpm -qp --requires ./dist/edid-wizard-0.5.0-1*.noarch.rpm
-sudo dnf install ./dist/edid-wizard-0.5.0-1*.noarch.rpm
+rpm -qpi ./dist/edid-wizard-<version>-1*.noarch.rpm
+rpm -qlp ./dist/edid-wizard-<version>-1*.noarch.rpm
+rpm -qp --requires ./dist/edid-wizard-<version>-1*.noarch.rpm
+sudo dnf install ./dist/edid-wizard-<version>-1*.noarch.rpm
 ```
 
 ## Arch Linux (AUR)
@@ -93,7 +96,10 @@ python3 packaging/seal-arch.py --sdist dist/edid_wizard-<version>.tar.gz --check
 `--check` fails non-zero if either file holds `SKIP`, the placeholder, a
 malformed value, or a digest that does not match the archive. GitHub Release
 builds run the same sealing and verification steps and attach the sealed
-`PKGBUILD` and `.SRCINFO` alongside `SHA256SUMS`.
+`PKGBUILD` and `.SRCINFO` (published by GitHub Releases as `default.SRCINFO`;
+rename back to `.SRCINFO` locally for AUR tools) alongside `SHA256SUMS` (which
+covers `*.whl`, `*.tar.gz`, `*.deb`, `*.rpm`, and `PKGBUILD` going forward;
+`v0.6.0` covers `*.whl`, `*.tar.gz`, `*.deb`, and `*.rpm`).
 
 Build, inspect, and install locally from a sealed copy:
 

@@ -215,7 +215,8 @@ def _check_permanent_safety_web(
             return jsonify(
                 error=(
                     f"This edit for {connector} has not passed a live display trial on this boot. "
-                    "Choose \"Trial on the next boot\" (recommended), test it live with Test on display, "
+                    'Choose "Apply on next boot and ask me to confirm (recommended)", '
+                    "test it live with Test on display, "
                     "or check \"Install permanently without a live display test on this boot\" to proceed."
                 ),
                 code="untested_permanent_refused",
@@ -228,7 +229,7 @@ def _check_permanent_safety_web(
                 error=(
                     f"Untested permanent installation on single display {connector} cannot be completed "
                     "from the web editor without an SSH or serial recovery session. Choose "
-                    "\"Trial on the next boot\" (recommended), test this edit live first, or connect "
+                    "\"Apply on next boot and ask me to confirm (recommended)\", test this edit live first, or connect "
                     "a second display or SSH session before installing permanently."
                 ),
                 code="single_display_unsupervised_refused",

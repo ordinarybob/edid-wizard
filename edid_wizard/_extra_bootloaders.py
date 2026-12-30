@@ -184,16 +184,8 @@ def _active_loader_product(efivars_root: str = "/sys/firmware/efi/efivars") -> s
 
 
 def _is_competing_loader_for_limine(product: str | None) -> bool:
-    """True when the active boot loader is systemd-boot, GRUB, or rEFInd."""
-    if not product:
-        return False
-    cf = product.casefold()
-    return (
-        "systemd-boot" in cf
-        or "refind" in cf
-        or bool(re.search(r"\b(?:gnu\s+)?grub2?\b", cf))
-        or "grub" in cf
-    )
+    """True when a reported active boot loader is not Limine; None preserves BIOS fallback."""
+    return bool(product and "limine" not in product.casefold())
 
 
 def detect_secure_boot(efivars_root: str = "/sys/firmware/efi/efivars") -> bool | None:
@@ -469,7 +461,7 @@ def _parse_limine_entries(text: str, path: Path) -> list[_LimineEntry]:
 
 
 def _limine_needs_visible_timeout(bare_text: str) -> bool:
-    """Return True when global Limine `timeout:` is `0` or omitted."""
+    """Return True when global Limine `timeout:` is omitted, invalid, or `< 10` (leaves `no` untouched)."""
     effective: str | None = None
     for line in bare_text.splitlines():
         stripped = line.strip()
@@ -486,7 +478,7 @@ def _limine_needs_visible_timeout(bare_text: str) -> bool:
     if effective == "no":
         return False
     try:
-        return int(effective) <= 0
+        return int(effective) < 10
     except ValueError:
         return True
 
@@ -1078,7 +1070,10 @@ def _parse_refind_stanzas(text: str, path: Path) -> list[_RefindStanza]:
 
 
 def _refind_needs_visible_timeout(bare_text: str) -> bool:
-    """Return True iff `refind.conf` explicitly sets a non-positive timeout (`timeout 0` / `-1`)."""
+    """Return True when `refind.conf` sets an immediate (`< 0`), invalid, or short (`1`-`9` s) timeout.
+
+    In rEFInd, `timeout 0` waits indefinitely and omitted `timeout` defaults to 20 seconds; both stay untouched.
+    """
     effective: int | None = None
     for line in bare_text.splitlines():
         code = line.split("#", 1)[0].strip()
@@ -1089,8 +1084,8 @@ def _refind_needs_visible_timeout(bare_text: str) -> bool:
             try:
                 effective = int(parts[1].strip())
             except ValueError:
-                effective = 0
-    return effective is not None and effective <= 0
+                effective = -1
+    return effective is not None and effective != 0 and effective < 10
 
 
 def _resolve_refind_initrd_rel(boot_root: Path, raw_value: str) -> str:

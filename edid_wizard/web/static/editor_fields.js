@@ -668,7 +668,7 @@
         set_vrr_range: window.TOOLTIPS.vrr_max.description + " " + window.TOOLTIPS.vrr_max.impact
             + " Choose Keep VRR feature flags to clear only the two numbers.",
         add_hdmi_support: "Compatibility defaults set a 340 MHz TMDS clock (requires 8 bytes free). Otherwise the clock is unspecified (6 bytes).",
-        add_hdmi_forum: "Compatibility defaults set a 600 MHz TMDS character rate and enable SCDC (requires 8 bytes free). Otherwise both are unset.",
+        add_hdmi_forum: "Requires 8 bytes free in this CTA extension. Compatibility defaults set a 600 MHz TMDS character rate and enable SCDC; otherwise both stay unset.",
         set_vrr_goal: "Set both rates to 0 to disable variable refresh. " + window.TOOLTIPS.vrr_min.impact,
         set_dsc_max_chunk_bytes: "In Size (KiB) mode, enter 1 to 64 KiB. Entering 0 resets an existing byte to code 0 " +
             "(1 KiB with DSC on) and leaves a missing byte absent.",

@@ -706,7 +706,7 @@ def test_permanent_persist_safety_gui_messages_and_empty_edid(client, monkeypatc
     monkeypatch.setattr(persist, "require_permanent_persist_safety", refuse_untested)
     untested = client.post("/api/persist", json={**proposed, "grace": False, "oneshot": False})
     assert untested.status_code == 400 and untested.json["code"] == "untested_permanent_refused"
-    assert "Trial on the next boot" in untested.json["error"]
+    assert "Apply on next boot and ask me to confirm (recommended)" in untested.json["error"]
     assert "--allow-untested" not in untested.json["error"]
 
     def refuse_single(*a, **kw):

@@ -47,7 +47,7 @@ Run `python3 -I -B standards/check.py . --record` from the source checkout. It r
 
 ## Read the evidence correctly
 
-The Linux release index uses keys such as `displayport/DP05`. The `check` column in each family’s `rules.csv` determines what evidence the index records.
+The Linux release index uses keys such as `displayport/DP05` (the release index and pinned in-memory C-reader runs below are external release-verification artifacts outside this repository, while `standards/check.py` runs the offline Python probes in-tree). The `check` column in each family’s `rules.csv` determines what evidence the index records.
 
 | Index entry | What it establishes |
 | --- | --- |

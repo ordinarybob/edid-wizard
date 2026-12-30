@@ -872,7 +872,7 @@ class TestPart7BootloaderVisibleMenuTimeout:
         assert _bootloader_backends._GRUB_MENU_BEGIN not in after_remove
         assert "GRUB_TIMEOUT=0\nGRUB_TIMEOUT_STYLE=hidden" in after_remove
 
-        # Positive visible timeout is left untouched!
+        # Short positive visible timeout (< 10 s) is raised to 10 s and stripped on removal.
         defaults.write_text('GRUB_TIMEOUT=7\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\n', encoding="utf-8")
         cfg.write_text(
             "### BEGIN /etc/grub.d/10_linux ###\n"
@@ -884,7 +884,45 @@ class TestPart7BootloaderVisibleMenuTimeout:
             encoding="utf-8",
         )
         backend.add_kernel_arg(arg)
+        raised = defaults.read_text(encoding="utf-8")
+        assert _bootloader_backends._GRUB_MENU_BEGIN in raised
+        assert "GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=menu" in raised
+        cfg.write_text(
+            "### BEGIN /etc/grub.d/10_linux ###\n"
+            "menuentry 'Linux' {\n"
+            f"\tlinux /boot/vmlinuz-6.1 root=/dev/sda1 {arg} quiet\n"
+            "\tinitrd /boot/initrd.img-6.1\n"
+            "}\n"
+            "### END /etc/grub.d/10_linux ###\n",
+            encoding="utf-8",
+        )
+        backend.remove_kernel_arg(arg)
         assert _bootloader_backends._GRUB_MENU_BEGIN not in defaults.read_text(encoding="utf-8")
+
+        # Longer (>= 10 s) or indefinite (-1) timeouts are left untouched.
+        for kept_timeout in ("GRUB_TIMEOUT=15\n", "GRUB_TIMEOUT=-1\n"):
+            defaults.write_text(f'{kept_timeout}GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n', encoding="utf-8")
+            cfg.write_text(
+                "### BEGIN /etc/grub.d/10_linux ###\n"
+                "menuentry 'Linux' {\n"
+                "\tlinux /boot/vmlinuz-6.1 root=/dev/sda1 quiet\n"
+                "\tinitrd /boot/initrd.img-6.1\n"
+                "}\n"
+                "### END /etc/grub.d/10_linux ###\n",
+                encoding="utf-8",
+            )
+            backend.add_kernel_arg(arg)
+            assert _bootloader_backends._GRUB_MENU_BEGIN not in defaults.read_text(encoding="utf-8")
+            cfg.write_text(
+                "### BEGIN /etc/grub.d/10_linux ###\n"
+                "menuentry 'Linux' {\n"
+                f"\tlinux /boot/vmlinuz-6.1 root=/dev/sda1 {arg} quiet\n"
+                "\tinitrd /boot/initrd.img-6.1\n"
+                "}\n"
+                "### END /etc/grub.d/10_linux ###\n",
+                encoding="utf-8",
+            )
+            backend.remove_kernel_arg(arg)
 
     def test_systemd_boot_loader_conf_timeout_and_oneshot(self, tmp_path, monkeypatch):
         entries = tmp_path / "loader" / "entries"
@@ -919,8 +957,10 @@ class TestPart7BootloaderVisibleMenuTimeout:
         assert _bootloader_backends._LOADER_MENU_BEGIN not in loader_conf.read_text(encoding="utf-8")
         assert "timeout 0" in loader_conf.read_text(encoding="utf-8")
 
-        # Positive or menu-force timeout is untouched.
-        assert not _bootloader_backends._loader_needs_visible_menu("timeout 5\n")
+        # Short positive timeout (< 10 s) gets raised; >= 10 s and menu-force stay untouched.
+        assert _bootloader_backends._loader_needs_visible_menu("timeout 5\n")
+        assert not _bootloader_backends._loader_needs_visible_menu("timeout 10\n")
+        assert not _bootloader_backends._loader_needs_visible_menu("timeout 15\n")
         assert not _bootloader_backends._loader_needs_visible_menu("timeout menu-force\n")
         assert _bootloader_backends._loader_needs_visible_menu("timeout menu-hidden\n")
         assert _bootloader_backends._loader_needs_visible_menu("")
@@ -932,19 +972,26 @@ class TestPart7BootloaderVisibleMenuTimeout:
         assert fn("GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=countdown\n")
         assert fn("GRUB_TIMEOUT=invalid\n")
         assert not fn('GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n', min_timeout=1)
-        assert fn('GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n', min_timeout=10)
-        assert not fn("GRUB_TIMEOUT=-1\n", min_timeout=10)
+        assert fn('GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n')
+        assert not fn("GRUB_TIMEOUT=-1\n")
+        assert fn("GRUB_TIMEOUT=5\n")
         assert not fn("GRUB_TIMEOUT=5\n", min_timeout=1)
         assert fn("GRUB_TIMEOUT=5\n", min_timeout=10)
-        assert not fn("GRUB_TIMEOUT=10\n", min_timeout=10)
-        assert not fn("GRUB_TIMEOUT=15\n", min_timeout=10)
+        assert not fn("GRUB_TIMEOUT=10\n")
+        assert not fn("GRUB_TIMEOUT=15\n")
 
         base = 'GRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\n'
-        assert _bootloader_backends._rewrite_grub_menu_block(base, active=True, force_visible=False) == base
+        raised = _bootloader_backends._rewrite_grub_menu_block(base, active=True, force_visible=False)
+        assert _bootloader_backends._GRUB_MENU_BEGIN in raised
+        assert "GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=menu" in raised
+        assert _bootloader_backends._rewrite_grub_menu_block(raised, active=False, force_visible=False) == base
         forced = _bootloader_backends._rewrite_grub_menu_block(base, active=True, force_visible=True)
         assert _bootloader_backends._GRUB_MENU_BEGIN in forced
         assert "GRUB_TIMEOUT=10\nGRUB_TIMEOUT_STYLE=menu" in forced
         assert _bootloader_backends._rewrite_grub_menu_block(forced, active=False, force_visible=True) == base
+        for kept in ('GRUB_TIMEOUT=10\n', 'GRUB_TIMEOUT=15\n', 'GRUB_TIMEOUT=-1\n'):
+            cfg = kept + 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n'
+            assert _bootloader_backends._rewrite_grub_menu_block(cfg, active=True, force_visible=False) == cfg
 
     def test_parse_grubenv_output_and_sync_grubenv_menu(self, tmp_path, monkeypatch):
         parsed = _bootloader_backends._parse_grubenv_output(

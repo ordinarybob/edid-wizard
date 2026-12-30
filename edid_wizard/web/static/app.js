@@ -424,7 +424,7 @@
         if (method === "POST") {
             const csrf = document.querySelector('meta[name="csrf-token"]')?.content;
             if (!csrf) throw new Error(
-                "The EDID Wizard session is incomplete. Reload this page; if that fails, click Stop server in any open EDID Wizard tab before re-launching."
+                "The EDID Wizard session is incomplete. Reload this page; if that fails, open More → Stop server in any open EDID Wizard tab before re-launching."
             );
             headers.set("X-CSRF-Token", csrf);
             if (fetchOptions.body instanceof FormData) headers.delete("Content-Type");
@@ -437,7 +437,7 @@
         } catch (error) {
             if (error?.name === "AbortError") throw error;
             throw failure(
-                "The EDID Wizard server did not respond (it may have stopped). Check the current state before trying again. To restart, click Stop server in any open EDID Wizard tab if still reachable, then re-launch EDID Wizard.",
+                "The EDID Wizard server did not respond (it may have stopped). Check the current state before trying again. To restart, open More → Stop server in any open EDID Wizard tab if still reachable, then re-launch EDID Wizard.",
                 null, 0
             );
         } finally {
@@ -470,7 +470,7 @@
         }
         if (!response.ok || !data || typeof data !== "object") {
             const fallback = response.status === 401
-                ? "EDID Wizard session expired. Click Stop server in any existing EDID Wizard tab before re-launching from your application menu (a new launch starts a fresh session without this tab's drafts or trial history), or open the current launch link from your terminal."
+                ? "EDID Wizard session expired. Open More → Stop server in any existing EDID Wizard tab before re-launching from your application menu (a new launch starts a fresh session without this tab's drafts or trial history), or open the current launch link from your terminal."
                 : response.status === 403
                     ? "EDID Wizard denied access. Check your browser's local origin/privacy settings and file permissions; reload this tab to refresh your security token."
                     : "EDID Wizard returned an incomplete response. Check the current state before trying again.";

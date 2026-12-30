@@ -20,9 +20,9 @@ EDID Wizard reads, edits, validates, and tests the EDID data Linux uses to disco
 
 ![EDID Wizard Quick Fix view loaded with a demo display](docs/screenshots/quick-fix.png)
 
-### Expert Mode — full inspector, CRU-style organizer, and live hex dump
+### Expert Mode — full inspector, CRU-style organizer, and toggleable hex dump
 
-![EDID Wizard Expert Mode showing decoded blocks, resolutions, and live hex dump](docs/screenshots/expert-mode.png)
+![EDID Wizard Expert Mode showing warnings, resolutions, and the Hex dump pane](docs/screenshots/expert-mode.png)
 
 ---
 
@@ -34,7 +34,7 @@ Editing display settings on Linux shouldn't risk a black screen you can't get ba
 - **Reversible live tests by default.** Testing an edit on a live display runs a 15-second timed trial that automatically reverts if you don't confirm the picture — watched by an independent background process so it still recovers even if the app or desktop crashes.
 - **Live active-signal check.** See the resolution, refresh rate, bit depth, color format, HDR, VRR, and link status your display actually negotiated — including a live **Before vs. Active now** comparison during trials that flags silent downgrades before you click Keep.
 - **Automatic desktop & signal recovery.** If the display link fails to train, EDID Wizard rolls back immediately, quarantines the bad edit, restores your desktop monitor layout if GNOME/KDE/XFCE turns the output off, and clears temporary overrides automatically if you unplug or swap the monitor.
-- **Safe-by-default startup overrides.** Persistent overrides default to automatic next-boot recovery: if you don't confirm the picture after rebooting, Linux automatically restores your previous setup, and keeps a 10-second boot menu visible when firmware overrides are installed (including automatic unhiding on Fedora Workstation, UKI, and `rpm-ostree` systems). You can rehearse recovery beforehand with `edid-wizard rehearse-recovery`.
+- **Safe-by-default startup overrides.** Persistent overrides default to automatic next-boot recovery with a 5-minute (`300 s`, 60-second warning) confirmation timer: if you don't confirm the picture after rebooting, Linux automatically restores your previous setup, and keeps a 10-second boot menu visible on GRUB, `systemd-boot` (including UKI), Limine, and rEFInd whenever the menu would otherwise be hidden or shorter than 10 seconds (longer timeouts and indefinite waits stay untouched; `rpm-ostree` unhides the menu without changing static GRUB timeouts). You can rehearse recovery beforehand with `edid-wizard rehearse-recovery`.
 - **Offline-first & least-privilege.** Reading, inspecting, editing, converting, repairing, diffing, and validating files never require root privileges. On desktop installs with Polkit enabled, the web editor stays unprivileged and prompts only when you test or install a display change.
 
 See [Safety principles](PRINCIPLES.md) and [Troubleshooting](TROUBLESHOOTING.md) for details.
@@ -44,9 +44,9 @@ See [Safety principles](PRINCIPLES.md) and [Troubleshooting](TROUBLESHOOTING.md)
 ## What it does
 
 - **Two modes, one engine:** **Quick fix** guides five common adjustments (refresh rate cap, VRR range, custom resolution, color depth, HDR). **Expert** exposes resolution lists, extensions, data blocks, individual fields, and byte-level diffs. The CLI and local web editor share the same parser, editor, and validator.
-- **Friendly CLI workflows:** Plain-English `status` and `inspect` summaries, interactive terminal confirmation (no manual 32- or 64-character hex copy-paste required), structured `--json` output across data and action CLI subcommands (excluding `gui` and internal hooks), quick-fix flags (`--cap-refresh`, `--vrr-goal`, `--limit-color-depth`), automatic placement and timing formula selection (`--target auto`, `--method auto`), and dedicated `convert`, `repair`, `backups`, and `rehearse-recovery` commands.
+- **Friendly CLI workflows:** Plain-English `status` and `inspect` summaries, interactive terminal confirmation for persistence and recovery commands (optional `--yes` alias for `--confirm`), structured `--json` output across data and action CLI subcommands (excluding `gui`, `grace-revert`, and internal hooks), quick-fix flags (`--cap-refresh` with nominal ±0.5 Hz matching or `--cap-refresh-strict` for exact Hz, `--vrr-goal`, `--limit-color-depth`), automatic placement and timing formula selection (`--target auto`, `--method auto`), and dedicated `convert`, `repair`, `backups`, and `rehearse-recovery` commands.
 - **Live negotiated signal readout:** Inspect active resolution, refresh rate, bit depth, color format, HDR, VRR, DSC, and link status in the web editor or with `edid-wizard signal`.
-- **One-click desktop workflow:** Launches straight into your browser from the desktop icon with a **Stop server** button and optional Polkit authentication (falling back cleanly to terminal `sudo` commands when unconfigured).
+- **One-click desktop workflow:** Launches straight into your browser from the desktop icon with **More → Stop server** and optional Polkit authentication (falling back cleanly to terminal `sudo` commands when unconfigured).
 - **Broad display support:** EDID 1.3/1.4, CTA-861, HDMI 2.1 (FRL, VRR, QMS, DSC), HDR10 / HDR10+ / Dolby Vision / HDR Vivid, DisplayID 1.3 & 2.x (including tiled displays), VTB-EXT, and CVT / CVT-RB / CVT-RB2 / CVT-RB3 / GTF timing calculators.
 - **CRU compatibility:** Import, inspect, repair, and export `.bin`, `.dat`, `.inf`, and CRU 1.5.3 clipboard/extension formats while preserving unknown blocks where safe.
 - **Flexible Linux overrides:** Test live on one or several displays at once, or install startup overrides through `udev`, `systemd`, or early-boot firmware across GRUB, `systemd-boot`, Unified Kernel Images (with Secure Boot awareness), Limine, rEFInd, `rpm-ostree` (Fedora Silverblue, Kinoite, Bazzite), `update-initramfs`, `dracut`, `mkinitcpio`, and `booster`, plus SteamOS safe mode without unlocking the root filesystem.
@@ -66,15 +66,19 @@ Prebuilt native packages (with CLI, desktop icon, and one-click Polkit authentic
   ```bash
   sudo apt install ./edid-wizard_0.6.0-1_all.deb
   ```
-- **Fedora / RHEL / openSUSE:**
+- **Fedora / RHEL:**
   ```bash
   sudo dnf install ./edid-wizard-0.6.0-1.fc42.noarch.rpm
+  ```
+- **openSUSE:**
+  ```bash
+  sudo zypper install ./edid-wizard-0.6.0-1.fc42.noarch.rpm
   ```
 - **Fedora Silverblue / Kinoite / Bazzite (`rpm-ostree`):**
   ```bash
   rpm-ostree install ./edid-wizard-0.6.0-1.fc42.noarch.rpm
   ```
-- **Arch Linux:** build with the included [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) (`makepkg -si`) after sealing checksums with `packaging/seal-arch.py` (release assets ship pre-sealed).
+- **Arch Linux:** download the pre-sealed `PKGBUILD` from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and run `makepkg -si` (from a repository checkout, seal checksums with `packaging/seal-arch.py` first).
 - **SteamOS / Steam Deck:** install into `/var/opt/edid-wizard` using `--method systemd` or `--method udev` so overrides survive OS updates without disabling `steamos-readonly` — see [SteamOS safe mode](INSTALL.md#steamos-and-steam-deck-safe-mode).
 - **From source or Python wheel:**
   ```bash
@@ -93,9 +97,9 @@ edid-wizard signal
 edid-wizard gui
 ```
 
-1. Choose **Identify displays** to match monitor names to Linux connector names (such as `card1-HDMI-A-1`).
-2. Choose **Read display**, then click [**Save original**](QUICKSTART.md#save-the-original) → **Download original** to keep a private backup before editing.
-3. Make a change, choose **Review changes** → **Apply changes**, then export or test on the display. Use **Stop server** in the editor (or `Ctrl+C` in the terminal) when finished.
+1. On a single-display setup, the editor reads it automatically; on multi-display setups, choose **Identify displays** if needed, pick the connector name (such as `card1-HDMI-A-1`), and choose **Read display**.
+2. Open [**File → Save original**](QUICKSTART.md#save-the-original) → **Download original** to keep a private backup before editing.
+3. Make a change and choose **Apply to browser copy** (or **Review changes** → **Apply changes** for pending edits in Expert mode), then export or test on the display. Use **More → Stop server** in the editor (or `Ctrl+C` in the terminal) when finished.
 
 ### Try offline with the included sample
 
@@ -107,12 +111,12 @@ edid-wizard modify fixtures/lg-g4-oled.bin --cap-refresh 120 -o capped.bin --dry
 edid-wizard modify fixtures/lg-g4-oled.bin --add-resolution 2560x1440@120 --target auto --method auto -o added.bin --dry-run
 edid-wizard modify fixtures/lg-g4-oled.bin --plan examples/limit-refresh.json -o limited.bin --confirm
 edid-wizard convert limited.bin -o limited.inf --output-format inf --confirm
-edid-wizard repair fixtures/lg-g4-oled.bin --repair-checksums -o repaired.bin --dry-run
+# For a file with bad checksums: edid-wizard repair damaged.bin --repair-checksums -o repaired.bin --dry-run
 edid-wizard diff fixtures/lg-g4-oled.bin limited.bin
 edid-wizard validate limited.bin --original fixtures/lg-g4-oled.bin
 ```
 
-Add `--json` to data or action CLI subcommands (excluding `gui` and internal hooks) for machine-readable output (for example `edid-wizard status --json` or `edid-wizard inspect fixtures/lg-g4-oled.bin --json`).
+Add `--json` to data or action CLI subcommands (excluding `gui`, `grace-revert`, and internal hooks) for machine-readable output (for example `edid-wizard status --json` or `edid-wizard inspect fixtures/lg-g4-oled.bin --json`).
 
 ---
 
@@ -120,7 +124,7 @@ Add `--json` to data or action CLI subcommands (excluding `gui` and internal hoo
 
 - **Save the display’s current EDID first** and keep another way to reach the machine (such as SSH or a second monitor) when trying unfamiliar timings.
 - **Use full connector names** from `edid-wizard list` (for example `card1-HDMI-A-1`). Never use an example file or another monitor’s data as your display’s baseline.
-- **Interactive confirmation:** In a terminal, mutating commands show the proposed plan and ask you to confirm directly without copying long hex digests. Optional `--review-sha256` and `--installation-id` flags stay available for scripts that pin an exact preview.
+- **Interactive confirmation:** In a terminal, reviewed persistence/recovery commands prompt directly without copying long hex digests (`reprobe`, `clear-override --rescan/--disconnected`, `persist-model`, and `unpersist-model` still take `--confirm`). Other write/edit commands require `--confirm` (or `--yes`). Optional `--review-sha256` and `--installation-id` flags stay available for scripts that pin an exact preview.
 - **Multi-display workflows:** Edit several displays independently in one tab, or run a [group trial](QUICKSTART.md#test-several-displays-together) to test multiple displays together under one timer.
 
 ---

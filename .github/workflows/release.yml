@@ -91,7 +91,7 @@ jobs:
       - name: Generate and verify SHA256SUMS
         run: |
           cd dist-release
-          sha256sum *.whl *.tar.gz *.deb *.rpm > SHA256SUMS
+          sha256sum *.whl *.tar.gz *.deb *.rpm PKGBUILD > SHA256SUMS
           sha256sum -c SHA256SUMS
 
       - name: Publish GitHub Release

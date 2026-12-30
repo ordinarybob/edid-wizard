@@ -81,7 +81,7 @@
   },
   "access_limited": {
     "headline": "Installation access limited",
-    "body": "Read-only status checks do not prompt via Polkit. Choose Verify with Polkit under Installations to check saved overrides, or run sudo edid-wizard persist-status as administrator in a terminal."
+    "body": "Read-only status checks do not prompt via Polkit. Choose Verify with Polkit under Installations to check saved overrides, or run persist-status with sudo using your installed edid-wizard CLI in a terminal."
   },
   "mismatch_needs_investigation": {
     "headline": "Check installation",

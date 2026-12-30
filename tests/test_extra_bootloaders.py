@@ -262,8 +262,8 @@ class TestLimineBackend:
         _write_loader_info(efivars, "Limine 8.6.0")
         assert extra.LimineBackend.probe(efivars_root=str(efivars)) is True
 
-        # Competing loaders veto even though limine.conf exists.
-        for competitor in ("systemd-boot 256", "GNU GRUB 2.12", "rEFInd 0.14.2"):
+        # Competing or unrecognized loaders veto even though limine.conf exists.
+        for competitor in ("systemd-boot 256", "GNU GRUB 2.12", "rEFInd 0.14.2", "Clover r5158", "Syslinux 6.04"):
             _write_loader_info(efivars, competitor)
             assert extra.LimineBackend.probe(efivars_root=str(efivars)) is False
 
@@ -366,6 +366,14 @@ class TestLimineBackend:
         final_text = conf.read_text(encoding="utf-8")
         assert "# BEGIN edid-wizard managed recovery menu" not in final_text
         assert "drm.edid_firmware=" not in final_text
+
+        # Short positive timeout (< 10 s) gets raised to 10 s.
+        c_short = tmp_path / "limine-short.conf"
+        c_short.write_text(_SAMPLE_LIMINE.replace("timeout: 0\n", "timeout: 5\n"), encoding="utf-8")
+        be_short = extra.LimineBackend(config_path=str(c_short), boot_root=str(tmp_path))
+        be_short.add_kernel_arg(ARG_HDMI)
+        assert "# BEGIN edid-wizard managed recovery menu" in c_short.read_text(encoding="utf-8")
+        assert "timeout: 10" in c_short.read_text(encoding="utf-8")
 
         # Config with timeout: no or positive timeout: 10 does not get managed timeout block.
         for preset in ("timeout: no\n", "timeout: 10\n"):
@@ -685,7 +693,7 @@ _SAMPLE_REFIND_LINUX = (
 )
 _SAMPLE_REFIND_CONF = (
     "# rEFInd configuration\n"
-    "timeout 0\n"
+    "timeout -1\n"
     "use_graphics_for linux\n"
 )
 
@@ -756,10 +764,20 @@ class TestRefindBackend:
         assert "# BEGIN edid-wizard managed recovery menu" not in refind_conf.read_text(encoding="utf-8")
         assert "drm.edid_firmware=" not in linux_conf.read_text(encoding="utf-8")
 
-        # Positive timeout in refind.conf does not trigger managed menu block.
-        refind_conf.write_text("timeout 20\n", encoding="utf-8")
-        backend.add_kernel_arg(ARG_HDMI)
-        assert "# BEGIN edid-wizard managed recovery menu" not in refind_conf.read_text(encoding="utf-8")
+        # Short, immediate, or invalid timeouts get raised to 10 s.
+        for need_menu in ("timeout -1\n", "timeout 5\n", "timeout bogus\n"):
+            refind_conf.write_text(need_menu, encoding="utf-8")
+            backend.add_kernel_arg(ARG_HDMI)
+            assert "# BEGIN edid-wizard managed recovery menu" in refind_conf.read_text(encoding="utf-8")
+            assert "timeout 10" in refind_conf.read_text(encoding="utf-8")
+            backend.remove_kernel_arg(ARG_HDMI)
+
+        # Indefinite wait (timeout 0), >= 10 s, and omitted timeout (20 s default) stay untouched.
+        for untouched in ("timeout 0\n", "timeout 10\n", "timeout 20\n", "use_graphics_for linux\n"):
+            refind_conf.write_text(untouched, encoding="utf-8")
+            backend.add_kernel_arg(ARG_HDMI)
+            assert "# BEGIN edid-wizard managed recovery menu" not in refind_conf.read_text(encoding="utf-8")
+            backend.remove_kernel_arg(ARG_HDMI)
 
     def test_recovery_stanza_for_removal_and_symlinks(self, tmp_path: Path) -> None:
         boot = tmp_path / "boot"

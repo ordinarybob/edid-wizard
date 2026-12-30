@@ -1027,7 +1027,7 @@ def protect(app: Flask) -> None:
                 )
             abort(
                 403,
-                "Open the URL from your terminal or click Stop server in any existing EDID Wizard tab "
+                "Open the URL from your terminal or open More → Stop server in any existing EDID Wizard tab "
                 "before re-launching from your application menu. Only requests to this computer's local "
                 "editor address are allowed.",
             )
@@ -1043,7 +1043,7 @@ def protect(app: Flask) -> None:
         if request.endpoint not in ("index", "api_login", "api_csrf_token") and not session.get("owner"):
             abort(
                 401,
-                "Your local session is not signed in. Click Stop server in any existing EDID Wizard tab "
+                "Your local session is not signed in. Open More → Stop server in any existing EDID Wizard tab "
                 "before re-launching from your application menu (a new launch starts a fresh session "
                 "without earlier drafts or trial history), or open the launch link from your terminal.",
             )
@@ -1075,7 +1075,7 @@ def protect(app: Flask) -> None:
         if not matches(data["token"], app.config.get("EDID_WIZARD_AUTH_TOKEN")):
             abort(
                 401,
-                "Invalid launch token. Click Stop server in any existing EDID Wizard tab before "
+                "Invalid launch token. Open More → Stop server in any existing EDID Wizard tab before "
                 "re-launching from your application menu (a new launch starts a fresh session), "
                 "or use the current launch link from your terminal.",
             )

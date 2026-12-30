@@ -47,7 +47,7 @@
     };
 
     const fallbackBodies = {
-        marked_for_removal: "This display's saved installation is marked for removal in Drafts. Undo the mark in Drafts before testing or changing it.",
+        marked_for_removal: "This display's saved installation is marked for removal in Saved copies. Undo the mark in Saved copies before testing or changing it.",
         different_connector_selected: "Another connector is selected in the header. Read that display or switch back to the open connector before testing or installing.",
         invalidated: "Read the intended connector again before testing or installing.",
     };

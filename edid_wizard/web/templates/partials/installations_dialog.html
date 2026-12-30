@@ -29,18 +29,18 @@
         <details id="guided-reset-all-command" class="guided-command" hidden>
             <summary>Preview resetting all installations in an administrator terminal</summary>
             <code></code>
-            <p>Review every listed installation, then replace <samp>--dry-run</samp> with <samp>--review-sha256 DIGEST --confirm</samp> using the 64-character digest printed by the dry run.</p>
+            <p>Review every listed installation. On an interactive terminal you can omit <samp>--dry-run</samp> and confirm when prompted, or replace <samp>--dry-run</samp> with <samp>--review-sha256 DIGEST --confirm</samp> to pin to this exact dry run.</p>
         </details>
         <fieldset id="guided-remove-group" hidden disabled>
             <legend>Remove several systemd installations</legend>
             <p id="guided-remove-group-help">Choose 2 to 16 saved installations, including disconnected displays.
-                Check an installation to mark it for removal in this tab. Review it here or combine it with edits in Drafts.
+                Check an installation to mark it for removal in this tab. Review it here or combine it with edits in Saved copies.
                 Removal stops future loading. Active displays and existing backups stay unchanged.</p>
             <div id="guided-remove-group-list"></div>
             <details id="guided-remove-group-command" class="guided-command" hidden>
                 <summary>Preview these removals in an administrator terminal</summary>
                 <code></code>
-                <p>Review every installation. To remove the same set, replace <samp>--dry-run</samp>
+                <p>Review every installation. On an interactive terminal you can omit <samp>--dry-run</samp> and confirm when prompted, or replace <samp>--dry-run</samp>
                     with <samp>--review-sha256 DIGEST --confirm</samp> using the 64-character review digest printed by that preview for <samp>DIGEST</samp>.</p>
             </details>
             <div class="guided-actions">

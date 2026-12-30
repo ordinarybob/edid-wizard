@@ -706,7 +706,7 @@
                 trialItems,
                 "review-section-trial",
                 {
-                    note: review.ok_for_supervised_trial ? "Eligible for a supervised live trial once confirmed." : "",
+                    note: review.ok_for_supervised_trial ? "Classified as trial-confirmable; live activation remains blocked in this release (export as a file or adjust the setting)." : "",
                     badgeText: "Supervised trial",
                     badgeClass: "badge-warn",
                 },

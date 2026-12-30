@@ -1622,7 +1622,7 @@
             clear.id = "clear-resolution-set";
             root.append(section("Copied resolution set",inline(filter,paste,clear),
                 hint("Copied all timings, ranges and extensions from " + clip.label +
-                    ". Offline CRU file export is under Export.")));
+                    ". Offline CRU file export is under File → Export file.")));
         }
         root.append(timingList(e,record));
         if (!e || e.tag===16) root.append(identifiers(e));
@@ -2648,7 +2648,7 @@
         if (clip) {
             const exact=node("input",{type:"checkbox",checked:Boolean(clip.exact),
                 onchange:event=>{clip.exact=event.target.checked;}});
-            panel.append(row("Copied "+clip.label,"Available in this tab until cleared or reloaded. Offline block export is under Export.",
+            panel.append(row("Copied "+clip.label,"Available in this tab until cleared or reloaded. Offline block export is under File → Export file.",
                 inline(node("label",{},exact," Require all 128 bytes to match"),
                     paste(undefined,list.length),button("Clear copy",()=>{extensionCopy=null;copiesChanged();}))));
         }
