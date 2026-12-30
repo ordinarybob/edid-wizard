@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from edid_wizard.persist._state import admin_cli
@@ -41,10 +43,12 @@ def test_recovery_refusal_never_suggests_a_new_install_or_accepts_a_remote_comma
     page.locator("#modal-footer .mod-btn-write").click()
     alert = page.get_by_role("alertdialog")
     alert.wait_for()
-    assert alert.locator("h2").inner_text().endswith(PORT)
+    assert re.search(rf"for {re.escape(PORT)}(?: · |$)", alert.locator("h2").inner_text())
     assert "Verification refused <i>for this trial</i>" in alert.inner_text()
     assert not alert.locator("i").count()
-    alert.locator("summary").click()
+    details = alert.locator("details.guided-command")
+    if not details.evaluate("el => el.open"):
+        details.locator("summary").click()
     assert "untrusted command text" not in alert.inner_text()
     commands = alert.locator("code").all_inner_texts()
     assert commands == [

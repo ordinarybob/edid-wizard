@@ -17,10 +17,12 @@ ORIGIN = "http://127.0.0.1:5000"
 DOCUMENT = {
     "/api/connectors", "/api/catalog", "/api/diff", "/api/modify", "/api/import", "/api/parse",
     "/api/timing-preview",
-    "/api/import/recovery",
+    "/api/import/recovery", "/api/import/complete", "/api/import/defaults",
+    "/api/import/copy-extensions", "/api/import/replace-extensions", "/api/import/inf-extension",
+    "/api/import/cru-file-copy", "/api/import/cru-extension-copy", "/api/import/cru-indexed-copy",
     "/api/export", "/api/vic-table", "/api/hw-limits", "/api/read/" + PORT, "/api/read/" + ALT,
     "/api/signal", "/api/signal/" + PORT, "/api/signal/" + ALT,
-    "/api/capabilities", "/api/shutdown",
+    "/api/capabilities", "/api/shutdown", "/api/status",
 }
 
 
@@ -127,6 +129,20 @@ class DisplayPage:
         monkeypatch.setattr(_signal, "read_all_live_signals", read_all_signals)
         monkeypatch.setattr(_polkit, "is_polkit_available", lambda **kwargs: False)
         monkeypatch.setattr(_polkit, "polkit_status", unavailable_polkit)
+        monkeypatch.setattr(
+            web,
+            "_persistence_capabilities",
+            lambda _host, _sb: {
+                "uses_systemd_udev": True,
+                "lockdown_mode": None,
+                "default_method": "systemd",
+                "persist_methods": {
+                    "firmware": {"available": True, "reason": ""},
+                    "systemd": {"available": True, "reason": ""},
+                    "udev": {"available": True, "reason": ""},
+                },
+            },
+        )
         for module in (web, _persistence, _trials):
             if hasattr(module, "read_live_signal"):
                 monkeypatch.setattr(module, "read_live_signal", read_signal)
@@ -147,9 +163,15 @@ class DisplayPage:
         page.locator("#connector-select:enabled").wait_for(state="attached")
 
     def read(self, connector=PORT):
-        self.page.locator("#connector-select").select_option(connector)
-        self.page.locator("#read-btn").click()
-        self.page.locator("#workspace-source", has_text=connector).wait_for(state="attached")
+        quick_sel = self.page.locator("#guided-connector-select")
+        if quick_sel.is_visible():
+            quick_sel.select_option(connector)
+            self.page.locator("#guided-read-btn").click()
+            self.page.locator("#guided-source", has_text=connector).wait_for(state="attached")
+        else:
+            self.page.locator("#connector-select").select_option(connector)
+            self.page.locator("#read-btn").click()
+            self.page.locator("#workspace-source", has_text=connector).wait_for(state="attached")
 
     def upload(self, data=DISPLAY):
         self.page.locator("#file-input").set_input_files({
@@ -203,14 +225,28 @@ class DisplayPage:
             self._dispatch(path, route)
         elif path == "/api/installations":
             route.fulfill(json={"connectors": list(self.status)})
+        elif path == "/api/installations/status":
+            connector = body.get("connector")
+            names = sorted(self.status)
+            targets = list(dict.fromkeys(([connector] if connector else []) + names))
+            statuses = {
+                name: {
+                    "connector": name, "effective_hex": DISPLAY.hex(), "persisted_hex": None, "issues": [],
+                    "apply_verified": False, "installation_id": None, **self.status.get(name, {}),
+                }
+                for name in targets
+            }
+            route.fulfill(json={
+                "connectors": names, "statuses": statuses,
+                "host_environment": None, "secure_boot": None,
+                "list_error": None, "list_status": 0,
+            })
         elif path == "/api/persist-status":
             connector = body.get("connector", PORT)
             route.fulfill(json={
                 "connector": connector, "effective_hex": DISPLAY.hex(), "persisted_hex": None, "issues": [],
                 "apply_verified": False, "installation_id": None, **self.status.get(connector, {}),
             })
-        elif path == "/api/status":
-            route.fulfill(json={"connector_count": len(self.devices), "connected_displays": [], "read_errors": {}})
         elif path == "/api/trials":
             route.fulfill(json={"trials": self.trials})
         elif path == "/api/write":
@@ -233,6 +269,37 @@ class DisplayPage:
         else:
             self.errors.append("Unexpected request " + path)
             route.abort()
+
+
+def open_header_menu_item(page, item_id):
+    """Open the enclosing header <details> menu if needed, then click item_id."""
+    item = page.locator(item_id)
+    if not item.is_visible():
+        parent_summary = item.locator("xpath=ancestor::details[1]/summary")
+        if parent_summary.count():
+            parent_summary.first.click()
+    item.click()
+
+
+def select_option_matching(select_locator, prefix):
+    """Select an option whose trimmed text equals prefix or starts with prefix + ' (' / ' ·'."""
+    value = select_locator.evaluate(
+        """(el, pfx) => {
+            const opts = [...el.options];
+            const exact = opts.find(o => o.text.trim() === pfx);
+            if (exact) return exact.value;
+            const match = opts.find(o => {
+                const t = o.text.trim();
+                return t.startsWith(pfx + " (") || t.startsWith(pfx + " ·");
+            });
+            return match ? match.value : null;
+        }""",
+        prefix,
+    )
+    if value is None:
+        available = select_locator.locator("option").all_text_contents()
+        raise AssertionError(f"No option matching {prefix!r} in {available!r}")
+    select_locator.select_option(value)
 
 
 @pytest.fixture

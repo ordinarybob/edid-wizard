@@ -104,7 +104,7 @@ def test_browser_combined_device_id_review_consent_and_reset(display_page):
     expert.accept(page, draft=True)
     assert expert.current(page)[8:12] == bytes.fromhex("00 3f 35 12")
     assert page.locator("#mod-write-btn").is_disabled()
-    page.get_by_role("button", name="Reset product ID", exact=True).click()
+    page.locator('#organizer [data-prop="identity"] select[aria-label="More…"]').select_option(label="Reset product ID")
     expert.review(page, direct=True)
     expert.accept(page)
     assert expert.current(page) == original

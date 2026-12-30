@@ -350,7 +350,8 @@ def _probe_persistence_status(
         kwargs["secure_boot"] = dict(secure_boot) if isinstance(secure_boot, dict) else secure_boot
     if "desktop_environment" in params or accepts_var_kw:
         kwargs["desktop_environment"] = desktop_environment
-    return fn(connector, **kwargs)
+    result = fn(connector, **kwargs)
+    return {"connector": connector, **result} if isinstance(result, dict) and "connector" not in result else result
 
 
 def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
@@ -503,7 +504,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 "Cannot inspect installation status (read-only status checks do not prompt via Polkit). "
                 f"Run sudo {admin_cli()} persist-status {connector}."
             ) from exc
-        return jsonify(connector=connector, **status_data)
+        return jsonify(**{**status_data, "connector": connector})
 
     @app.post("/api/persist")
     def api_persist() -> tuple[Response, int]:

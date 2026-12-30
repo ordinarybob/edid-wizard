@@ -7,7 +7,7 @@ import hashlib
 import pytest
 
 from edid_wizard.persist._state import admin_cli
-from tests.browser_workspace import ALT, browser, display_page  # noqa: F401
+from tests.browser_workspace import ALT, browser, display_page, open_header_menu_item  # noqa: F401
 from tests.persist_lab import DISPLAY, PORT, display_variant
 
 pytestmark = pytest.mark.e2e
@@ -17,10 +17,39 @@ REVIEW = "ba" * 32
 BOOT_TARGETS = ["/simulated/vmlinuz", "/simulated/initrd"]
 PERSIST = "/api/persist"
 STATUS = "/api/persist-status"
+INSTALLATIONS_STATUS = "/api/installations/status"
+METHOD_LABELS = {
+    "firmware": "Firmware at boot",
+    "systemd": "Systemd service",
+    "udev": "Udev connector rule",
+}
 
 
 def _status(page, label):
     page.locator(f'#persist-status-bar[data-state-label="{label}"]').wait_for(state="attached")
+
+
+def _installations_reply(model, *, connectors=None, list_error=None, list_status=0, status_override=None):
+    def reply(body):
+        requested = body.get("connector")
+        names = list(connectors) if connectors is not None else sorted(model.status)
+        targets = list(dict.fromkeys(([requested] if requested else []) + names))
+        statuses = {}
+        for name in targets:
+            if status_override and name in status_override:
+                statuses[name] = status_override[name]
+            else:
+                statuses[name] = {
+                    "connector": name, "effective_hex": DISPLAY.hex(), "persisted_hex": None, "issues": [],
+                    "apply_verified": False, "installation_id": None, **model.status.get(name, {}),
+                }
+        return {
+            "connectors": names, "statuses": statuses,
+            "host_environment": None, "secure_boot": None,
+            "list_error": list_error, "list_status": list_status,
+        }
+
+    return reply
 
 
 def _edit(model, *, expect_ready=True):
@@ -32,7 +61,6 @@ def _edit(model, *, expect_ready=True):
             params: {record_index: 7, eotf_hlg: false}}]);
         await w.commit(preview);
     }""")
-    page.locator("#guided-heading-4").click()
     if expect_ready:
         page.locator("#guided-persist-btn:enabled").wait_for()
     return page
@@ -81,34 +109,35 @@ def test_sources_stepper_and_failed_read_cannot_reuse_an_old_target(display_page
     model = display_page
     p = model.page
     assert p.get_by_role("heading", level=2, name="Quick fix", exact=True).is_visible()
-    for i in range(1, 6):
-        heading = p.locator(f"h3 > #guided-heading-{i}")
-        assert heading.get_attribute("aria-expanded") == ("true" if i == 1 else "false")
-        assert heading.get_attribute("aria-controls") == f"guided-body-{i}"
-        assert heading.is_disabled() == (i in (2, 3, 4))
+    assert p.locator("#guided-source-section").is_visible()
+    assert p.locator("#guided-tasks-section").is_visible()
+    assert p.locator("#guided-delivery-bar").is_visible()
+    assert p.locator("#guided-tasks-section [data-wizard-id]:disabled").count() == 5
+    for btn_id in ("trial", "persist", "export", "preview", "reset"):
+        assert p.locator(f"#guided-{btn_id}-btn").is_disabled()
     p.locator("#guided-read-btn").click()
     _status(p, "loaded_only")
-    assert p.locator("#guided-heading-2").evaluate("el => el === document.activeElement")
+    first_task = p.locator("#guided-tasks-section [data-wizard-id]:not(:disabled)").first
+    assert first_task.evaluate("el => el === document.activeElement")
     assert PORT in p.locator("#guided-source").inner_text()
     for task in ("cap_refresh", "fix-vrr-range", "custom-resolution", "limit-color-depth", "fix-hdr"):
         p.locator(f'[data-wizard-id="{task}"]').click()
-        p.locator("#wizard-dialog[open]").wait_for()
-        assert p.locator("#wiz-error").is_hidden()
-        p.keyboard.press("Escape")
-        p.locator("#wizard-dialog").wait_for(state="hidden")
-    p.locator("#guided-heading-1").click()
+        p.locator("#guided-inline-panel").wait_for(state="visible")
+        assert p.locator("#guided-inline-error").is_hidden()
+        p.locator("#guided-inline-close").click()
+        p.locator("#guided-inline-panel").wait_for(state="hidden")
     p.locator("#guided-connector-select").select_option(ALT)
-    _status(p, "unbound")
+    _status(p, "different_connector_selected")
     assert p.locator("#connector-select").input_value() == ALT
     model.devices[ALT] = b""
     p.locator("#guided-read-btn").click()
     p.locator("#guided-step1-error").wait_for()
     assert p.locator("#guided-step1-error").get_attribute("role") == "alert"
-    assert p.locator("#guided-heading-4").is_disabled()
+    assert p.locator("#guided-persist-btn").is_disabled()
     assert p.evaluate("EDIDWIZ.workspace.snapshot() === null")
     model.devices[ALT] = DISPLAY
     p.locator("#guided-read-btn").click()
-    p.locator("#guided-body-2").wait_for()
+    p.locator("#guided-tasks-section [data-wizard-id]:enabled").first.wait_for()
     assert not p.locator("#guided-step1-error").text_content()
     assert p.evaluate("EDIDWIZ.workspace.snapshot().origin.connector") == ALT
     assert not model.bodies("/api/write") and not model.bodies(PERSIST)
@@ -129,12 +158,11 @@ def test_header_file_replaces_quick_read_without_a_stale_alert(display_page, lat
 
     model.upload(display_variant())
     if late:
-        page.locator("#guided-heading-2").click()
         model.release()
         page.locator("#guided-feedback").wait_for(state="hidden")
     assert not page.locator("#guided-step1-error").text_content()
     assert not page.locator("#warning-text").text_content()
-    assert page.locator("#guided-heading-2").get_attribute("aria-expanded") == "true"
+    page.locator("#guided-tasks-section [data-wizard-id]:enabled").first.wait_for()
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == display_variant().hex()
 
 
@@ -156,11 +184,10 @@ def test_new_file_supersedes_delayed_quick_display_sources(display_page, tempora
     with page.expect_request("**" + path):
         page.locator(trigger).click()
     model.upload(display_variant())
-    page.locator("#guided-heading-2").click()
     model.release()
     page.locator("#guided-feedback").wait_for(state="hidden")
     assert not page.locator("#warning-text").text_content()
-    assert page.locator("#guided-heading-2").get_attribute("aria-expanded") == "true"
+    page.locator("#guided-tasks-section [data-wizard-id]:enabled").first.wait_for()
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == display_variant().hex()
 
 
@@ -171,34 +198,41 @@ def test_cancel_opening_quick_fix_releases_controls_before_catalog_returns(displ
     model.delay.add("/api/catalog")
     with p.expect_request("**/api/catalog"):
         p.locator("#guided-read-btn").click()
-    p.locator("#guided-body-2").wait_for()
+    p.locator("#guided-tasks-section [data-wizard-id]:enabled").first.wait_for()
     custom = p.locator('[data-wizard-id="custom-resolution"]')
     custom.click()
-    p.keyboard.press("Escape")
-    p.locator("#wizard-dialog").wait_for(state="hidden")
+    p.locator("#guided-inline-panel").wait_for(state="visible")
+    p.locator("#guided-inline-close").click()
+    p.locator("#guided-inline-panel").wait_for(state="hidden")
     assert custom.is_enabled() and p.locator("#guided-connector-select").is_enabled()
     assert custom.evaluate("el => el === document.activeElement")
     p.locator('[data-wizard-id="fix-vrr-range"]').click()
     p.locator("#wiz-vrr-min").fill("48")
     with p.expect_response("**/api/catalog"):
         model.release()
-    assert p.locator("#wiz-title").inner_text() == "Adjust variable refresh"
+    assert p.locator("#guided-inline-title").inner_text() == "Adjust variable refresh"
     assert p.locator("#wiz-vrr-min").input_value() == "48"
-    assert p.locator("#wiz-error").is_hidden()
-    p.keyboard.press("Escape")
+    assert p.locator("#guided-inline-error").is_hidden()
+    p.locator("#guided-inline-cancel").click()
+    p.get_by_role("button", name="Discard", exact=True).click()
+    p.locator("#guided-inline-panel").wait_for(state="hidden")
     assert not model.bodies("/api/modify") and not model.bodies("/api/write")
 
 
 def test_expert_audio_and_video_require_different_cta_space(display_page):  # noqa: F811
     from edid_wizard.editor import OperationError, edit_document
-    from tests.test_web_workspace import read_in_fields
+    from tests.test_web_workspace import _open_cta, read_in_fields
 
     # The existing lists have room for one video code but no three-byte audio descriptor.
     read_in_fields(display_page)
     p = display_page.page
-    assert p.locator("#mod-add-video-btn").is_enabled()
-    assert p.locator("#mod-add-audio-btn").is_disabled()
-    assert "No room" in p.locator("#mod-add-audio-btn").get_attribute("title")
+    _open_cta(p)
+    cta_menu = p.locator('select[aria-label="CTA controls…"]')
+    video_opt = cta_menu.locator("option", has_text="Add video mode")
+    audio_opt = cta_menu.locator("option", has_text="Add audio format")
+    assert not video_opt.is_disabled()
+    assert audio_opt.is_disabled()
+    assert "Needs " in audio_opt.inner_text()
     with pytest.raises(OperationError, match="Not enough space"):
         edit_document(DISPLAY, [{
             "type": "add_audio_format", "extension": 2,
@@ -208,81 +242,82 @@ def test_expert_audio_and_video_require_different_cta_space(display_page):  # no
     assert not display_page.bodies("/api/modify") and not display_page.bodies("/api/write")
 
 
-@pytest.mark.parametrize(("kind", "field", "value", "key"), [
-    ("video", "video-vic", "219", None),
-    ("audio", "audio-format", "2", "Enter"),
-    ("resolution", "res-width", "1920", "Space"),
-], ids=["video-click", "audio-enter", "resolution-space"])
-def test_quick_fix_waits_for_open_expert_entry(display_page, kind, field, value, key):  # noqa: F811
-    from tests.test_web_workspace import read_in_fields
+@pytest.mark.parametrize(("area", "trigger", "field_selector", "value", "kind"), [
+    ("cta", "Add video mode", '[data-field="vic"]', "219", "select"),
+    ("cta", "Add audio format", '[data-field="format_code"]', "2", "select"),
+    ("timings", "program_timing", '[data-field="width"]', "1920", "fill"),
+], ids=["video-dialog", "audio-dialog", "resolution-dialog"])
+def test_quick_fix_waits_for_open_expert_entry(display_page, area, trigger, field_selector, value, kind):  # noqa: F811
+    from tests.test_web_workspace import _open_cta, read_in_fields
 
     p = display_page.page
-    quick = p.locator("#mode-toggle-quick")
-    assert quick.get_attribute("aria-pressed") == "true"
-    if kind == "audio":
+    assert p.locator("#mode-toggle-quick").get_attribute("aria-pressed") == "true"
+    if trigger in ("Add audio format", "program_timing"):
         from tests.browser_workspace import display_with_cta_timing
 
         display_page.devices[PORT] = display_with_cta_timing()
+        p.evaluate("EDIDWIZ.workspace.refreshConnectors(true)")
     read_in_fields(display_page)
-    p.locator("#mod-gamma").fill("2.40")
-    p.locator(f"#mod-add-{kind}-btn").click()
-    entry = p.locator(f"#mod-{field}")
-    if kind == "resolution":
+    if area == "cta":
+        _open_cta(p)
+        menu = p.locator('select[aria-label="CTA controls…"]')
+        val = menu.locator("option", has_text=trigger).get_attribute("value")
+        menu.select_option(val)
+    else:
+        p.locator('#organizer button[data-area="timings"]').click()
+        p.locator('select[aria-label="Resolution block"]').select_option("1")
+        p.locator('#organizer [data-operation="program_timing"]', has_text="+ Add").first.click()
+    dlg = p.locator(".ew-dialog[open]")
+    dlg.wait_for()
+    entry = dlg.locator(field_selector).first
+    if kind == "fill":
         entry.fill(value)
     else:
         entry.select_option(value)
-
-    if key:
-        quick.press(key)
-    else:
-        quick.click()
-    warning = p.locator("#warning-text")
-    assert "Choose Add or Cancel in Expert" in warning.inner_text()
-    assert quick.get_attribute("aria-pressed") == "false"
-    assert p.locator("#mode-toggle-expert").get_attribute("aria-pressed") == "true"
-    assert p.evaluate('localStorage.getItem("edid-wizard-mode")') == "expert"
-    assert entry.is_visible() and entry.input_value() == value
-
-    installations = p.locator("#status-manage-btn")
-    installations.click()
-    assert p.locator("#guided-heading-5").get_attribute("aria-expanded") == "false"
-    assert entry.is_visible() and entry.input_value() == value
-    prefix = "res" if kind == "resolution" else kind
-    p.locator(f"#mod-{prefix}-add-cancel").click()
-    assert not warning.text_content()
-    quick.click()
-    assert quick.get_attribute("aria-pressed") == "true"
-    assert p.locator("#guided-note-3").inner_text() == "Pending edits"
-    assert p.locator("#mod-gamma").input_value() == "2.40"
-    installations.click()
-    p.locator("#guided-body-5").wait_for()
+    assert p.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == display_page.devices[PORT].hex()
+    assert not p.evaluate("EDIDWIZ.workspace.hasPending()")
+    p.keyboard.press("Escape")
+    p.locator(".ew-dialog").wait_for(state="detached")
+    assert p.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == display_page.devices[PORT].hex()
+    p.locator("#mode-toggle-quick").click()
+    assert p.locator("#mode-toggle-quick").get_attribute("aria-pressed") == "true"
+    p.locator("#status-manage-btn").click()
+    p.locator("#installations-dialog[open]").wait_for()
     assert not display_page.bodies("/api/modify") and not display_page.bodies("/api/write")
     assert not display_page.bodies(PERSIST) and not display_page.errors
 
 
 def test_cancel_pending_quick_fix_keeps_expert_fields_for_restart(display_page):  # noqa: F811
-    from tests.test_web_workspace import read_in_fields
+    from tests.test_web_workspace import _open_field_dialog, read_in_fields
 
     model = display_page
     p = model.page
     read_in_fields(model)
-    p.locator("#mod-gamma").fill("2.40")
+    dlg, gamma_selector = _open_field_dialog(p, "gamma")
+    dlg.locator(gamma_selector).first.fill("2.40")
+    assert not p.evaluate("EDIDWIZ.workspace.hasPending()")
+    assert p.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
+    dlg.get_by_role("button", name="Cancel", exact=True).click()
+    p.locator(".ew-dialog").wait_for(state="detached")
     p.locator("#mode-toggle-quick").click()
     model.delay.add("/api/modify")
     with p.expect_request("**/api/modify"):
         p.locator('[data-wizard-id="fix-hdr"]').click()
-    p.locator("#wiz-cancel").click()
+        p.locator("#wiz-hdr-eotf_hlg").uncheck()
+    p.locator("#guided-inline-cancel").click()
+    p.get_by_role("button", name="Discard", exact=True).click()
+    p.locator("#guided-inline-panel").wait_for(state="hidden")
     model.delay.remove("/api/modify")
     p.locator('[data-wizard-id="cap_refresh"]').click()
     p.locator("#wiz-max-hz").fill("120")
     with p.expect_response("**/api/modify"):
         model.release()
+    assert p.locator("#guided-inline-title").inner_text() == "Limit refresh rate"
     assert p.locator("#wiz-max-hz").input_value() == "120"
-    assert "pending field edits" in p.locator("#wiz-settings").inner_text()
-    assert p.locator("#wiz-error").is_hidden()
-    p.locator("#wiz-cancel").click()
-    assert p.locator("#mod-gamma").input_value() == "2.40"
-    assert p.evaluate("EDIDWIZ.workspace.hasPending()")
+    assert p.locator("#guided-inline-error").is_hidden()
+    p.locator("#guided-inline-cancel").click()
+    p.get_by_role("button", name="Discard", exact=True).click()
+    p.locator("#guided-inline-panel").wait_for(state="hidden")
     assert p.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
     assert not model.bodies("/api/write") and not model.bodies(PERSIST)
 
@@ -294,10 +329,10 @@ def test_saved_vrr_rejects_unreachable_maximum_and_cancel_preserves_each_display
     source = set_vrr_range(cap_refresh(lg_g4, 143), 40, 143)
     model = display_page
     model.devices[ALT] = display_variant()
+    model.page.evaluate("EDIDWIZ.workspace.refreshConnectors(true)")
     p = _edit(model)
     current = "EDIDWIZ.workspace.snapshot().data.edid_hex"
     draft = p.evaluate(current)
-    p.locator("#guided-heading-1").click()
     with p.expect_file_chooser() as chooser:
         p.locator("#guided-open-btn").click()
     chooser.value.set_files({"name": "saved.bin", "mimeType": "application/octet-stream", "buffer": source.raw})
@@ -307,28 +342,27 @@ def test_saved_vrr_rejects_unreachable_maximum_and_cancel_preserves_each_display
     low, high = p.locator("#wiz-vrr-min"), p.locator("#wiz-vrr-max")
     assert "Disable variable refresh" in low.get_attribute("title")
     assert "positive" in high.get_attribute("title")
-    assert "even if the saved maximum" in p.locator("#wiz-settings").inner_text()
+    assert "even if the saved maximum" in p.locator("#guided-inline-settings").inner_text()
     low.fill("48")
     high.fill("143")
-    p.locator("#wiz-next").click()
-    p.locator("#wiz-error", has_text="143 Hz exceeds the achievable 120 Hz").wait_for()
-    assert p.locator("#wiz-review").is_hidden() and p.evaluate(current) == source.raw.hex()
+    p.locator("#guided-inline-live", has_text="143 Hz exceeds the achievable 120 Hz").wait_for()
+    assert p.locator("#guided-inline-apply").is_disabled()
+    assert p.evaluate(current) == source.raw.hex()
     high.fill("120")
-    p.locator("#wiz-next").click()
-    p.locator("#wiz-review .wiz-summary", has_text="HDMI VRR · 48 Hz to 120 Hz").wait_for()
+    p.locator("#guided-inline-live .wiz-summary", has_text="HDMI VRR · 48 Hz to 120 Hz").wait_for()
+    assert p.locator("#guided-inline-apply").is_enabled()
     assert model.bodies("/api/modify")[-1]["modifications"] == [
         {"type": "set_vrr_goal", "params": {"min_hz": 48, "max_hz": 120}}
     ]
-    p.keyboard.press("Escape")
-    p.locator("#wizard-dialog").wait_for(state="hidden")
+    p.locator("#guided-inline-cancel").click()
+    p.get_by_role("button", name="Discard", exact=True).click()
+    p.locator("#guided-inline-panel").wait_for(state="hidden")
     assert p.evaluate(current) == source.raw.hex()
     assert not p.evaluate("EDIDWIZ.workspace.readyForDevice()")
-    for connector, expected, step in ((ALT, model.devices[ALT].hex(), 2), (PORT, draft, 3)):
-        p.locator("#guided-heading-1").click()
+    for connector, expected in ((ALT, model.devices[ALT].hex()), (PORT, draft)):
         p.locator("#guided-connector-select").select_option(connector)
         p.locator("#guided-read-btn").click()
-        p.locator(f"#guided-body-{step}").wait_for()
-        assert p.evaluate("EDIDWIZ.workspace.snapshot().origin.connector") == connector
+        p.wait_for_function("name => EDIDWIZ.workspace.snapshot()?.origin.connector === name", arg=connector)
         assert p.evaluate(current) == expected
     assert not model.bodies("/api/write") and not model.bodies(PERSIST)
 
@@ -336,15 +370,8 @@ def test_saved_vrr_rejects_unreachable_maximum_and_cancel_preserves_each_display
 @pytest.mark.parametrize("path", ["/api/diff", "/api/modify", "/api/export"])
 @pytest.mark.parametrize("outcome", ["superseded", "superseded-error", "current-error"])
 def test_quick_file_review_only_reports_the_current_copy(display_page, path, outcome):  # noqa: F811
-    from tests.test_web_workspace import read_in_fields
-
     model, page = display_page, display_page.page
-    if path == "/api/modify":
-        read_in_fields(model)
-        page.locator("#mod-gamma").fill("2.4")
-        page.locator("#mode-toggle-quick").click()
-    else:
-        model.read()
+    model.read()
     downloads = []
     page.on("download", downloads.append)
     if outcome != "current-error":
@@ -352,28 +379,35 @@ def test_quick_file_review_only_reports_the_current_copy(display_page, path, out
     if outcome.endswith("-error"):
         model.failures[path] = (400, {"error": "File review failed."})
     if path == "/api/export":
-        page.locator("#guided-heading-4").click()
         page.locator("#guided-export-btn").click()
+        with page.expect_request("**" + path):
+            page.locator("#export-download").click()
+    elif path == "/api/modify":
+        page.locator('[data-wizard-id="fix-hdr"]').click()
+        with page.expect_request("**" + path):
+            page.locator("#wiz-hdr-eotf_hlg").uncheck()
     else:
-        page.locator("#guided-heading-3").click()
-    with page.expect_request("**" + path):
-        page.locator("#export-download" if path == "/api/export" else "#guided-preview-btn").click()
+        with page.expect_request("**" + path):
+            page.locator("#guided-preview-btn").click()
     if outcome != "current-error":
         # The header remains available while Quick fix waits for the server.
         page.locator("#file-input").set_input_files({
             "name": "new.bin", "mimeType": "application/octet-stream", "buffer": display_variant(),
         })
-        if path == "/api/modify":
-            page.locator("#replace-document").click()
         page.locator("#workspace-source", has_text="new.bin").wait_for(state="attached")
         message = page.locator("#status-text").text_content()
         model.release()
+    elif path == "/api/modify":
+        page.locator("#guided-inline-live", has_text="File review failed.").wait_for()
     else:
         page.locator("#warning-text", has_text="File review failed.").wait_for()
     page.locator("#guided-feedback").wait_for(state="hidden")
     warning = page.locator("#warning-text").text_content()
     if outcome == "current-error":
-        assert warning == "File review failed."
+        if path == "/api/modify":
+            assert "File review failed." in page.locator("#guided-inline-live").inner_text()
+        else:
+            assert warning == "File review failed."
     else:
         assert not warning and page.locator("#status-text").text_content() == message
         assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == display_variant().hex()
@@ -390,9 +424,9 @@ def test_file_upload_wizard_review_export_reset_and_re_read(display_page):  # no
     _status(p, "file")
     p.locator('[data-wizard-id="fix-hdr"]').click()
     p.locator("#wiz-hdr-eotf_hlg").uncheck()
-    p.locator("#wiz-next").click()
-    p.locator("#wiz-review").wait_for()
-    p.locator("#wiz-next").click()
+    p.locator("#guided-inline-apply:enabled").wait_for()
+    p.locator("#guided-inline-apply").click()
+    p.locator("#guided-inline-panel").wait_for(state="hidden")
     p.locator("#guided-preview-btn").click()
     p.locator("#modal-body .diff-byte-dump").first.wait_for()
     candidate = p.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex")
@@ -400,7 +434,6 @@ def test_file_upload_wizard_review_export_reset_and_re_read(display_page):  # no
     assert model.bodies("/api/diff")[-1] == {"original_hex": DISPLAY.hex(), "modified_hex": candidate}
     p.locator("#modal-footer").get_by_text("Export or apply options").click()
     p.locator("#guided-feedback").wait_for(state="hidden")
-    p.locator("#guided-body-4").wait_for()
     assert p.locator("#guided-trial-btn").is_disabled()
     assert p.locator("#guided-persist-btn").is_disabled()
     assert "offline" in p.locator("#guided-delivery-reason").inner_text()
@@ -409,15 +442,12 @@ def test_file_upload_wizard_review_export_reset_and_re_read(display_page):  # no
         p.locator("#export-download").click()
     assert download.value.suggested_filename == "edid-modified.bin"
     assert download.value.path().read_bytes().hex() == candidate
-    p.locator("#guided-heading-3").click()
     p.locator("#guided-reset-btn").click()
     p.locator("#modal-footer").get_by_text("Reset", exact=True).click()
-    # All guided controls are disabled while the confirmation is open.
     p.locator("#guided-feedback").wait_for(state="hidden")
     assert p.locator("#guided-reset-btn").is_disabled()
     assert p.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
     assert "edited" not in p.locator("#status-loaded").inner_text()
-    p.locator("#guided-heading-1").click()
     p.locator("#guided-read-btn").click()
     _status(p, "loaded_only")
     assert p.locator("#status-active").inner_text() == "Matches browser copy"
@@ -444,7 +474,7 @@ def test_review_locks_exact_bytes_method_and_confirmation(display_page, recovery
         assert p.locator("#persist-method").is_disabled()
         assert p.locator('#persist-mode option[value="oneshot"]').is_disabled()
     p.locator("#persist-mode").select_option(recovery)
-    choice = "choose Keep installation and confirm before rebooting"
+    choice = "open Installations → Keep installation and confirm before rebooting"
     if recovery == "oneshot":
         assert choice in p.locator("#persist-recovery-description").inner_text()
     assert p.locator("#persist-method").input_value() == ("auto" if recovery == "grace" else method)
@@ -454,8 +484,10 @@ def test_review_locks_exact_bytes_method_and_confirmation(display_page, recovery
     assert plan["dry_run"] and "confirm" not in plan and plan["connector"] == PORT
     assert plan["edid_hex"] == p.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex")
     assert plan["original_hex"] == DISPLAY.hex()
+    p.locator("#modal-body details.guided-tech-details > summary").click()
     text = p.locator("#modal-body").inner_text()
-    for value in (method, PORT, "/simulated/service", p.evaluate("EDIDWIZ.workspace.snapshot().data.review.sha256")):
+    sha = p.evaluate("EDIDWIZ.workspace.snapshot().data.review.sha256")
+    for value in (METHOD_LABELS[method], PORT, "/simulated/service", sha):
         assert value in text
     assert "review_sha256" not in plan
     help_panel = p.locator("#modal-body .guided-command")
@@ -470,7 +502,8 @@ def test_review_locks_exact_bytes_method_and_confirmation(display_page, recovery
     if method == "firmware":
         assert "e5" * 16 in text and "Replaces installation" in text
         assert "Boot targets" in text and all(target in text for target in BOOT_TARGETS)
-        assert p.locator('#modal-body dt:has-text("Bootloader recovery support") + dd').inner_text() == "Yes"
+        menu_text = p.locator('#modal-body dt:has-text("Bootloader recovery menu") + dd').inner_text()
+        assert "recovery boot menu" in menu_text
         assert "--previous-installation-id " + "e5" * 16 in instructions
     else:
         assert "Boot targets" not in text and "--previous-installation-id" not in instructions
@@ -493,6 +526,7 @@ def test_review_locks_exact_bytes_method_and_confirmation(display_page, recovery
     assert submitted["oneshot"] == (recovery == "oneshot")
     model.release()
     p.locator("#modal-title", has_text="Installed for").wait_for()
+    p.locator("#modal-body details.guided-tech-details > summary").click()
     assert RECORD in p.locator("#modal-body").inner_text()
     assert "/test/backup.bin" in p.locator("#modal-body").inner_text()
     if recovery == "oneshot":
@@ -503,7 +537,9 @@ def test_review_locks_exact_bytes_method_and_confirmation(display_page, recovery
     p.keyboard.press("Escape")
     p.locator("#guided-feedback").wait_for(state="hidden")
     if not expert:
-        assert p.locator("#guided-body-5").is_visible()
+        p.locator("#status-manage-btn").click()
+        assert p.locator("#installations-dialog[open]").is_visible()
+        p.locator("#guided-recovery-select:enabled").wait_for()
         assert p.locator("#guided-confirm-btn").is_enabled() == (recovery == "oneshot")
     assert not model.bodies("/api/write")
 
@@ -532,8 +568,8 @@ def test_incomplete_installation_plan_never_offers_confirmation(display_page, me
     page.locator("#guided-persist-btn").click()
     page.locator("#persist-method").select_option(method)
     page.locator("#persist-check").click()
-    page.get_by_role("alertdialog", name="Installation check failed").wait_for()
-    assert not page.locator("#persist-confirm").count()
+    page.locator("#persist-plan-preview [role=alert]").wait_for()
+    assert page.locator("#persist-confirm").is_disabled()
     request, = model.bodies(PERSIST)
     assert request["dry_run"] and "confirm" not in request
 
@@ -546,6 +582,7 @@ def test_owned_replacement_uses_only_the_matching_installation(display_page, mon
     model = display_page
     reduced = set_vrr_range(parse_edid(DISPLAY), 40, 100).raw
     model.devices[PORT] = reduced
+    model.page.evaluate("EDIDWIZ.workspace.refreshConnectors(true)")
     model.status[PORT] = _record(pending_confirmation=False, persisted_hex=reduced.hex(), effective_hex=reduced.hex())
 
     def review(connector, active, candidate):
@@ -562,7 +599,6 @@ def test_owned_replacement_uses_only_the_matching_installation(display_page, mon
         await w.commit(await w.prepare([{type: "set_vrr_range", extension: 2,
             params: {min_hz: 48, max_hz: 120}}]));
     }""")
-    page.locator("#guided-heading-4").click()
     page.locator("#guided-persist-btn:enabled").wait_for()
     assert page.locator("#guided-trial-btn").is_disabled() and page.locator("#mod-write-btn").is_disabled()
     assert "saved original" in page.locator("#guided-delivery-reason").inner_text()
@@ -579,10 +615,12 @@ def test_owned_replacement_uses_only_the_matching_installation(display_page, mon
     assert method.input_value() == "systemd" and method.is_disabled()
     assert page.locator('#persist-mode option[value="oneshot"]').is_disabled()
     page.locator("#persist-check").click()
-    page.locator("#persist-confirm").wait_for()
+    page.locator("#persist-confirm:enabled").wait_for()
+    page.locator("#modal-body details.guided-tech-details > summary").click()
     assert RECORD in page.locator("#modal-body").inner_text()
     help_panel = page.locator("#modal-body .guided-command")
-    help_panel.locator("summary").click()
+    if not help_panel.evaluate("el => el.open"):
+        help_panel.locator("summary").click()
     assert "offline draft" in help_panel.inner_text()
     assert "edid-modified.bin" not in help_panel.inner_text()
     assert help_panel.locator("code").all_inner_texts() == [f"sudo {admin_cli()} persist-status {PORT}"]
@@ -600,7 +638,7 @@ def test_dry_run_cancellation_and_connector_change_never_install(display_page): 
     p = _edit(model)
     p.locator("#guided-persist-btn").click()
     p.locator("#persist-check").click()
-    p.locator("#persist-confirm").wait_for()
+    p.locator("#persist-confirm:enabled").wait_for()
     p.keyboard.press("Escape")
     p.locator("#guided-persist-btn:enabled").wait_for()
     assert p.locator("#guided-persist-btn").evaluate("el => el === document.activeElement")
@@ -609,23 +647,23 @@ def test_dry_run_cancellation_and_connector_change_never_install(display_page): 
     p.locator("#persist-method").select_option("systemd")
     model.status[PORT] = _record(pending_confirmation=False)
     p.locator("#persist-check").click()
-    p.get_by_role("alertdialog", name="Installation check failed").wait_for()
-    assert "saved installation changed" in p.locator("#modal-body").inner_text()
-    assert p.locator("#modal-body code").all_text_contents() == [f"sudo {admin_cli()} persist-status {PORT}"]
-    assert not p.locator("#persist-confirm").count()
+    inline_err = p.locator("#persist-plan-preview [role=alert]")
+    inline_err.wait_for()
+    assert "saved installation changed" in inline_err.inner_text()
+    assert inline_err.locator("code").all_text_contents() == [f"sudo {admin_cli()} persist-status {PORT}"]
+    assert p.locator("#persist-confirm").is_disabled()
     p.keyboard.press("Escape")
     p.locator("#guided-feedback").wait_for(state="hidden")
     p.locator("#guided-persist-btn").click()
     assert p.locator("#persist-method").is_disabled() and p.locator("#persist-method").input_value() == "systemd"
     assert p.locator('#persist-mode option[value="oneshot"]').is_disabled()
     p.locator("#persist-check").click()
-    p.locator("#persist-confirm").wait_for()
+    p.locator("#persist-confirm:enabled").wait_for()
     model.status[PORT]["installation_id"] = "ab" * 16
     p.evaluate("EDIDWIZ.statusBar.refresh()")
     p.locator("#persist-confirm").click()
-    p.get_by_role("alertdialog", name="Installation check failed").wait_for()
-    assert "changed during review" in p.locator("#modal-body").inner_text()
-    p.keyboard.press("Escape")
+    p.locator("#warning-text", has_text="changed during review").wait_for(state="attached")
+    p.locator("#modal-root").wait_for(state="hidden")
     p.locator("#guided-feedback").wait_for(state="hidden")
     p.locator("#guided-persist-btn").click()
     model.delay.add(PERSIST)
@@ -633,7 +671,7 @@ def test_dry_run_cancellation_and_connector_change_never_install(display_page): 
         p.locator("#persist-check").click()
     p.evaluate("name => EDIDWIZ.workspace.selectConnector(name)", ALT)
     model.release()
-    _status(p, "unbound")
+    _status(p, "different_connector_selected")
     p.locator("#guided-feedback").wait_for(state="hidden")
     assert p.locator("#modal-root").is_hidden()
     assert p.locator("#mod-persist-btn").is_disabled()
@@ -653,14 +691,14 @@ def test_connector_change_closes_stale_install_dialog_and_restores_focus(
     p.locator("#persist-check").wait_for()
     if review:
         p.locator("#persist-check").click()
-        p.locator("#persist-confirm").wait_for()
+        p.locator("#persist-confirm:enabled").wait_for()
     p.evaluate("name => EDIDWIZ.workspace.selectConnector(name)", ALT)
-    _status(p, "unbound")
+    _status(p, "different_connector_selected")
     p.locator("#modal-root").wait_for(state="hidden")
     # Expert mode hides the Quick fix panel throughout. Wait for the action to finish after dialog close.
     p.locator("#guided-feedback[hidden]").wait_for(state="attached")
     assert not p.locator("#persist-confirm, #persist-check").count()
-    target = "connector-select" if expert else "guided-heading-1"
+    target = "connector-select" if expert else "guided-connector-select"
     assert p.evaluate("document.activeElement.id") == target
     assert len(model.bodies(PERSIST)) == int(review)
     assert all(body["dry_run"] for body in model.bodies(PERSIST))
@@ -693,31 +731,38 @@ def test_error_dialog_shows_safe_administrative_check_for_resolved_method(displa
         p.locator("#persist-confirm").wait_for()
         model.failures[PERSIST] = failure
         p.locator("#persist-confirm").click()
-    error = p.get_by_role("alertdialog")
+        error = p.get_by_role("alertdialog")
+    else:
+        error = p.locator("#persist-plan-preview [role=alert]")
     error.wait_for()
     assert "More details." in error.inner_text()
     assert "More details." not in p.locator("#status-text").inner_text()
-    if code == "permission":
-        assert error.locator("details.guided-command").evaluate("el => el.open")
-    else:
-        error.locator("summary").click()
+    assert error.locator("details.guided-command").evaluate("el => el.open")
     commands = error.locator("code").all_inner_texts()
-    assert commands[-1] == f"sudo {admin_cli()} persist {PORT} edid-modified.bin --method {method} --grace --dry-run"
-    assert not any("--confirm" in command for command in commands)
+    step1 = f"sudo {admin_cli()} persist {PORT} edid-modified.bin --method {method} --grace --dry-run"
+    step2 = (
+        f"sudo {admin_cli()} persist {PORT} edid-modified.bin --method {method} "
+        "--grace --review-sha256 DIGEST --confirm"
+    )
     expected = hashlib.sha256(bytes.fromhex(model.bodies(PERSIST)[0]["edid_hex"])).hexdigest()
+    assert commands == [step1, expected, step2]
     assert expected in error.inner_text() and "--review-sha256 DIGEST --confirm" in error.inner_text()
     if code == "kernel_lockdown":
-        assert "Firmware cannot run a one-shot trial" in error.inner_text()
+        assert "Firmware at boot cannot run a one-shot trial" in error.inner_text()
         p.keyboard.press("Escape")
         p.locator("#guided-feedback").wait_for(state="hidden")
         model.status[PORT] = _record(pending_confirmation=False)
         p.evaluate("EDIDWIZ.statusBar.refresh()")
         p.locator("#guided-persist-btn").click()
         p.locator("#persist-check").click()
-        error.wait_for()
-        assert "Switching to firmware requires removing" in error.inner_text()
-        error.locator("summary").click()
-        assert error.locator("code").all_inner_texts() == [f"sudo {admin_cli()} persist-status {PORT}"]
+        inline_err = p.locator(
+            "#persist-plan-preview [role=alert]",
+            has_text="Switching to Firmware at boot requires removing",
+        )
+        inline_err.wait_for()
+        if not inline_err.locator("details").evaluate("el => el.open"):
+            inline_err.locator("summary").click()
+        assert inline_err.locator("code").all_inner_texts() == [f"sudo {admin_cli()} persist-status {PORT}"]
 
 
 def test_detached_ownerless_journal_is_visible_without_mutation_controls(display_page):  # noqa: F811
@@ -735,8 +780,8 @@ def test_detached_ownerless_journal_is_visible_without_mutation_controls(display
 
     page.evaluate("EDIDWIZ.statusBar.refresh()")
     # Manage rechecks the inventory. Hold that request to exercise both states.
-    model.delay.add(STATUS)
-    with page.expect_request("**/api/persist-status"):
+    model.delay.add(INSTALLATIONS_STATUS)
+    with page.expect_request("**" + INSTALLATIONS_STATUS):
         page.locator("#status-manage-btn", has_text="1 pending").click()
     assert page.locator("#guided-recovery-select").is_disabled()
     assert_read_only()
@@ -763,7 +808,7 @@ def test_consumed_one_shot_offers_removal_without_keep_or_restart(display_page):
     _edit(model, expect_ready=False)
     _status(page, "oneshot_consumed")
     page.locator("#status-summary-body", has_text="Remove").wait_for(state="attached")
-    reason = page.locator("#guided-delivery-reason", has_text="Remove the installation").inner_text()
+    reason = page.locator("#guided-delivery-reason", has_text="Remove installation").inner_text()
     assert "keep" not in reason.lower() and page.locator("#guided-persist-btn").is_disabled()
     page.locator("#status-manage-btn").click()
     page.locator("#guided-revert-btn:enabled").wait_for()
@@ -803,6 +848,7 @@ def test_recovery_after_reload_uses_recorded_owner_even_if_disconnected(display_
     trigger = p.locator("#guided-revert-btn" if remove else "#guided-confirm-btn")
     trigger.click()
     p.locator("#modal-root[open]").wait_for()
+    p.locator("#modal-body details.guided-tech-details > summary").click()
     assert RECORD in p.locator("#modal-body").inner_text()
     model.delay.add(route)
     with p.expect_request("**" + route):
@@ -861,11 +907,12 @@ def test_late_pre_install_copy_cannot_supersede_a_read_from_an_empty_workspace(d
     with page.expect_request("**" + saved):
         page.locator("#guided-open-original-btn").click()
     with page.expect_request("**" + live):
-        page.locator("#read-btn").click()
+        page.evaluate("name => { window.__lateLoad = EDIDWIZ.workspace.loadConnector(name); }", PORT)
     model.release()
     page.locator("#guided-feedback").wait_for(state="hidden")
     assert not model.bodies("/api/parse") and not page.locator("#warning-text").text_content()
     model.release()
+    page.evaluate("() => window.__lateLoad")
     page.locator("#workspace-source", has_text=PORT).wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.readyForDevice()")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
@@ -889,7 +936,7 @@ def test_open_saved_copy_offline_keeps_reviewed_edits_and_drops_device_binding(d
     assert p.evaluate("EDIDWIZ.workspace.snapshot().origin.connector") is None
     assert p.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == display_variant().hex()
     assert not p.evaluate("EDIDWIZ.workspace.readyForDevice()")
-    assert p.locator("#drafts-btn").text_content() == "Drafts (1)"
+    assert p.locator("#drafts-btn").text_content() == "Saved copies (1)"
     p.evaluate("""async () => {
         const w = EDIDWIZ.workspace;
         await w.commit(await w.prepare([{type: "set_hdr_static", extension: 2,
@@ -942,7 +989,8 @@ def test_unverified_or_mismatched_trial_cannot_be_kept_or_retargeted(display_pag
     model.status[OWNER].update(apply_verified=True, effective_hex=None)
     p.evaluate("EDIDWIZ.statusBar.refresh()")
     assert p.locator("#guided-confirm-btn").is_disabled()
-    assert "No current EDID" in p.locator("#guided-recovery-details").inner_text()
+    assert "Pending reboot (not active yet)" in p.locator("#guided-recovery-details").inner_text()
+    assert "Active" not in p.locator("#guided-recovery-details").inner_text()
     p.locator("#guided-revert-btn").click()
     p.locator("#modal-root[open]").wait_for()
     model.status[OWNER].update(installation_id="0" * 32)
@@ -982,14 +1030,14 @@ def test_temporary_test_uses_separate_identity_and_status(display_page):  # noqa
     _status(p, "display_trial")
     assert model.bodies("/api/write")[-1]["connector"] == PORT
     p.locator('[data-decision="undo"]').click()
-    _status(p, "unbound")
+    _status(p, "invalidated")
     assert model.bodies("/api/trial") == [{"trial_id": "sandbox-trial", "decision": "undo"}]
     assert not model.bodies("/api/unpersist") and not model.bodies(PERSIST)
 
 
 def test_restricted_installation_files_do_not_look_absent(display_page):  # noqa: F811
     model, p = display_page, display_page.page
-    model.replies["/api/installations"] = lambda body: {"connectors": []}
+    model.replies[INSTALLATIONS_STATUS] = _installations_reply(model, connectors=[])
     model.status[PORT] = {
         "state_label": "access_limited", "issues": ["Run persist-status as administrator."],
         "effective_hex": DISPLAY.hex(),
@@ -1020,7 +1068,7 @@ def test_restricted_installation_files_do_not_look_absent(display_page):  # noqa
     assert p.locator("#guided-confirm-btn").is_disabled() and p.locator("#guided-revert-btn").is_disabled()
     assert p.locator("#guided-trial-btn").is_enabled()
     model.status[OWNER] = _record(pending_confirmation=False)
-    model.replies["/api/installations"] = lambda body: {"connectors": [OWNER]}
+    model.replies[INSTALLATIONS_STATUS] = _installations_reply(model, connectors=[OWNER])
     p.evaluate("EDIDWIZ.statusBar.refresh()")
     assert PORT in p.locator("#guided-owner-help code").first.text_content()
     assert OWNER in p.locator("#guided-recovery-details code").first.text_content()
@@ -1030,7 +1078,7 @@ def test_restricted_installation_files_do_not_look_absent(display_page):  # noqa
     model.status[PORT] = {"issues": None}
     p.evaluate("EDIDWIZ.statusBar.refresh()")
     _status(p, "status_fetch_failed")
-    assert "Refresh its status" in p.locator("#guided-delivery-reason").text_content()
+    assert "Refresh status" in p.locator("#guided-delivery-reason").text_content()
     assert p.locator("#guided-persist-btn").is_disabled() and p.locator("#mod-persist-btn").is_disabled()
     assert p.locator("#guided-trial-btn").is_enabled() and not model.bodies(PERSIST)
     assert OWNER in p.locator("#guided-recovery-details code").first.text_content()
@@ -1045,7 +1093,9 @@ def test_restricted_installation_files_do_not_look_absent(display_page):  # noqa
 def test_status_requires_matching_evidence_and_tolerates_discovery_failures(display_page):  # noqa: F811
     model = display_page
     p = model.page
-    model.failures["/api/installations"] = (403, {"error": "Directory not accessible"})
+    model.replies[INSTALLATIONS_STATUS] = _installations_reply(
+        model, connectors=[], list_error="Directory not accessible", list_status=403,
+    )
     model.status[PORT] = _record(pending_confirmation=False)
     model.read()
     _status(p, "active_matches_persisted")
@@ -1059,7 +1109,7 @@ def test_status_requires_matching_evidence_and_tolerates_discovery_failures(disp
     p.evaluate("EDIDWIZ.statusBar.refresh()")
     _status(p, "mismatch_needs_investigation")
     assert "Broken service" in p.locator("#guided-recovery-notice").text_content()
-    model.failures[STATUS] = (500, {"error": "Backend unavailable"})
+    model.failures[INSTALLATIONS_STATUS] = (500, {"error": "Backend unavailable"})
     p.evaluate("EDIDWIZ.statusBar.refresh()")
     _status(p, "status_fetch_failed")
     assert p.locator("#guided-confirm-btn").is_disabled()
@@ -1069,12 +1119,13 @@ def test_status_requires_matching_evidence_and_tolerates_discovery_failures(disp
 def test_failed_discovery_does_not_claim_no_installations(display_page):  # noqa: F811
     model = display_page
     p = model.page
-    model.failures["/api/installations"] = (403, {"error": "Cannot list installations"})
+    model.failures[INSTALLATIONS_STATUS] = (403, {"error": "Cannot list installations"})
     p.evaluate("EDIDWIZ.statusBar.refresh()")
-    p.locator("#guided-heading-5").click()
+    p.locator("#status-manage-btn").click()
+    p.locator("#guided-recovery-notice", has_text="Cannot list").wait_for()
     notice = p.locator("#guided-recovery-notice").inner_text()
     assert "Cannot list" in notice and "No recorded installation" not in notice
-    p.locator("#guided-recovery-details summary").click()
+    p.locator("#guided-recovery-details details.guided-command summary").click()
     assert p.locator("#guided-recovery-details code").all_inner_texts() == [f"sudo {admin_cli()} persist-status"]
     assert p.locator("#guided-confirm-btn").is_disabled() and p.locator("#guided-revert-btn").is_disabled()
 
@@ -1084,18 +1135,18 @@ def test_late_status_and_window_focus_never_replace_the_current_binding(display_
     p = model.page
     model.read()
     _status(p, "loaded_only")
-    old = len(model.bodies(STATUS))
-    model.delay.add(STATUS)
-    with p.expect_request("**/api/persist-status"):
+    old = len(model.bodies(INSTALLATIONS_STATUS))
+    model.delay.add(INSTALLATIONS_STATUS)
+    with p.expect_request("**" + INSTALLATIONS_STATUS):
         p.evaluate("window.dispatchEvent(new Event('focus'));document.dispatchEvent(new Event('visibilitychange'))")
     _status(p, "checking")
     assert len(model.held) == 1
     model.delay.clear()
     model.read(ALT)
     _status(p, "loaded_only")
-    assert len(model.bodies(STATUS)) == old + 2
+    assert len(model.bodies(INSTALLATIONS_STATUS)) == old + 2
     model.status[PORT] = _record()
-    with p.expect_response("**/api/persist-status"):
+    with p.expect_response("**" + INSTALLATIONS_STATUS):
         model.release()
     assert p.locator("#status-loaded").inner_text().startswith(ALT)
     assert p.locator("#persist-status-bar").get_attribute("data-state-label") == "loaded_only"
@@ -1107,23 +1158,25 @@ def test_status_and_stepper_layout_and_appearance(display_page, width):  # noqa:
     model = display_page
     p = model.page
     p.set_viewport_size({"width": width, "height": 740})
-    model.failures[STATUS] = (500, {"error": "X" * 2500})
+    model.failures[INSTALLATIONS_STATUS] = (500, {"error": "X" * 2500})
     model.read()
     _status(p, "status_fetch_failed")
     p.locator("#status-summary-headline", has_text="Status unavailable").wait_for()
-    for selector in ("#guided-home", "#guided-body-2", "#persist-status-bar", "#status-cell-summary"):
+    for selector in (
+        "#guided-home", "#guided-source-section", "#guided-tasks-section",
+        "#guided-delivery-bar", "#persist-status-bar", "#status-cell-summary",
+    ):
         assert p.locator(selector).evaluate("el => el.scrollWidth <= el.clientWidth")
     values = p.evaluate("""() => {
         const css = s => getComputedStyle(document.querySelector(s));
         const swatch = document.createElement('span');
         document.body.append(swatch);
         function color(token) { swatch.style.color = 'var(--' + token + ')'; return getComputedStyle(swatch).color; }
-        const active = css('#guided-home .is-active .guided-step-num');
         const result = {
             heading: css('#status-summary-headline').textTransform === 'none',
             summary: css('#status-summary-body').fontFamily === css('#persist-status-bar').fontFamily,
             error: css('#status-cell-summary').borderLeftColor === color('error'),
-            contrast: active.color === color('bg-primary') && active.backgroundColor === color('accent'),
+            card: css('#guided-home .guided-card').backgroundColor === color('bg-secondary'),
             margin: css('#guided-home h3').margin === '0px',
             visible: document.querySelector('#guided-home').clientHeight > 0,
         };
@@ -1147,8 +1200,10 @@ def test_service_recovery_is_bound_to_reviewed_journal(display_page, route_state
 
     screen.replies[route] = finish
     page.evaluate("EDIDWIZ.statusBar.refresh()")
-    page.locator("#guided-heading-5").click()
+    page.locator("#status-manage-btn").click()
     button = page.locator("#guided-reload-btn")
+    button.wait_for(state="visible")
+    page.locator("#guided-recovery-select:enabled").wait_for()
     assert page.locator("#guided-recovery-select").input_value() == OWNER
     assert button.is_enabled() and button.is_visible()
     assert page.locator("#guided-revert-btn").is_disabled()
@@ -1184,7 +1239,8 @@ def test_malformed_recovery_status_does_not_offer_reload(display_page):  # noqa:
     screen = display_page
     screen.status[OWNER] = {"service_reload_id": "not a digest"}
     screen.page.evaluate("EDIDWIZ.statusBar.refresh()")
-    screen.page.locator("#guided-heading-5").click()
+    screen.page.locator("#status-manage-btn").click()
+    screen.page.locator("#guided-recovery-notice", has_text="valid status").wait_for()
     assert screen.page.locator("#guided-reload-btn").is_hidden()
     assert "valid status" in screen.page.locator("#guided-recovery-notice").inner_text()
 
@@ -1204,7 +1260,7 @@ def test_group_removal_reviews_saved_owners_even_when_unplugged(display_page, ou
     ]
     screen.replies[route] = lambda body: {"installations": owners, "review_sha256": digest}
     page.evaluate("EDIDWIZ.statusBar.refresh()")
-    page.locator("#guided-heading-5").click()
+    page.locator("#status-manage-btn").click()
     page.locator("#guided-remove-group").wait_for()
     checked = page.locator("#guided-remove-group-list input:checked")
     choices = page.locator("#guided-remove-group-list input[type=checkbox]")
@@ -1224,6 +1280,8 @@ def test_group_removal_reviews_saved_owners_even_when_unplugged(display_page, ou
     confirm.wait_for()
     preview = {"installations": owners, "dry_run": True}
     assert screen.bodies(route) == [preview]
+    for summary in page.locator("#modal-body details.guided-tech-details > summary").all():
+        summary.click()
     details = page.locator("#modal-body").inner_text()
     assert all(row["connector"] in details and row["installation_id"] in details for row in owners)
     assert "backup" in details.lower()
@@ -1288,8 +1346,9 @@ def test_interrupted_journal_blocks_batch_but_leaves_unrelated_disconnected_owne
     screen.status[ALT] = _record(installation_id="7c" * 16)
     screen.status[OWNER] = _record(effective_hex=None, apply_verified=False, pending_confirmation=False)
     page.evaluate("EDIDWIZ.statusBar.refresh()")
-    page.locator("#guided-heading-5").click()
+    page.locator("#status-manage-btn").click()
     boxes = page.locator("#guided-remove-group-list input")
+    page.locator("#guided-remove-group-list input:enabled").first.wait_for()
     review = page.locator("#guided-remove-group-review")
     select = page.locator("#guided-recovery-select")
     for item in (PORT, OWNER):
@@ -1343,18 +1402,19 @@ def test_access_limited_shows_polkit_verify_deadline_and_confirm_fallback(displa
     summary_body = p.locator("#status-summary-body").inner_text()
     assert "Backup archive requires administrator access." in summary_body
     assert "Verify with Polkit" in summary_body
-    assert p.locator("#status-persisted").inner_text() == "systemd · trial"
+    assert p.locator("#status-persisted").inner_text() == "Systemd startup service · trial"
     assert not any(body.get("elevate") for body in model.bodies(STATUS))
 
     p.locator("#status-manage-btn").click()
     verify_btn = p.locator("#guided-verify-polkit-btn")
+    p.locator("#guided-verify-polkit-btn:enabled").wait_for()
     assert verify_btn.is_visible() and verify_btn.is_enabled()
     assert p.locator("#guided-confirm-btn").is_disabled()
     notice = p.locator("#guided-recovery-notice").inner_text()
     assert "Backup archive requires administrator access." in notice
     assert "Verify with Polkit" in notice
     assert "420 s" in notice and "60-second warning" in notice
-    p.locator("#guided-recovery-details summary").click()
+    p.locator("#guided-recovery-details details.guided-command summary").click()
     assert f"sudo {admin_cli()} confirm {PORT} --installation-id {RECORD} --confirm" in (
         p.locator("#guided-recovery-details code").all_inner_texts()
     )
@@ -1382,20 +1442,23 @@ def test_access_limited_shows_polkit_verify_deadline_and_confirm_fallback(displa
 
 def test_verify_polkit_recovers_from_403_installations_listing(display_page):  # noqa: F811
     model, p = display_page, display_page.page
-    model.failures["/api/installations"] = (403, {"error": "Cannot list installations"})
+    model.replies[INSTALLATIONS_STATUS] = _installations_reply(
+        model, connectors=[], list_error="Cannot list installations", list_status=403,
+    )
     model.status[OWNER] = _record(
         pending_confirmation=True, apply_verified=False, state_label="access_limited",
         verification_access_limited=True, access_notes=["Backup access restricted."], issues=[],
     )
 
     def verify_list(body):
-        model.failures.pop("/api/installations", None)
+        model.replies.pop(INSTALLATIONS_STATUS, None)
         return {"connectors": [OWNER]}
 
     model.replies["/api/installations/verify"] = verify_list
     p.evaluate("EDIDWIZ.statusBar.refresh()")
-    p.locator("#guided-heading-5").click()
+    p.locator("#status-manage-btn").click()
     verify_btn = p.locator("#guided-verify-polkit-btn")
+    p.locator("#guided-verify-polkit-btn:enabled").wait_for()
     assert verify_btn.is_visible() and verify_btn.is_enabled()
     verify_btn.click()
     p.locator(f'#guided-recovery-select option[value="{OWNER}"]').wait_for(state="attached")
@@ -1435,7 +1498,7 @@ def test_group_boot_review_discloses_deadline_and_handles_polkit_cancel_calmly(d
             await w.loadConnector(name);
             await w.commit(await w.prepare([{type: "set_base_features", params: {gamma: 2.4}}]));
         }""", connector)
-    p.locator("#drafts-btn").click()
+    open_header_menu_item(p, "#drafts-btn")
     boxes = p.locator("#modal-root[open] .workspace-draft input[type=checkbox]")
     boxes.nth(0).check()
     boxes.nth(1).check()
@@ -1590,7 +1653,7 @@ def test_reset_all_review_confirm_and_temp_override_note(display_page):  # noqa:
     confirm_btn.wait_for()
     dialog_text = p.locator("#modal-body").inner_text()
     assert PORT in dialog_text and OWNER in dialog_text
-    assert "systemd" in dialog_text and "udev" in dialog_text
+    assert "Systemd service" in dialog_text and "Udev connector rule" in dialog_text
     confirm_btn.click()
     p.locator("#modal-title", has_text="Reset all complete").wait_for()
     assert model.bodies("/api/reset-all") == [
@@ -1680,4 +1743,4 @@ def test_identify_preserves_connected_unreadable_and_selection(display_page):  #
     assert p.locator("#guided-connector-select").input_value() == PORT
     labels = p.locator("#guided-connector-select option").all_text_contents()
     assert labels[0].startswith(PORT) and "connected · EDID unavailable" in labels[0]
-    assert labels[1].startswith(ALT) and "disconnected · EDID unavailable" in labels[1]
+    assert labels[1] == f"{ALT} · disconnected"

@@ -7,6 +7,7 @@ import re
 import pytest
 
 from edid_wizard.layout import displayid_records
+from tests import browser_workspace
 from tests.persist_lab import PORT
 from tests.test_cru_interchange_parity import (
     _DTD,
@@ -41,8 +42,30 @@ pytestmark = pytest.mark.e2e
 __all__ = ["browser", "display_page"]
 
 
+def _open_details(container, summary_text):
+    summary = container.locator("details:not([open]) > summary", has_text=summary_text)
+    if summary.count():
+        summary.first.click()
+
+
+def _open_import_item(page, label):
+    _open_details(page.locator("#organizer"), "Import / Copy / Plan…")
+    page.get_by_role("button", name=label, exact=True).click()
+
+
+def _open_block_action(page, label):
+    _open_details(page.locator("#organizer"), "Block actions…")
+    page.get_by_role("button", name=label, exact=True).click()
+
+
+def _ext_more(slot, action):
+    slot.get_by_label("More…", exact=True).select_option(label=action)
+
+
 def _action(page, name, action, *, accept_change=True):
     before = current(page)
+    if name == "Data blocks":
+        _open_details(page.locator("#organizer"), "Block actions…")
     page.get_by_label(f"{name} list actions", exact=True).select_option(label=action)
     review(page, direct=True)
     assert current(page) == before
@@ -61,8 +84,6 @@ def test_video_scan_zero_inherits_only_for_preferred_timing(display_page):
     page.locator("#organizer [data-operation=set_video_capability]").first.click()
     for category in ("ce", "it", "pt"):
         meaning = "Use CE or IT scan behavior" if category == "pt" else "Not supported"
-        first = page.locator(f'#mod-vc-{category} option[value="0"]')
-        assert first.inner_text().endswith(meaning)
         option = dialog(page).locator(f'[data-field="{category}_overunderscan"] option[value="0"]')
         assert option.inner_text() == meaning
     set_field(page, "pt_overunderscan", 0)
@@ -82,32 +103,28 @@ def test_unreadable_list_and_malformed_header_only_block_affected_actions(displa
     assert page.get_by_label("CVT codes list actions", exact=True).is_enabled()
     assert "Repair descriptor slot 3" in panel.inner_text()
     assert "Invalid header in base descriptor slot 4" in panel.inner_text()
-    assert page.get_by_label("Additional standard list actions", exact=True).is_disabled()
-    assert page.get_by_label("Combined standard list actions", exact=True).is_disabled()
-    assert panel.get_by_role("button", name="Edit together", exact=True).is_disabled()
-    assert page.get_by_label("Standard list actions", exact=True).is_enabled()
+    assert page.get_by_label("Standard list actions", exact=True).is_disabled()
+    assert panel.locator(".ew-row", has_text="Standard (").get_by_role("button", name="Edit", exact=True).is_disabled()
     page.get_by_text("Four descriptor slots", exact=True).click()
     slot = panel.locator(".ew-row", has_text="Slot 4 ·")
     slot.get_by_role("button", name="Remove", exact=True).click()
     review(page, direct=True)
     accept(page, draft=dialog(page).get_by_role("button", name="Keep as offline draft").is_visible())
     assert current(page) == _edid(descriptors=_NAME + cvt + _DUMMY)
-    for name in ("Combined standard", "Additional standard"):
-        menu = page.get_by_label(name + " list actions", exact=True)
-        assert menu.is_enabled()
-        assert menu.locator("option", has_text="Delete all").is_enabled()
-        assert menu.locator("option", has_text="Invalid original descriptor header").is_disabled()
-    assert panel.get_by_role("button", name="Edit together", exact=True).is_enabled()
+    menu = page.get_by_label("Standard list actions", exact=True)
+    assert menu.is_enabled()
+    assert menu.locator("option", has_text="Delete all").is_enabled()
+    assert menu.locator("option", has_text="Invalid original descriptor header").is_disabled()
+    assert panel.locator(".ew-row", has_text="Standard (").get_by_role("button", name="Edit", exact=True).is_enabled()
 
 
 def test_occupied_vtb_list_restricts_base_clear_and_reset_controls(display_page):
     source = _edid(_block(bytes.fromhex("10 01 00 00 01 81 c0")))
     page = start(display_page, source)
-    for name in ("Combined standard", "Standard"):
-        menu = page.get_by_label(name + " list actions", exact=True)
-        for action in ("Delete all", "Reset list"):
-            item = menu.locator("option", has_text=action)
-            assert item.is_disabled() and "Clear VTB standard timings first" in item.text_content()
+    menu = page.get_by_label("Standard list actions", exact=True)
+    assert not menu.locator("option", has_text="Delete all").count()
+    item = menu.locator("option", has_text="Reset list")
+    assert item.is_disabled() and "Clear VTB standard timings first" in item.text_content()
     assert page.locator("#organizer [data-operation=set_standard_timings]").first.is_enabled()
 
 
@@ -174,7 +191,7 @@ def test_combined_standard_reorder_crosses_both_physical_boundaries_and_resets(d
     original = document(range(15))
     page = start(display_page, original)
     panel = page.locator("#organizer")
-    panel.get_by_role("button", name="Edit together", exact=True).click()
+    panel.locator(".ew-row", has_text="Standard (").get_by_role("button", name="Edit", exact=True).click()
     form = dialog(page)
     form.get_by_text("5 rows available", exact=True).wait_for()
     add = form.get_by_role("button", name="+ Add row", exact=True)
@@ -194,9 +211,9 @@ def test_combined_standard_reorder_crosses_both_physical_boundaries_and_resets(d
     _check_and_apply(page, original, moved)
     step, = display_page.bodies("/api/modify")[-1]["modifications"]
     assert step["type"] == "set_standard_timings" and step["params"]["target"] == "combined"
-    _action(page, "Combined standard", "Delete all")
+    _action(page, "Standard", "Delete all")
     assert current(page) == _edid(descriptors=_DUMMY + _NAME + _DUMMY)
-    _action(page, "Combined standard", "Reset list")
+    _action(page, "Standard", "Reset list")
     assert current(page) == original and not display_page.bodies("/api/write")
 
 
@@ -205,7 +222,7 @@ def test_established_preset_and_list_reset_preserve_other_edits(display_page, lg
     _action(page, "Standard", "Delete all")
     standard_cleared = current(page)
     assert standard_cleared[38:54] == bytes.fromhex("0101" * 8)
-    _action(page, "Established", "All CRU presets")
+    _action(page, "Established", "All 11 preset modes")
     assert current(page)[35:38] == bytes.fromhex("2fcf00")
     _action(page, "Established", "None")
     assert current(page)[35:38] == bytes(3)
@@ -275,6 +292,9 @@ def test_properties_protect_the_last_required_copy_after_removal(display_page, d
 
 
 def _property_form(page):
+    slots = page.locator('#organizer details[data-sec="descriptors"]')
+    if slots.count() and not slots.evaluate("el => el.open"):
+        slots.locator("> summary").click()
     page.locator("#organizer [data-operation=set_property_inclusion]").click()
     form = dialog(page)
     form.get_by_label("Include monitor name", exact=True).wait_for()
@@ -290,7 +310,7 @@ def test_cru_inclusion_requires_explicit_choice_to_omit_an_edid_13_property(disp
     page = start(display_page, original)
     form = _property_form(page)
     name = form.get_by_label("Include monitor name", exact=True)
-    mode = form.get_by_label("Use CRU 1.5.3 property rules", exact=True)
+    mode = form.get_by_label("Use Windows CRU-compatible property rules", exact=True)
     assert name.is_disabled() and name.is_checked() and not mode.is_checked()
     mode.check()
     name.uncheck()
@@ -299,10 +319,14 @@ def test_cru_inclusion_requires_explicit_choice_to_omit_an_edid_13_property(disp
     mode.check()
     name.uncheck()
     report = review(page)
-    assert "Default GTF off" in report and "New omissions require an offline draft" in report
+    assert "Default GTF off" in report
+    assert (
+        "EDID 1.3 needs both a monitor name and frequency limits; omitting either creates an offline draft."
+        in report
+    )
     assert current(page) == original
-    assert not form.get_by_role("button", name="Apply changes", exact=True).count()
-    accept(page, draft=True)
+    assert form.get_by_role("button", name="Apply changes", exact=True).count()
+    accept(page, draft=False)
     assert current(page) == _edid(rev=3, descriptors=_GTF_LIMITS + _SERIAL + _DUMMY)
     assert not display_page.bodies("/api/write")
 
@@ -320,7 +344,7 @@ def test_text_edit_keeps_legacy_zero_clock_but_cru_requires_a_valid_clock(displa
     expected = _edid(rev=3, descriptors=limits + _NAME.replace(b"Local", b"Saved") + _SERIAL)
     assert current(page) == expected
     form = _property_form(page)
-    form.get_by_label("Use CRU 1.5.3 property rules", exact=True).check()
+    form.get_by_label("Use Windows CRU-compatible property rules", exact=True).check()
     form.get_by_role("button", name="Review changes", exact=True).click()
     form.locator(".ew-error:visible", has_text="max_pixel_clock_mhz").wait_for()
     assert current(page) == expected and not display_page.bodies("/api/write")
@@ -331,7 +355,9 @@ def test_property_spaces_survive_exclusion_and_explicit_edits(display_page):
     serial = _SERIAL.replace(b"\n   ", b"  \n ")
     source = _edid(descriptors=name + serial + _DUMMY)
     page = start(display_page, source)
-    assert page.locator("#mod-monitor-name").input_value() == "Local panel  "
+    page.locator('#organizer [data-prop="name"]').get_by_role("button", name="Edit", exact=True).click()
+    assert dialog(page).locator("[data-field=name]").input_value() == "Local panel  "
+    dismiss(page)
     for include in (False, True):
         form = _property_form(page)
         assert form.locator("[data-field=name]").input_value() == "Local panel  "
@@ -394,7 +420,7 @@ def test_include_properties_restores_edited_values_after_history_and_clears_on_r
     assert current(page) == hidden
     _commit_properties(page)
     assert current(page) == edited
-    page.locator("#history-btn").click()
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     entry = page.locator("#history-drawer[open] article").nth(1)
     assert "Saved panel" in entry.inner_text()
     entry.get_by_text("Review and restore", exact=True).click()
@@ -417,7 +443,7 @@ def test_plan_cannot_reset_local_records_from_another_display(display_page):
     original = _edid(_cta("65 03 0c 00 10 00 41 04"))
     other = _edid(_cta("65 03 0c 00 20 00 41 10"), foreign=True)
     page = start(display_page, original)
-    page.get_by_role("button", name="Open plan").click()
+    _open_import_item(page, "Open plan")
     form = dialog(page)
     plan = [{"type": "set_monitor_name", "params": {"name": "Saved panel"}},
             {"type": "edit_list", "params": {"action": "reset", "group": "records", "block": 1,
@@ -432,7 +458,7 @@ def test_plan_cannot_reset_local_records_from_another_display(display_page):
 def test_property_plan_can_review_hidden_values_without_changing_the_edid(display_page):
     original = _edid(descriptors=_DUMMY * 3)
     page = start(display_page, original)
-    page.get_by_role("button", name="Open plan").click()
+    _open_import_item(page, "Open plan")
     dialog(page).get_by_label("JSON operations").fill(
         '[{"type":"set_property_inclusion","params":{"include":[],"name":"Plan panel",'
         '"text_serial":"Plan 123","limits":[24,120,15,170,300]}}]'
@@ -464,7 +490,7 @@ def test_ordered_plan_keeps_earlier_edits_after_exclusion_cancel_and_history(dis
     ]
 
     def preview():
-        page.get_by_role("button", name="Open plan").click()
+        _open_import_item(page, "Open plan")
         dialog(page).get_by_label("JSON operations").fill(json.dumps(plan))
         summary = review(page)
         assert "Name · Saved panel" in summary and "Text serial · Typed 123" in summary
@@ -491,7 +517,7 @@ def test_ordered_plan_keeps_earlier_edits_after_exclusion_cancel_and_history(dis
     review(page)
     _commit_properties(page)
     assert current(page) == _edid(descriptors=_NAME.replace(b"Local", b"Saved") + _DUMMY * 2)
-    page.locator("#history-btn").click()
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     row = page.locator("#history-drawer[open] article").nth(1)
     row.get_by_text("Review and restore", exact=True).click()
     page.locator("#diff-apply-btn").click()
@@ -509,15 +535,18 @@ def test_selective_copy_retains_local_properties_for_a_later_paste(display_page,
     target = _edid(descriptors=limits + name + serial)
     expected = _edid(descriptors=name + serial + _DUMMY)
     page = start(display_page, donor)
+    _open_details(page.locator("#organizer"), "Import / Copy / Plan…")
     page.locator("#copy-resolution-set").click()
     display_page.upload(target)
     page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=target.hex())
+    _open_details(page.locator("#organizer"), "Import / Copy / Plan…")
     page.get_by_role("button", name="Copy from file", exact=True).click()
     form = dialog(page)
     form.locator('input[type="file"]').set_input_files({
         "name": "no-text.bin", "mimeType": "application/octet-stream",
         "buffer": _edid(descriptors=_DUMMY * 3, foreign=True),
     })
+    _open_details(form, "Compatibility import options")
     form.locator("#copy-cru-mask").check()
     summary = review(page)
     assert "Name · Local panel" in summary and "Text serial · Local 123" in summary
@@ -555,6 +584,7 @@ def test_cru_paste_remembers_checked_omissions_without_copying_text(display_page
     assert "No room for" in review(page)
     _commit_properties(page)
     assert current(page) == donor
+    _open_details(page.locator("#organizer"), "Import / Copy / Plan…")
     page.locator("#copy-resolution-set").click()
     display_page.upload(target)
     page.locator("#replace-document").click()
@@ -606,8 +636,9 @@ def test_cru_paste_refits_checked_properties_after_combined_list_frees_slots(dis
     assert "No room for" in review(page)
     _commit_properties(page)
     assert current(page) == donor
-    _action(page, "Combined standard", "Delete all")
+    _action(page, "Standard", "Delete all")
     assert current(page) == _edid(descriptors=timings + _DUMMY * room, foreign=True)
+    _open_details(page.locator("#organizer"), "Import / Copy / Plan…")
     page.locator("#copy-resolution-set").click()
 
     original_limits = _GTF_LIMITS[:10] + bytes([int(rev == 4)]) + _GTF_LIMITS[11:]
@@ -650,12 +681,13 @@ def test_cru_paste_rejects_an_unrepresentable_hidden_range_before_applying(displ
     params = {"include": ["range"], "omit": ["range"], "limits": [24, 300, 15, 170, 300]}
     if revision == 4:
         params.update(limits=[24, 144, 15, 170, 299.75], range_template="000000fd0018900faa1e041104008008003c")
-    page.get_by_role("button", name="Open plan").click()
+    _open_import_item(page, "Open plan")
     plan = [{"type": "set_property_inclusion", "params": params}]
     dialog(page).get_by_label("JSON operations").fill(json.dumps(plan))
     assert "Kept in this tab only" in review(page)
     _commit_properties(page)
     assert current(page) == donor
+    _open_details(page.locator("#organizer"), "Import / Copy / Plan…")
     page.locator("#copy-resolution-set").click()
     display_page.upload(target)
     page.locator("#replace-document").click()
@@ -839,7 +871,7 @@ def test_repeated_tv_lists_with_sibling_references_require_group_reset(display_p
     page.locator("#organizer .ew-block-link").first.click()
     assert current(page) == _edid(_cta("41 04 41 13"), sibling)
     options = page.get_by_label("Record…", exact=True).nth(1).locator("option").all_text_contents()
-    assert "Edit raw bytes" in options and not any("original" in label for label in options)
+    assert "Edit hex bytes" in options and not any("original" in label for label in options)
     assert not page.get_by_label("Reinsert original list…", exact=True).count()
     _action(page, "Data blocks", "Reset list")
     assert current(page) == original and not display_page.bodies("/api/write")
@@ -859,7 +891,7 @@ def test_moved_cta_list_reset_keeps_the_420_map_on_its_video_code(display_page):
     _check_and_apply(page, original, moved, direct=True)
     slots.nth(1).locator(".ew-block-link").click()
     options = panel.get_by_label("Record…", exact=True).nth(1).locator("option").all_text_contents()
-    assert "Edit raw bytes" in options
+    assert "Edit hex bytes" in options
     assert not any(option.startswith("Reset") for option in options)
 
     _action(page, "Data blocks", "Delete all")
@@ -882,19 +914,19 @@ def test_reset_block_relinks_identical_cta_bytes_after_moving_base_timings(displ
     retargeted = swapped + original[128:]
     page = start(display_page, original)
     panel = page.locator("#organizer")
-    reset = panel.get_by_role("button", name="Reset block", exact=True)
+    slots = panel.locator(".ew-row").filter(has=page.locator(".ew-block-link"))
     view(page, "extensions")
-    assert not reset.count()
+    assert not slots.first.locator('select[aria-label="More…"] option', has_text="Reset block").count()
 
     view(page, "timings")
     panel.get_by_role("button", name=re.compile(r"^Move 1920 × 1080p .* Hz down$")).click()
     _check_and_apply(page, original, moved, direct=True)
     view(page, "extensions")
-    panel.get_by_label("Record…", exact=True).select_option(label="Edit raw bytes")
+    panel.get_by_label("Record…", exact=True).select_option(label="Edit hex bytes")
     set_field(page, "wire", "e2 0d 81")
     _check_and_apply(page, moved, retargeted)
-    assert "Use Reset list above" in panel.inner_text()
-    reset.click()
+    assert "Use Block actions… → List… → Reset list" in panel.inner_text()
+    _ext_more(slots.first, "Reset block")
     _check_and_apply(page, retargeted, moved, direct=True)
     assert not display_page.bodies("/api/write")
 
@@ -908,7 +940,7 @@ def test_reset_block_follows_the_cta_copy_of_identical_base_and_cta_timings(disp
     restored = retargeted[:256] + _nested("e2 0d 82", use=0)
     page = start(display_page, original)
     panel = page.locator("#organizer")
-    panel.get_by_role("button", name="Open plan").click()
+    _open_import_item(page, "Open plan")
     dialog(page).get_by_label("JSON operations").fill(json.dumps([
         {"type": "move_detailed_timing", "params": {"index": 1, "destination": 1, "destination_target": "cta"}},
         {"type": "edit_record", "params": {
@@ -920,8 +952,8 @@ def test_reset_block_follows_the_cta_copy_of_identical_base_and_cta_timings(disp
     view(page, "extensions")
     block = panel.locator(".ew-row").filter(has=page.locator(".ew-block-link")).nth(1)
     block.locator(".ew-block-link").click()
-    assert "Use Reset list above" in panel.inner_text()
-    block.get_by_role("button", name="Reset block", exact=True).click()
+    assert "Use Block actions… → List… → Reset list" in panel.inner_text()
+    _ext_more(block, "Reset block")
     _check_and_apply(page, retargeted, restored, direct=True)
     assert not display_page.bodies("/api/write")
 
@@ -933,16 +965,18 @@ def test_equal_bytes_move_and_history_restore_change_only_the_reset_target(displ
     view(page, "extensions")
     panel = page.locator("#organizer")
     slots = panel.locator(".ew-row").filter(has=page.locator(".ew-block-link"))
-    notice = "Only the original blocks used for Reset will change."
+    notice = "Only saved extension restore points will change."
 
     def check_target(origins):
         assert current(page) == equal
         assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == origins
-        slots.nth(origins.index(2)).get_by_role("button", name="Reset block", exact=True).wait_for()
-        assert panel.get_by_role("button", name="Reset block", exact=True).count() == 1
+        slots.nth(origins.index(2)).locator('select[aria-label="More…"] option', has_text="Reset block").wait_for(
+            state="attached",
+        )
+        assert panel.locator('.ew-row select[aria-label="More…"] option', has_text="Reset block").count() == 1
 
-    slots.first.get_by_role("button", name="Copy", exact=True).click()
-    slots.nth(1).get_by_role("button", name="Paste here", exact=True).click()
+    _ext_more(slots.first, "Copy block")
+    _ext_more(slots.nth(1), "Paste here")
     _check_and_apply(page, original, equal, direct=True)
     check_target([1, 2])
 
@@ -958,7 +992,7 @@ def test_equal_bytes_move_and_history_restore_change_only_the_reset_target(displ
     check_target([2, 1])
 
     # The newer move and the earlier paste have identical EDID bytes.
-    page.locator("#history-btn").click()
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     entries = page.locator("#history-drawer[open] article")
     entries.nth(1).get_by_text("Review and restore", exact=True).click()
     page.locator("#diff-apply-btn").wait_for()
@@ -967,7 +1001,7 @@ def test_equal_bytes_move_and_history_restore_change_only_the_reset_target(displ
     page.locator("#diff-apply-btn").click()
     page.wait_for_function("() => EDIDWIZ.workspace.snapshot()?.data.blockOrigins[0] === 1")
     check_target([1, 2])
-    slots.nth(1).get_by_role("button", name="Reset block", exact=True).click()
+    _ext_more(slots.nth(1), "Reset block")
     _check_and_apply(page, equal, original, direct=True)
     assert not display_page.bodies("/api/write")
 
@@ -1072,8 +1106,9 @@ def test_unassigned_hdmi_resolution_requires_opt_in_and_can_be_repaired(display_
         closed = page.locator("#organizer details:not([open]) > summary", has_text="CTA collection")
         if embedded and closed.count():
             closed.click()
-        page.get_by_label("Edit…", exact=True).select_option(label="HDMI resolutions")
+        page.get_by_label("Edit section…", exact=True).select_option(label="HDMI resolutions")
         assert dialog(page).locator("[data-field=allow_unassigned] option:checked").text_content() == "Default No"
+        _open_details(dialog(page), "Edit numeric code list")
         return dialog(page).locator("[data-field=vics]")
 
     edit_codes().fill("0, 1, 5, 255")
@@ -1082,6 +1117,7 @@ def test_unassigned_hdmi_resolution_requires_opt_in_and_can_be_repaired(display_
     error.wait_for()
     assert "codes 1-4" in error.inner_text()
     assert current(page) == original
+    _open_details(dialog(page), "Compatibility / offline draft options")
     set_field(page, "allow_unassigned", "true")
     assert "Unknown HDMI VIC 0" in review(page)
     assert current(page) == original
@@ -1122,7 +1158,7 @@ def test_invalid_hdmi_codes_allow_clear_and_full_record_restoration(display_page
     assert current(page) == cleared
     menu.select_option(label="Reset as offline draft")
     review(page, direct=True)
-    accept(page, draft=True)
+    accept(page, draft=(codes != "0101"))
     assert current(page) == original
     step, = display_page.bodies("/api/modify")[-1]["modifications"]
     assert step["type"] == "edit_list" and step["params"]["group"] == "hdmi"
@@ -1171,8 +1207,10 @@ def test_other_tv_code_is_a_reviewed_offline_draft_until_repaired(display_page, 
     set_field(page, "vic", 19)
     set_field(page, "native", "true")
     set_field(page, "vic", code)
-    assert d.locator("[data-field=native]").is_hidden()
-    assert "Device use is blocked" in review(page)
+    assert d.locator("[data-field=native]").is_disabled()
+    assert d.locator("[data-field=native]").input_value() == "false"
+    assert "Native flag is only defined for VIC 1–64 (CTA-861)." in d.inner_text()
+    assert "File export blocked (offline draft still available)" in review(page)
     step, = display_page.bodies("/api/modify")[-1]["modifications"]
     assert step["type"] == operation and step.get("collection") == (0 if embedded else None)
     params = step["params"]
@@ -1182,7 +1220,7 @@ def test_other_tv_code_is_a_reviewed_offline_draft_until_repaired(display_page, 
     accept(page, draft=True)
     assert current(page) == draft
 
-    page.locator("#mod-export-btn").click()
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
     download = page.locator("#export-download")
     download.wait_for()
     assert download.is_disabled()
@@ -1213,6 +1251,7 @@ def test_y420_video_list_needs_explicit_unassigned_code_consent(display_page):
     d.get_by_role("button", name="Review changes").click()
     d.locator(".ew-error:visible").wait_for()
     assert current(page) == original
+    _open_details(d, "Compatibility / offline draft options")
     set_field(page, "allow_unassigned", "true")
     review(page)
     accept(page, draft=True)
@@ -1227,27 +1266,30 @@ def test_y420_video_list_needs_explicit_unassigned_code_consent(display_page):
 def test_fields_other_tv_code_clears_native_before_offline_review(display_page):
     original = _edid(_cta("41 10"))
     page = start(display_page, original)
-    view(page, "fields")
-    page.locator("#mod-add-video-btn").click()
-    menu = page.locator("#mod-video-vic")
-    menu.select_option("4")
-    native = page.locator("#mod-video-native")
-    native.check()
-    page.locator("#mod-video-search").fill("unassigned")
+    view(page, "extensions")
+    page.locator("#organizer summary", has_text="Show 1 resolutions").first.click()
+    page.get_by_role("button", name="Add TV resolution", exact=True).click()
+    d = dialog(page)
+    menu = d.locator("[data-field=vic]")
+    set_field(page, "vic", 4)
+    native = d.locator("[data-field=native]")
+    set_field(page, "native", "true")
+    d.locator("[data-field=vic_search]").fill("unassigned")
     menu.select_option("128")
     assert "offline draft only" in menu.locator("option:checked").inner_text()
-    assert native.is_disabled() and not native.is_checked()
-    page.locator("#mod-video-add-confirm").click()
-    keep = page.locator("#diff-apply-btn")
-    assert keep.inner_text() == "Keep as offline draft"
+    assert native.is_disabled() and native.input_value() == "false"
+    assert "Native flag is only defined for VIC 1–64 (CTA-861)." in d.inner_text()
+    review(page)
+    keep = d.get_by_role("button", name="Keep as offline draft", exact=True)
+    assert keep.is_visible()
     step, = display_page.bodies("/api/modify")[-1]["modifications"]
     assert step["type"] == "add_video_mode" and step["extension"] == 1
     params = step["params"]
     assert params["vic"] == 128 and params["native"] is False and params["allow_unassigned"] is True
     assert current(page) == original
-    keep.click()
+    accept(page, draft=True)
     expected = _edid(_cta("42 10 80"))
-    page.wait_for_function("hex => EDIDWIZ.workspace.snapshot().data.edid_hex === hex", arg=expected.hex())
+    assert current(page) == expected
     assert not page.evaluate("EDIDWIZ.workspace.snapshot().data.review.valid_export")
     assert not display_page.bodies("/api/write")
 
@@ -1281,7 +1323,7 @@ def test_hdmi_reset_follows_a_moved_record_and_keeps_the_address_edit(display_pa
     expand()
     page.get_by_role("button", name="Move HDMI capabilities (record 2) down", exact=True).click()
     apply(panel("10", moved=True))
-    page.get_by_label("Edit…", exact=True).select_option(label="HDMI physical address")
+    page.get_by_label("Edit section…", exact=True).select_option(label="HDMI physical address")
     set_field(page, "address", "2.0.0.0")
     apply(panel("20", moved=True), direct=False)
     menu = page.get_by_label("HDMI resolutions…", exact=True)
@@ -1368,7 +1410,10 @@ def test_hdmi_resolution_reset_does_not_undo_a_physical_address_edit(display_pag
         if action == "Delete all":
             assert not parse_edid(current(page)).cta.hdmi_vsdb.hdmi_vics
     assert current(page) == address
-    page.get_by_role("button", name="Reset block", exact=True).first.click()
+    cta_row = page.locator("#organizer .ew-row").filter(
+        has=page.locator(".ew-block-link", has_text="CTA"),
+    ).first
+    _ext_more(cta_row, "Reset block")
     review(page, direct=True)
     accept(page)
     assert current(page) == lg_g4.raw
@@ -1382,13 +1427,16 @@ def test_swap_then_replace_populated_extension_reviews_loss_and_restores_history
     view(page, "extensions")
     panel = page.locator("#organizer")
     panel.locator(".ew-block-link").first.click()
+    _open_details(panel, "Block actions…")
     panel.get_by_label("Swap with…", exact=True).select_option(index=2)
     _check_and_apply(page, original, swapped, direct=True)
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [3, 2, 1]
     assert "Block 3 " in panel.locator(".ew-selected .ew-block-link").inner_text()
 
+    _open_details(panel, "Block actions…")
     replace = panel.get_by_label("Replace with empty…", exact=True)
     for commit in (False, True):
+        _open_details(panel, "Block actions…")
         replace.select_option(label="Video Timing Block (VTB-EXT)")
         summary = review(page, direct=True)
         assert "discards every timing" in summary and "History" in summary
@@ -1400,7 +1448,7 @@ def test_swap_then_replace_populated_extension_reviews_loss_and_restores_history
             accept(page, draft=dialog(page).get_by_role("button", name="Keep as offline draft").is_visible())
     assert current(page) == replaced
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [3, 2, 1]
-    page.locator("#history-btn").click()
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     page.locator("#history-drawer[open] article").nth(1).get_by_text("Review and restore", exact=True).click()
     page.locator("#diff-apply-btn").click()
     page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=swapped.hex())
@@ -1419,10 +1467,15 @@ def test_displayid_conversion_requires_readable_embedded_cta(display_page, cta, 
     panel = page.locator("#organizer")
     convert = panel.get_by_role("button", name="Convert to DisplayID 2.0", exact=True)
     if allowed:
-        assert convert.is_visible()
+        _open_details(panel, "Block actions…")
+        assert convert.is_visible() and convert.is_enabled()
     else:
-        assert not convert.count()
-        assert "repair the unreadable record in the CTA collection" in panel.inner_text()
+        assert (
+            "Convert to DisplayID 2.0 unavailable: Repair unreadable embedded CTA data in Block 1 before converting."
+            in panel.inner_text()
+        )
+        _open_details(panel, "Block actions…")
+        assert convert.is_disabled()
         panel.get_by_text("CTA collection (1)", exact=True).click()
         assert "HDMI Audio header too short" in panel.inner_text()
     assert current(page) == source and not display_page.bodies("/api/modify")
@@ -1436,25 +1489,24 @@ def test_keep_shared_list_reviews_loss_and_restores_original_bytes(display_page,
         record = _record(3, _timing(14850), 1)
         original = _edid(_section(record, version=0x12, product=0))
         expected = _edid(_section(record.ljust(121, b"\0"), product=0))
-        label, warning = "Keep raw records in DisplayID 2.0", "Incompatible tags"
+        label, warning = "Keep unparsed records in DisplayID 2.0", "Incompatible tags"
     else:
         original = _edid(_cta_with_dtd("65 03 0c 00 10 00 41 04", tail=_DTD + _NAME))
         expected = _edid(_block(bytes.fromhex("10 01 01 00 00") + _DTD))
         label, warning = "Keep detailed timings in VTB", "Discard the CTA records"
     page = start(display_page, original)
     view(page, "extensions")
-    button = page.get_by_role("button", name=label, exact=True)
-    button.click()
+    _open_block_action(page, label)
     summary = review(page, direct=True)
     assert warning in summary and hashlib.sha256(expected).hexdigest() in summary
     assert current(page) == original
     dismiss(page)
-    button.click()
+    _open_block_action(page, label)
     review(page, direct=True)
     accept(page, draft=displayid)
     assert current(page) == expected
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [1]
-    page.get_by_role("button", name="Reset block", exact=True).click()
+    _ext_more(page.locator("#organizer .ew-row").filter(has=page.locator(".ew-block-link")).first, "Reset block")
     assert "Restore all 128 bytes" in review(page, direct=True)
     step, = display_page.bodies("/api/modify")[-1]["modifications"]
     assert step["params"]["restore_local"] is True
@@ -1469,12 +1521,12 @@ def test_exact_extension_paste_checks_all_128_bytes_across_file_switch(display_p
     page = start(display_page, donor)
     view(page, "extensions")
     panel = page.locator("#organizer")
-    panel.get_by_role("button", name="Copy", exact=True).click()
+    _ext_more(panel.locator(".ew-row").filter(has=page.locator(".ew-block-link")).first, "Copy block")
     display_page.upload(target)
     page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=target.hex())
     view(page, "extensions")
     panel.get_by_role("checkbox", name="Require all 128 bytes to match").check()
-    panel.get_by_role("button", name="Paste here", exact=True).click()
+    _ext_more(panel.locator(".ew-row").filter(has=page.locator(".ew-block-link")).first, "Paste here")
     assert "All 128 bytes" in review(page, direct=True)
     assert current(page) == target
     step, = display_page.bodies("/api/modify")[-1]["modifications"]
@@ -1560,20 +1612,19 @@ def test_convert_timing_block_and_reset_keeps_physical_origin(display_page, targ
     panel = page.locator("#organizer")
     slot = panel.locator(".ew-row").filter(has=page.locator(".ew-block-link", has_text="Block 3 "))
     slot.locator(".ew-block-link").click()
-    convert = panel.get_by_role("button", name="Convert to " + target, exact=True)
-    convert.click()
+    _open_block_action(page, "Convert to " + target)
     review(page, direct=True)
     dismiss(page)
     assert current(page) == original
 
-    convert.click()
+    _open_block_action(page, "Convert to " + target)
     _check_and_apply(page, original, converted, direct=True)
     assert display_page.bodies("/api/modify")[-1]["modifications"] == [{
         "type": "edit_list", "params": {"group": "extension", "action": "to-" + target.lower(), "block": 3},
     }]
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [None, 2, 3]
-    reset = slot.get_by_role("button", name="Reset block", exact=True)
-    reset.click()
+    reset = slot.locator('select[aria-label="More…"] option', has_text="Reset block")
+    _ext_more(slot, "Reset block")
     _check_and_apply(page, converted, original, direct=True)
     assert reset.count() == 0 and not display_page.bodies("/api/write")
 
@@ -1582,11 +1633,13 @@ def test_conversion_keeps_non_timing_data_safe(display_page):
     original = _edid(_cta("41 10"))
     page = start(display_page, original)
     view(page, "extensions")
-    page.get_by_role("button", name="Convert to VTB", exact=True).click()
-    dialog(page).locator(".ew-error:visible", has_text="VTB cannot carry CTA data blocks").wait_for()
-    assert not dialog(page).get_by_role("button", name="Apply changes", exact=True).is_visible()
-    dismiss(page)
-    assert current(page) == original and not display_page.bodies("/api/write")
+    panel = page.locator("#organizer")
+    assert "Convert to VTB unavailable: Block contains CTA data blocks." in panel.inner_text()
+    _open_details(panel, "Block actions…")
+    conv = panel.get_by_role("button", name="Convert to VTB", exact=True)
+    assert conv.is_disabled() and "CTA data blocks" in (conv.get_attribute("title") or "")
+    assert current(page) == original
+    assert not display_page.bodies("/api/modify") and not display_page.bodies("/api/write")
 
 
 @pytest.mark.parametrize("fmt", ["inf", "dat"])
@@ -1597,8 +1650,7 @@ def test_copy_extensions_reviews_all_rows_and_keeps_local_reset_targets(display_
     expected = _edid(_cta("41 10 65 03 0c 00 10 00"), last)
     page = start(display_page, original)
     origin = page.evaluate("EDIDWIZ.workspace.snapshot().origin")
-    copy = page.get_by_role("button", name="Copy extensions", exact=True)
-    copy.click()
+    _open_import_item(page, "Copy extensions")
     upload = dialog(page).get_by_label("Extension-only INF or DAT file")
     assert upload.get_attribute("accept") == ".inf,.dat"
     if fmt == "inf":
@@ -1614,12 +1666,12 @@ def test_copy_extensions_reviews_all_rows_and_keeps_local_reset_targets(display_
     _check_and_apply(page, original, expected)
     assert page.evaluate("EDIDWIZ.workspace.snapshot().origin") == origin
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [1, 2]
-    copy.click()
+    _open_import_item(page, "Copy extensions")
     page.locator("#warning-text", has_text="unedited original").wait_for(state="attached")
     assert not dialog(page).count() and current(page) == expected
     assert len(display_page.bodies("/api/import")) == 2
     view(page, "extensions")
-    page.get_by_role("button", name="Reset block", exact=True).first.click()
+    _ext_more(page.locator("#organizer .ew-row").filter(has=page.locator(".ew-block-link")).first, "Reset block")
     _check_and_apply(page, expected, _edid(local, last), direct=True)
     assert not display_page.bodies("/api/write")
 
@@ -1628,10 +1680,10 @@ def _open_indexed_copy(page, single, rows, fmt="inf"):
     if single:
         view(page, "extensions")
         page.locator("#organizer .ew-block-link").first.click()
-        page.get_by_role("button", name="Copy from INF", exact=True).click()
+        _open_block_action(page, "Copy from INF")
         label = "Extension INF file"
     else:
-        page.get_by_role("button", name="Copy extensions", exact=True).click()
+        _open_import_item(page, "Copy extensions")
         label = "Extension-only INF or DAT file"
     dialog(page).get_by_label(label).set_input_files({
         "name": "rows." + fmt, "mimeType": "text/plain", "buffer": rows,
@@ -1702,23 +1754,25 @@ def test_original_only_imports_refuse_changed_reset_targets_even_with_identical_
     view(page, "extensions")
     slots = page.locator("#organizer .ew-row").filter(has=page.locator(".ew-block-link"))
     slots.first.locator('button[aria-label$=" down"]').click()
-    assert "Only the original blocks used for Reset will change" in review(page, direct=True)
+    assert "Only saved extension restore points will change" in review(page, direct=True)
     accept(page)
     assert current(page) == original
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [2, 1]
     view(page, "timings")
     for label in ("Copy extensions", "Resolve defaults"):
-        page.get_by_role("button", name=label, exact=True).click()
+        _open_import_item(page, label)
         assert not dialog(page).count()
         page.locator("#warning-text", has_text="unedited original").wait_for(state="attached")
     page.locator("#mode-toggle-quick").click()
-    page.locator("#guided-body-3").wait_for()
-    assert page.locator("#guided-note-3").inner_text() == "Edited copy"
-    assert "EDID bytes are unchanged" in page.locator("#guided-review-text").inner_text()
+    page.locator("#guided-delivery-bar").wait_for()
+    assert page.locator("#guided-tasks-note").inner_text() == "Edited copy"
+    assert page.locator("#guided-bar-status").inner_text() == "Original blocks updated"
+    expected_reason = "Change a setting to enable testing and installation." if live else "This file is offline"
+    assert expected_reason in page.locator("#guided-delivery-reason").inner_text()
     assert page.locator("#guided-trial-btn").is_disabled() and page.locator("#guided-persist-btn").is_disabled()
     assert not page.evaluate("EDIDWIZ.workspace.snapshot().data.review.changed")
     if live:
-        page.locator("#review-file-btn").click()
+        browser_workspace.open_header_menu_item(page, "#review-file-btn")
         page.locator("#warning-text", has_text="before reviewing a complete file").wait_for(state="attached")
     page.locator("#guided-preview-btn").click()
     page.locator("#modal-body", has_text="EDID bytes are unchanged").wait_for()
@@ -1730,7 +1784,7 @@ def test_original_only_imports_refuse_changed_reset_targets_even_with_identical_
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [1, 2]
     assert current(page) == original and not page.evaluate("EDIDWIZ.workspace.hasEdits()")
     if live:
-        page.locator("#review-file-btn").click()
+        browser_workspace.open_header_menu_item(page, "#review-file-btn")
         page.locator("#review-file-input").wait_for()
         page.locator("#modal-close").click()
     assert not display_page.bodies("/api/import") and not display_page.bodies("/api/write")
@@ -1738,6 +1792,8 @@ def test_original_only_imports_refuse_changed_reset_targets_even_with_identical_
 
 
 def test_copy_extensions_cannot_replace_pending_live_fields(display_page):
+    from tests.test_web_workspace import apply_field
+
     original = _edid(_cta("42 04 10"))
     display_page.devices[PORT] = original
     page = start(display_page, original, live=True)
@@ -1750,16 +1806,13 @@ def test_copy_extensions_cannot_replace_pending_live_fields(display_page):
         return pendingCopy.data.origin;
     }""", rows)
     assert reviewed == origin
-    view(page, "fields")
-    page.locator("#mod-gamma").fill("2.30")
-    assert page.evaluate("EDIDWIZ.workspace.hasPending()")
-    assert page.evaluate("() => EDIDWIZ.workspace.commit(pendingCopy).then(() => false, () => true)")
-    assert page.evaluate("() => EDIDWIZ.workspace.prepareExtensions(donor).then(() => false, () => true)")
     view(page, "timings")
-    page.get_by_role("button", name="Copy extensions", exact=True).click()
-    page.locator("#warning-text", has_text="pending fields").wait_for(state="attached")
-    assert not dialog(page).count() and page.locator("#mod-gamma").input_value() == "2.30"
-    assert current(page) == original and page.evaluate("EDIDWIZ.workspace.snapshot().origin") == origin
+    apply_field(page, "gamma", "2.30")
+    edited = current(page)
+    assert edited != original
+    assert page.evaluate("() => EDIDWIZ.workspace.commit(pendingCopy).then(() => false, () => true)")
+    assert current(page) == edited
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().origin") == origin
     assert len(display_page.bodies("/api/import")) == 1 and not display_page.bodies("/api/write")
 
 
@@ -1814,7 +1867,6 @@ def test_copy_from_inf_reviews_selected_block_and_preserves_local_data(display_p
     edited = _edid(_cta(""), local)
     assert current(page) == edited
     slots.nth(1).locator(".ew-block-link").click()
-    copy = page.get_by_role("button", name="Copy from INF", exact=True)
 
     def choose(index):
         row = f'HKR,EDID_OVERRIDE,"{index}",0x01,{incoming.hex(",")}\r\n'
@@ -1822,7 +1874,7 @@ def test_copy_from_inf_reviews_selected_block_and_preserves_local_data(display_p
             "name": "extension.inf", "mimeType": "text/plain", "buffer": row.encode("ascii"),
         })
 
-    copy.click()
+    _open_block_action(page, "Copy from INF")
     assert "cannot verify the source display" in dialog(page).inner_text()
     steps = len(display_page.bodies("/api/modify"))
     choose(1)
@@ -1838,12 +1890,12 @@ def test_copy_from_inf_reviews_selected_block_and_preserves_local_data(display_p
     dismiss(page)
     assert current(page) == edited
 
-    copy.click()
+    _open_block_action(page, "Copy from INF")
     choose(2)
     expected = _edid(_cta(""), _cta("41 10 65 03 0c 00 10 00"))
     _check_and_apply(page, edited, expected)
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [1, 2]
-    slots.nth(1).get_by_role("button", name="Reset block", exact=True).click()
+    _ext_more(slots.nth(1), "Reset block")
     _check_and_apply(page, expected, edited, direct=True)
     assert not display_page.bodies("/api/write")
 
@@ -1899,7 +1951,9 @@ def test_y420_slot_new_list_reviews_separate_record_and_cancels_cleanly(display_
     if embedded:
         panel.locator("details:not([open]) > summary", has_text="CTA collection").first.click()
     for commit in (False, True):
-        page.get_by_label("CTA controls…", exact=True).select_option(label="4:2:0-only TV resolutions")
+        browser_workspace.select_option_matching(
+            page.get_by_label("CTA controls…", exact=True), "4:2:0-only TV resolutions",
+        )
         assert dialog(page).locator('[data-field="create"]:visible').count() == 0
         set_field(page, "vics", "96,4")
         set_field(page, "native_vics", "4")
@@ -2023,7 +2077,7 @@ def test_cta_destination_picker_and_row_add_review_the_requested_list(display_pa
 
     def choose():
         label = "Add audio format" if audio else "Add video mode"
-        collection().get_by_label("CTA controls…", exact=True).select_option(label=label)
+        browser_workspace.select_option_matching(collection().get_by_label("CTA controls…", exact=True), label)
         menu = dialog(page).get_by_label("Destination list", exact=True)
         assert menu.locator("option").evaluate_all("items => items.map(i => i.value)") == ["", "new", "0", "2"]
         return menu
@@ -2073,7 +2127,7 @@ def test_change_of_cta_destination_during_preview_invalidates_the_reply(display_
     page = start(display_page, original)
     view(page, "extensions")
     page.locator("#organizer .ew-block-link").first.click()
-    page.get_by_label("CTA controls…", exact=True).select_option(label="Add video mode")
+    browser_workspace.select_option_matching(page.get_by_label("CTA controls…", exact=True), "Add video mode")
     set_field(page, "vic", 19)
     set_field(page, "list_target", 0)
     display_page.delay.add("/api/modify")
@@ -2096,19 +2150,22 @@ def test_fields_panel_uses_the_same_cta_list_destinations(display_page):
     video = "42 10 13 23 11 04 10 41 04 23 39 04 20"
     original = document(initial)
     page = start(display_page, original)
-    view(page, "fields")
-    page.locator("#mod-add-video-btn").click()
-    page.locator("#mod-video-vic").select_option("19")
-    page.locator("#mod-video-destination select").select_option("0")
-    page.locator("#mod-video-add-confirm").click()
-    page.locator("#diff-apply-btn").click()
-    page.locator("#workspace-dirty").wait_for(state="hidden")
+    view(page, "extensions")
+    menu = page.get_by_label("CTA controls…", exact=True)
+    browser_workspace.select_option_matching(menu, "Add video mode")
+    set_field(page, "vic", 19)
+    set_field(page, "list_target", "0")
+    review(page)
+    accept(page)
     assert current(page) == document(video)
-    page.locator("#mod-add-audio-btn").click()
-    page.locator("#mod-audio-destination select").select_option("new")
-    page.locator("#mod-audio-add-confirm").click()
-    page.locator("#diff-apply-btn").click()
-    page.locator("#workspace-dirty").wait_for(state="hidden")
+    browser_workspace.select_option_matching(menu, "Add audio format")
+    set_field(page, "list_target", "new")
+    set_field(page, "format_code", 1)
+    set_field(page, "channels", 2)
+    set_field(page, "sample_rates_khz", "44.1, 48")
+    set_field(page, "bit_depths", "16")
+    review(page)
+    accept(page)
     assert current(page) == document(video + " 23 09 06 01")
     assert not display_page.bodies("/api/write")
 
@@ -2146,7 +2203,7 @@ def test_mixed_cta_destination_stays_local_after_cancel_and_late_preview(display
             section = panel.locator(".ew-record").filter(has_text="CTA collection").last
             section.locator("summary").first.click()
         label = "Add audio format" if audio else "Add video mode"
-        section.get_by_label("CTA controls…", exact=True).select_option(label=label)
+        browser_workspace.select_option_matching(section.get_by_label("CTA controls…", exact=True), label)
         d = dialog(page)
         source = "Block 2 · DisplayID 2.0 · CTA in record 2" if nested else "Block 1 · CTA-861"
         assert d.locator("header small").inner_text() == source
@@ -2161,7 +2218,7 @@ def test_mixed_cta_destination_stays_local_after_cancel_and_late_preview(display
     def choose(nested):
         menu = open_menu(nested)
         menu.select_option(str(slot))
-        set_field(page, "position", 0)
+        set_field(page, "position", 1)
         if audio:
             for field, value in (("format_code", 1), ("channels", 2), ("sample_rates_khz", 48), ("bit_depths", 16)):
                 set_field(page, field, value)

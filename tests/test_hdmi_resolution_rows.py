@@ -136,8 +136,14 @@ def _open(page, label="HDMI resolutions"):
     closed = page.locator("#organizer details:not([open]) > summary", has_text="CTA collection")
     if closed.count():
         closed.first.click()
-    page.get_by_label("Edit…", exact=True).select_option(label=label)
+    page.get_by_label("Edit section…", exact=True).select_option(label=label)
     return dialog(page)
+
+
+def _open_details(d, summary_text):
+    summary = d.locator("details:not([open]) > summary", has_text=summary_text)
+    if summary.count():
+        summary.first.click()
 
 
 @pytest.mark.e2e
@@ -169,26 +175,35 @@ def test_expert_unknown_latency_edits_selected_slots_and_preserves_video(display
 def test_fields_clearing_latency_distinguishes_zero_ms_and_unsupported(display_page):
     source = _panel(1, 2, 4, latencies="01 fb ff 1a")
     page = start(display_page, source)
-    view(page, "fields")
-    video, audio, i_video, i_audio = [
-        page.locator("#mod-lat-" + name) for name in ("video", "audio", "i-video", "i-audio")
-    ]
-    assert [field.input_value() for field in (video, audio, i_video, i_audio)] == ["0", "500", "", "50"]
-    video.fill("")
-    audio.fill("0")
-    i_audio.fill("")
-    page.locator("#mod-preview-btn").click()
-    apply = page.locator("#diff-apply-btn")
-    apply.wait_for()
+    view(page, "extensions")
+    page.locator("#organizer .ew-block-link").first.click()
+    page.locator("#organizer .ew-record").filter(has_text="HDMI").get_by_role("button", name="Edit", exact=True).click()
+    d = dialog(page)
+    keys = ("video", "audio", "interlaced_video", "interlaced_audio")
+    modes = [d.locator(f"[data-field={name}_latency_mode]") for name in keys]
+    values = [d.locator(f"[data-field={name}_ms]") for name in keys]
+    assert [m.input_value() for m in modes] == ["value", "value", "unsupported", "value"]
+    assert [v.input_value() for v in values] == ["0", "500", "", "50"]
+    modes[0].select_option("unknown")
+    values[1].fill("0")
+    modes[3].select_option("unknown")
+    review(page)
     assert current(page) == source
     assert display_page.bodies("/api/modify")[-1]["modifications"] == [{
         "type": "set_hdmi_latency", "extension": 1,
-        "params": {"unknown": ["video", "interlaced_audio"], "audio_ms": 0},
+        "params": {
+            "record_index": 1, "include": True, "include_interlaced": True,
+            "audio_ms": 0, "unknown": ["video", "interlaced_audio"],
+        },
     }]
-    apply.click()
-    page.locator("#workspace-dirty").wait_for(state="hidden")
+    accept(page)
     assert current(page) == _panel(1, 2, 4, latencies="00 01 ff 00")
-    assert [field.input_value() for field in (video, audio, i_video, i_audio)] == ["", "0", "", ""]
+    page.locator("#organizer .ew-record").filter(has_text="HDMI").get_by_role("button", name="Edit", exact=True).click()
+    d = dialog(page)
+    assert [d.locator(f"[data-field={name}_latency_mode]").input_value() for name in keys] == [
+        "unknown", "value", "unsupported", "unknown",
+    ]
+    assert [d.locator(f"[data-field={name}_ms]").input_value() for name in keys] == ["", "0", "", ""]
     assert not display_page.bodies("/api/write") and not display_page.errors
 
 
@@ -234,6 +249,7 @@ def test_hdmi_resolution_rows_keep_manual_codes_and_require_draft_consent(displa
     page.locator("#organizer .ew-block-link").first.click()
     d = _open(page)
     add = d.get_by_label("Add HDMI resolution", exact=True)
+    _open_details(d, "Edit numeric code list")
     whole = d.locator("[data-field=vics]")
     whole.fill("1, ")
     assert not add.count() and whole.input_value() == "1, "
@@ -245,6 +261,7 @@ def test_hdmi_resolution_rows_keep_manual_codes_and_require_draft_consent(displa
     d.get_by_role("button", name="Review changes").click()
     assert "codes 1-4" in d.locator(".ew-error:visible").inner_text()
     assert current(page) == source
+    _open_details(d, "Compatibility / offline draft options")
     set_field(page, "allow_unassigned", "true")
     assert "Unknown HDMI VIC 0" in review(page)
     accept(page, draft=True)
@@ -269,6 +286,7 @@ def test_hdmi_resolution_repeats_require_consent_and_repair_by_slot(display_page
     d = _open(page)
     add = d.get_by_label("Add HDMI resolution", exact=True)
     assert add.locator('option[value="1"]').is_disabled()
+    _open_details(d, "Compatibility / offline draft options")
     set_field(page, "allow_repeats", "true")
     add.select_option("1")
     add.select_option("255")
@@ -298,6 +316,7 @@ def test_hdmi_resolution_packing_is_a_separate_choice_on_each_edit(display_page)
     view(page, "extensions")
     page.locator("#organizer .ew-block-link").first.click()
     d = _open(page)
+    _open_details(d, "Compatibility / offline draft options")
     assert "Pack optional HDMI fields for CRU" in d.inner_text() and "DSC group" not in d.inner_text()
     assert d.locator("[data-field=cru_packing]").input_value() == ""
     d.get_by_label("Remove HDMI resolution 1").click()
@@ -343,6 +362,7 @@ def test_hdmi_resolution_add_requires_the_named_cta_mode(display_page):
     page.locator("#organizer .ew-block-link").first.click()
     d = _open(page)
     d.get_by_label("Add HDMI resolution", exact=True).select_option("2")
+    _open_details(d, "Compatibility / offline draft options")
     set_field(page, "allow_unassigned", "true")
     d.get_by_role("button", name="Review changes").click()
     error = d.locator(".ew-error:visible").inner_text()

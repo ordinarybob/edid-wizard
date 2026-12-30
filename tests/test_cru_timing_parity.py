@@ -387,6 +387,13 @@ def test_manual_rate_drivers_and_qft_carry_the_edited_signal(display_page, clock
     assert expert.current(page) == original
 
 
+def _open_timing_list(page):
+    details = page.locator("#wizard-dialog details.wiz-advanced")
+    if details.get_attribute("open") is None:
+        details.locator("> summary").click()
+    return page.locator("#wiz-timing-list")
+
+
 @pytest.mark.e2e
 @pytest.mark.parametrize("wizard", [False, True], ids=["expert", "wizard"])
 def test_switch_from_preset_keeps_calculated_geometry_and_clock(display_page, wizard):
@@ -397,7 +404,7 @@ def test_switch_from_preset_keeps_calculated_geometry_and_clock(display_page, wi
         original = browser_workspace.display_with_cta_timing()
         page = expert.start(display_page, original)
         guided._launch(display_page, "custom-resolution")
-        page.locator("#wiz-timing-list").select_option("1")
+        _open_timing_list(page).select_option("1")
         page.locator("#wiz-timing-action").select_option("replace-0")
         for name, value in (("width", 1280), ("height", 720), ("refresh", 60)):
             page.locator("#wiz-" + name).fill(str(value))
@@ -527,11 +534,12 @@ def test_impossible_scan_change_keeps_the_previous_form(display_page):
 
 @pytest.mark.e2e
 def test_guided_manual_scan_converts_a_low_frame_rate_and_back(display_page):
+    from tests import test_organizer_browser as expert
     from tests import test_wizards_browser as guided
 
-    display_page.upload(browser_workspace.display_with_cta_timing())
+    expert.start(display_page, browser_workspace.display_with_cta_timing())
     page = guided._launch(display_page, "custom-resolution")
-    page.locator("#wiz-timing-list").select_option("1")
+    _open_timing_list(page).select_option("1")
     page.locator("#wiz-timing-action").select_option("replace-0")
     page.locator(".wiz-chip").first.click()
     page.locator("#wiz-method").select_option("automatic-hdtv")
@@ -580,7 +588,7 @@ def test_qft_browser_review_and_export_match_example(display_page, lg_g4_raw, wi
     page = expert.start(display_page)
     if wizard:
         guided._launch(display_page, "custom-resolution")
-        page.locator("#wiz-timing-list").select_option("2")
+        _open_timing_list(page).select_option("2")
         page.locator("#wiz-timing-action").select_option("append")
         page.locator("#wiz-method").select_option("manual-vtotal")
         page.locator(".wiz-chip").first.click()
@@ -593,7 +601,13 @@ def test_qft_browser_review_and_export_match_example(display_page, lg_g4_raw, wi
         assert page.locator("#wiz-clock-mode").input_value() == "adjust"
         guided._review(display_page)
         assert "297000 kHz" in page.locator(".wiz-summary").inner_text()
-        guided._commit(display_page)
+        before_modify = len(display_page.bodies("/api/modify"))
+        digests = page.locator("#wiz-review .workspace-digest").all_text_contents()
+        page.locator("#wiz-next").click()
+        page.locator("#wizard-dialog").wait_for(state="hidden")
+        assert page.evaluate("EDIDWIZ.workspace.snapshot().data.review.sha256") in digests
+        assert len(display_page.bodies("/api/modify")) == before_modify
+        assert not display_page.bodies("/api/write") and not display_page.bodies("/api/persist")
     else:
         expert.select_did(page)
         expert.control(page, "program_timing").first.click()
@@ -612,7 +626,7 @@ def test_qft_browser_review_and_export_match_example(display_page, lg_g4_raw, wi
         expert.accept(page)
     expected = edit_document(lg_g4_raw, json.loads(EXAMPLE.read_text(encoding="utf-8"))).raw
     assert expert.current(page) == expected
-    page.locator("#mod-export-btn").click()
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
     with page.expect_download() as download:
         page.locator("#export-download").click()
     assert download.value.path().read_bytes() == expected

@@ -1,7 +1,7 @@
 /* Field help shared by the editor, change review and guided tasks. */
 "use strict";
 
-const HDMI_VRR_OFF = "Turning HDMI VRR off also clears CinemaVRR (24p movie cadence switching), Negative M VRR (downward frame-rate smoothing), and Quick Media Switching (QMS / seamless refresh switching). M Delta and Fast VActive (FVA) stay unchanged.";
+const HDMI_VRR_OFF = "Turning HDMI VRR off also clears Cinema VRR, Negative M VRR, QMS and both QMS TFR flags (QMS TFR Min and QMS TFR Max). M Delta and FVA stay unchanged.";
 
 window.TOOLTIPS = {
     "manufacturer_id": {

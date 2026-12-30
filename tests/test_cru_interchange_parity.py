@@ -1223,6 +1223,14 @@ def test_cli_copy_includes_local_text_only_and_obeys_preview(tmp_path: Path, cap
     assert dst.read_bytes() == _edid() and src.read_bytes() == _dat(donor)
 
 
+def _open_organizer_menu(page, label):
+    details = page.locator("#organizer details.ew-menu").filter(
+        has=page.locator("> summary", has_text=label),
+    )
+    if details.get_attribute("open") is None:
+        details.locator("> summary").click()
+
+
 @pytest.mark.e2e
 def test_resolution_set_snapshot_review_restore_and_clear(display_page):
     from tests import test_organizer_browser as expert
@@ -1251,6 +1259,7 @@ def test_resolution_set_snapshot_review_restore_and_clear(display_page):
         page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=raw.hex())
 
     def assert_empty():
+        _open_organizer_menu(page, "Import / Copy / Plan…")
         copy.wait_for()
         assert not page.locator("#paste-resolution-set:visible:enabled, #clear-resolution-set:visible:enabled").count()
 
@@ -1258,6 +1267,7 @@ def test_resolution_set_snapshot_review_restore_and_clear(display_page):
     assert page.get_by_role("button", name="Copy from file", exact=True).is_visible()
     apply("remove_display_descriptor", slot=2)
     assert expert.current(page) == copied
+    _open_organizer_menu(page, "Import / Copy / Plan…")
     copy.click()
     apply("remove_display_descriptor", slot=1)
     assert expert.current(page) != copied
@@ -1299,7 +1309,7 @@ def test_resolution_set_snapshot_review_restore_and_clear(display_page):
             assert expert.current(page) == before
     assert expert.current(page) == expected
 
-    page.locator("#history-btn").click()
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     rows = page.locator("#history-drawer[open] article")
     assert rows.count() == 2
     rows.last.get_by_text("Review and restore", exact=True).click()
@@ -1310,6 +1320,7 @@ def test_resolution_set_snapshot_review_restore_and_clear(display_page):
     clear.click()
     assert_empty()
     assert expert.current(page) == before
+    _open_organizer_menu(page, "Import / Copy / Plan…")
     copy.click()
     clear.wait_for()
     assert clear.is_enabled()
@@ -1328,6 +1339,7 @@ def test_browser_copy_matches_source_inclusion_only_after_review(display_page: b
 
     page = expert.start(display_page, _edid())
     donor = _edid(descriptors=_NAME.replace(b"Local", b"Other") + _DUMMY * 2, foreign=True)
+    _open_organizer_menu(page, "Import / Copy / Plan…")
     expert.control(page, "copy_resolutions").click()
     dialog = expert.dialog(page)
     dialog.locator('input[type="file"]').set_input_files({
@@ -1374,14 +1386,14 @@ def test_reset_follows_a_moved_extension_after_editing(
 
     def change(number, after):
         slot(number).locator(".ew-block-link").click()
-        panel.get_by_label("Record…", exact=True).select_option(label="Edit raw bytes")
+        panel.get_by_label("Record…", exact=True).select_option(label="Edit hex bytes")
         expert.set_field(page, "wire", "41 1f")
         expert._check_and_apply(page, expected, after)
 
     def reset(number, before):
-        slot(number).get_by_role("button", name="Reset block", exact=True).click()
+        slot(number).locator('select[aria-label="More…"]').select_option(label="Reset block")
         expert._check_and_apply(page, before, expected, direct=True)
-        assert not slot(number).get_by_role("button", name="Reset block", exact=True).count()
+        assert not slot(number).locator('select[aria-label="More…"] option', has_text="Reset block").count()
 
     position = 1 + len(prefix)
     changed_b = _edid(*prefix, edited, a)
@@ -1394,7 +1406,7 @@ def test_reset_follows_a_moved_extension_after_editing(
         reset(3, changed_a)
     else:
         # Undo the reset via History, then reset B again from the restored edit.
-        page.locator("#history-btn").click()
+        browser_workspace.open_header_menu_item(page, "#history-btn")
         entries = page.locator("#history-drawer[open] article")
         entries.nth(1).get_by_text("Review and restore", exact=True).click()
         page.locator("#diff-apply-btn").click()
@@ -1419,12 +1431,12 @@ def test_reset_block_after_cross_type_paste_uses_the_original_slot(
     page = expert.start(display_page, _edid(incoming, foreign=True))
     expert.view(page, "extensions")
     panel = page.locator("#organizer")
-    panel.get_by_role("button", name="Copy", exact=True).click()
+    panel.locator('select[aria-label="More…"]').first.select_option(label="Copy block")
     display_page.upload(original)
     page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=original.hex())
     expert.view(page, "extensions")
     slot = panel.locator(".ew-row").filter(has=page.locator(".ew-block-link", has_text="Block 2 ·"))
-    slot.get_by_role("button", name="Paste here").click()
+    slot.locator('select[aria-label="More…"]').select_option(label="Paste here")
     expert._check_and_apply(page, original, _edid(pasted_map, incoming, _cta("41 10"), _cta("41 1f")), direct=True)
 
     # The first reference selects the base DTD. The second selects VIC 4 in the pasted block.
@@ -1441,11 +1453,11 @@ def test_reset_block_after_cross_type_paste_uses_the_original_slot(
     before = identity + pasted_map + incoming + b"".join(siblings)
     assert expert.current(page) == before
     slot.locator(".ew-block-link").click()
+    _open_organizer_menu(page, "Block actions…")
     menu = page.get_by_label("Data blocks list actions", exact=True)
     assert menu.is_visible()
     assert "Reset list" not in menu.locator("option").all_text_contents()
-    reset = slot.get_by_role("button", name="Reset block", exact=True)
-    reset.click()
+    slot.locator('select[aria-label="More…"]').select_option(label="Reset block")
     if reference == "e20f01":
         error = expert.dialog(page).locator(".ew-error:visible")
         assert "redirect" in error.inner_text()
@@ -1454,7 +1466,7 @@ def test_reset_block_after_cross_type_paste_uses_the_original_slot(
     else:
         expected = identity + original_map + vtb + b"".join(siblings)
         expert._check_and_apply(page, before, expected, direct=True)
-        assert not reset.count()
+        assert not slot.locator('select[aria-label="More…"] option', has_text="Reset block").count()
     assert display_page.bodies("/api/modify")[-1]["modifications"] == [{
         "type": "edit_list",
         "params": {"group": "extension", "action": "reset", "source": original.hex(),
@@ -1474,12 +1486,12 @@ def test_extension_clipboard_survives_file_switch_and_can_be_cleared(
     page = expert.start(display_page, donor)
     expert.view(page, "extensions")
     panel = page.locator("#organizer")
-    panel.get_by_role("button", name="Copy", exact=True).click()
+    panel.locator('select[aria-label="More…"]').first.select_option(label="Copy block")
     display_page.upload(target)
     page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=target.hex())
     expert.view(page, "extensions")
     assert panel.get_by_text("from Other panel").is_visible()
-    panel.get_by_role("button", name="Paste here").click()
+    panel.locator('select[aria-label="More…"]').first.select_option(label="Paste here")
     summary = expert.review(page, direct=True)
     assert expert.current(page) == target
     expected = _edid(_cta("41 10"))
@@ -1491,5 +1503,6 @@ def test_extension_clipboard_survives_file_switch_and_can_be_cleared(
     expert.dismiss(page)
     assert expert.current(page) == expected
     panel.get_by_role("button", name="Clear copy").click()
-    assert not panel.get_by_role("button", name="Paste here").count()
+    assert not panel.get_by_role("button", name="Paste as new").count()
+    assert not panel.locator('select[aria-label="More…"] option', has_text="Paste here").count()
     assert not display_page.bodies("/api/write")

@@ -4,6 +4,7 @@ window.registerWizard({
     title: "Limit refresh rate",
     reviewTitle: "the refresh cap",
     description: "Remove higher refresh rates from timing lists and VRR.",
+    autoPreview: true,
     checkEligibility() {
         return "";
     },
@@ -110,15 +111,25 @@ window.registerWizard({
                 maximum.focus();
             });
         }
+        const strictBox = document.createElement("input");
+        strictBox.type = "checkbox";
+        strictBox.id = "wiz-strict-cap";
+        const strictLabel = document.createElement("label");
+        strictLabel.className = "wiz-check";
+        strictLabel.append(strictBox, " Exact Hz limit (remove fractional rates slightly above the cap)");
+        box.append(strictLabel);
         add(box, "p", "A cap can change which mode is preferred. At least one usable timing must remain.", "wiz-help");
 
         return {
             collect() {
-                return [{type: "cap_refresh", params: {max_hz: read(maximum)}}];
+                const params = {max_hz: read(maximum)};
+                if (strictBox.checked) params.strict = true;
+                return [{type: "cap_refresh", params}];
             },
             summarize(parent, result, steps) {
                 const cap = steps[0].params.max_hz;
-                if (!result.modes.length || result.modes.some(m => !(m.signal.ceiling_hz < cap + 0.5))) {
+                const strict = Boolean(steps[0].params.strict);
+                if (!result.modes.length || result.modes.some(m => strict ? !(m.signal.ceiling_hz <= cap) : !(m.signal.ceiling_hz < cap + 0.5))) {
                     throw new Error("The reviewed timing list does not satisfy this cap. "
                         + "Cancel and reopen Limit refresh rate to review the current EDID.");
                 }

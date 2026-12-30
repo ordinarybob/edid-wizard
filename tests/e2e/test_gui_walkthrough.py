@@ -38,19 +38,24 @@ def test_launch_link_login_and_all_required_web_assets(display_page, monkeypatch
     with page.expect_response("**/api/login") as result, page.expect_response("**/static/strings.json") as labels:
         page.evaluate("token => location.hash = 'token=' + encodeURIComponent(token)", token)
     assert result.value.status == 200
-    page.locator("#guided-heading-1").wait_for()
+    page.locator("#guided-home-heading").wait_for()
     assert page.url == ORIGIN + "/"
     assert token not in page.content()
     assert not page.evaluate("token => [localStorage,sessionStorage].some(s=>JSON.stringify(s).includes(token))", token)
     assert "script-src" in login.headers["content-security-policy"]
     assert page.locator("#persist-status-bar .status-cell").count() == 4
-    assert page.locator(".guided-step").evaluate_all("els => els.map(e => e.dataset.step)") == list("12345")
+    assert page.locator("#guided-home > section").evaluate_all("els => els.map(e => e.id)") == [
+        "guided-source-section",
+        "guided-tasks-section",
+        "guided-inline-panel",
+        "guided-delivery-bar",
+    ]
     assert page.locator("#mode-toggle-quick").get_attribute("aria-pressed") == "true"
     assert page.locator("#mode-toggle-expert").get_attribute("aria-pressed") == "false"
     display.read()
     page.locator('#persist-status-bar[data-state-label="loaded_only"]').wait_for()
     assert page.locator("#status-active").inner_text() == "Matches browser copy"
-    assert display.bodies("/api/persist-status")[-1]["connector"] == PORT
+    assert display.bodies("/api/installations/status")[-1]["connector"] == PORT
     assert labels.value.status == 200
     assert page.locator("#status-summary-headline").text_content() == labels.value.json()["loaded_only"]["headline"]
     assert not display.errors
@@ -58,14 +63,14 @@ def test_launch_link_login_and_all_required_web_assets(display_page, monkeypatch
 
 
 @pytest.mark.parametrize(
-    ("selector", "operation"),
+    ("section_label", "operation"),
     [
-        ("#mod-dtd-list", "remove_detailed_timing"),
-        ("#mod-video-list", "remove_video_mode"),
-        ("#mod-audio-list", "remove_audio_format"),
+        ("detailed", "remove_detailed_timing"),
+        ("TV resolutions", "remove_video_mode"),
+        ("Audio formats", "remove_audio_format"),
     ],
 )
-def test_expert_remove_buttons_under_csp(display_page, selector, operation):
+def test_expert_remove_buttons_under_csp(display_page, section_label, operation):
     page = display_page.page
     page.evaluate("""() => {
         window.violations = [];
@@ -76,24 +81,30 @@ def test_expert_remove_buttons_under_csp(display_page, selector, operation):
     assert page.locator("#mode-toggle-expert").get_attribute("aria-pressed") == "true"
     assert page.locator("#mode-toggle-quick").get_attribute("aria-pressed") == "false"
     assert page.locator("#mod-persist-btn").is_visible()
-    page.locator('#organizer button[data-area="fields"]').click()
-    button = page.locator(selector + " button[aria-label^='Remove ']").first
-    button.wait_for(state="attached")
-    button.evaluate("""el => {
-        const section = el.closest(".mod-section");
-        const opener = section.querySelector(".mod-section-header");
-        if (opener?.getAttribute("aria-expanded") === "false") opener.click();
-        const row = el.closest("details");
-        if (row) row.open = true;
-    }""")
-    assert button.get_attribute("onclick") is None
-    with page.expect_response("**/api/modify") as response:
-        button.click()
+    if operation == "remove_detailed_timing":
+        page.locator('#organizer button[data-area="timings"]').click()
+        menu = page.locator('#organizer [data-sec="detailed"] [data-timing-index="0"] select[aria-label="More…"]')
+        menu.wait_for(state="visible")
+        assert menu.get_attribute("onclick") is None
+        assert menu.get_attribute("onchange") is None
+        with page.expect_response("**/api/modify") as response:
+            menu.select_option(label="Remove")
+    else:
+        page.locator('#organizer button[data-area="extensions"]').click()
+        page.locator("#organizer .ew-block-link", has_text="CTA").first.click()
+        record = page.locator("#organizer .ew-record").filter(has_text=section_label).first
+        record.locator("summary").first.click()
+        button = page.locator(f'#organizer [data-operation="{operation}"]').first
+        button.wait_for(state="visible")
+        assert button.get_attribute("onclick") is None
+        with page.expect_response("**/api/modify") as response:
+            button.click()
     assert response.value.status == 200
-    page.locator("#diff-apply-btn").wait_for()
+    page.locator(".ew-dialog[open] .ew-review:visible").wait_for()
     (step,) = display_page.bodies("/api/modify")[-1]["modifications"]
     assert step["type"] == operation
     page.keyboard.press("Escape")
+    page.locator(".ew-dialog").wait_for(state="detached")
     assert not page.evaluate("EDIDWIZ.workspace.snapshot().data.review.changed")
     assert page.evaluate("violations") == []
 
@@ -125,13 +136,19 @@ def test_persistence_refusal_is_real_and_never_installs(display_page, monkeypatc
     page = display_page.page
     display_page.read()
     page.locator('#persist-status-bar[data-state-label="loaded_only"]').wait_for()
-    page.evaluate("launchWizard('cap_refresh')")
-    page.locator("#wiz-max-hz").fill("120")
-    page.locator("#wiz-next").click()
-    page.locator("#wiz-review").wait_for()
-    page.locator("#wiz-next").click()
-    page.locator("#guided-heading-4").click()
-    page.locator("#guided-persist-btn").click()
+    with page.expect_response("**/api/modify") as wiz_resp:
+        page.evaluate("launchWizard('cap_refresh')")
+    assert wiz_resp.value.status == 200
+    page.locator("#guided-inline-panel").wait_for(state="visible")
+    if page.locator("#wiz-max-hz").input_value() != "120":
+        with page.expect_response("**/api/modify") as wiz_resp:
+            page.locator("#wiz-max-hz").fill("120")
+        assert wiz_resp.value.status == 200
+    page.locator("#guided-inline-live").wait_for(state="visible")
+    page.locator("#guided-inline-apply:enabled").wait_for()
+    page.locator("#guided-inline-apply").click()
+    page.locator("#guided-inline-panel").wait_for(state="hidden")
+    page.locator("#guided-persist-btn:enabled").click()
     with page.expect_response("**/api/persist") as preflight:
         page.locator("#persist-check").click()
     assert preflight.value.status == 200
@@ -141,7 +158,7 @@ def test_persistence_refusal_is_real_and_never_installs(display_page, monkeypatc
     if method == "firmware":
         assert review["boot_targets"] == ["Rebuild /boot/test.img for Linux 6.1"]
         assert review["boot_targets"][0] in page.locator("#modal-body").inner_text()
-        assert page.locator('#modal-body dt:has-text("Bootloader recovery support") + dd').inner_text() == "No"
+        assert page.locator('#modal-body dt:has-text("Bootloader recovery menu") + dd').inner_text() == "Not verified"
     else:
         assert review["boot_targets"] == []
     with page.expect_response("**/api/persist") as refused:
@@ -155,7 +172,11 @@ def test_persistence_refusal_is_real_and_never_installs(display_page, monkeypatc
     alert = page.get_by_role("alertdialog")
     alert.wait_for()
     assert refused.value.json()["error"] in alert.inner_text()
-    alert.locator("summary").click()
+    details = alert.locator("details.guided-command")
+    if not details.evaluate("el => el.open"):
+        details.locator("summary").click()
     commands = alert.locator("code").all_inner_texts()
-    assert any(f"persist {PORT} " in line and "--dry-run" in line for line in commands)
-    assert all("--confirm" not in line for line in commands)
+    step1 = [line for line in commands if f"persist {PORT} " in line and "--dry-run" in line]
+    step2 = [line for line in commands if "--confirm" in line]
+    assert step1 and all("--confirm" not in line for line in step1)
+    assert len(step2) == 1 and "--review-sha256 DIGEST --confirm" in step2[0] and f"persist {PORT} " in step2[0]

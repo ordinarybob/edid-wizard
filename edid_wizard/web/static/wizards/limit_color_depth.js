@@ -255,6 +255,7 @@
                     dolbyNote.textContent = hasValue && val >= 12
                         ? "Optional at 12 bpc or higher. HDR10 and HLG stay intact."
                         : "Required below 12 bpc. HDR10 and HLG stay intact.";
+                    if (dolby && hasValue && val >= 12) dolby.checked = false;
                 }
                 const conflicts = hasValue ? findConflicts(val) : [];
                 conflictList.replaceChildren();

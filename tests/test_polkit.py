@@ -539,6 +539,7 @@ def test_polkit_status_and_availability_checks(tmp_path, monkeypatch):
 
     # Restore valid policy, then tamper helper permissions / replace with symlink / remove.
     policy_file.write_text(original_xml, encoding="utf-8")
+    policy_file.chmod(0o644)
     live_file = libexec_dir / LIVE_HELPER_NAME
     live_file.chmod(0o775)
     writable_helper = polkit_status(

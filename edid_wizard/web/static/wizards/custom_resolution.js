@@ -437,7 +437,7 @@
                         advanced.open = true;
                         invalid(section, "Select a destination for this timing.");
                     }
-                    if (!isAuto && !isPreview && !action.value) {
+                    if (!isAuto && !action.value) {
                         advanced.open = true;
                         invalid(action, "Select append, insert or replace.");
                     }

@@ -174,7 +174,8 @@
             else if (why === "invalidated") label = "invalidated";
             else label = "unbound";
         }
-        else if (target && !status) label = fetching ? "checking" : "status_fetch_failed";
+        else if (target && fetching) label = "checking";
+        else if (target && !status) label = "status_fetch_failed";
         else if (status?.error) label = "status_fetch_failed";
         else if (isAccessLimited(status)) label = "access_limited";
         else if (status?.service_reload_id || displayLabel === "reload_pending") label = "service_reload_pending";
@@ -635,7 +636,9 @@
             });
         document.addEventListener("edid-server-stopped", onServerStopped);
         document.addEventListener("edid-workspace-change", () => {
-            if (!isStopped()) refresh();
+            if (isStopped()) return;
+            if (["no_source", "loading", "different_connector_selected"].includes(readyReason())) render();
+            else refresh();
         });
         document.addEventListener("edid-workspace-input", () => {
             if (!isStopped()) render();

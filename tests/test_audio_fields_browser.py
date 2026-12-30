@@ -68,10 +68,11 @@ def test_fields_audio_rate_validation_and_reopen_restore_defaults(display_page):
     flags.fill("5")
     dlg.get_by_role("button", name="Cancel", exact=True).click()
     page.locator(".ew-dialog").wait_for(state="detached")
-    page.get_by_label("CTA controls…", exact=True).select_option(label="Add audio format")
+    ui.select_option_matching(page.get_by_label("CTA controls…", exact=True), "Add audio format")
     dlg = ui.dialog(page)
-    assert dlg.locator('[data-field="format_code"]').input_value() == "1"
+    assert dlg.locator('[data-field="format_code"]').input_value() == ""
     assert dlg.locator('[data-field="format_flags"]').input_value() == ""
+    dlg.locator('[data-field="format_code"]').select_option("1")
     dlg.locator('[data-field="channels"]').fill("2")
     dlg.locator('[data-field="sample_rates_khz"]').fill("44.1, 48")
     dlg.locator('[data-field="bit_depths"]').fill("16")
@@ -93,7 +94,7 @@ def test_hdmi_audio_stream_edit_cannot_clear_hidden_descriptor_bits(display_page
     assert d.locator("[data-field=channels]").input_value() == "12"
     ui.set_field(page, "max_streams", 3)
     d.get_by_role("button", name="Review changes").click()
-    d.locator(".ew-error:visible", has_text="Edit hex bytes").wait_for()
+    d.locator(".ew-error:visible", has_text="Edit raw bytes").wait_for()
     assert not d.locator(".ew-review").is_visible()
     ui.dismiss(page)
     assert ui.current(page) == original

@@ -2,6 +2,7 @@
 
 import pytest
 
+from tests import browser_workspace
 from tests import test_organizer_browser as expert
 from tests.test_cru_interchange_parity import _block, _edid
 from tests.test_list_browser import _action, _vtb_with_standard
@@ -48,7 +49,7 @@ def test_vtb_draft_add_edit_and_remove_preserve_cvt_and_base(display_page):
         "type": "set_standard_timings", "extension": 1,
         "params": {"target": "vtb", "timings": [[640, "4:3", 60]], "allow_partial_base": True},
     }
-    page.locator("#mod-export-btn").click()
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
     download = page.locator("#export-download")
     download.wait_for()
     assert download.is_disabled()

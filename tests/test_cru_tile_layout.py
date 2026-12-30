@@ -301,6 +301,17 @@ def test_cru_tile_field_limits(params):
         _changed(_original(), **params)
 
 
+def _open_tile_layout(page):
+    details = dialog(page).locator("details.ew-cru-details").filter(has_text="Compatibility layout options")
+    if details.get_attribute("open") is None:
+        details.locator("> summary").click()
+
+
+def _select_tile_control(page):
+    menu = page.get_by_label("DisplayID controls…", exact=True)
+    browser_workspace.select_option_matching(menu, "Tiled display layout")
+
+
 @pytest.mark.e2e
 @pytest.mark.parametrize(("columns", "rows", "column", "row", "label"), [
     (1, 1, 1, 1, "1 × 1"), (2, 1, 2, 1, "2 × 1 (right)"), (3, 1, 2, 1, "3 × 1 (center)"),
@@ -315,6 +326,7 @@ def test_cru_tile_row_identifies_layout_and_position(display_page, columns, rows
     record = page.locator("#organizer .ew-record", has_text="Tiled display")
     assert label in record.inner_text()
     record.get_by_role("button", name="Edit", exact=True).click()
+    _open_tile_layout(page)
     set_field(page, "tile_layout", "cru")
     assert dialog(page).locator("[data-field=column]").input_value() == str(column)
     assert dialog(page).locator("[data-field=row]").input_value() == str(row)
@@ -335,7 +347,8 @@ def test_cru_tile_creation_checks_space_without_blocking_edit(display_page, rema
     choice = menu.locator("option", has_text="Tiled display layout")
     if present or remaining >= 25:
         assert choice.is_enabled()
-        menu.select_option(label="Tiled display layout")
+        browser_workspace.select_option_matching(menu, "Tiled display layout")
+        _open_tile_layout(page)
         set_field(page, "tile_layout", "cru")
         assert dialog(page).locator("[data-field=columns]").input_value() == ("2" if present else "1")
         dismiss(page)
@@ -359,7 +372,7 @@ def test_cru_tile_uneditable_rows_keep_raw_actions(display_page, tiles, reason):
     assert reason in page.locator("#organizer").inner_text()
     assert not page.locator("#organizer [data-operation=set_displayid_tiled_topology]").count()
     record = page.locator("#organizer .ew-record", has_text="Tiled display").first
-    record.get_by_label("Record…", exact=True).select_option(label="Edit raw bytes")
+    record.get_by_label("Record…", exact=True).select_option(label="Edit hex bytes")
     assert dialog(page).locator("[data-field=wire]").input_value() == tiles[0].hex()
     dismiss(page)
     assert current(page) == raw
@@ -373,11 +386,10 @@ def test_cru_tile_review_requires_confirmation_of_header_and_tail(display_page, 
     page = start(display_page, source)
     view(page, "extensions")
     entry = page.locator("#organizer .ew-record", has_text="Tiled display")
-    entry.get_by_label("Record…", exact=True).select_option(label="Edit raw bytes")
+    entry.get_by_label("Record…", exact=True).select_option(label="Edit hex bytes")
     assert dialog(page).locator("[data-field=wire]").input_value() == tile.hex()
     dismiss(page)
-    menu = page.get_by_label("DisplayID controls…", exact=True)
-    menu.select_option(label="Tiled display layout")
+    _select_tile_control(page)
     d = dialog(page)
     assert d.locator("[data-field=tile_layout]").is_disabled()
     assert d.locator("[data-field=serial_number]").input_value() == "1"
@@ -429,7 +441,8 @@ def test_legacy_tile_keeps_capability_bits_until_cru_layout_is_selected(display_
     page = start(display_page, raw)
     view(page, "extensions")
     menu = page.get_by_label("DisplayID controls…", exact=True)
-    menu.select_option(label="Tiled display layout")
+    browser_workspace.select_option_matching(menu, "Tiled display layout")
+    _open_tile_layout(page)
     assert dialog(page).locator("[data-field=tile_layout]").input_value() == "native"
     assert "DisplayID 1.x allows a serial number of zero" in dialog(page).inner_text()
     set_field(page, "product_code", "0x3445")
@@ -439,7 +452,8 @@ def test_legacy_tile_keeps_capability_bits_until_cru_layout_is_selected(display_
     edited = payload[:16] + bytes.fromhex("45 34") + payload[18:]
     assert _payload(current(page)) == edited
 
-    menu.select_option(label="Tiled display layout")
+    browser_workspace.select_option_matching(menu, "Tiled display layout")
+    _open_tile_layout(page)
     set_field(page, "tile_layout", "cru")
     assert "Saving clears reserved tile capability bit 5" in dialog(page).inner_text()
     assert "Multiple enclosures require a pixel multiplier" in dialog(page).inner_text()
@@ -454,7 +468,7 @@ def test_cru_tile_reserved_capability_reopens_for_reviewed_repair(display_page):
     raw = _declaration_source(_section(_MODERN[0], tile))
     page = start(display_page, raw)
     view(page, "extensions")
-    page.get_by_label("DisplayID controls…", exact=True).select_option(label="Tiled display layout")
+    _select_tile_control(page)
     assert dialog(page).locator("[data-field=tile_layout]").input_value() == "cru"
     assert "Saving clears reserved tile capability bit 5" in dialog(page).inner_text()
     review(page)
@@ -469,7 +483,8 @@ def test_cru_initial_tile_marks_default_size_when_base_has_no_detailed_timing(di
     raw = checksum_block(base[:54] + _DUMMY * 4 + base[126:128]) + base[128:]
     page = start(display_page, raw)
     view(page, "extensions")
-    page.get_by_label("DisplayID controls…", exact=True).select_option(label="Tiled display layout")
+    _select_tile_control(page)
+    _open_tile_layout(page)
     set_field(page, "tile_layout", "cru")
     d = dialog(page)
     assert "default size of 1024 × 768" in d.inner_text()
@@ -487,7 +502,8 @@ def test_cru_initial_tile_preserves_nonletter_pnp_bytes_in_hex(display_page, ver
     assert parse_edid(raw).base.manufacturer_id == "@@@"
     page = start(display_page, raw)
     view(page, "extensions")
-    page.get_by_label("DisplayID controls…", exact=True).select_option(label="Tiled display layout")
+    _select_tile_control(page)
+    _open_tile_layout(page)
     set_field(page, "tile_layout", "cru")
     d = dialog(page)
     assert "Invalid base manufacturer ID" in d.inner_text()
@@ -502,7 +518,8 @@ def test_cru_initial_tile_uses_height_of_one_interlaced_field(display_page):
     origin = checksum_block(base[:54] + _INTERLACED + base[72:128]) + base[128:]
     page = start(display_page, origin)
     view(page, "extensions")
-    page.get_by_label("DisplayID controls…", exact=True).select_option(label="Tiled display layout")
+    _select_tile_control(page)
+    _open_tile_layout(page)
     set_field(page, "tile_layout", "cru")
     d = dialog(page)
     assert d.locator("[data-field=tile_width]").input_value() == "1920"
@@ -519,20 +536,21 @@ def test_cru_tile_editor_create_reopen_and_fix(display_page, version):
     page = start(display_page, origin)
     view(page, "extensions")
     menu = page.get_by_label("DisplayID controls…", exact=True)
-    menu.select_option(label="Tiled display layout")
+    browser_workspace.select_option_matching(menu, "Tiled display layout")
     d = dialog(page)
 
     def value(name):
         return d.locator(f"[data-field={name}]").input_value()
 
+    _open_tile_layout(page)
     set_field(page, "tile_layout", "cru")
     vendor = base.manufacturer_id
     assert value("manufacturer") == (vendor if version < 0x20 else vendor.encode().hex().upper())
-    assert value("product_code") == f"{base.model_code:04X}"
+    assert value("product_code") == f"0x{base.model_code:04X}"
     assert value("column") == value("row") == "1"
     assert value("tile_width") == str(base.detailed_timings[0].h_active)
     assert value("single_tile_behavior") == value("partial_tile_behavior") == "1"
-    for key, item in {"manufacturer": "12ab34", "product_code": "ABCD", "serial_number": "",
+    for key, item in {"manufacturer": "12ab34", "product_code": "0xABCD", "serial_number": "",
                       "column": "2", "columns": "2", "pixel_multiplier": 2, "top_bezel": 4}.items():
         set_field(page, key, item)
     review(page)
@@ -541,7 +559,8 @@ def test_cru_tile_editor_create_reopen_and_fix(display_page, version):
     draft = current(page)
     assert _payload(draft)[0:4] == bytes.fromhex("c9 10 10 00")
     assert _payload(draft)[8:] == bytes.fromhex("02 04000000 12ab34 cdab 00000000")
-    menu.select_option(label="Tiled display layout")
+    browser_workspace.select_option_matching(menu, "Tiled display layout")
+    _open_tile_layout(page)
     assert value("tile_layout") == "cru" and value("serial_number") == ""
     assert value("manufacturer") == "12AB34" and value("column") == "2"
     set_field(page, "serial_number", 42)
@@ -549,7 +568,8 @@ def test_cru_tile_editor_create_reopen_and_fix(display_page, version):
     review(page)
     dismiss(page)
     assert current(page) == draft
-    menu.select_option(label="Tiled display layout")
+    browser_workspace.select_option_matching(menu, "Tiled display layout")
+    _open_tile_layout(page)
     set_field(page, "serial_number", 42)
     set_field(page, "manufacturer", "ABC" if version < 0x20 else "012345")
     review(page)

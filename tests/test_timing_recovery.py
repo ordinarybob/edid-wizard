@@ -78,6 +78,13 @@ def test_scan_toggle_recovers_nominal_rate_after_clock_rounding(display_page):
     assert expert.current(page) == original.raw
 
 
+def _open_timing_list(page):
+    details = page.locator("#wizard-dialog details.wiz-advanced")
+    if details.get_attribute("open") is None:
+        details.locator("> summary").click()
+    return page.locator("#wiz-timing-list")
+
+
 @pytest.mark.e2e
 @pytest.mark.parametrize("wizard", [False, True], ids=["expert", "wizard"])
 @pytest.mark.parametrize("edit,porch,rate,clock", [
@@ -91,7 +98,7 @@ def test_progressive_rate_after_interlaced_edit(display_page, wizard, edit, porc
     if wizard:
         page = expert.start(display_page, original.raw)
         guided._launch(display_page, "custom-resolution")
-        page.locator("#wiz-timing-list").select_option("1")
+        _open_timing_list(page).select_option("1")
         page.locator("#wiz-timing-action").select_option("replace-0")
         # Quick fix starts with a blank form. Recreate the same 1080p30 timing.
         page.locator(".wiz-chip").first.click()
@@ -177,7 +184,7 @@ def test_preset_to_manual_uses_the_target_and_previews_the_measured_rate(display
     if wizard:
         page = expert.start(display_page, original)
         guided._launch(display_page, "custom-resolution")
-        page.locator("#wiz-timing-list").select_option("1")
+        _open_timing_list(page).select_option("1")
         page.locator("#wiz-timing-action").select_option("replace-0")
         page.locator(".wiz-chip").first.click()
         page.locator("#wiz-method").select_option("automatic-pc")
@@ -315,24 +322,29 @@ def test_guided_preset_needs_a_destination_before_manual(display_page):
     page = expert.start(display_page, original)
     guided._launch(display_page, "custom-resolution")
     method = page.locator("#wiz-method")
+    timing_list = _open_timing_list(page)
     action = page.locator("#wiz-timing-action")
     error = page.locator("#wiz-error")
+    # Default Automatic placement allows converting to manual without opening Advanced.
     method.select_option("automatic-hdtv")
     for field, value in (("width", 1280), ("height", 720), ("refresh", 60)):
         page.locator("#wiz-" + field).fill(str(value))
+    timing_list.select_option("0")
+    assert action.input_value() == ""
     method.select_option("manual")
-    assert "Select a destination" in error.inner_text()
+    assert "Select append, insert or replace" in error.inner_text()
     assert method.input_value() == "automatic-hdtv"
     assert not display_page.bodies("/api/modify")
 
-    page.locator("#wiz-timing-list").select_option("1")
+    timing_list.select_option("1")
     action.select_option("replace-0")
     method.select_option("manual")
     page.locator("#wiz-h-size:visible").wait_for()
     assert page.locator("#wiz-h-size").input_value() == "220"
 
     # The previous 720p porches must not reappear under a new 1080p preset.
-    action.select_option("")
+    timing_list.select_option("0")
+    assert action.input_value() == ""
     method.select_option("automatic-hdtv")
     page.locator(".wiz-chip").first.click()
     page.locator("#wiz-refresh").fill("59.94")
@@ -340,6 +352,7 @@ def test_guided_preset_needs_a_destination_before_manual(display_page):
     assert "Select append, insert or replace" in error.inner_text()
     assert method.input_value() == "automatic-hdtv"
     assert page.locator("#wiz-h-size").is_hidden()
+    timing_list.select_option("1")
     action.select_option("replace-0")
     method.select_option("manual")
     page.locator("#wiz-h-size:visible").wait_for()
@@ -376,7 +389,7 @@ def test_guided_driver_change_uses_the_same_tick_and_rate(display_page):
     original = expert._displayid_bytes(_record(0x22, _timing(148500)))
     page = expert.start(display_page, original)
     guided._launch(display_page, "custom-resolution")
-    page.locator("#wiz-timing-list").select_option("1")
+    _open_timing_list(page).select_option("1")
     page.locator("#wiz-timing-action").select_option("replace-0")
     page.locator(".wiz-chip").first.click()
     page.locator("#wiz-method").select_option("automatic-pc")
@@ -386,17 +399,17 @@ def test_guided_driver_change_uses_the_same_tick_and_rate(display_page):
     page.locator("#wiz-rate-source").select_option("refresh_hz")
     page.locator("#wiz-refresh:visible").wait_for()
     assert page.locator("#wiz-refresh").input_value() == "60"
-    page.locator("#wiz-timing-action").select_option("")
+    page.locator("#wiz-timing-action").select_option("append")
     page.locator("#wiz-timing-action").select_option("replace-0")
     step, = guided._review(display_page)
     assert step["params"]["manual"]["pixel_clock_khz"] == 148501
-    assert "60.0004 Hz" in page.locator(".wiz-summary").inner_text()
+    assert "60.0004 Hz" in page.locator("#wiz-review .wiz-summary").inner_text()
     page.locator("#wiz-back").click()
     page.locator("#wiz-h-shape").select_option("total")
     page.locator("#wiz-h-size").fill("2220")
     step, = guided._review(display_page)
     assert step["params"]["refresh_hz"] == 60
-    assert "149850 kHz" in page.locator(".wiz-summary").inner_text()
+    assert "149850 kHz" in page.locator("#wiz-review .wiz-summary").inner_text()
     assert expert.current(page) == original
 
 

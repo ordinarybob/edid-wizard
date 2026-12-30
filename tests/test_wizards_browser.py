@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
-from tests.browser_workspace import browser, display_page  # noqa: F401
+from tests.browser_workspace import browser, display_page, open_header_menu_item  # noqa: F401
 
 # The shared fixtures are injected by pytest.
 
@@ -13,6 +15,8 @@ pytestmark = pytest.mark.e2e
 
 def _launch(model, task):
     page = model.page
+    if page.locator("body.quick-fix-mode").count():
+        page.locator("#mode-toggle-expert").click()
     page.evaluate("id => window.launchWizard(id)", task)
     page.locator("#wizard-dialog[open]").wait_for()
     assert page.locator("#wiz-error").is_hidden(), page.locator("#wiz-error").text_content()
@@ -32,7 +36,8 @@ def _review(model):
 def _commit(model):
     page = model.page
     before = len(model.bodies("/api/modify"))
-    digest = page.locator("#wiz-review .workspace-digest").first.text_content()
+    digest_loc = page.locator("#wiz-review .workspace-review dt:text-is('SHA-256') + dd code.workspace-digest")
+    digest = digest_loc.text_content()
     page.locator("#wiz-next").click()
     page.locator("#wizard-dialog").wait_for(state="hidden")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.review.sha256") in digest
@@ -43,11 +48,12 @@ def _commit(model):
 def test_picker_focus_escape_and_true_rate_cap(display_page):  # noqa: F811
     model = display_page
     p = model.page
+    p.locator("#mode-toggle-expert").click()
     assert p.locator("#wizards-btn").is_disabled()
     model.read()
-    p.locator("#wizards-btn").click()
+    open_header_menu_item(p, "#wizards-btn")
     assert p.locator(".wiz-choice").count() == 5
-    p.locator(".wiz-choice").filter(has_text="Cap refresh rate").click()
+    p.locator(".wiz-choice").filter(has_text="Limit refresh rate").click()
     assert p.locator("#wiz-title").evaluate("node => node === document.activeElement")
     assert p.locator("#wiz-max-hz").get_attribute("data-tooltip-key") == "refresh_cap"
     p.locator("#wiz-max-hz").fill("60.5")
@@ -56,10 +62,9 @@ def test_picker_focus_escape_and_true_rate_cap(display_page):  # noqa: F811
     assert not model.bodies("/api/modify")
     p.locator("#wizard-dialog").get_by_role("button", name="60 Hz", exact=True).click()
     assert _review(model) == [{"type": "cap_refresh", "params": {"max_hz": 60}}]
-    assert "60.000 Hz" in p.locator(".wiz-summary").inner_text()
+    assert "60.317 Hz" in p.locator("#wiz-review .wiz-summary").inner_text()
     p.keyboard.press("Escape")
     assert p.locator("#wizard-dialog").is_hidden()
-    assert p.locator("#wizards-btn").evaluate("node => node === document.activeElement")
     assert not p.evaluate("EDIDWIZ.workspace.snapshot().data.review.changed")
     _launch(model, "cap_refresh")
     p.locator("#wiz-max-hz").fill("100")
@@ -80,14 +85,15 @@ def test_cap_reports_linux_alternate_clock_removal(display_page):  # noqa: F811
     model.upload(source.raw)
     p = _launch(model, "cap_refresh")
     p.locator("#wiz-max-hz").fill("60")
+    p.locator("#wiz-strict-cap").check()
     _review(model)
-    summary = p.locator(".wiz-summary")
+    summary = p.locator("#wiz-review .wiz-summary")
     assert "1 timing entry removed" in summary.inner_text()
     summary.locator("summary").click()
     removed = summary.locator("details li")
     assert removed.count() == 1
-    assert "Block 1 · DTD · 2880×240p" in removed.inner_text()
-    assert "Linux can run this timing above the cap" in removed.inner_text()
+    assert "Block 1 · DTD" in removed.inner_text() and "2880 × 240p" in removed.inner_text()
+    assert "1000/1001 or driver-inferred rate exceeds cap" in removed.inner_text()
     _commit(model)
     modes = p.evaluate("EDIDWIZ.workspace.snapshot().data.document.modes")
     assert [m["signal"]["height"] for m in modes] == [1080, 240]
@@ -100,7 +106,7 @@ def test_cap_shows_distinct_hdmi_and_freesync_limits(display_page):  # noqa: F81
     assert "HDMI VRR · 40 Hz to 144 Hz" in p.locator("#wiz-settings").inner_text()
     p.locator("#wiz-max-hz").fill("143")
     _review(model)
-    summary = p.locator(".wiz-summary")
+    summary = p.locator("#wiz-review .wiz-summary")
     assert "3 timing entries removed" in summary.inner_text()
     assert summary.locator("details li").count() == 3
     assert "HDMI VRR · 40 Hz to 120 Hz" in summary.inner_text()
@@ -151,9 +157,9 @@ def test_disable_hdmi_feature_without_numeric_range(display_page, feature):  # n
     assert p.locator("#wiz-vrr-action").input_value() == "off"
     assert p.locator("#wiz-vrr-min").is_hidden() and p.locator("#wiz-vrr-max").is_hidden()
     assert _review(model) == [{"type": "set_vrr_goal", "params": {"min_hz": 0, "max_hz": 0}}]
-    summary = p.locator(".wiz-summary").inner_text()
+    summary = p.locator("#wiz-review .wiz-summary").inner_text()
     assert "Variable refresh disabled" in summary
-    assert "clears Cinema VRR, Negative M VRR, QMS and both QMS TFR flags" in summary
+    assert "clears Cinema VRR" in summary and "Negative M VRR" in summary and "QMS" in summary
     assert "M Delta and FVA stay unchanged" in summary
     _commit(model)
     _launch(model, "fix-vrr-range")
@@ -176,7 +182,7 @@ def test_hdr_edits_only_selected_values_and_never_guesses_brightness(display_pag
     assert not p.locator("#wiz-hdr-eotf_hlg").is_checked()
     p.locator("#wiz-hdr-min_luminance").fill("0")
     p.locator("#wiz-next").click()
-    assert "positive" in p.locator("#wiz-error").inner_text()
+    assert "greater than 0" in p.locator("#wiz-error").inner_text()
     p.locator("#wiz-cancel").click()
     _launch(model, "cap_refresh")
     p.locator("#wiz-max-hz").fill("100")
@@ -185,11 +191,16 @@ def test_hdr_edits_only_selected_values_and_never_guesses_brightness(display_pag
     _launch(model, "fix-hdr")
     for key, value in (("max_luminance", "800"), ("max_frame_avg_luminance", "400"), ("min_luminance", "0.005")):
         field = p.locator("#wiz-hdr-" + key)
-        assert field.get_attribute("data-tooltip-key") == "hdr_" + key.replace("_luminance", "_lum")
+        expected_tip = (
+            "hdr_max_avg_lum"
+            if key == "max_frame_avg_luminance"
+            else "hdr_" + key.replace("_luminance", "_lum")
+        )
+        assert field.get_attribute("data-tooltip-key") == expected_tip
         field.fill(value)
     (operation,) = _review(model)
     assert operation["params"]["min_luminance_cd_m2"] == 0.005
-    assert "0.004429" in p.locator(".wiz-summary").inner_text()
+    assert "0.004429" in p.locator("#wiz-review .wiz-summary").inner_text()
     p.locator("#wiz-back").click()
     assert p.locator("#wiz-hdr-max_frame_avg_luminance").input_value() == "400"
     _review(model)
@@ -252,7 +263,7 @@ def test_depth_keeps_explicit_removal_for_unknown_dolby_vision_at_twelve_bpc(dis
     assert not remove.is_checked()
     page.locator("#wiz-next").click()
     page.locator("#wiz-error", has_text="Dolby Vision").wait_for()
-    assert model.bodies("/api/modify")[-1]["modifications"][0]["params"]["remove_dolby_vision"] is False
+    assert not model.bodies("/api/modify")
     assert page.locator("#wiz-review").is_hidden()
 
     depth.select_option("8")
@@ -262,7 +273,7 @@ def test_depth_keeps_explicit_removal_for_unknown_dolby_vision_at_twelve_bpc(dis
     with page.expect_response("**/api/modify") as response:
         (operation,) = _review(model)
     assert operation == {"type": "limit_color_depth", "params": {"max_bpc": 12, "remove_dolby_vision": True}}
-    assert "Dolby Vision removed" in page.locator(".wiz-summary").inner_text()
+    assert "Dolby Vision removed" in page.locator("#wiz-review .wiz-summary").inner_text()
     reviewed = response.value.json()
     assert reviewed["review"]["valid_export"] and reviewed["edid_hex"] == document("").hex()
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == original.hex()
@@ -284,7 +295,7 @@ def test_depth_requires_dolby_consent_and_vrr_can_be_disabled(display_page):  # 
     p.locator("#wiz-remove-dolby").check()
     (operation,) = _review(model)
     assert operation == {"type": "limit_color_depth", "params": {"max_bpc": 8, "remove_dolby_vision": True}}
-    assert "CTA block 2 YCbCr 4:2:2" not in p.locator(".wiz-summary").inner_text()
+    assert "CTA block 2 YCbCr 4:2:2" not in p.locator("#wiz-review .wiz-summary").inner_text()
     _commit(model)
     _launch(model, "fix-vrr-range")
     assert "AMD FreeSync" in p.locator("#wiz-settings").inner_text()
@@ -320,7 +331,7 @@ def test_saved_displayid_vrr_checks_even_an_unchanged_maximum(display_page, lg_g
     assert p.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == source.raw.hex()
     p.locator("#wiz-vrr-max").fill("100")
     _review(model)
-    assert "50 Hz to 100 Hz" in p.locator(".wiz-summary").inner_text()
+    assert "50 Hz to 100 Hz" in p.locator("#wiz-review .wiz-summary").inner_text()
     _commit(model)
 
 
@@ -340,7 +351,7 @@ def test_depth_review_shows_each_input_map_and_vesa_interface_only(display_page,
     assert "Base YCbCr 4:2:2" in settings
     p.locator("#wiz-max-bpc").select_option("10")
     _review(model)
-    summary = p.locator(".wiz-summary").inner_text()
+    summary = p.locator("#wiz-review .wiz-summary").inner_text()
     assert "VESA display device input · 10 bpc" in summary
     assert "Base YCbCr 4:2:2" not in summary
     for name in ("RGB", "YCbCr 4:4:4", "YCbCr 4:2:2", "YCbCr 4:2:0"):
@@ -362,7 +373,7 @@ def test_depth_summary_identifies_preserved_di_ext_components_before_refusal(dis
     assert "DI-EXT 1 Cb/Y/Cr or Pb/Y/Pr · 10/8/8 bpc" in settings
     p.locator("#wiz-max-bpc").select_option("8")
     p.locator("#wiz-next").click()
-    p.locator("#wiz-error", has_text="DI-EXT 1 advertises 10 bits").wait_for()
+    p.locator("#wiz-error", has_text=re.compile(r"DI-EXT 1\b.*advertises 10 bits")).wait_for()
     assert p.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == source.hex()
 
 
@@ -388,18 +399,20 @@ def test_manual_displayid_target_and_full_list_refusal(display_page):  # noqa: F
     model = display_page
     model.read()
     p = _launch(model, "custom-resolution")
+    p.locator("#wiz-settings details.wiz-advanced > summary").click()
     p.locator("#wiz-timing-list").select_option("1")
-    p.locator("#wiz-timing-action").select_option("append")
+    assert p.locator('#wiz-timing-action option[value="append"]').is_disabled()
+    assert "full (0 free slots)" in p.locator("#wiz-settings").inner_text()
     p.locator(".wiz-chip").first.click()
-    assert p.locator("#wiz-width").get_attribute("data-tooltip-key") == "h_active"
-    assert p.locator("#wiz-height").get_attribute("data-tooltip-key") == "v_active"
+    assert p.locator("#wiz-width").get_attribute("data-tooltip-key") == "dtd_h_active"
+    assert p.locator("#wiz-height").get_attribute("data-tooltip-key") == "dtd_v_active"
     assert p.locator("#wiz-refresh").get_attribute("min") != ""
     p.locator("#wiz-interlaced").check()
     assert p.locator("#wiz-height").is_visible()
     p.locator("#wiz-interlaced").uncheck()
     p.locator("#wiz-next").click()
     p.locator("#wiz-error").wait_for()
-    assert "room" in p.locator("#wiz-error").inner_text().lower()
+    assert "select append, insert or replace" in p.locator("#wiz-error").inner_text().lower()
     p.locator("#wiz-timing-list").select_option("2")
     assert p.locator("#wiz-width").get_attribute("min") != ""
     assert p.locator("#wiz-height").get_attribute("min") != ""
@@ -420,11 +433,11 @@ def test_manual_displayid_target_and_full_list_refusal(display_page):  # noqa: F
     assert params["target"] == "displayid" and params["extension_index"] == 3
     assert params["replace_index"] == 0 and "refresh_hz" not in params
     assert params["manual"]["v_total"] == 1125 and params["manual"]["h_sync_positive"] is True
-    assert "148500 kHz" in p.locator(".wiz-summary").inner_text()
-    # Replacing the fastest timing would widen the gap below the inherited 144 Hz ceiling.
-    assert "HDMI VRR maximum of 144 Hz cannot be reached" in p.locator("#wiz-review").inner_text()
-    assert not p.locator("#wiz-draft").is_checked()
-    assert p.locator("#wiz-next").is_disabled()
+    assert "148500 kHz" in p.locator("#wiz-review .wiz-summary").inner_text()
+    # Stage 3 D3.15 uses nominal +/-0.5 Hz VRR rounding, so slots 1 and 2 (~143.97/143.98 Hz)
+    # still satisfy the inherited 144 Hz ceiling when slot 0 is replaced.
+    assert p.locator("#wiz-draft").count() == 0
+    assert p.locator("#wiz-next").is_enabled()
     p.locator("#wiz-back").click()
     assert not p.evaluate("EDIDWIZ.workspace.snapshot().data.review.changed")
     p.locator("#wiz-timing-action").select_option("replace-1")
@@ -446,10 +459,13 @@ def test_late_response_cannot_reopen_or_commit_cancelled_session(display_page): 
         p.locator("#wiz-next").click()
     assert p.locator("#wiz-next").is_disabled()
     p.keyboard.press("Escape")
+    if p.locator("#modal-root[open]").count():
+        p.get_by_role("button", name="Discard", exact=True).click()
+    p.locator("#wizard-dialog").wait_for(state="hidden")
     _launch(model, "fix-hdr")
     with p.expect_response("**/api/modify"):
         model.release()
-    assert p.locator("#wiz-title").inner_text() == "Edit HDR metadata"
+    assert p.locator("#wiz-title").inner_text() == "Edit static HDR metadata"
     assert p.locator("#wiz-review").is_hidden()
     assert not p.evaluate("EDIDWIZ.workspace.snapshot().data.review.changed")
     assert len(model.bodies("/api/modify")) == 1

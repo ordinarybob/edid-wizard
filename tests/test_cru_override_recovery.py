@@ -598,16 +598,34 @@ def test_resolved_copy_requires_the_same_recipient_slots_and_references():
 
 
 @pytest.mark.e2e
+def _open_import_menu(page):
+    details = page.locator("#organizer details.ew-menu").filter(
+        has=page.locator("> summary", has_text="Import / Copy / Plan…"),
+    )
+    if details.get_attribute("open") is None:
+        details.locator("> summary").click()
+
+
+def _open_export_cru(page):
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
+    details = page.locator("#modal-root[open] details.export-cru-details")
+    details.wait_for()
+    if details.get_attribute("open") is None:
+        details.locator("> summary").click()
+
+
 def test_browser_resolved_copy_protects_physical_defaults_across_a_type_change(display_page):
     from tests import test_organizer_browser as expert
 
     original, partial, expected = _mixed_default_copy()
     page = expert.start(display_page, original)
+    _open_import_menu(page)
     expert.control(page, "copy_resolutions").click()
     dialog = expert.dialog(page)
     dialog.locator('input[type="file"]').set_input_files({
         "name": "partial.bin", "mimeType": "application/octet-stream", "buffer": partial,
     })
+    dialog.locator("details.ew-cru-details > summary").click()
     dialog.locator("#copy-cru-mask").check()
     dialog.locator("#copy-resolve-defaults").check()
     assert "Source extensions filled from the original before copying · 3, 5" in expert.review(page)
@@ -1140,21 +1158,24 @@ def test_browser_cru_mask_file_and_paste_have_the_same_review(display_page, clip
     donor = _established(_edid(descriptors=other + _DUMMY * 2, foreign=True), "d0 30 80")
     page = expert.start(display_page, donor if clipboard else target)
     if clipboard:
+        _open_import_menu(page)
         page.locator("#copy-resolution-set").click()
         display_page.upload(target)
         page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=target.hex())
         page.get_by_label("Pasted established timings").select_option("cru")
         page.locator("#paste-resolution-set").click()
     else:
+        _open_import_menu(page)
         expert.control(page, "copy_resolutions").click()
         dialog = expert.dialog(page)
         dialog.locator('input[type="file"]').set_input_files({
             "name": "source.dat", "mimeType": "text/plain", "buffer": _dat(donor),
         })
+        dialog.locator("details.ew-cru-details > summary").click()
         dialog.locator("#copy-cru-mask").check()
         assert dialog.get_by_label("Name and serial text", exact=True).is_disabled()
     text = expert.review(page, direct=clipboard)
-    assert "11 modes" in text and hashlib.sha256(expected).hexdigest() in text
+    assert "11 standard preset modes" in text and hashlib.sha256(expected).hexdigest() in text
     assert expert.current(page) == target
     expert.accept(page)
     assert expert.current(page) == expected and not display_page.bodies("/api/write")
@@ -1174,6 +1195,7 @@ def test_browser_replacement_fills_gaps_from_original_and_keeps_edited_base(disp
         const ws = EDIDWIZ.workspace;
         await ws.commit(await ws.prepare([{type:"set_base_features",params:{gamma:2.3}}]));
     }""")
+    _open_import_menu(page)
     page.get_by_role("button", name="Replace overrides", exact=True).click()
     expert.dialog(page).get_by_label("Extension-only INF or DAT file").set_input_files({
         "name": "rows." + fmt, "mimeType": "text/plain", "buffer": _rows(fmt, expected, 2),
@@ -1232,7 +1254,7 @@ def test_browser_partial_binary_requires_explicit_selection_and_keeps_ordinary_b
     panel = page.locator("#mod-export-defaults")
     action = page.locator("#export-download")
     draft = page.locator("#mod-export-draft")
-    page.locator("#mod-export-btn").click()
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
     draft.check()
     selector.select_option("cru-bin")
     assert panel.is_visible() and action.is_disabled() and draft.is_disabled() and not draft.is_checked()
@@ -1261,7 +1283,7 @@ def test_browser_partial_binary_requires_explicit_selection_and_keeps_ordinary_b
     assert interchange.resolve_defaults(original, saved) == (original, (1, 3))
     sent, = display_page.bodies("/api/export")
     assert sent["format"] == "cru-bin" and sent["default_extensions"] == [1, 3] and not sent["draft"]
-    page.locator("#mod-export-btn").click()
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
     assert selector.input_value() == "bin" and panel.is_hidden()
     with page.expect_download() as complete:
         action.click()
@@ -1280,7 +1302,7 @@ def test_browser_partial_binary_rejects_an_unblanked_default_block(display_page)
     page.route("**/api/export", lambda route: route.fulfill(content_type="application/octet-stream", body=original))
     downloads = []
     page.on("download", downloads.append)
-    page.locator("#mod-export-btn").click()
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
     page.locator("#mod-export-format").select_option("cru-bin")
     page.locator("#mod-export-default-1").check()
     page.locator("#export-download").click()
@@ -1297,11 +1319,13 @@ def test_browser_copies_partial_override_then_exports_the_same_physical_inf_rows
     expected = _edid(first, _cta("41 13"), last, descriptors=_NAME + _DUMMY * 2)
     donor = _established(expected, "d0 30 80")
     page = expert.start(display_page, original)
+    _open_import_menu(page)
     expert.control(page, "copy_resolutions").click()
     dialog = expert.dialog(page)
     dialog.locator('input[type="file"]').set_input_files({
         "name": "partial.inf", "mimeType": "text/plain", "buffer": _rows("inf", donor, 0, 2),
     })
+    dialog.locator("details.ew-cru-details > summary").click()
     dialog.locator("#copy-cru-mask").check()
     dialog.locator("#copy-resolve-defaults").check()
     review = expert.review(page)
@@ -1309,7 +1333,7 @@ def test_browser_copies_partial_override_then_exports_the_same_physical_inf_rows
     assert expert.current(page) == original
     expert.accept(page)
     assert expert.current(page) == expected
-    page.locator("#mod-export-btn").click()
+    _open_export_cru(page)
     page.locator("#mod-export-format").select_option("inf")
     for index in (1, 3):
         page.locator(f"#mod-export-default-{index}").check()
@@ -1332,7 +1356,7 @@ def test_browser_recovery_download_leaves_the_active_document_untouched(display_
     page = expert.start(display_page, original)
     raw = _edid(_cta("41 10"), foreign=True)
     with page.expect_file_chooser() as picker:
-        page.locator("#recover-file-btn").click()
+        browser_workspace.open_header_menu_item(page, "#recover-file-btn")
     picker.value.set_files({"name": "bad.dat", "mimeType": "text/plain", "buffer": _dat(_damaged(raw, 0, 1))})
     page.locator("#download-recovery").wait_for()
     review = page.locator("#modal-body").inner_text()
@@ -1379,6 +1403,7 @@ def test_cru_file_copy_requires_current_review_and_returns_only_an_offline_draft
 
 
 def _choose_cru_file(page, donor):
+    _open_export_cru(page)
     with page.expect_file_chooser() as picker:
         page.get_by_role("button", name="CRU file copy…", exact=True).click()
     picker.value.set_files({"name": "source.dat", "mimeType": "text/plain", "buffer": _dat(donor)})
@@ -1445,6 +1470,7 @@ def test_browser_cru_file_copy_preserves_the_bound_display_and_edited_document(d
     edited = set_base_features(parse_edid(original), gamma=2.3).raw
     expected = edited[:128] + donor[128:]
     display_page.devices[browser_workspace.PORT] = original
+    display_page.page.evaluate("() => EDIDWIZ.workspace.refreshConnectors(true)")
     page = expert.start(display_page, original, live=True)
     page.evaluate("""async () => {
         const ws = EDIDWIZ.workspace;
@@ -1477,7 +1503,7 @@ def test_browser_cru_file_copy_preserves_the_bound_display_and_edited_document(d
     assert download.value.suggested_filename == "edid-cru-copy-draft.bin"
     assert download.value.path().read_bytes() == expected
     assert page.evaluate(current) == before and page.evaluate("EDIDWIZ.workspace.readyForDevice()")
-    assert len(display_page.bodies("/api/modify")) == modifications
+    assert all(not body["modifications"] for body in display_page.bodies("/api/modify")[modifications:])
     assert not display_page.bodies("/api/write")
 
 
@@ -1523,7 +1549,7 @@ def test_browser_extracts_one_complete_copy_without_replacing_the_active_edid(di
     page = expert.start(display_page, original)
     data, raw, ext = _repeated_input(kind)
     with page.expect_file_chooser() as picker:
-        page.locator("#recover-file-btn").click()
+        browser_workspace.open_header_menu_item(page, "#recover-file-btn")
     picker.value.set_files({"name": "input." + ext, "mimeType": "application/octet-stream", "buffer": data})
     page.locator("#download-recovery").wait_for()
     review = page.locator("#modal-body").inner_text()

@@ -39,7 +39,7 @@
                 dropped = 0;
                 active = true;
                 record("start");
-                notify("Recording actions and checkbox states in this tab. Typed values and EDID bytes stay out of the log.", "info", {preserveAlert: true});
+                notify("Recording actions and checkbox states in this tab. Typed values and EDID bytes stay out of the log.", "info");
             } else {
                 record("stop");
                 active = false;

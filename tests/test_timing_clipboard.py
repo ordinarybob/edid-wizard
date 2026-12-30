@@ -124,11 +124,18 @@ def test_unrepresentable_fixed_gtf_clock_is_not_rounded_to_a_different_request()
         program_timing(parse_edid(raw), **params)
 
 
+def _open_timing_list(page):
+    details = page.locator("#wizard-dialog details.wiz-advanced")
+    if details.get_attribute("open") is None:
+        details.locator("> summary").click()
+    return page.locator("#wiz-timing-list")
+
+
 def _bordered_gtf_calculator(display_page, original, wizard):
     page = expert.start(display_page, original)
     if wizard:
         guided._launch(display_page, "custom-resolution")
-        page.locator("#wiz-timing-list").select_option("0")
+        _open_timing_list(page).select_option("0")
         page.locator("#wiz-timing-action").select_option("replace-0")
         page.locator("#wiz-width").fill("1920")
         page.locator("#wiz-height").fill("1080")
@@ -422,7 +429,7 @@ def test_preview_http_accepts_only_one_timing_and_returns_no_delivery_authority(
 
 
 def _paste(dialog):
-    dialog.get_by_role("button", name="Paste as CRU 1.5.3", exact=True).click()
+    dialog.get_by_role("button", name="Paste with CRU metadata", exact=True).click()
 
 
 def _calculate(page):
@@ -552,12 +559,21 @@ def test_composite_review_requires_the_same_explicit_conversion_as_calculation(d
     base[54:72] = _DTD[:-1] + b"\x14"
     original = checksum_block(base)
     page = expert.start(display_page, original)
-    expert.control(page, "program_timing").filter(has_text="Edit").first.click()
-    expert.set_field(page, "v_sync_positive", "+")
+    row = page.locator('#organizer .ew-row[data-timing-index="0"]')
+    row.get_by_role("button", name="Edit", exact=True).click()
     d = expert.dialog(page)
+    assert "composite-sync" in d.locator("#ew-title").inner_text()
+    expert.set_field(page, "v_sync_positive", "true")
     d.get_by_role("button", name="Review changes").click()
-    d.locator(".ew-error:visible", has_text="composite sync").wait_for()
+    d.locator(".ew-error:visible", has_text="separate sync").wait_for()
     assert d.locator(".ew-review").is_hidden()
+    expert.dismiss(page)
+    page.locator('#organizer select[aria-label="More…"]').first.select_option(
+        label="Convert to separate sync (CRU rules)",
+    )
+    expert.set_field(page, "v_sync_positive", "+")
+    summary = expert.review(page)
+    assert "CRU conversion replaces composite sync with digital separate sync." in summary
     expert.dismiss(page)
     assert expert.current(page) == original and not display_page.bodies("/api/write")
 
@@ -570,7 +586,7 @@ def test_guided_composite_conversion_is_specific_to_the_chosen_slot(display_page
     original = checksum_block(base)
     page = expert.start(display_page, original)
     guided._launch(display_page, "custom-resolution")
-    page.locator("#wiz-timing-list").select_option("0")
+    _open_timing_list(page).select_option("0")
     action = page.locator("#wiz-timing-action")
     action.select_option("replace-0")
     convert = page.locator("#wiz-convert-sync")
@@ -607,16 +623,21 @@ def test_explicit_cru_composite_copy_maps_raw_bits_and_reviews_conversion(displa
     original = checksum_block(base)
     page = expert.start(display_page, original)
     rows = page.locator('#organizer select[aria-label="More…"]')
-    edits = expert.control(page, "program_timing").filter(has_text="Edit")
+
+    def row_edit(index):
+        return page.locator(f'#organizer .ew-row[data-timing-index="{index}"]').get_by_role(
+            "button", name="Edit", exact=True,
+        )
+
     d = expert.dialog(page)
     copy = d.get_by_role("button", name="Copy timing", exact=True)
     converted = bytearray(_DTD[:12] + bytes.fromhex("e0 0e 11 00 00") + bytes([0x18 | (source & 6)]))
     notice = "CRU conversion replaces composite sync with digital separate sync."
     if edit:
-        edits.first.click()
-        assert copy.is_disabled()
+        row_edit(0).click()
+        assert "composite-sync" in d.locator("#ew-title").inner_text() and not copy.count()
         expert.dismiss(page)
-        rows.first.select_option(label="Edit as CRU 1.5.3")
+        rows.first.select_option(label="Convert to separate sync (CRU rules)")
         d.get_by_label("Calculate from").select_option("pixel_clock_khz")
         expert.set_field(page, "pixel_clock_khz", 148510)
         converted[0] += 1
@@ -628,13 +649,19 @@ def test_explicit_cru_composite_copy_maps_raw_bits_and_reviews_conversion(displa
         expert.dismiss(page)
     else:
         rows.first.select_option(label="Copy")
-    edits.nth(1).click()
     if receiver == 0x14:
+        row_edit(1).click()
+        assert "composite-sync" in d.locator("#ew-title").inner_text() and not copy.count()
+        assert not d.get_by_role("button", name="Paste timing", exact=True).count()
+        expert.dismiss(page)
+        rows.nth(1).select_option(label="Convert to separate sync (CRU rules)")
         assert d.get_by_role("button", name="Paste timing", exact=True).is_disabled()
         _paste(d)
         assert copy.is_enabled()
         d.get_by_role("button", name="Reset", exact=True).click()
-        assert copy.is_disabled()
+        assert copy.is_enabled()
+    else:
+        row_edit(1).click()
     _paste(d)
     for axis, mask in (("h", 2), ("v", 4)):
         assert d.locator(f"[data-field={axis}_sync_positive]").input_value() == ("+" if source & mask else "-")
@@ -741,22 +768,24 @@ def test_cancelled_or_superseded_timing_cannot_overwrite_a_document(display_page
 def test_guided_calculation_uses_pending_fields_without_applying_them(display_page):
     original = browser_workspace.display_with_cta_timing()
     page = expert.start(display_page, original)
-    expert.view(page, "fields")
-    page.locator("#mod-gamma").fill("2.30")
-    pending = page.evaluate("async () => (await EDIDWIZ.workspace.prepare()).data.edid_hex")
-    assert pending != original.hex()
-    assert page.evaluate("document.activeElement.id") == "mod-gamma"
+    assert not page.evaluate("EDIDWIZ.workspace.hasPending()")
+    page.locator('#organizer [data-prop="features"]').get_by_role("button", name="Edit", exact=True).click()
+    d = expert.dialog(page)
+    expert.set_field(page, "gamma", "2.30")
+    assert expert.current(page) == original
+    assert not page.evaluate("EDIDWIZ.workspace.hasPending()")
+    d.get_by_role("button", name="Cancel", exact=True).click()
+    page.locator(".ew-dialog").wait_for(state="detached")
     guided._launch(display_page, "custom-resolution")
-    page.locator("#wiz-timing-list").select_option("1")
+    _open_timing_list(page).select_option("1")
     page.locator("#wiz-timing-action").select_option("replace-0")
     page.locator(".wiz-chip").first.click()
     page.locator("#wiz-method").select_option("automatic-pc")
     page.locator("#wiz-method").select_option("manual")
     page.locator("#wiz-h-size:visible").wait_for()
-    assert display_page.bodies(_PREVIEW)[-1]["edid_hex"] == pending
+    assert display_page.bodies(_PREVIEW)[-1]["edid_hex"] == original.hex()
     page.locator("#wiz-cancel").click()
-    assert expert.current(page) == original and page.evaluate("EDIDWIZ.workspace.hasPending()")
-    assert page.evaluate("document.activeElement.id") == "mod-gamma"
+    assert expert.current(page) == original and not page.evaluate("EDIDWIZ.workspace.hasPending()")
     assert not display_page.bodies("/api/write")
 
 
@@ -850,7 +879,10 @@ def test_copy_bordered_base_timing_to_cta_explains_why_the_rate_would_change(dis
     ("cta", True), ("vtb", True), ("displayid-2", True), ("cta", False),
 ])
 def test_dialog_paste_checks_border_convention_before_replacing_inputs(display_page, extension, from_base):
-    doc = add_extension(parse_edid(_border_display()), extension)
+    base = bytearray(_border_display())
+    if not from_base:
+        base[72:90] = b"\0\0\0\x10" + bytes(14)
+    doc = add_extension(parse_edid(checksum_block(base)), extension)
     source = dict(target="base", replace_index=0, h_border=3) if from_base else dict(target="cta", v_border=2)
     original = program_timing(doc, 1920, 1080, 60, method="gtf", **source).raw
     page = expert.start(display_page, original)
@@ -872,9 +904,12 @@ def test_dialog_paste_checks_border_convention_before_replacing_inputs(display_p
 
 
 @pytest.mark.e2e
-@pytest.mark.parametrize(("paste", "target"), [("Paste timing", "0"), ("Paste as CRU 1.5.3", "1")])
+@pytest.mark.parametrize(("paste", "target"), [("Paste timing", "0"), ("Paste with CRU metadata", "1")])
 def test_pasted_borders_do_not_override_a_new_direct_formula(display_page, paste, target):
-    original = _bordered_copy_source()
+    raw = bytearray(_bordered_copy_source())
+    if target == "0":
+        raw[72:90] = b"\0\0\0\x10" + bytes(14)
+    original = checksum_block(raw[:128]) + bytes(raw[128:])
     page = expert.start(display_page, original)
     page.locator('#organizer select[aria-label="More…"]').first.select_option(label="Copy")
     page.get_by_label("Resolution block", exact=True).select_option(target)
@@ -908,7 +943,7 @@ def test_direct_interlaced_rb2_explains_compatibility_in_preview_and_review(disp
     page = expert.start(display_page, original)
     if wizard:
         guided._launch(display_page, "custom-resolution")
-        page.locator("#wiz-timing-list").select_option("0")
+        _open_timing_list(page).select_option("0")
         page.locator("#wiz-timing-action").select_option("replace-0")
         page.locator(".wiz-chip").first.click()
         method = page.locator("#wiz-method")
@@ -920,7 +955,7 @@ def test_direct_interlaced_rb2_explains_compatibility_in_preview_and_review(disp
         method.select_option("cvt-rb2")
         expert.set_field(page, "refresh_hz", 60)
     rb2 = method.locator('option[value="cvt-rb2"]')
-    assert rb2.text_content() == "VESA CVT-RB2"
+    assert rb2.text_content() == ("VESA CVT-RB2 — modern LCD/OLED default" if wizard else "VESA CVT-RB2")
     if wizard:
         scan.check()
     else:
@@ -999,7 +1034,7 @@ def _manual_calculator(display_page, original, wizard):
     if wizard:
         page = expert.start(display_page, original)
         guided._launch(display_page, "custom-resolution")
-        page.locator("#wiz-timing-list").select_option("1")
+        _open_timing_list(page).select_option("1")
         page.locator("#wiz-timing-action").select_option("replace-0")
         page.locator(".wiz-chip").first.click()
         page.locator("#wiz-method").select_option("automatic-pc")
@@ -1081,7 +1116,10 @@ def test_interlaced_field_lines_round_trip_and_review_in_frame_units(display_pag
         ["Back porch", "148", "29", "14"], ["Blanking", "280", "45", "22"], ["Total", "2200", "1125", "562"],
     ]
     calculated = signal.locator(".ew-signal").text_content()
-    assert not display_page.bodies("/api/modify")
+    if wizard:
+        assert not page.evaluate("EDIDWIZ.workspace.hasEdits()")
+    else:
+        assert not display_page.bodies("/api/modify")
     if wizard:
         steps = guided._review(display_page)
         summary = page.locator("#wiz-review").inner_text()
@@ -1119,7 +1157,8 @@ def test_calculated_signal_is_read_only_and_cannot_reappear_after_an_edit(displa
     display_page.release()
     page.locator("#wiz-error:visible" if wizard else ".ew-error:visible", has_text="changed").wait_for()
     assert output.is_hidden() and width.input_value() == "1968"
-    assert expert.current(page) == original and not display_page.bodies("/api/modify")
+    assert expert.current(page) == original
+    assert not page.evaluate("EDIDWIZ.workspace.hasEdits()") if wizard else not display_page.bodies("/api/modify")
     assert not display_page.bodies("/api/write") and not display_page.errors
 
 
@@ -1154,7 +1193,8 @@ def test_field_line_toggle_is_atomic_and_rejects_rounding(display_page, wizard):
     controls[1].fill("")
     toggle.uncheck()
     assert [el.input_value() for el in controls] == ["1080", "", "10", "1"]
-    assert expert.current(page) == original and not display_page.bodies("/api/modify")
+    assert expert.current(page) == original
+    assert not page.evaluate("EDIDWIZ.workspace.hasEdits()") if wizard else not display_page.bodies("/api/modify")
 
 
 @pytest.mark.e2e
@@ -1191,7 +1231,7 @@ def test_guided_field_units_leave_full_frame_values_for_displayid_and_presets(di
     original = expert._displayid_bytes(_record(0x22, _timing(148500)))
     page = expert.start(display_page, original)
     guided._launch(display_page, "custom-resolution")
-    destination = page.locator("#wiz-timing-list")
+    destination = _open_timing_list(page)
     destination.select_option("0")
     page.locator("#wiz-timing-action").select_option("replace-0")
     page.locator(".wiz-chip").first.click()
@@ -1208,7 +1248,7 @@ def test_guided_field_units_leave_full_frame_values_for_displayid_and_presets(di
     assert page.locator("#wiz-v-size").input_value() == "31"
     destination.select_option("0")
     toggle.check()
-    page.locator(".wiz-chip").nth(1).click()
+    page.locator(".wiz-chip", has_text="2560×1440 · 144 Hz").click()
     assert toggle.is_hidden() and not toggle.is_checked()
     assert page.locator("#wiz-height").input_value() == "1440"
     assert page.locator("#wiz-v-size").input_value() == "31"

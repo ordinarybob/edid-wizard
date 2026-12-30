@@ -345,7 +345,7 @@ def test_displayport_wizard_reviews_firmware_range_and_inference(display_page, l
     model.upload(source.raw)
     page = _launch(model, "fix-vrr-range")
     settings = page.locator("#wiz-settings").inner_text()
-    assert "Linux DisplayPort range (base EDID)" in settings and "HDMI VRR" not in settings
+    assert "DisplayPort VRR range (Base EDID)" in settings and "HDMI VRR" not in settings
     assert "when DisplayID lists a wider range" in settings
     assert "On DisplayPort connections, the driver checks the receiver separately" in settings
     assert "dynamic video · 0 Hz to 120 Hz" in settings

@@ -272,7 +272,7 @@ def _default_sudo_command(cli: str) -> str:
             if request.path == "/api/unpersist"
             else f"sudo {cli} confirm {conn_arg} --dry-run"
         ),
-        "retry_service_reload": f"sudo {cli} retry-service-reload {conn_arg} --confirm",
+        "retry_service_reload": f"sudo {cli} retry-service-reload {conn_arg} --dry-run",
         "api_reset_all": f"sudo {cli} reset-all --dry-run",
         "api_installations": f"sudo {cli} persist-status",
         "api_installations_verify": f"sudo {cli} persist-status",

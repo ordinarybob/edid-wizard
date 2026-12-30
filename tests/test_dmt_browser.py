@@ -27,7 +27,7 @@ def test_choose_dmt_pair_and_edit_existing_wide_list(display_page, kind, op, men
     source = add_extension(_base(), kind)
     page = start(display_page, source.raw)
     view(page, "extensions")
-    page.get_by_label(menu, exact=True).select_option(label=label)
+    browser_workspace.select_option_matching(page.get_by_label(menu, exact=True), label)
     set_field(page, "wide", "true")
     picker = dialog(page).get_by_label("Append DMT resolution")
     assert "B3 0F" in picker.locator('[value="59"]').inner_text()
@@ -41,7 +41,7 @@ def test_choose_dmt_pair_and_edit_existing_wide_list(display_page, kind, op, men
     }])
     assert current(page) == expected.raw
     assert bytes.fromhex("b3 0f") in expected.extensions[0].raw
-    control(page, op).click()
+    control(page, op).first.click()
     assert dialog(page).locator('[data-field="codes"]').input_value() == "59"
     assert picker.locator('[value="59"]').is_disabled()
     picker.select_option("60")
@@ -67,7 +67,9 @@ def test_undecoded_code_list_does_not_redirect_add_or_edit(display_page, kind, t
     view(page, "extensions")
     edits = control(page, "set_displayid_codes")
     assert edits.count() == 1
-    page.get_by_label("DisplayID controls…", exact=True).select_option(label="DisplayID resolution codes")
+    browser_workspace.select_option_matching(
+        page.get_by_label("DisplayID controls…", exact=True), "DisplayID resolution codes",
+    )
     if tag == 8 or flags == 0x40:
         set_field(page, "family", "cta")
     if tag == 8:
@@ -92,7 +94,9 @@ def test_adding_a_second_displayid_code_list_does_not_replace_the_first(display_
     }])
     page = start(display_page, first.raw)
     view(page, "extensions")
-    page.get_by_label("DisplayID controls…", exact=True).select_option(label="DisplayID resolution codes")
+    browser_workspace.select_option_matching(
+        page.get_by_label("DisplayID controls…", exact=True), "DisplayID resolution codes",
+    )
     set_field(page, "family", "cta")
     assert not dialog(page).locator('[data-field="wide"]').is_visible()
     assert not dialog(page).get_by_label("Append DMT resolution").is_visible()

@@ -117,6 +117,7 @@ def live_server(monkeypatch):
     def persist_status(name, **_kwargs):
         raw = devices.get(name, b"")
         return {
+            "connector": name,
             "effective_hex": raw.hex() if raw else None,
             "persisted_hex": None,
             "issues": [],
@@ -230,14 +231,16 @@ def test_full_live_http_walkthrough(browser_name, live_server):
                 page.goto(launch_url)
             assert login_resp.value.status == 200
             assert login_resp.value.headers.get("referrer-policy") == "same-origin"
-            page.locator("#guided-heading-1").wait_for()
+            page.locator("#guided-home-heading").wait_for()
             assert page.url == f"{origin}/"
             assert token not in page.content()
 
             # 2. Connected display is ordered first and auto-selected.
             page.locator("#connector-select:enabled").wait_for(state="attached")
+            page.wait_for_load_state("networkidle")
             options = page.locator("#guided-connector-select option").all_text_contents()
-            assert options[0] == f"{CONNECTED} · connected"
+            assert options[0].startswith(f"{CONNECTED} · ") and "LG TV SSCR2" in options[0]
+            assert options[0].endswith(" · connected")
             assert f"{DISCONNECTED[0]} · disconnected" in options[1:]
             assert page.locator("#guided-connector-select").input_value() == CONNECTED
             assert page.locator("#connector-select").input_value() == CONNECTED
@@ -255,22 +258,24 @@ def test_full_live_http_walkthrough(browser_name, live_server):
             assert page.locator("#guided-home").is_visible()
 
             # 4. Reading the connected display succeeds over real POST.
+            page.locator("#guided-read-btn:enabled").wait_for()
             with page.expect_response(f"{origin}/api/read/{CONNECTED}") as read_resp:
                 page.locator("#guided-read-btn").click()
             assert read_resp.value.status == 200
-            page.locator("#guided-body-2").wait_for()
+            page.locator("#guided-source", has_text=CONNECTED).wait_for()
+            page.locator('#guided-tasks-section [data-wizard-id="cap_refresh"]:enabled').wait_for()
             page.locator('#persist-status-bar[data-state-label="loaded_only"]').wait_for()
             page.locator("#signal-strip").wait_for(state="visible")
 
             # 5. Identify displays returns model/name metadata.
-            page.locator("#guided-heading-1").click()
             with page.expect_response(f"{origin}/api/status") as status_resp:
                 page.locator("#guided-refresh-btn").click()
             assert status_resp.value.status == 200
-            unavailable = page.locator("#guided-connector-select option", has_text="EDID unavailable")
-            unavailable.first.wait_for(state="attached")
+            disconnected = page.locator("#guided-connector-select option", has_text="disconnected")
+            disconnected.first.wait_for(state="attached")
             identified_labels = page.locator("#guided-connector-select option").all_text_contents()
-            assert identified_labels[0].startswith(CONNECTED) and identified_labels[0].endswith("connected")
+            assert identified_labels[0].startswith(CONNECTED) and "LG TV SSCR2" in identified_labels[0]
+            assert identified_labels[0].endswith("connected")
 
             # 6. Reading a disconnected port reports a plain-English error (not a 403/URL error).
             expected_empty_read = True
@@ -278,7 +283,7 @@ def test_full_live_http_walkthrough(browser_name, live_server):
             with page.expect_response(f"{origin}/api/read/{DISCONNECTED[0]}") as empty_resp:
                 page.locator("#guided-read-btn").click()
             assert empty_resp.value.status == 400
-            page.locator("#guided-step1-error", has_text="no connected display").wait_for()
+            page.locator("#guided-step1-error", has_text="No display is currently detected").wait_for()
             assert "URL" not in page.locator("#guided-step1-error").inner_text()
             expected_empty_read = False
 
@@ -286,10 +291,10 @@ def test_full_live_http_walkthrough(browser_name, live_server):
             with page.expect_response(f"{origin}/api/read/{CONNECTED}") as reread_resp:
                 page.locator("#guided-read-btn").click()
             assert reread_resp.value.status == 200
-            page.locator("#guided-body-2").wait_for()
+            page.locator("#guided-source", has_text=CONNECTED).wait_for()
+            page.locator('#guided-tasks-section [data-wizard-id="cap_refresh"]:enabled').wait_for()
 
             # 7. Display sources works over real POST.
-            page.locator("#guided-heading-1").click()
             with page.expect_response(f"{origin}/api/override-status") as slot_resp:
                 page.locator("#guided-sources-btn").click()
             assert slot_resp.value.status == 200
@@ -297,19 +302,22 @@ def test_full_live_http_walkthrough(browser_name, live_server):
             page.locator("#modal-close").click()
             page.locator("#modal-root[open]").wait_for(state="detached")
 
-            # 8. Quick fix wizard modifies over real POST and advances to Step 3.
-            page.locator("#guided-heading-2").click()
-            page.locator('[data-wizard-id="cap_refresh"]').click()
-            page.locator("#wiz-max-hz").fill("120")
+            # 8. Quick fix inline wizard modifies over real POST and applies to the browser copy.
             with page.expect_response(f"{origin}/api/modify") as wiz_resp:
-                page.locator("#wiz-next").click()
+                page.locator('[data-wizard-id="cap_refresh"]').click()
             assert wiz_resp.value.status == 200
-            page.locator("#wiz-review").wait_for()
-            page.locator("#wiz-next").click()
-            page.locator("#guided-body-3").wait_for()
+            page.locator("#guided-inline-panel").wait_for(state="visible")
+            if page.locator("#wiz-max-hz").input_value() != "120":
+                with page.expect_response(f"{origin}/api/modify") as wiz_resp:
+                    page.locator("#wiz-max-hz").fill("120")
+                assert wiz_resp.value.status == 200
+            page.locator("#guided-inline-live").wait_for(state="visible")
+            page.locator("#guided-inline-apply:enabled").wait_for()
+            page.locator("#guided-inline-apply").click()
+            page.locator("#guided-inline-panel").wait_for(state="hidden")
+            page.locator("#guided-feedback", has_text="Applied to browser copy").wait_for()
 
             # 9. Enter Expert editor, edit a field via Organizer dialog, export, then return via Quick fix toggle.
-            page.locator("#guided-heading-2").click()
             page.locator("#guided-expert-btn").click()
             assert page.locator("#mode-toggle-quick").is_visible()
             quick_bg = page.locator("#mode-toggle-quick").evaluate(
@@ -419,7 +427,8 @@ def test_login_origin_null_403_and_needs_sudo_paths(browser_name, live_server):
             with page.expect_response(f"{origin}/api/login") as ok_login:
                 page.goto(f"{origin}/#token={quote(token, safe='')}")
             assert ok_login.value.status == 200
-            page.locator("#guided-heading-1").wait_for()
+            page.locator("#guided-home-heading").wait_for()
+            page.wait_for_load_state("networkidle")
 
             def deny_read(route):
                 route.fulfill(
@@ -429,6 +438,7 @@ def test_login_origin_null_403_and_needs_sudo_paths(browser_name, live_server):
                 )
 
             page.route(f"{origin}/api/read/{CONNECTED}", deny_read)
+            page.locator("#guided-read-btn:enabled").wait_for()
             page.locator("#guided-read-btn").click()
             page.locator("#guided-step1-error", has_text="Permission denied").wait_for()
 

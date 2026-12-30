@@ -84,7 +84,9 @@ def test_add_and_edit_video_format_using_catalog_fields(display_page):
     source = add_extension(clean(), "cta").raw
     page = start(display_page, source)
     view(page, "extensions")
-    page.get_by_label("CTA controls…", exact=True).select_option(label="Video formats and optimized timings")
+    browser_workspace.select_option_matching(
+        page.get_by_label("CTA controls…", exact=True), "Video formats and optimized timings",
+    )
     dialog(page).get_by_role("button", name="+ Add row").click()
     set_field(page, "rid", 8)
     # Edits retain the original three-byte descriptor width, even when a new block could be shorter.

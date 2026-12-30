@@ -418,12 +418,19 @@
         };
         for (const ext of doc?.extensions || []) {
             if (ext.tag === 2) {
-                walkVics(ext.records);
-                walkAux(ext.records);
+                const recs = ext.decoded?.records || ext.records;
+                walkVics(recs);
+                walkAux(recs);
                 dtdCount += (ext.decoded?.detailed_timings || []).length;
             } else if (ext.tag === 0x70) {
-                for (const r of ext.records || []) {
-                    if (r.tag === 0x81) { walkVics(r.children); walkAux(r.children); }
+                const nested = ext.decoded?.nested_cta_records;
+                if (nested) {
+                    walkVics(nested);
+                    walkAux(nested);
+                } else {
+                    for (const r of ext.records || []) {
+                        if (r.tag === 0x81) { walkVics(r.children); walkAux(r.children); }
+                    }
                 }
             }
         }
@@ -750,7 +757,7 @@
             return [[0,"Unspecified"], ...[6,8,10,12,16].map(n => [n,n+" bpc"])];
         if (name === "method") return op === "set_cta_type10" ?
             ["cvt","cvt-rb","cvt-rb2","cvt-rb3"].map(x => [x, x.toUpperCase()]) : Object.entries(catalog.timing_methods);
-        if (name === "digital_bit_depth") return optionsFrom(["Undefined","6 bpc","8 bpc","10 bpc","12 bpc","14 bpc","16 bpc"]);
+        if (name === "digital_bit_depth") return optionsFrom(["Undefined","6 bpc","8 bpc","10 bpc","12 bpc","14 bpc","16 bpc","Reserved (7)"]);
         if (name === "analog_level") return optionsFrom(["0.700 / 0.300 V","0.714 / 0.286 V","1.000 / 0.400 V","0.700 / 0.000 V"]);
         if (name === "infoframe_type") return ["Vendor-specific","AVI","Source product description","Audio","MPEG","NTSC VBI","Dynamic range and mastering"].map((v,i)=>[i+1,v]);
         if (name === "channel" && op === "set_display_transfer") return optionsFrom(["White","Red","Green","Blue"]);
@@ -1082,6 +1089,10 @@
                 values.push([initial, initial + " · Reserved (keep this row unchanged)"]);
             }
             control = choices([["", empty], ...values], seeded ? initial : "");
+            if (name === "digital_bit_depth") {
+                const reserved = control.querySelector('option[value="7"]');
+                if (reserved) reserved.disabled = true;
+            }
         } else if (["set_localized_strings","add_localized_table"].includes(operation) &&
                    ["manufacturer","model","serial"].includes(name)) {
             control = node("textarea", {rows:2, spellcheck:false, value:initial ?? "", dir:"auto"});
@@ -1195,10 +1206,14 @@
                 return n;
             }
             if (operation === "set_max_tmds_character_rate" && name === "rate_mhz") {
-                return validateForumTmds(numeric(control, true, label), control, ctx.current?.allow_unassigned === true);
+                const allowDraft = ctx.current?.allow_unassigned === true ||
+                    control.closest(".ew-fields")?.querySelector('[data-field="allow_unassigned"]')?.value === "true";
+                return validateForumTmds(numeric(control, true, label), control, allowDraft);
             }
             if (operation === "set_hdmi_tmds_clock" && name === "clock_mhz") {
-                return validateLegacyTmds(numeric(control, true, label), control, ctx.current?.allow_unassigned === true);
+                const allowDraft = ctx.current?.allow_unassigned === true ||
+                    control.closest(".ew-fields")?.querySelector('[data-field="allow_unassigned"]')?.value === "true";
+                return validateLegacyTmds(numeric(control, true, label), control, allowDraft);
             }
             if (operation === "set_dsc_max_chunk_bytes" && name === "chunk_kb") {
                 const n = numeric(control, true, label);
@@ -2363,6 +2378,17 @@
             if (operation === "set_vrr_range" && params.min_hz != null && params.max_hz != null) {
                 validateHfVrr(params.min_hz, params.max_hz, parts.min_hz.control, parts.max_hz.control);
             }
+            if (operation === "add_audio_format") {
+                if (!params.sample_rates_khz?.length) {
+                    invalid(parts.sample_rates_khz.control, "Sample rates (kHz) is required.");
+                }
+                if (!parts.bit_depths.el.hidden && !params.bit_depths?.length) {
+                    invalid(parts.bit_depths.control, "Bit depths is required for LPCM.");
+                }
+            }
+            if (operation === "set_base_features" && Object.keys(params).length === 0) {
+                invalid(parts.gamma?.control || el.querySelector("input, select"), "Enter a value to change before reviewing.");
+            }
             if (operation === "set_hdr_static") {
                 for (const [flagName, cb] of Object.entries(hdrClears)) {
                     if (clearHdr?.checked && flagName !== "clear_ictcp") continue;
@@ -2374,8 +2400,26 @@
                 if (params.max_frame_avg_luminance_cd_m2 != null && (params.max_frame_avg_luminance_cd_m2 < 50 || params.max_frame_avg_luminance_cd_m2 > MAX_HDR_LUM)) {
                     invalid(parts.max_frame_avg_luminance_cd_m2.control, "Frame-average luminance must be between 50 and 12,525.72 cd/m².");
                 }
-                if (params.min_luminance_cd_m2 != null && params.min_luminance_cd_m2 <= 0) {
-                    invalid(parts.min_luminance_cd_m2.control, "Minimum luminance must be positive (up to 1% of the encoded peak).");
+                if (params.min_luminance_cd_m2 != null) {
+                    if (params.min_luminance_cd_m2 <= 0) {
+                        invalid(parts.min_luminance_cd_m2.control, "Minimum luminance must be positive (up to 1% of the encoded peak).");
+                    }
+                    const peakCode = params.clear_max_luminance ? 0 : (
+                        params.max_luminance_cd_m2 != null
+                            ? Math.max(1, Math.min(255, Math.round(32 * Math.log2(params.max_luminance_cd_m2 / 50))))
+                            : (Number.isInteger(current?.max_luminance) && current.max_luminance > 0 ? current.max_luminance : 0)
+                    );
+                    if (!peakCode) {
+                        invalid(parts.min_luminance_cd_m2.control, "Minimum luminance requires Peak luminance.");
+                    }
+                    const refPeak = 50 * Math.pow(2, peakCode / 32);
+                    if (params.min_luminance_cd_m2 > refPeak / 100) {
+                        invalid(
+                            parts.min_luminance_cd_m2.control,
+                            "Minimum luminance must be at most " + (refPeak / 100).toPrecision(4) +
+                            " cd/m² (1% of the encoded peak " + refPeak.toFixed(2) + " cd/m²)."
+                        );
+                    }
                 }
             }
             if (operation === "set_standard_timings" && !params.timings?.length) delete params.allow_partial_base;
@@ -2419,7 +2463,7 @@
         if (ctx.pasteFlags === true && (t.h_border || t.v_border) &&
                 hasSeparateBorders(t) !== countsBorders(ctx.doc.base, fixed.target))
             throw new Error("Pasting these borders here would change the totals and refresh rate. " +
-                "Choose Paste as CRU 1.5.3 to review the conversion.");
+                "Choose Paste with CRU metadata to review the conversion.");
         if (cru && t.interlaced && !sameType) {
             const height = t.frame_v_active ?? t.v_active;
             const sync = t.frame_v_sync_width ?? t.v_sync_width;
@@ -3018,7 +3062,6 @@
         const pairedGeometry = () => alternate && {height:alternate.height, signal:alternate.signal};
         for (const control of controls) control.addEventListener("input", () => {
             current = null;
-            carried = null;
             if (frequencies.includes(control) || control === clockMode) alternate = pairedGeometry();
             else if (dimensions.includes(control) && interlaced === readScan() &&
                      alternate?.activeRate === rates.refresh_hz.value) {
@@ -3055,15 +3098,6 @@
                 setScan(interlaced);
                 throw new Error("Interlaced scanning requires an even full-frame height.");
             }
-            let rbMethodSwitched = false;
-            let rbSwitchLabel = "";
-            if (switching && requested && (next === "cvt-rb2" || next === "cvt-rb3")) {
-                const fallback = method.querySelector('option[value="automatic-hdtv"]') ? "automatic-hdtv" : "cvt";
-                rbSwitchLabel = fallback === "automatic-hdtv" ? "Automatic HDTV" : "CVT";
-                next = fallback;
-                method.value = fallback;
-                rbMethodSwitched = true;
-            }
             const direct = mode === "manual", solve = mode === "manual-vtotal";
             const toManual = next === "manual" || next === "manual-vtotal";
             // A wide 1080-line preset also needs its current porches to identify the exception.
@@ -3091,10 +3125,6 @@
                     } else if (result !== lines) {
                         notices.push("The scan change sets the full-frame height from " + previous.height + " to " +
                             height.value + " lines. Check the resolution before applying.");
-                    }
-                    if (rbMethodSwitched) {
-                        notices.push("Switched calculation from CVT-RB2/RB3 to " + rbSwitchLabel +
-                            " because CVT-RB2/RB3 only supports progressive scan.");
                     }
                     scanNotice.hidden = !notices.length;
                     scanNotice.textContent = notices.join(" ");
@@ -3166,7 +3196,6 @@
                     if (operation.params.refresh_hz != null)
                         operation.params.refresh_hz = nextRate(operation.params.refresh_hz);
                     scanParameters(operation.params, before, requested, nextHeight, alternate?.signal);
-                    if (rbMethodSwitched) operation.params.method = next;
                 }
                 const t = await calculateTiming(operation, baseline);
                 return () => {
@@ -3300,7 +3329,10 @@
                 legacyPresets : primaryPresets;
             target.append(btn);
         }
-        primaryPresets.append(button("Clear all", () => applyPreset([])));
+        primaryPresets.append(button("Clear all", () => {
+            clearReserved.checked = false;
+            applyPreset([]);
+        }));
         el.append(primaryPresets);
         const clearReserved = node("input", {type: "checkbox", "aria-label": labels.clear_reserved_bits});
         clearReserved.dataset.field = "clear_reserved_bits";
@@ -3350,6 +3382,8 @@
                 for (const [name, cb] of Object.entries(boxes)) {
                     cb.checked = ["xvycc601", "xvycc709", "md0"].includes(name);
                 }
+                allow.checked = false;
+                syncAllow();
             }));
         }
         for (const [heading, names] of COLORIMETRY_GROUPS) {
@@ -3375,7 +3409,10 @@
             resGroup.append(node("label", {}, cb, labelOf(name)));
         }
         const syncAllow = () => {
-            for (const name of reserved) resBoxes[name].disabled = !allow.checked && !current[name];
+            for (const name of reserved) {
+                resBoxes[name].disabled = !allow.checked && !current[name];
+                if (resBoxes[name].disabled) resBoxes[name].checked = false;
+            }
         };
         allow.addEventListener("change", syncAllow);
         syncAllow();
@@ -3574,20 +3611,45 @@
             labelled("Full Dolby Vision payload (hex)", payload));
         el.append(compat);
 
+        const origDimming = dimming.options[0].text;
+        const origY422 = y422.options[0].text;
+        const origMinPq = minPq.control.placeholder;
+        const origMaxPq = maxPq.control.placeholder;
         const activeVersion = () => {
             const hex = payload.value.replace(/\s+/g, "");
             if (hex.length >= 8 && /^46d000/i.test(hex)) return parseInt(hex.slice(6, 8), 16) >> 5;
             return Number(versionSel.value);
         };
         const sync = () => {
+            const hex = payload.value.replace(/\s+/g, "");
             const v = activeVersion();
             const isV1 = v === 1;
+            const bytes = hex.length / 2;
+            const payloadHasPq = Boolean(hex) && /^46d000(?:[\da-f]{2})+$/i.test(hex) &&
+                ((v === 0 && bytes === 20) || (v === 2 && bytes >= 10 && bytes <= 30));
             const pqOpt = lumMode.querySelector('option[value="pq"]');
             if (pqOpt) pqOpt.disabled = isV1;
-            if (isV1 && lumMode.value === "pq") lumMode.value = "nits";
-            const usePq = lumMode.value === "pq" && !isV1;
+            if (hex) {
+                lumMode.value = payloadHasPq ? "pq" : "nits";
+            } else if (isV1 && lumMode.value === "pq") {
+                lumMode.value = "nits";
+            }
+            const usePq = hex ? payloadHasPq : (lumMode.value === "pq" && !isV1);
+            const sourceHint = hex ? "Use payload value" : "";
+            dimming.options[0].text = sourceHint || origDimming;
+            y422.options[0].text = sourceHint || origY422;
+            minPq.control.placeholder = sourceHint || origMinPq;
+            maxPq.control.placeholder = sourceHint || origMaxPq;
             minNits.el.hidden = maxNits.el.hidden = usePq;
+            minNits.control.disabled = maxNits.control.disabled = usePq;
             minPq.el.hidden = maxPq.el.hidden = !usePq;
+            minPq.control.disabled = maxPq.control.disabled = !usePq;
+            if (!usePq) {
+                for (const ctrl of [minPq.control, maxPq.control]) {
+                    ctrl.value = "";
+                    ctrl.removeAttribute("aria-invalid");
+                }
+            }
         };
         lumMode.addEventListener("change", sync);
         versionSel.addEventListener("change", sync);
@@ -3746,10 +3808,11 @@
             const fmt = choices([[1, "1 · LPCM"], [9, "9 · One Bit Audio"]], seed?.[0] ?? 1);
             fmt.setAttribute("aria-label", "Audio format");
             const ch = node("input", {type: "text", inputMode: "numeric", value: seed?.[1] ?? 10, placeholder: "9–32"});
+            ch.dataset.field = "channels";
             ch.setAttribute("aria-label", "Channels (9–32)");
             const rates = checkGroup("Sample rates (kHz)", catalog.sample_rates.map(r => [r, r + " kHz"]), seed?.[2] || [48]);
             const depths = checkGroup("LPCM sample sizes", [[1, "16 bits"], [2, "20 bits"], [4, "24 bits"]],
-                (seed?.[0] ?? 1) === 1 ? [1, 2, 4].filter(bit => bit & (seed?.[3] ?? 7)) : [1, 2, 4]);
+                (seed?.[0] ?? 1) === 1 ? [1, 2, 4].filter(bit => bit & (seed?.[3] ?? 0)) : []);
             const obaFlags = node("input", {type: "text", inputMode: "numeric", value: seed?.[0] === 9 ? (seed?.[3] ?? 0) : 0, placeholder: "0–255"});
             obaFlags.setAttribute("aria-label", "One Bit Audio format flags (0–255)");
             const obaWrap = labelled("One Bit Audio flags (0–255)", obaFlags);
@@ -4265,17 +4328,48 @@
                 if (n < lo || n > hi || (key === "pixel_clock_khz" && n % step !== 0)) {
                     invalid(f.control, labelOf(key) + " must be " + lo + "–" + hi + (key === "pixel_clock_khz" && step > 1 ? " in " + step + " kHz steps." : "."));
                 }
-                params[key] = n;
+                if (creating || current[key] == null || n !== current[key]) params[key] = n;
             }
-            params.h_sync_positive = hPol.value === "true";
-            params.v_sync_positive = vPol.value === "true";
-            if (!isCta7) params.interlaced = interlacedSel.value === "true";
-            if (aspect.value !== "") params.aspect_code = Number(aspect.value);
-            if (stereo.value !== "") params.stereo = Number(stereo.value);
-            if (prefSel?.value) params.preferred = prefSel.value === "true";
-            if (y420Sel?.value) params.ycbcr420 = y420Sel.value === "true";
+            const hPolVal = hPol.value === "true";
+            if (creating || current.h_sync_positive == null || hPolVal !== Boolean(current.h_sync_positive)) {
+                params.h_sync_positive = hPolVal;
+            }
+            const vPolVal = vPol.value === "true";
+            if (creating || current.v_sync_positive == null || vPolVal !== Boolean(current.v_sync_positive)) {
+                params.v_sync_positive = vPolVal;
+            }
+            if (!isCta7) {
+                const intVal = interlacedSel.value === "true";
+                if (creating || current.interlaced == null || intVal !== Boolean(current.interlaced)) {
+                    params.interlaced = intVal;
+                }
+            }
+            if (aspect.value !== "") {
+                const aspectVal = Number(aspect.value);
+                if (creating || current.aspect_code == null || aspectVal !== current.aspect_code) {
+                    params.aspect_code = aspectVal;
+                }
+            }
+            if (stereo.value !== "") {
+                const stereoVal = Number(stereo.value);
+                if (creating || current.stereo == null || stereoVal !== current.stereo) {
+                    params.stereo = stereoVal;
+                }
+            }
+            if (prefSel?.value) {
+                const prefVal = prefSel.value === "true";
+                if (creating || current.preferred == null || prefVal !== Boolean(current.preferred)) {
+                    params.preferred = prefVal;
+                }
+            }
+            if (y420Sel?.value) {
+                const y420Val = y420Sel.value === "true";
+                if (creating || current.ycbcr420 == null || y420Val !== Boolean(current.ycbcr420)) {
+                    params.ycbcr420 = y420Val;
+                }
+            }
             if (params.preferred && params.ycbcr420) invalid(y420Sel, "Choose either Preferred or YCbCr 4:2:0, not both.");
-            if (isCta7 && dscPass.checked) {
+            if (isCta7 && dscPass.checked && (creating || !current.dsc_passthrough)) {
                 if (!allowUn.checked) invalid(allowUn, "Enable offline draft flag to set reserved DSC pass-through on CTA Type VII.");
                 params.dsc_passthrough = true;
                 params.allow_unassigned = true;
@@ -4700,7 +4794,7 @@
         keepDsc.dataset.field = "keep_dsc_fields";
         const dscConfirm = node("input", {type: "checkbox"});
         const dscWarn = node("div", {class: "workspace-warning ew-wide", role: "alert", hidden: true},
-            node("p", {}, "Turning off DSC 1.2a clears its format flags, DSC FRL rate, slice count, and chunk size unless 'Keep DSC fields' is checked."),
+            node("p", {}, "Turning off DSC 1.2a clears its format flags, DSC FRL rate, slice count, and chunk size unless 'Keep DSC fields' is checked. QMS and the main link rate stay unchanged."),
             node("label", {class: "ew-toggle"}, dscConfirm, "I understand DSC 1.2a fields will be cleared"));
         const dscFrlSel = choices(frlList.map((v, i) => [i, i ? v + " Gbit/s · FRL " + i : "No FRL (0)"]), oldDscFrl);
         dscFrlSel.dataset.field = "dsc_frl_rate";

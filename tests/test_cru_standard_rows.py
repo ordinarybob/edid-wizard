@@ -11,7 +11,14 @@ display_page = expert.display_page
 
 
 def _standard(page, index=0):
-    expert.control(page, "set_standard_timings").nth(index).click()
+    if page.get_by_label("Resolution block", exact=True).input_value() != "0":
+        expert.control(page, "set_standard_timings").nth(index).click()
+    elif index == 0:
+        page.get_by_label("Standard list actions", exact=True).select_option(label="Edit base 8 only…")
+    elif index == 1:
+        page.get_by_label("Standard list actions", exact=True).select_option(label="Edit additional only…")
+    else:
+        expert.control(page, "set_standard_timings").click()
     return expert.dialog(page)
 
 
@@ -72,24 +79,24 @@ def test_standard_size_presets_and_other_retain_the_pending_rate(display_page):
 def test_standard_fields_presets_and_custom_height_share_the_encoded_pair(display_page):
     raw = _edid()
     page = expert.start(display_page, raw)
-    expert.view(page, "fields")
-    picker = page.locator("#mod-std-timing-0-mode")
-    assert picker.locator("option").all_text_contents() == ["Unused", *_sizes(), "Other"]
+    form = _standard(page, 0)
+    row = _add(form)
+    picker = row.locator("[data-field=standard_mode]")
+    assert picker.locator("option").all_text_contents() == [*_sizes(), "Other"]
     picker.select_option(label="1280 × 800 (16:10)")
-    assert page.locator("#mod-std-timing-0-refresh").input_value() == "60"
-    height = page.locator("#mod-std-timing-0-height")
+    assert row.locator("[data-field=refresh_rate]").input_value() == "60"
+    height = row.locator("[data-field=standard_height]")
     assert height.input_value() == "800"
     height.fill("720")
-    assert page.locator("#mod-std-timing-0-aspect").input_value() == "16:9"
+    assert row.locator("[data-field=aspect_ratio]").input_value() == "16:9"
     assert picker.input_value() == "1280/16:9"
-    page.locator("#mod-preview-btn").click()
-    page.locator("#diff-apply-btn").click()
-    page.locator("#workspace-dirty").wait_for(state="hidden")
+    expert.review(page)
+    expert.accept(page)
     assert expert.current(page) == _block(raw[:38] + bytes.fromhex("81 c0") + raw[40:127])
-    picker.select_option(label="Unused")
-    page.locator("#mod-preview-btn").click()
-    page.locator("#diff-apply-btn").click()
-    page.locator("#workspace-dirty").wait_for(state="hidden")
+    form = _standard(page, 0)
+    form.get_by_role("button", name="Remove row 1", exact=True).click()
+    expert.review(page)
+    expert.accept(page)
     assert expert.current(page) == raw and not display_page.bodies("/api/write")
 
 
@@ -101,8 +108,7 @@ def test_legacy_standard_size_choices_follow_the_base_revision(display_page):
     row.locator("[data-field=standard_height]").fill("640")
     assert row.locator("[data-field=aspect_ratio]").input_value() == "1:1"
     expert.dismiss(page)
-    expert.view(page, "fields")
-    assert page.locator("#mod-std-timing-0-mode option").all_text_contents() == ["Unused", *presets, "Other"]
+    assert expert.current(page) == _edid(rev=2) and not display_page.bodies("/api/modify")
 
 
 @pytest.mark.parametrize(("index", "available"), [(0, 8), (1, 6), (2, 14)])

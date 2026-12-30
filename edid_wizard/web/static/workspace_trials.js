@@ -16,7 +16,7 @@
             starting: "Waiting for Linux to report the new EDID.",
             keeping: "Rechecking the reported EDID without another mode scan.",
             reverting: "Restoring the previous state.",
-            kept: "The temporary override is active. Stopping the server clears in-browser restore controls — restore before installing permanently at startup.",
+            kept: "The temporary override was kept. Linux reported the requested EDID. Stopping the server clears in-browser restore controls — restore before installing permanently at startup.",
             reverted: "The server restored the previous EDID settings. Check the picture.",
             failed: "The display trial failed.",
             rollback_failed: "Recovery failed. Check the display and override status before trying to restore a backup.",
@@ -106,8 +106,8 @@
             return parts.join(" \u00b7 ");
         }
 
-        function techDetails(entries, summary = "Technical details / Terminal fallback") {
-            const open = !api.workspace?.getCapabilities?.()?.polkit_available;
+        function techDetails(entries, summary = "Technical details / Terminal fallback", forceOpen = false) {
+            const open = forceOpen || !api.workspace?.getCapabilities?.()?.polkit_available;
             if (typeof ui.renderTechnicalDetails === "function") {
                 return ui.renderTechnicalDetails(entries, {open, summary});
             }
@@ -124,7 +124,7 @@
 
         function backupPathRow(labelText, backupPath) {
             const row = ui.node("p", `${labelText} `, "workspace-message");
-            row.append(ui.node("code", backupPath, "workspace-command"));
+            row.append(ui.node("code", backupPath, "workspace-digest"));
             if (typeof ui.copyButton === "function") {
                 row.append(" ", ui.copyButton(backupPath, "Copy backup path"));
             }
@@ -521,10 +521,11 @@
                 if (item.backup_path && trial.state !== "kept") {
                     techEntries.push(["Recorded backup", item.backup_path, true]);
                 }
-                if (recover && !item.recovery && item.recovery_preview_command) {
-                    techEntries.push(["Terminal fallback", item.recovery_preview_command, true]);
+                const hasRecoveryCmd = Boolean(recover && !item.recovery && item.recovery_preview_command);
+                if (hasRecoveryCmd) {
+                    techEntries.push(["Terminal fallback", item.recovery_preview_command, true, "workspace-command"]);
                 }
-                content.append(techDetails(techEntries));
+                content.append(techDetails(techEntries, undefined, hasRecoveryCmd));
             }
             return content;
         }
@@ -695,14 +696,8 @@
             const detail = currentTrialStatus();
             const stateKey = JSON.stringify(detail);
             if (stateKey !== displayedStateKey) {
-                const isCleanQuietState = !detail.busy && !detail.active && !detail.unknown &&
-                    !detail.kept_connectors.length && !detail.sync_error &&
-                    !Object.keys(detail.pending_signals || {}).length;
-                const suppressInitial = !displayedStateKey && isCleanQuietState;
                 displayedStateKey = stateKey;
-                if (!suppressInitial) {
-                    document.dispatchEvent(new CustomEvent("edid-trial-change", {detail}));
-                }
+                document.dispatchEvent(new CustomEvent("edid-trial-change", {detail}));
             }
         }
 
@@ -893,14 +888,13 @@
             }
         }
 
-        async function bootOwners(sources, removals, {reuseCurrent = false} = {}) {
+        async function bootOwners(sources, removals, _opts = {}) {
             const bar = api.statusBar;
-            const needsRecord = !reuseCurrent && (sources.some(s => !bar.status?.(s.origin.connector)) ||
-                removals.some(r => !bar.status?.(r.connector)));
             let ok = true;
             if (bar.loading?.()) {
                 ok = typeof bar.waitForRefresh === "function" ? await bar.waitForRefresh() : await bar.refresh();
-            } else if (needsRecord || bar.problem?.()) {
+                if (ok && !bar.problem?.()) ok = await bar.refresh();
+            } else {
                 ok = await bar.refresh();
             }
             if (!ok || bar.problem())
@@ -1242,6 +1236,7 @@
                     return;
                 }
                 if (typeof api.workspace?.reportError === "function") {
+                    if (!(error?.status === 403 && error?.data?.polkit_reason)) invalidate();
                     api.workspace.reportError(error, {action: "write", connector, allowExport: true});
                     return;
                 }
@@ -1266,6 +1261,7 @@
 
         function init() {
             api.batch = Object.freeze({review: reviewGroup});
+            panel.addEventListener("close", clearObservations);
             document.body.append(panel);
             document.addEventListener("keydown", undoWithKey);
             document.addEventListener("edid-server-stopped", onServerStopped);

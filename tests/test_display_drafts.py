@@ -6,7 +6,7 @@ import pytest
 
 from tests import browser_workspace
 from tests.persist_lab import DISPLAY, PORT
-from tests.test_web_workspace import apply_field, compact, read_in_fields
+from tests.test_web_workspace import _open_field_dialog, apply_field, compact, read_in_fields
 
 pytestmark = pytest.mark.e2e
 browser = browser_workspace.browser
@@ -24,7 +24,7 @@ def _source(page, connector, gamma):
 
 
 def _open(page):
-    page.locator("#drafts-btn").click()
+    browser_workspace.open_header_menu_item(page, "#drafts-btn")
     rows = page.locator("#modal-root[open] .workspace-draft")
     rows.first.wait_for()
     return rows
@@ -64,21 +64,21 @@ def test_display_switch_keeps_committed_edits_separate_even_with_identical_sourc
     page.locator("#connector-select").select_option(ALT)
     page.locator("#read-btn").click()
     page.locator("#replace-document").click()
-    page.locator("#workspace-source", has_text=ALT).wait_for()
+    page.locator("#workspace-source", has_text=ALT).wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
-    page.locator("#history-btn").click()
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     assert page.locator("#history-drawer[open] .mod-empty").count() == 1
     page.keyboard.press("Escape")
     second = _source(page, ALT, 2.4)
     assert first != second
     assert page.evaluate("EDIDWIZ.workspace.displayDrafts().length") == 2
     _choose(page, PORT, "Read and resume")
-    page.locator("#workspace-source", has_text=PORT).wait_for()
+    page.locator("#workspace-source", has_text=PORT).wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == first
     assert page.evaluate("EDIDWIZ.workspace.readyForDevice()")
     assert len(display_page.bodies("/api/read/" + PORT)) == 2
     assert display_page.bodies("/api/modify")[-1]["modifications"] == []
-    page.locator("#history-btn").click()
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     assert page.locator("#history-drawer article").count() == 1
     page.keyboard.press("Escape")
     page.locator("#mod-reset-btn").click()
@@ -100,6 +100,7 @@ def test_switch_preserves_reset_targets_even_when_edid_bytes_match_original(disp
         display_page.upload(original)
     else:
         display_page.devices[PORT] = original
+        page.evaluate("EDIDWIZ.workspace.refreshConnectors(true)")
         display_page.read()
     # Swap the blocks, then put their VICs back without replacing either block.
     # The temporary VIC avoids a duplicate during the edit.
@@ -123,14 +124,14 @@ def test_switch_preserves_reset_targets_even_when_edid_bytes_match_original(disp
     page.locator("#workspace-source", has_text=ALT).wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.displayDrafts().length") == 0
     row = _open(page)
-    assert "Only the original blocks used for Reset" in row.inner_text()
+    assert "Only saved extension restore points differ." in row.inner_text()
     assert not row.get_by_role("checkbox").count()
     row.get_by_text("Open offline" if offline else "Read and resume").click()
     page.wait_for_function("() => EDIDWIZ.workspace.snapshot()?.data.blockOrigins[0] === 2")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [2, 1]
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == original.hex()
     assert page.locator("#mod-write-btn").is_disabled()
-    page.locator("#history-btn").click()
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     assert page.locator("#history-drawer[open] article").count() == 1
     page.keyboard.press("Escape")
     page.locator("#mod-reset-btn").click()
@@ -150,7 +151,7 @@ def test_changed_display_cannot_acquire_old_binding_and_offline_copy_is_recovera
     assert not page.evaluate("EDIDWIZ.workspace.readyForDevice()")
     assert page.evaluate("EDIDWIZ.workspace.displayDrafts().length") == 2
     _choose(page, PORT, "Open offline")
-    page.locator("#status-text", has_text="Draft open offline").wait_for(state="attached")
+    page.locator("#status-text", has_text="Saved copy open offline").wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == edited
     assert page.evaluate("EDIDWIZ.workspace.snapshot().original_hex") == DISPLAY.hex()
     assert not page.evaluate("EDIDWIZ.workspace.readyForDevice()")
@@ -192,8 +193,8 @@ def test_discard_and_reload_are_tab_local_and_never_use_web_storage(display_page
     _source(page, ALT, 2.4)
     assert edited not in page.evaluate("JSON.stringify([localStorage,sessionStorage])")
     _choose(page, PORT, "Discard")
-    page.locator("#modal-footer").get_by_role("button", name="Discard draft").click()
-    page.locator("#drafts-btn", has_text="Drafts (1)").wait_for(state="attached")
+    page.locator("#modal-footer").get_by_role("button", name="Discard copy").click()
+    page.locator("#drafts-btn", has_text="Saved copies (1)").wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.displayDrafts()[0].origin.connector") == ALT
     page.reload()
     page.locator("#connector-select:enabled").wait_for(state="attached")
@@ -220,17 +221,17 @@ def test_identical_files_and_a_real_display_keep_independent_edits_and_history(d
     assert files.get_by_role("checkbox").count() == 0
     assert files.get_by_text("Read and resume").count() == 0
     files.first.get_by_text("Open offline").click()
-    page.locator("#status-text", has_text="Draft open offline").wait_for(state="attached")
+    page.locator("#status-text", has_text="Saved copy open offline").wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().key") == "file-1"
     assert not page.evaluate("EDIDWIZ.workspace.readyForDevice()")
-    page.locator("#history-btn").click()
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     assert page.locator("#history-drawer article").count() == 1
     page.keyboard.press("Escape")
     _choose(page, "File 1", "Discard")
-    page.locator("#modal-footer").get_by_role("button", name="Discard draft").click()
-    page.locator("#drafts-btn", has_text="Drafts (2)").wait_for(state="attached")
+    page.locator("#modal-footer").get_by_role("button", name="Discard copy").click()
+    page.locator("#drafts-btn", has_text="Saved copies (2)").wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == DISPLAY.hex()
-    page.locator("#history-btn").click()
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     assert page.locator("#history-drawer[open] .mod-empty").count() == 1
     assert not display_page.bodies("/api/write-group")
 
@@ -240,24 +241,31 @@ def test_pending_values_do_not_change_a_draft_or_get_discarded_by_cancel(display
     read_in_fields(display_page)
     apply_field(page, "gamma", "2.30")
     edited = page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex")
-    page.locator("#mod-gamma").fill("2.40")
-    page.locator("#drafts-btn").click()
-    page.locator("#warning-text", has_text="pending fields").wait_for(state="attached")
-    assert not page.locator("#modal-root").is_visible()
+    dlg, field_selector = _open_field_dialog(page, "gamma")
+    dlg.locator(field_selector).first.fill("2.40")
+    assert not page.evaluate("EDIDWIZ.workspace.hasPending()")
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == edited
+    dlg.get_by_role("button", name="Cancel", exact=True).click()
+    page.locator(".ew-dialog").wait_for(state="detached")
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == edited
+    dlg, field_selector = _open_field_dialog(page, "gamma")
+    assert dlg.locator(field_selector).first.get_attribute("placeholder") in ("Current 2.3", "Current 2.30")
+    page.keyboard.press("Escape")
+    page.locator(".ew-dialog").wait_for(state="detached")
     page.locator("#connector-select").select_option(ALT)
     page.locator("#read-btn").click()
-    assert "discards pending fields" in page.locator("#modal-root[open]").inner_text()
     page.locator("#modal-footer").get_by_text("Cancel").click()
-    assert page.locator("#mod-gamma").input_value() == "2.40"
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == edited
     assert not display_page.bodies("/api/read/" + ALT)
     page.locator("#read-btn").click()
     page.locator("#replace-document").click()
-    page.locator("#workspace-source", has_text=ALT).wait_for()
+    page.locator("#workspace-source", has_text=ALT).wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.displayDrafts()[0].data.edid_hex") == edited
     display_page.read(PORT)
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == edited
     assert not page.evaluate("EDIDWIZ.workspace.hasPending()")
     assert page.evaluate("EDIDWIZ.workspace.readyForDevice()")
+    assert not display_page.bodies("/api/write") and not display_page.bodies("/api/persist")
 
 
 def test_batch_does_not_outlive_a_pending_read_or_use_the_next_document(display_page):
@@ -282,6 +290,11 @@ def test_no_duplicate_connector_selection_or_group_without_a_handler(display_pag
     page = display_page.page
     _source(page, PORT, 2.3)
     display_page.devices[PORT] = compact()
+    page.evaluate("() => { window.__refreshDone = EDIDWIZ.workspace.refreshConnectors(true); }")
+    page.locator("#modal-title", has_text="Display EDID changed").wait_for()
+    page.locator("#modal-footer").get_by_role("button", name="Keep current copy", exact=True).click()
+    page.locator("#modal-root").wait_for(state="hidden")
+    page.evaluate("() => window.__refreshDone")
     _source(page, PORT, 2.5)
     _source(page, ALT, 2.4)
     page.evaluate("EDIDWIZ.batch = {review: () => {}}")
@@ -290,7 +303,7 @@ def test_no_duplicate_connector_selection_or_group_without_a_handler(display_pag
     for control in rows.get_by_role("checkbox").all():
         control.check()
     assert page.locator("#drafts-review").is_disabled()
-    assert "one draft per connector" in page.locator("#modal-root[open]").inner_text()
+    assert "one copy per connector" in page.locator("#modal-root[open]").inner_text()
     rows.filter(has_text=PORT).first.get_by_role("checkbox").uncheck()
     assert page.locator("#drafts-review").is_enabled()
     page.keyboard.press("Escape")
@@ -318,7 +331,7 @@ def test_trial_state_and_a_missing_connector_never_hide_offline_edits(display_pa
     assert rows.filter(has_text=ALT).get_by_role("checkbox").is_disabled()
     assert page.locator("#drafts-review").is_disabled()
     missing.get_by_text("Open offline").click()
-    page.locator("#status-text", has_text="Draft open offline").wait_for(state="attached")
+    page.locator("#status-text", has_text="Saved copy open offline").wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == first
     assert "offline" in page.locator("#guided-source").inner_text()
     assert not page.evaluate("EDIDWIZ.workspace.readyForDevice()")

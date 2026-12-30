@@ -210,6 +210,7 @@
             return;
         }
         if (!session.form) return;
+        if (session.mode === "modal") return;
         session.dirty = true;
         session.form?.probe?.clear();
         setError(session);
@@ -299,12 +300,21 @@
         return [base, prior].filter(Boolean).join(" ");
     }
 
+    let focusingError = false;
+
     function setError(session, message = "", control) {
         const box = byId(session?.mode === "inline" ? "guided-inline-error" : "wiz-error");
         if (!box) return;
         box.textContent = message;
         box.hidden = !message;
-        if (message) (control || box).focus();
+        if (message) {
+            focusingError = true;
+            try {
+                (control || box).focus();
+            } finally {
+                focusingError = false;
+            }
+        }
     }
 
     function syncActions(session) {
@@ -519,7 +529,9 @@
         clearContainers();
         if (wasActive) notifyWizardState();
         if (restoreFocus && session.returnTo?.isConnected && !session.returnTo.disabled) {
-            session.returnTo.focus({preventScroll: true});
+            const ownerMenu = session.returnTo.closest("details");
+            const focusTarget = (ownerMenu && !ownerMenu.open) ? ownerMenu.querySelector("summary") : session.returnTo;
+            focusTarget?.focus({preventScroll: true});
         }
     }
 
@@ -546,7 +558,7 @@
     async function closeSession(session, {force = false, restoreFocus = true} = {}) {
         if (!session || active !== session) return true;
         if (session.committing) return false;
-        if (!force && session.dirty && !session.stale) {
+        if (!force && session.mode === "inline" && session.dirty && !session.stale) {
             const discard = await confirmDiscard(session);
             if (!discard) return false;
             if (active !== session) return true;
@@ -713,7 +725,11 @@
             if (mode === "inline") {
                 busy(session);
                 if (session.form) {
-                    runLivePreview(session, {initial: !session.pendingLivePreview});
+                    if (session.pendingLivePreview || spec.autoPreview) {
+                        runLivePreview(session, {initial: !session.pendingLivePreview});
+                    } else {
+                        renderLiveHint(session, "Adjust a setting above to preview changes.");
+                    }
                 }
             } else {
                 stage(session, false);
@@ -912,7 +928,10 @@
             return;
         }
         const stepsKey = JSON.stringify(steps);
+        if ((session.preview && session.previewKey === stepsKey)
+            || (session.livePending && session.livePendingKey === stepsKey)) return;
         session.livePending = true;
+        session.livePendingKey = stepsKey;
         session.liveError = null;
         if (session.mode === "inline") {
             const statusEl = byId("guided-inline-status");
@@ -928,6 +947,7 @@
             if (!sameRevision(session)) return fail(session, new Error());
             checkPreview(session, preview);
             session.livePending = false;
+            session.livePendingKey = null;
             if (session.mode === "inline") {
                 populateInlinePreview(session, preview, steps, stepsKey);
             } else if (!session.inReviewStage) {
@@ -936,6 +956,7 @@
         } catch (err) {
             if (active !== session || seq !== session.liveSeq) return;
             session.livePending = false;
+            session.livePendingKey = null;
             if (!sameRevision(session)) return fail(session, new Error());
             session.preview = null;
             session.previewKey = null;
@@ -1018,8 +1039,6 @@
                 session.preview = null;
                 session.previewKey = null;
                 scheduleLivePreview(session, {immediate: true});
-            } else {
-                scheduleLivePreview(session);
             }
         } catch (error) {
             fail(session, error);
@@ -1137,12 +1156,26 @@
     function handleSettingsActivity(mode) {
         const session = active;
         if (!session || session.mode !== mode || !session.ready || session.committing || session.stale) return;
+        if (mode === "inline" && session.form) {
+            try {
+                const steps = session.form.collect();
+                if (steps.length) {
+                    const stepsKey = JSON.stringify(steps);
+                    if ((session.preview && session.previewKey === stepsKey)
+                        || (session.livePending && session.livePendingKey === stepsKey)) {
+                        session.dirty = true;
+                        setError(session);
+                        return;
+                    }
+                }
+            } catch (_) { /* Let the normal activity path surface validation hints. */ }
+        }
         clearLiveTimer(session);
         session.liveSeq++;
         session.livePending = false;
         session.form?.probe?.clear();
         session.dirty = true;
-        setError(session);
+        if (!focusingError) setError(session);
         if (mode === "inline") {
             session.preview = null;
             session.previewKey = null;
@@ -1155,8 +1188,10 @@
                 statusEl.hidden = true;
             }
         }
-        scheduleLivePreview(session);
-        if (mode === "inline") syncActions(session);
+        if (mode === "inline") {
+            scheduleLivePreview(session);
+            syncActions(session);
+        }
     }
 
     function update() {
@@ -1226,6 +1261,13 @@
         byId("guided-inline-cancel")?.addEventListener("click", () => closeInlineWizard());
         byId("guided-inline-apply")?.addEventListener("click", applyInline);
         byId("guided-inline-download-draft")?.addEventListener("click", downloadDraft);
+        document.addEventListener("keydown", event => {
+            if (event.key !== "Escape" || event.defaultPrevented) return;
+            if (!active || active.mode !== "inline") return;
+            if (document.querySelector("dialog[open]")) return;
+            event.preventDefault();
+            closeInlineWizard();
+        });
         document.addEventListener("edid-workspace-input", update);
         document.addEventListener("edid-workspace-change", update);
         document.addEventListener("edid-guided-change", update);

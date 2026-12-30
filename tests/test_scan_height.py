@@ -15,6 +15,13 @@ browser = browser_workspace.browser
 display_page = browser_workspace.display_page
 
 
+def _open_timing_list(page):
+    details = page.locator("#wizard-dialog details.wiz-advanced")
+    if details.get_attribute("open") is None:
+        details.locator("> summary").click()
+    return page.locator("#wiz-timing-list")
+
+
 def test_explicit_interlaced_height_is_already_a_full_frame():
     result = program_timing(parse_edid(_display()), 3440, 1440, 60, interlaced=True, replace_index=0)
     timing = result.base.detailed_timings[0]
@@ -95,9 +102,9 @@ def test_progressive_scan_explains_retained_height_after_vertical_edit(display_p
 
 @pytest.mark.e2e
 def test_guided_preset_converts_only_on_a_scan_change(display_page):
-    display_page.upload(browser_workspace.display_with_cta_timing())
+    expert.start(display_page, browser_workspace.display_with_cta_timing())
     page = guided._launch(display_page, "custom-resolution")
-    page.locator("#wiz-timing-list").select_option("1")
+    _open_timing_list(page).select_option("1")
     page.locator("#wiz-timing-action").select_option("replace-0")
     for key, value in (("width", 3440), ("height", 1440), ("refresh", 60)):
         page.locator("#wiz-" + key).fill(str(value))
@@ -105,7 +112,7 @@ def test_guided_preset_converts_only_on_a_scan_change(display_page):
     scan = page.locator("#wiz-interlaced")
     scan.check()
     assert height.input_value() == "2880"
-    assert "from 1440 to 2880 lines" in page.locator("#wiz-settings .wiz-warning").inner_text()
+    assert "from 1440 to 2880 lines" in page.locator('#wiz-settings p.wiz-warning[role="status"]').inner_text()
     page.locator("#wiz-refresh").fill("59")
     scan.uncheck()
     assert height.input_value() == "1440" and page.locator("#wiz-refresh").input_value() == "59"
@@ -122,9 +129,9 @@ def test_guided_preset_converts_only_on_a_scan_change(display_page):
 
 @pytest.mark.e2e
 def test_wide_vesa_scan_preserves_target_after_checking_1080_porches(display_page):
-    display_page.upload(browser_workspace.display_with_cta_timing())
+    expert.start(display_page, browser_workspace.display_with_cta_timing())
     page = guided._launch(display_page, "custom-resolution")
-    page.locator("#wiz-timing-list").select_option("1")
+    _open_timing_list(page).select_option("1")
     page.locator("#wiz-timing-action").select_option("replace-0")
     page.locator("#wiz-method").select_option("cvt-rb2")
     for key, value in (("width", 2560), ("height", 1080), ("refresh", 59.94)):
@@ -138,9 +145,9 @@ def test_wide_vesa_scan_preserves_target_after_checking_1080_porches(display_pag
 
 @pytest.mark.e2e
 def test_displayid_keeps_wide_frames_and_rejects_odd_interlaced_input(display_page):
-    display_page.read()
+    expert.start(display_page, live=True)
     page = guided._launch(display_page, "custom-resolution")
-    page.locator("#wiz-timing-list").select_option("2")
+    _open_timing_list(page).select_option("2")
     page.locator("#wiz-timing-action").select_option("replace-0")
     page.locator("#wiz-width").fill("3440")
     height = page.locator("#wiz-height")

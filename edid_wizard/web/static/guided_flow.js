@@ -106,6 +106,7 @@
     }
 
     let working = false;
+    let pendingPostUnlockFocus = "";
     let lastRevision = null;
     let activeWizardId = "";
     // Only initial discovery may select a sole installation. An empty choice
@@ -294,9 +295,10 @@
         const barStatus = get("guided-bar-status");
         if (barStatus) {
             barStatus.textContent = !snapshot ? "Open a source first" :
-                !owner ? "Offline file · export only" :
                 pending ? "Pending edits" :
-                !snapshot.data.review.changed ? (edited ? "Original blocks updated" : "Make a change first") :
+                !snapshot.data.review.changed && edited ? "Original blocks updated" :
+                !owner ? "Offline file · export only" :
+                !snapshot.data.review.changed ? "Make a change first" :
                 replacementFor(snapshot) ? "Replace active installation" :
                 installReason ? "Check installation" :
                 "Ready to test or install";
@@ -382,7 +384,7 @@
             if (inspected?.service_reload_id && validDigest(inspected.service_reload_id)) {
                 message = `Finish pending service recovery on ${validOwner} in Installations → Retry service reload before installing another override.`;
                 sig = `reload:${validOwner}:${inspected.service_reload_id}`;
-                cmd = `sudo ${cli} retry-service-reload ${validOwner} --recovery-id ${inspected.service_reload_id} --confirm`;
+                cmd = `sudo ${cli} retry-service-reload ${validOwner} --recovery-id ${inspected.service_reload_id} --dry-run`;
             } else if (isAccessLimited(inspected)) {
                 message = `Administrator access is required to verify the saved installation on ${validOwner}. Open Installations → Verify with Polkit, or check status in a terminal:`;
                 sig = `access:${validOwner}`;
@@ -547,6 +549,7 @@
             const opened = await w().replaceSource(action);
             if (opened && document.body.classList.contains("quick-fix-mode")) {
                 if (w().hasEdits()) focusDeliveryAction();
+                else if (working) pendingPostUnlockFocus = "task";
                 else focusTaskArea();
             }
         } catch (error) {
@@ -583,7 +586,7 @@
         if (validDigest(options?.recovery)) {
             details.append(commandRow("sudo " + cli + " persist-status " + connector));
             details.append(element("p", "To retry the systemd service reload after verifying the restored files, run:"));
-            details.append(commandRow("sudo " + cli + " retry-service-reload " + connector + " --recovery-id " + options.recovery + " --confirm"));
+            details.append(commandRow("sudo " + cli + " retry-service-reload " + connector + " --recovery-id " + options.recovery + " --dry-run"));
             details.append(element("p", "Verify the connector and recovery ID before running --confirm. Use a trusted installation of EDID Wizard."));
             return details;
         }
@@ -608,6 +611,7 @@
                     "(only an offline draft can be exported). Keep the draft offline." +
                     (review?.replacement_id ? " The browser can still review this replacement against the saved original." : ""),
                 ));
+                details.append(commandRow("sudo " + cli + " persist-status " + connector));
                 return details;
             }
             if (!validDigest(review.sha256)) return details;
@@ -1063,7 +1067,7 @@
                 (recoveryId && !selected?.error && selected?.installation_id !== recoveryId))) {
                 currentOwner = "";
                 recoveryId = "";
-                userSelectedOwner = false;
+                userSelectedOwner = true;
             } else if (!selected?.error) {
                 recoveryId = selected?.installation_id || "";
             }
@@ -1215,6 +1219,20 @@
         return focused === document.body || focused?.closest("dialog:not([open])");
     }
 
+    function focusAfterAbort() {
+        const isBound = w().readyForDevice();
+        if (document.body.classList.contains("quick-fix-mode")) {
+            const target = isBound
+                ? (get("guided-preview-btn") || get("guided-home-heading"))
+                : (get("guided-connector-select")?.disabled ? get("guided-refresh-btn") : get("guided-connector-select"));
+            target?.focus({preventScroll: true});
+        } else if (isBound) {
+            get("mod-preview-btn")?.focus({preventScroll: true});
+        } else {
+            (get("connector-select")?.disabled ? get("refresh-btn") : get("connector-select"))?.focus({preventScroll: true});
+        }
+    }
+
     async function installation() {
         const check = new AbortController();
         checkController = check;
@@ -1223,17 +1241,8 @@
         } finally {
             if (checkController === check) checkController = null;
             if (check.signal.aborted && needsFocus()) {
-                const isBound = w().readyForDevice();
-                if (document.body.classList.contains("quick-fix-mode")) {
-                    const target = isBound
-                        ? (get("guided-preview-btn") || get("guided-home-heading"))
-                        : (get("guided-connector-select")?.disabled ? get("guided-refresh-btn") : get("guided-connector-select"));
-                    target?.focus({preventScroll: true});
-                } else if (isBound) {
-                    get("mod-preview-btn")?.focus({preventScroll: true});
-                } else {
-                    (get("connector-select")?.disabled ? get("refresh-btn") : get("connector-select"))?.focus({preventScroll: true});
-                }
+                if (working) pendingPostUnlockFocus = "abort";
+                else focusAfterAbort();
             }
         }
     }
@@ -2101,7 +2110,7 @@
                 content.append(element("p", w().polkitReasonText(pReason, pDetail)));
             }
             const help = commandHelp(connector, null, available ? id : "",
-                available && latest.pending_confirmation && latest.state_label !== "oneshot_consumed");
+                available && canConfirmRecord(status(), latest));
             if (error.data?.needs_sudo) help.open = true;
             content.append(help);
             await w().dialog({
@@ -2193,7 +2202,13 @@
             show("guided-feedback", "");
             render();
             document.dispatchEvent(new CustomEvent("edid-guided-change"));
-            if (needsFocus() && !trigger?.disabled && trigger?.getClientRects().length) {
+            const deferredFocus = pendingPostUnlockFocus;
+            pendingPostUnlockFocus = "";
+            if (deferredFocus === "task") {
+                focusTaskArea();
+            } else if (deferredFocus === "abort" && needsFocus()) {
+                focusAfterAbort();
+            } else if (needsFocus() && !trigger?.disabled && trigger?.getClientRects().length) {
                 trigger.focus();
             } else if (trigger === get("guided-remove-group-review") && needsFocus()) {
                 get("guided-recovery-refresh")?.focus();

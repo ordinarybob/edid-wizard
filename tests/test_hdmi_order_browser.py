@@ -4,6 +4,7 @@ import hashlib
 
 import pytest
 
+from tests import browser_workspace
 from tests import test_organizer_browser as ui
 from tests.persist_lab import PORT
 from tests.test_display_drafts import _open
@@ -42,10 +43,10 @@ def test_hdmi_displayid_draft_needs_an_explicit_count_or_map(display_page, scdb)
     row = _open(page).filter(has_text=PORT)
     assert reason in row.inner_text() and not row.get_by_role("checkbox").count()
     row.get_by_role("button", name="Open offline", exact=True).click()
-    page.locator("#status-text", has_text="Draft open offline").wait_for(state="attached")
+    page.locator("#status-text", has_text="Saved copy open offline").wait_for(state="attached")
     assert ui.current(page) == draft
     assert not page.evaluate("EDIDWIZ.workspace.readyForDevice()")
-    page.locator("#mod-export-btn").click()
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
     download = page.locator("#export-download")
     download.wait_for()
     assert download.is_disabled() and not page.locator("#mod-export-draft").is_checked()
@@ -69,7 +70,7 @@ def test_hdmi_displayid_draft_needs_an_explicit_count_or_map(display_page, scdb)
     ui._check_and_apply(page, draft, expected, direct=True)
 
     # A checked export cannot rebind an offline copy to the attached display.
-    page.locator("#mod-export-btn").click()
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
     download.wait_for()
     assert download.is_enabled() and not page.locator("#mod-export-draft").is_checked()
     with page.expect_download() as saved:

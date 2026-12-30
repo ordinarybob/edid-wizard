@@ -2,6 +2,7 @@
 
 import pytest
 
+from tests import browser_workspace
 from tests import test_organizer_browser as ui
 from tests.test_cru_interchange_parity import _edid
 from tests.test_displayid_records import _record, _section
@@ -39,9 +40,22 @@ def test_cta_shortcuts_edit_the_existing_record(display_page, label, before, fie
         area = area.locator(".ew-record").filter(has_text="CTA collection").last
         if not area.get_by_label("CTA controls…", exact=True).is_visible():
             area.locator("summary").first.click()
-    area.get_by_label("CTA controls…", exact=True).select_option(label=label)
-    assert ui.dialog(page).locator(f"[data-field={field}]").input_value() == old
-    ui.set_field(page, field, new)
+    browser_workspace.select_option_matching(area.get_by_label("CTA controls…", exact=True), label)
+    if label == "4:2:0 capability map":
+        box0 = ui.dialog(page).locator('[data-svd-index="0"]')
+        box1 = ui.dialog(page).locator('[data-svd-index="1"]')
+        assert box0.is_checked() and not box1.is_checked()
+        box0.uncheck()
+        box1.check()
+    elif label == "Video preference order":
+        first = ui.dialog(page).get_by_label("Preferred video format 1", exact=True)
+        assert first.input_value() == old
+        ui.dialog(page).get_by_role("button", name="+ Add preference", exact=True).click()
+        ui.dialog(page).get_by_label("Preferred video format 2", exact=True).select_option("4")
+        ui.dialog(page).get_by_role("button", name="Move preference 2 up", exact=True).click()
+    else:
+        assert ui.dialog(page).locator(f"[data-field={field}]").input_value() == old
+        ui.set_field(page, field, new)
     ui._check_and_apply(page, original, document(after))
     op, = display_page.bodies("/api/modify")[-1]["modifications"]
     assert op["extension"] == 1 and op.get("collection") == (1 if nested else None)
@@ -56,7 +70,7 @@ def test_freesync_leave_unchanged_preserves_disabled_flag(display_page, shortcut
     page = ui.start(display_page, original)
     ui.view(page, "extensions")
     if shortcut:
-        page.get_by_label("CTA controls…", exact=True).select_option(label="FreeSync range")
+        browser_workspace.select_option_matching(page.get_by_label("CTA controls…", exact=True), "FreeSync range")
     else:
         ui.control(page, "set_freesync_range").click()
 
@@ -93,7 +107,7 @@ def test_full_cta_list_disables_row_add_but_allows_new_list(display_page, wire, 
     assert edits.count() == count and edits.first.is_enabled() and edits.last.is_enabled()
     assert f"CTA controls… → {shortcut}" in items.inner_text()
 
-    panel.get_by_label("CTA controls…", exact=True).select_option(label=shortcut)
+    browser_workspace.select_option_matching(panel.get_by_label("CTA controls…", exact=True), shortcut)
     destination = ui.dialog(page).get_by_label("Destination list", exact=True)
     if "vics" in fields:
         # The 4:2:0-only shortcut creates a separate list directly.
@@ -130,7 +144,7 @@ def test_dolby_vision_pq_fields_follow_the_complete_payload(display_page, shortc
     page = ui.start(display_page, original)
     ui.view(page, "extensions")
     if shortcut:
-        page.get_by_label("CTA controls…", exact=True).select_option(label="Dolby vision")
+        browser_workspace.select_option_matching(page.get_by_label("CTA controls…", exact=True), "Dolby vision")
     else:
         ui.control(page, "set_dolby_vision").click()
 
@@ -149,7 +163,13 @@ def test_dolby_vision_pq_fields_follow_the_complete_payload(display_page, shortc
             assert field.is_visible() == available and field.is_enabled() == available
             assert field.input_value() == ""
 
+    def open_payload():
+        payload_box = ui.dialog(page).locator("[data-field=payload]")
+        if not payload_box.is_visible():
+            ui.dialog(page).locator("summary", has_text="Replace complete payload").click()
+
     def enter_pq():
+        open_payload()
         ui.set_field(page, "payload", payload)
         check_empty_pq(True)
         assert hints() == ("Use payload value",) * 4
@@ -157,6 +177,7 @@ def test_dolby_vision_pq_fields_follow_the_complete_payload(display_page, shortc
         ui.set_field(page, "target_max_pq", 2120)
 
     check_empty_pq(False)
+    open_payload()
     ui.set_field(page, "payload", payload[:-2])
     check_empty_pq(False)
     enter_pq()
@@ -177,6 +198,7 @@ def test_dolby_vision_pq_fields_follow_the_complete_payload(display_page, shortc
     # The same PQ pair uses shared nibbles in v0 and two stepped codes in v2.
     ui._check_and_apply(page, changed, document(header, patched))
     ui.control(page, "set_dolby_vision").click()
+    ui.dialog(page).get_by_label("Target luminance input", exact=True).select_option("pq")
     check_empty_pq(True)
     current = ("Current No", "Current No", "Current 20", "Current 2120")
     assert hints() == current
@@ -185,6 +207,7 @@ def test_dolby_vision_pq_fields_follow_the_complete_payload(display_page, shortc
     choices = {"global_dimming": "true", "target_min_pq": "40", "target_max_pq": "2185"}
     for name, value in choices.items():
         ui.set_field(page, name, value)
+    open_payload()
     for replacement, expected in ((other, ("Use payload value",) * 4), ("", current)):
         ui.set_field(page, "payload", replacement)
         assert hints() == expected
@@ -201,8 +224,14 @@ def test_cta_shortcuts_keep_repeated_and_malformed_records_separate(display_page
     ui.view(page, "extensions")
     menu = page.get_by_label("CTA controls…", exact=True)
     labels = menu.locator("option").all_text_contents()
-    assert "InfoFrame priorities" not in labels and "Dynamic HDR metadata" not in labels
-    assert "HDMI audio" in labels
+    def has_option(name):
+        return any(
+            text == name or text.startswith(name + " (") or text.startswith(name + " ·")
+            for text in labels
+        )
+
+    assert not has_option("InfoFrame priorities") and not has_option("Dynamic HDR metadata")
+    assert has_option("HDMI audio")
     assert ui.control(page, "set_hdr_dynamic").count() == 0
     buttons = ui.control(page, "set_infoframes")
     assert buttons.count() == 2

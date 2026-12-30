@@ -17,6 +17,7 @@ from edid_wizard.modifier import (
     set_speaker_allocation,
 )
 from edid_wizard.parser import parse_edid
+from tests import browser_workspace
 from tests import test_organizer_browser as ui
 from tests.persist_lab import DISPLAY, display_variant
 from tests.test_base_extensions import _base
@@ -24,6 +25,26 @@ from tests.test_delivery import _display
 
 browser = ui.browser
 display_page = ui.display_page
+
+
+def _open_details(dialog, summary_text):
+    summary = dialog.locator("details:not([open]) > summary", has_text=summary_text)
+    if summary.count():
+        summary.first.click()
+
+
+def _has_option(select_locator, name):
+    return any(
+        text == name or text.startswith(name + " (") or text.startswith(name + " ·")
+        for text in select_locator.locator("option").all_text_contents()
+    )
+
+
+def _open_menu_item(page, label):
+    summary = page.locator("#organizer details:not([open]) > summary", has_text="Import / Copy / Plan…")
+    if summary.count():
+        summary.first.click()
+    page.get_by_role("button", name=label, exact=True).click()
 
 
 def _source(*records):
@@ -201,20 +222,24 @@ def test_reserved_metadata_draft_requires_a_fresh_choice(display_page, embedded)
         if embedded and closed.count():
             closed.click()
         if shortcut:
-            page.get_by_label("CTA controls…", exact=True).select_option(label="Colorimetry")
+            browser_workspace.select_option_matching(
+                page.get_by_label("CTA controls…", exact=True), "Colorimetry",
+            )
         else:
             ui.control(page, "set_colorimetry").click()
         return ui.dialog(page)
 
     d = open_colorimetry(shortcut=True)
-    assert d.locator("[data-field=md2]").count() == 0
+    _open_details(d, "Reserved metadata bits")
+    assert d.locator("[data-field=md2]").is_disabled()
     ui.set_field(page, "allow_unassigned", "true")
-    assert d.locator("[data-field=md1] option[value=true]").count() == 0
+    assert d.locator("[data-field=md1]").is_checked()
     ui.set_field(page, "md2", "true")
     ui.set_field(page, "allow_unassigned", "false")
-    assert d.locator("[data-field=md2]").count() == 0
+    assert d.locator("[data-field=md2]").is_disabled()
+    assert not d.locator("[data-field=md2]").is_checked()
     ui.set_field(page, "allow_unassigned", "true")
-    assert d.locator("[data-field=md2]").input_value() == ""
+    assert not d.locator("[data-field=md2]").is_checked()
     ui.set_field(page, "md3", "true")
     assert "reserves colorimetry bit MD3" in ui.review(page)
     assert ui.current(page) == original
@@ -222,7 +247,8 @@ def test_reserved_metadata_draft_requires_a_fresh_choice(display_page, embedded)
     assert ui.current(page) == _colorimetry_source(embedded, 11).raw
 
     d = open_colorimetry()
-    assert d.locator("[data-field=md2]").count() == 0
+    _open_details(d, "Reserved metadata bits")
+    assert d.locator("[data-field=md2]").is_disabled()
     ui.set_field(page, "md3", "false")
     ui.review(page)
     ui.accept(page)
@@ -235,8 +261,9 @@ def test_repeated_colorimetry_uses_the_selected_record_only(display_page):
     page = ui.start(display_page, _source("e3 05 80 03", "e3 05 80 05").raw)
     ui.view(page, "extensions")
     menu = page.get_by_label("CTA controls…", exact=True)
-    assert "Colorimetry" not in menu.locator("option").all_text_contents()
+    assert not _has_option(menu, "Colorimetry")
     ui.control(page, "set_colorimetry").nth(1).click()
+    _open_details(ui.dialog(page), "Reserved metadata bits")
     ui.set_field(page, "md2", "false")
     ui.review(page)
     ui.accept(page)
@@ -249,17 +276,20 @@ def test_expert_speaker_presets_reset_and_reserved_metadata(display_page):
     ui.view(page, "extensions")
     ui.control(page, "set_speaker_allocation").click()
     d = ui.dialog(page)
-    d.get_by_role("button", name="7.1", exact=True).click()
-    assert d.locator("[data-field=ls_rs]").input_value() == "true"
-    d.get_by_role("button", name="Reset speaker choices").click()
-    assert d.locator("[data-field=ls_rs]").input_value() == ""
-    d.get_by_role("button", name="Legacy 7.1").click()
+    _open_details(d, "Legacy / Annex V presets & reserved bits")
+    d.get_by_role("button", name="7.1 (Annex V)", exact=True).click()
+    assert d.locator("[data-field=ls_rs]").is_checked()
+    d.get_by_role("button", name="Clear all", exact=True).click()
+    assert not d.locator("[data-field=ls_rs]").is_checked()
+    _open_details(d, "Legacy / Annex V presets & reserved bits")
+    d.get_by_role("button", name="Legacy 7.1", exact=True).click()
     ui.review(page)
     ui.accept(page)
     assert parse_edid(ui.current(page)).cta.speaker_allocation.raw_payload == bytes.fromhex("4f 00 00")
     ui.control(page, "set_colorimetry").click()
-    assert d.locator("[data-field=md2]").count() == 0
-    assert d.locator("[data-field=md3] option[value=true]").count() == 0
+    _open_details(d, "Reserved metadata bits")
+    assert d.locator("[data-field=md2]").is_disabled()
+    assert d.locator("[data-field=md3]").is_checked()
     ui.set_field(page, "md3", "false")
     ui.set_field(page, "md0", "true")
     ui.review(page)
@@ -281,9 +311,12 @@ def test_expert_cru_audio_defaults_review_only_selected_fields(display_page, cod
     source = _source("83 0f 08 00").raw
     page = ui.start(display_page, source)
     ui.view(page, "extensions")
-    page.get_by_label("CTA controls…", exact=True).select_option(label="Add audio format")
+    browser_workspace.select_option_matching(
+        page.get_by_label("CTA controls…", exact=True), "Add audio format",
+    )
     d = ui.dialog(page)
-    defaults = d.get_by_role("button", name="Use CRU defaults", exact=True)
+    _open_details(d, "Compatibility defaults")
+    defaults = d.get_by_role("button", name="Use compatibility defaults", exact=True)
     assert defaults.is_disabled()
     ui.set_field(page, "list_target", "new")
     ui.set_field(page, "channels", 2)
@@ -307,7 +340,7 @@ def test_expert_cru_audio_defaults_review_only_selected_fields(display_page, cod
 
 
 def _audio_control_order(dialog):
-    controls = dialog.locator('[data-field]:visible, button:visible:has-text("Use CRU defaults")')
+    controls = dialog.locator('[data-field]:visible, button:visible:has-text("Use compatibility defaults")')
     return controls.evaluate_all("items => items.map(item => item.dataset.field || item.textContent)")
 
 
@@ -316,15 +349,19 @@ def test_expert_cru_audio_defaults_keep_speaker_check_and_manual_edits(display_p
     source = _source().raw
     page = ui.start(display_page, source)
     ui.view(page, "extensions")
-    page.get_by_label("CTA controls…", exact=True).select_option(label="Add audio format")
+    browser_workspace.select_option_matching(
+        page.get_by_label("CTA controls…", exact=True), "Add audio format",
+    )
     d = ui.dialog(page)
-    defaults = d.get_by_role("button", name="Use CRU defaults", exact=True)
+    _open_details(d, "Compatibility defaults")
+    defaults = d.get_by_role("button", name="Use compatibility defaults", exact=True)
     ui.set_field(page, "format_code", 15)
     ui.set_field(page, "format_code_extension", 7)  # DRA has no CRU preset.
     assert defaults.is_disabled()
     ui.set_field(page, "format_code", 1)
     assert _audio_control_order(d) == [
-        "list_target", "format_code", "Use CRU defaults", "channels", "sample_rates_khz", "bit_depths", "position",
+        "list_target", "format_code", "Use compatibility defaults",
+        "channels", "sample_rates_khz", "bit_depths", "position",
     ]
     defaults.click()
     d.get_by_role("button", name="Review changes", exact=True).click()
@@ -343,12 +380,16 @@ def test_expert_cru_audio_defaults_keep_speaker_check_and_manual_edits(display_p
 def test_expert_audio_only_sends_fields_for_the_selected_codec(display_page):
     page = ui.start(display_page, _source().raw)
     ui.view(page, "extensions")
-    page.get_by_label("CTA controls…", exact=True).select_option(label="Add audio format")
+    browser_workspace.select_option_matching(
+        page.get_by_label("CTA controls…", exact=True), "Add audio format",
+    )
     d = ui.dialog(page)
+    _open_details(d, "Compatibility defaults")
     ui.set_field(page, "format_code", 15)
     ui.set_field(page, "format_code_extension", 6)
     assert _audio_control_order(d) == [
-        "list_target", "format_code", "format_code_extension", "Use CRU defaults", "channels", "sample_rates_khz",
+        "list_target", "format_code", "format_code_extension", "Use compatibility defaults",
+        "channels", "sample_rates_khz",
         "frame_length_960", "frame_length_1024", "system_h", "position",
     ]
     ui.set_field(page, "channels", 2)
@@ -363,7 +404,7 @@ def test_expert_audio_only_sends_fields_for_the_selected_codec(display_page):
     assert parse_edid(ui.current(page)).cta.audio_data_block[0].raw == bytes.fromhex("7d 04 5b")
     page.locator("#organizer .ew-record summary").first.click()
     ui.control(page, "set_audio_format").click()
-    assert d.get_by_role("button", name="Use CRU defaults", exact=True).count() == 0
+    assert d.get_by_role("button", name="Use compatibility defaults", exact=True).count() == 0
     assert _audio_control_order(d) == [
         "format_code", "format_code_extension", "level", "sample_rates_khz", "low_complexity", "baseline",
     ]
@@ -386,7 +427,9 @@ def test_numeric_audio_flags_stay_with_their_codec(display_page, existing):
         page.locator("#organizer .ew-record summary").first.click()
         ui.control(page, "set_audio_format").click()
     else:
-        page.get_by_label("CTA controls…", exact=True).select_option(label="Add audio format")
+        browser_workspace.select_option_matching(
+            page.get_by_label("CTA controls…", exact=True), "Add audio format",
+        )
         ui.set_field(page, "format_code", 10)  # Enhanced AC-3
         ui.set_field(page, "sample_rates_khz", 48)
         ui.set_field(page, "channels", 2)
@@ -480,8 +523,10 @@ def test_room_dimensions_focus_first_missing_axis_and_clear_stale_errors(display
     source = _source("23 79 04 69").raw  # Two channels of LPCM 3D for the front pair.
     page = ui.start(display_page, source)
     ui.view(page, "extensions")
-    page.get_by_label("CTA controls…", exact=True).select_option(label="Room configuration")
-    ui.set_field(page, "speaker_mask", "1")
+    browser_workspace.select_option_matching(
+        page.get_by_label("CTA controls…", exact=True), "Room configuration",
+    )
+    ui.set_field(page, "fl_fr", "true")
     d = ui.dialog(page)
     button = d.get_by_role("button", name="Review changes", exact=True)
     marked = d.locator("[aria-invalid=true]")
@@ -496,24 +541,28 @@ def test_room_dimensions_focus_first_missing_axis_and_clear_stale_errors(display
         assert not display_page.bodies("/api/modify")
         assert ui.current(page) == source
 
-    ui.set_field(page, "x_max", "16")
-    incomplete = "Complete every value for Room axis maxima (dm)."
-    reject("y_max", incomplete)
-    ui.set_field(page, "x_max", "")
+    ui.set_field(page, "room_max_x", "16")
+    incomplete = "Complete all three values (X, Y, Z) for Room axis maxima."
+    reject("room_max_y", incomplete)
+    ui.set_field(page, "room_max_x", "")
     assert marked.count() == 0
-    ui.set_field(page, "x_max", "16")
-    ui.set_field(page, "y_max", "16.5")
-    reject("y_max", "Y maximum needs a whole number.")
-    ui.set_field(page, "y_max", "16")
-    reject("z_max", incomplete)
-    ui.set_field(page, "z_max", "8")
+    ui.set_field(page, "room_max_x", "16")
+    ui.set_field(page, "room_max_z", "8")
+    ui.set_field(page, "room_max_y", "16.5")
+    reject("room_max_y", "Room axis maxima Y needs a whole number.")
+    ui.set_field(page, "room_max_y", "16")
+    ui.set_field(page, "room_max_z", "")
+    reject("room_max_z", incomplete)
+    ui.set_field(page, "room_max_z", "8")
     assert marked.count() == 0
     ui.review(page)
     assert ui.current(page) == source
     ui.accept(page)
     assert ui.current(page) == _source("23 79 04 69", "e8 13 00 01 00 00 10 10 08").raw
     ui.control(page, "set_room_configuration").click()
-    assert [d.locator(f"[data-field={k}]").input_value() for k in ("x_max", "y_max", "z_max")] == ["16", "16", "8"]
+    assert [d.locator(f"[data-field={k}]").input_value() for k in ("room_max_x", "room_max_y", "room_max_z")] == [
+        "16", "16", "8",
+    ]
     ui.dismiss(page)
 
 
@@ -525,14 +574,14 @@ def test_cta_shortcuts_preserve_room_and_speaker_metadata(display_page):
     page = ui.start(display_page, _source(audio, room, locations).raw)
     ui.view(page, "extensions")
     menu = page.get_by_label("CTA controls…", exact=True)
-    menu.select_option(label="Room configuration")
-    ui.set_field(page, "y_max", "18")
+    browser_workspace.select_option_matching(menu, "Room configuration")
+    ui.set_field(page, "room_max_y", "18")
     ui.review(page)
     ui.accept(page)
     resized = "eb 13 e1 01 00 00 10 12 08 00 40 00"
     assert ui.current(page) == _source(audio, resized, locations).raw
 
-    menu.select_option(label="Speaker locations")
+    browser_workspace.select_option_matching(menu, "Speaker locations")
     ids = ui.dialog(page).locator("select[data-field=speaker_id]")
     assert ids.count() == 2
     ids.last.select_option("1")
@@ -547,7 +596,7 @@ def test_repeated_speaker_locations_require_a_record_selection(display_page):
     page = ui.start(display_page, source.raw)
     ui.view(page, "extensions")
     menu = page.get_by_label("CTA controls…", exact=True)
-    assert "Speaker locations" not in menu.locator("option").all_text_contents()
+    assert not _has_option(menu, "Speaker locations")
     ui.control(page, "set_speaker_locations").nth(1).click()
     assert ui.dialog(page).locator("select[data-field=speaker_id]").input_value() == "1"
     ui.dismiss(page)
@@ -596,7 +645,7 @@ def test_speaker_location_reorder_keeps_reserved_values_in_their_rows(display_pa
 def test_upload_resolves_empty_plan_error_without_editing_the_text_area(display_page):
     page = ui.start(display_page)
     original = ui.current(page)
-    page.get_by_role("button", name="Open plan").click()
+    _open_menu_item(page, "Open plan")
     d = ui.dialog(page)
     d.get_by_role("button", name="Review changes").click()
     d.locator(".ew-error").wait_for()
@@ -621,8 +670,7 @@ def test_resolve_defaults_reviews_sparse_inf_and_preserves_history(display_page)
         line for line in export_edid(changed, "inf").splitlines()
         if not line.startswith((b'HKR,EDID_OVERRIDE,"1"', b'HKR,EDID_OVERRIDE,"3"'))
     )
-    resolve = page.get_by_role("button", name="Resolve defaults", exact=True)
-    resolve.click()
+    _open_menu_item(page, "Resolve defaults")
     ui.dialog(page).get_by_label("CRU override file").set_input_files({
         "name": "override.inf", "mimeType": "text/plain", "buffer": override,
     })
@@ -631,14 +679,14 @@ def test_resolve_defaults_reviews_sparse_inf_and_preserves_history(display_page)
     ui.accept(page)
     assert ui.current(page) == changed
     assert page.evaluate("EDIDWIZ.workspace.snapshot().original_hex") == DISPLAY.hex()
-    resolve.click()
+    _open_menu_item(page, "Resolve defaults")
     page.locator("#warning-text", has_text="unedited original").wait_for(state="attached")
     assert not ui.dialog(page).count() and ui.current(page) == changed
     page.locator("#mod-reset-btn").click()
     page.locator("#modal-footer").get_by_text("Reset").click()
     page.locator("#mod-reset-btn:disabled").wait_for(state="attached")
     assert ui.current(page) == DISPLAY
-    page.locator("#history-btn").click()
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     page.locator("#history-drawer").get_by_text("Review and restore").click()
     page.locator("#diff-apply-btn").click()
     page.locator("#mod-reset-btn:enabled").wait_for(state="attached")
@@ -650,7 +698,7 @@ def test_resolve_defaults_reviews_sparse_inf_and_preserves_history(display_page)
 @pytest.mark.e2e
 def test_resolve_defaults_rejects_wrong_display_and_leaves_original_intact(display_page):
     page = ui.start(display_page, live=True)
-    page.get_by_role("button", name="Resolve defaults", exact=True).click()
+    _open_menu_item(page, "Resolve defaults")
     d = ui.dialog(page)
     upload = d.get_by_label("CRU override file")
     other = bytearray(DISPLAY[:128])

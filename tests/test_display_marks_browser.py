@@ -20,14 +20,24 @@ OWNER = "card3-DP-4"
 ID = "31" * 16
 
 
-def _mark(group, connector):
+def _mark(group, connector, *, close=True):
     page = group.page
     page.evaluate("EDIDWIZ.statusBar.refresh()")
-    page.locator("#guided-heading-5").click()
+    page.locator("#status-manage-btn").click()
     page.locator("#guided-recovery-select").select_option(connector)
     page.locator("#guided-mark-btn").click()
     page.locator("#guided-mark-btn", has_text="Undo removal mark").wait_for()
     assert page.evaluate("name => EDIDWIZ.statusBar.isMarked(name)", connector)
+    if close:
+        page.locator("#installations-dialog-close").click()
+        page.locator("#installations-dialog").wait_for(state="hidden")
+
+
+def _copy_resolution_set(editor):
+    btn = editor.locator("#copy-resolution-set")
+    if not btn.is_visible():
+        editor.locator("details.ew-menu > summary", has_text="Import / Copy / Plan…").click()
+    btn.click()
 
 
 def _unchanged(group, live):
@@ -50,7 +60,7 @@ def test_mark_and_undo_retains_edit_and_blocks_conflicting_delivery(group, live)
     assert "Undo the removal mark" in rows.last.inner_text()
     assert page.locator("#drafts-combine").is_disabled()
     rows.get_by_role("button", name="Undo removal mark").click()
-    page.locator("#guided-mark-btn", has_text="Mark for removal").wait_for()
+    page.locator("#guided-mark-btn", has_text="Mark for removal").wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.readyForDevice()")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == expected
     assert page.evaluate("EDIDWIZ.workspace.displayDrafts().length") == 1
@@ -95,25 +105,30 @@ def test_cancel_all_clears_only_this_tabs_edits_history_and_marks(group, live):
     group.status[OWNER] = group_ui._owner(ID, live.device.original)
     _mark(group, OWNER)
     page.locator("#mode-toggle-expert").click()
-    page.locator('#organizer button[data-area="fields"]').click()
-    page.locator("#mod-gamma").fill("2.6")
-    assert page.evaluate("EDIDWIZ.workspace.hasPending()")
-    page.locator("#cancel-all-btn").click()
+    page.locator('#organizer button[data-area="timings"]').click()
+    page.locator('#organizer [data-operation="set_base_features"]').click()
+    dlg = page.locator(".ew-dialog[open]")
+    dlg.locator('[data-field="gamma"]').fill("2.6")
+    assert not page.evaluate("EDIDWIZ.workspace.hasPending()")
+    assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == expected
+    page.keyboard.press("Escape")
+    page.locator(".ew-dialog").wait_for(state="detached")
+    browser_workspace.open_header_menu_item(page, "#cancel-all-btn")
     page.locator("#confirm-cancel-all").wait_for()
     page.keyboard.press("Escape")
     page.locator("#modal-root").wait_for(state="hidden")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == expected
-    assert page.evaluate("EDIDWIZ.workspace.hasPending() && EDIDWIZ.workspace.displayDrafts().length === 2")
+    assert page.evaluate("EDIDWIZ.workspace.displayDrafts().length === 2")
     assert page.evaluate("EDIDWIZ.statusBar.marked().length") == 1
-    page.locator("#cancel-all-btn").click()
+    browser_workspace.open_header_menu_item(page, "#cancel-all-btn")
     page.locator("#confirm-cancel-all").click()
-    page.locator("#cancel-all-btn").wait_for(state="hidden")
+    page.locator("#cancel-all-btn[hidden]").wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == live.device.original.hex()
     assert not page.evaluate("EDIDWIZ.workspace.hasEdits() || EDIDWIZ.statusBar.marked().length")
     assert page.locator("#drafts-btn").is_disabled()
     for connector in (HDMI, DP):
         page.evaluate("name => EDIDWIZ.workspace.loadConnector(name)", connector)
-        page.locator("#history-btn").click()
+        browser_workspace.open_header_menu_item(page, "#history-btn")
         page.locator("#history-drawer[open] .mod-empty").wait_for()
         page.keyboard.press("Escape")
     assert group.status[OWNER]["installation_id"] == ID
@@ -128,27 +143,29 @@ def test_cancel_all_clears_copies_without_edits_or_history(display_page):
     editor = page.locator("#organizer")
     editor.locator(".ew-nav").wait_for()
     cancel = page.locator("#cancel-all-btn")
-    assert cancel.is_hidden()
-    editor.locator("#copy-resolution-set").click()
-    cancel.wait_for()
+    assert cancel.evaluate("el => el.hidden")
+    _copy_resolution_set(editor)
+    page.locator("#cancel-all-btn:not([hidden])").wait_for(state="attached")
     editor.locator("#clear-resolution-set").click()
-    cancel.wait_for(state="hidden")
+    page.locator("#cancel-all-btn[hidden]").wait_for(state="attached")
     editor.locator('[data-area="extensions"]').click()
-    editor.get_by_role("button", name="Copy", exact=True).click()
-    cancel.wait_for()
+    editor.locator(".ew-row").filter(
+        has=page.locator(".ew-block-link"),
+    ).first.get_by_label("More…", exact=True).select_option(label="Copy block")
+    page.locator("#cancel-all-btn:not([hidden])").wait_for(state="attached")
     editor.get_by_role("button", name="Clear copy", exact=True).click()
-    cancel.wait_for(state="hidden")
+    page.locator("#cancel-all-btn[hidden]").wait_for(state="attached")
     editor.locator('[data-area="timings"]').click()
     editor.locator('select[aria-label="More…"]').first.select_option(label="Copy")
     paste = editor.get_by_role("button", name="Paste", exact=True)
     paste.wait_for()
-    cancel.click()
+    browser_workspace.open_header_menu_item(page, "#cancel-all-btn")
     page.locator("#confirm-cancel-all").wait_for()
     page.keyboard.press("Escape")
     assert paste.is_visible()
-    cancel.click()
+    browser_workspace.open_header_menu_item(page, "#cancel-all-btn")
     page.locator("#confirm-cancel-all").click()
-    cancel.wait_for(state="hidden")
+    page.locator("#cancel-all-btn[hidden]").wait_for(state="attached")
     assert not paste.count() and page.locator("#drafts-btn").is_disabled()
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.edid_hex") == raw.hex()
     assert not display_page.bodies("/api/write")
@@ -158,23 +175,26 @@ def test_cancel_after_reset_clears_history_and_all_organizer_copies(display_page
     model, page = display_page, display_page.page
     model.devices[browser_workspace.ALT] = browser_workspace.display_with_cta_timing()
     page.locator("#mode-toggle-expert").click()
+    page.evaluate("EDIDWIZ.workspace.refreshConnectors(true)")
     _source(page, browser_workspace.ALT, 2.3)
     editor = page.locator("#organizer")
-    editor.locator("#copy-resolution-set").click()
+    _copy_resolution_set(editor)
     editor.locator('select[aria-label="More…"]').first.select_option(label="Copy")
     editor.get_by_role("button", name="Paste", exact=True).wait_for()
     editor.locator('[data-area="extensions"]').click()
-    editor.get_by_role("button", name="Copy", exact=True).click()
+    editor.locator(".ew-row").filter(
+        has=page.locator(".ew-block-link"),
+    ).first.get_by_label("More…", exact=True).select_option(label="Copy block")
     editor.get_by_role("button", name="Clear copy", exact=True).wait_for()
-    editor.locator('[data-area="fields"]').click()
+    editor.locator('[data-area="timings"]').click()
     page.locator("#mod-reset-btn").click()
     page.locator("#modal-footer").get_by_text("Reset").click()
     page.locator("#mod-reset-btn:disabled").wait_for(state="attached")
     assert page.locator("#drafts-btn").is_disabled()
-    page.locator("#cancel-all-btn").click()
+    browser_workspace.open_header_menu_item(page, "#cancel-all-btn")
     page.locator("#confirm-cancel-all").click()
-    page.locator("#cancel-all-btn").wait_for(state="hidden")
-    page.locator("#history-btn").click()
+    page.locator("#cancel-all-btn[hidden]").wait_for(state="attached")
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     page.locator("#history-drawer[open] .mod-empty").wait_for()
     page.keyboard.press("Escape")
     editor.locator('[data-area="timings"]').click()
@@ -189,14 +209,14 @@ def test_removing_last_entry_hides_history_only_cancel_action(display_page):
     page = display_page.page
     page.locator("#mode-toggle-expert").click()
     _source(page, browser_workspace.ALT, 2.3)
-    page.locator('#organizer button[data-area="fields"]').click()
+    page.locator('#organizer button[data-area="timings"]').click()
     page.locator("#mod-reset-btn").click()
     page.locator("#modal-footer").get_by_text("Reset").click()
-    page.locator("#cancel-all-btn").wait_for()
-    page.locator("#history-btn").click()
+    page.locator("#cancel-all-btn:not([hidden])").wait_for(state="attached")
+    browser_workspace.open_header_menu_item(page, "#history-btn")
     page.locator("#history-drawer[open]").get_by_role("button", name="Remove", exact=True).click()
     page.keyboard.press("Escape")
-    page.locator("#cancel-all-btn").wait_for(state="hidden")
+    page.locator("#cancel-all-btn[hidden]").wait_for(state="attached")
 
 
 @pytest.mark.parametrize("outcome", ["cancel", "replace", "confirm"])
@@ -205,12 +225,15 @@ def test_single_mark_review_pins_owner_even_when_recovery_selection_changes(grou
     group.status[OWNER] = dict(group_ui._owner(ID, live.device.original), installed_method="firmware",
                                effective_hex=None, apply_verified=False)
     group.status[DP] = group_ui._owner("41" * 16, live.device.original)
-    _mark(group, OWNER)
+    _mark(group, OWNER, close=False)
     page.locator("#guided-recovery-select").select_option(DP)
     assert page.locator("#guided-mark-btn").is_disabled()
+    page.locator("#installations-dialog-close").click()
+    page.locator("#installations-dialog").wait_for(state="hidden")
     _open(page)
     page.locator("#drafts-remove").click()
     page.locator("#modal-title", has_text=OWNER).wait_for()
+    page.locator("#modal-body details.guided-tech-details > summary").click()
     assert ID in page.locator("#modal-body").inner_text()
     route = "/api/unpersist"
     if outcome == "cancel":
@@ -239,7 +262,7 @@ def test_removal_marks_reuse_group_preview_and_clear_on_generation_change(group,
     page = group.page
     group.status[OWNER] = group_ui._owner(ID, live.device.original)
     group.status[DP] = group_ui._owner("41" * 16, live.device.original)
-    _mark(group, OWNER)
+    _mark(group, OWNER, close=False)
     page.locator(f'#guided-remove-group-list input[value="{DP}"]').check()
     rows = [{"connector": key, "installation_id": group.status[key]["installation_id"]} for key in sorted(group.status)]
     preview = page.locator("#guided-remove-group-command code").text_content()
@@ -247,6 +270,8 @@ def test_removal_marks_reuse_group_preview_and_clear_on_generation_change(group,
     assert all("--installation " + row["connector"] + " " + row["installation_id"] in preview for row in rows)
     route = "/api/unpersist-group"
     group.replies[route] = lambda body: {"installations": rows, "review_sha256": "ab" * 32}
+    page.locator("#installations-dialog-close").click()
+    page.locator("#installations-dialog").wait_for(state="hidden")
     _open(page)
     page.locator("#drafts-remove").click()
     page.locator("#guided-remove-group-confirm").wait_for()

@@ -61,7 +61,7 @@ def test_every_main_panel_and_dialog_fits(display_page):
         for area in ("extensions", "modes", "timings"):
             page.locator(f'#organizer [data-area="{area}"]').click()
             assert_fits(page)
-        page.locator('#organizer [data-operation="program_timing"]').first.click()
+        page.locator('#organizer [data-operation="program_timing"]:enabled').first.click()
         page.get_by_label("Calculation", exact=True).select_option("manual")
         assert_fits(page)
         limits = page.locator(".ew-dialog[open]").bounding_box()
@@ -74,9 +74,13 @@ def test_every_main_panel_and_dialog_fits(display_page):
 def test_keyboard_outline_and_accordion_state(display_page):
     page = display_page.page
     page.emulate_media(reduced_motion="reduce")
-    for item in ("#file-label", "#connector-select", "#guided-connector-select", "#guided-read-btn"):
+    for item in ("#header-file-menu > summary", "#guided-open-btn", "#guided-connector-select", "#guided-read-btn"):
         keyboard_focus(page, item)
+    page.locator("#header-file-menu > summary").click()
+    keyboard_focus(page, "#file-label")
+    page.keyboard.press("Escape")
     to_expert(display_page)
+    keyboard_focus(page, "#connector-select")
     keyboard_focus(page, "#organizer .ew-nav button")
     page.locator('#organizer [data-area="timings"]').click()
     slots = page.locator('#organizer details[data-sec="descriptors"] > summary')

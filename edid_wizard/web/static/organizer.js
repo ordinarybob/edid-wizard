@@ -681,6 +681,8 @@
         }
         dialog.addEventListener("cancel",event=>{if (committing) event.preventDefault();});
         dialog.addEventListener("close",()=>{
+            const strayTip = dialog.querySelector("#workspace-tooltip");
+            if (strayTip) { strayTip.hidden = true; document.body.append(strayTip); }
             version++; active=null; dialog.remove();
             const target=origin?.isConnected ? origin : root.querySelector(".ew-nav [aria-pressed=true]");
             target?.focus({preventScroll:true});
@@ -1015,7 +1017,7 @@
                 } else if (extended) {
                     ws.notify("This record requires a copy with the same descriptor layout.","warning");
                 } else {
-                    open("program_timing",{...place,fixed:{target,...scope},copiedTiming:clip.timing,pasteFlags:true,
+                    open("program_timing",{...place,fixed:{target,...scope},copiedTiming:clip.timing,
                         heading:"Paste as a manual resolution"});
                 }
             });
@@ -1049,7 +1051,7 @@
                         {...place,fixed,current:t,hideRecord:true,heading:"Edit wire fields · "+label})]]),
                     ...(extended ? [] : [["Insert above",()=>open("program_timing",
                         {...place,fixed:{target,position:index,...scope}})]]),
-                    ...(canPaste ? [["Paste here",()=>open("program_timing",{...edit,copiedTiming:clip.timing,pasteFlags:true,
+                    ...(canPaste ? [["Paste here",()=>open("program_timing",{...edit,copiedTiming:clip.timing,
                         heading:"Replace resolution "+(index+1)+" · "+label})]] : []),
                     ...(canResetTiming(t,index) ? [["Reset original position "+(index+1),
                         ()=>resetList("detailed","resolution "+(index+1),ext,index)]] : []),
@@ -1297,6 +1299,11 @@
                         params.range_template=saved.range.template;
                     }
                 }
+            } else if (limits.every(input=>input.value!=="" && input.validity.valid)) {
+                const values=limits.map(input=>input.valueAsNumber);
+                if (values.some((value,i)=>value!==b.display_range_limits?.[limitKeys[i]])) {
+                    params.limits=values;
+                }
             }
             if (state.name.checked && !params.name) throw new Error("Enter a monitor name to include.");
             if (state.serial.checked && !params.text_serial) throw new Error("Enter a text serial to include.");
@@ -1516,11 +1523,10 @@
             const toBlockFile = index => {
                 const target = ws.snapshot();
                 if (!target || clip !== extensionCopy) return;
-                closeExportModal(container);
-                window.setTimeout(() => ws.reviewCruBlock(target, {
+                afterClose(container, () => ws.reviewCruBlock(target, {
                     source:clip.source, sourceIndex:clip.index, index, label:clip.label,
                     current:() => clip === extensionCopy,
-                }), 0);
+                }));
             };
             container.append(inline(
                 chooseAction("Copy block to offline file…", [
@@ -1626,7 +1632,7 @@
     const hdmiOps=["set_hdmi_physical_address","set_hdmi_deep_color","set_hdmi_tmds_clock",
         "set_hdmi_content_types","set_hdmi_latency","set_hdmi_vics","set_hdmi_3d"];
     const forumOps=["set_hdmi_forum_features","set_max_frl_rate","set_max_tmds_character_rate","set_vrr_range",
-        "set_dsc_max_slices","set_dsc_max_chunk_bytes","set_dsc_frl_rate"];
+        "set_dsc_1p2","set_dsc_max_slices","set_dsc_max_chunk_bytes","set_dsc_frl_rate"];
     const extendedOps={0:"set_video_capability",2:"set_display_device",32:"set_infoframes",5:"set_colorimetry",6:"set_hdr_static",7:"set_hdr_dynamic",
         8:"set_native_video_resolution",13:"set_video_preferences",14:"set_y420_video_modes",
         15:"set_y420_capability_map",18:"set_hdmi_audio",19:"set_room_configuration",20:"set_speaker_locations",
@@ -2102,8 +2108,7 @@
             actions.append(operationMenu("Edit section…",hdmiOps,name=>ctaOptions(name,context,d,r)));
         } else if (!record?.error && !unsupported && isForum) {
             actions.prepend(button("Edit",()=>open("set_hdmi_forum_features",hdmiForumOptions(context,d,r)),"ew-button"));
-            actions.append(operationMenu("Edit section…",forumOps,name=>
-                name==="set_hdmi_forum_features" ? hdmiForumOptions(context,d,r) : ctaOptions(name,context,d,r)));
+            actions.append(operationMenu("Edit section…",forumOps,name=>ctaOptions(name,context,d,r)));
         } else if (ops.length===1 && typeX) {
             if (Array.isArray(d) && d.length===1)
                 actions.prepend(actionButton("Edit","set_cta_type10",ctaOptions("set_cta_type10",{...context,fixed:{...context.fixed,index:0}},d[0],r)));

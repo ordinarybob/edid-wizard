@@ -279,11 +279,11 @@
         details.open = Boolean(open);
         details.append(node("summary", summary));
         const list = node("dl", null, "technical-details-list");
-        for (const [rowLabel, value, copyable = false] of rows) {
+        for (const [rowLabel, value, copyable = false, codeClass = "workspace-digest"] of rows) {
             const valText = String(value);
             const term = node("dt", String(rowLabel || ""));
             const def = node("dd");
-            const code = node("code", valText, "workspace-digest");
+            const code = node("code", valText, codeClass);
             def.append(code);
             if (copyable) def.append(" ", copyButton(valText, `Copy ${rowLabel || "value"}`));
             list.append(term, def);
@@ -447,6 +447,8 @@
         const tip = byId("workspace-tooltip");
         const histories = new Map();
         let tipTarget = null;
+        let tipShownAt = 0;
+        let tipFromFocus = false;
         let byteNodes = [];
         let highlighted = [];
         let markedRow = null;
@@ -550,7 +552,16 @@
             if (ids.length) tipTarget.setAttribute("aria-describedby", ids.join(" "));
             else tipTarget.removeAttribute("aria-describedby");
             tip.hidden = true;
+            if (tip.parentElement !== document.body) document.body.append(tip);
             tipTarget = null;
+        }
+
+        function positionTip(target) {
+            const box = target.getBoundingClientRect();
+            const left = Math.max(8, Math.min(box.left, innerWidth - tip.offsetWidth - 8));
+            const below = box.bottom + 8;
+            tip.style.left = left + "px";
+            tip.style.top = (below + tip.offsetHeight < innerHeight ? below : Math.max(8, box.top - tip.offsetHeight - 8)) + "px";
         }
 
         function showTip(event) {
@@ -563,16 +574,14 @@
             const ids = (target.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
             target.setAttribute("aria-describedby", [...new Set([...ids, tip.id])].join(" "));
             tipTarget = target;
+            tipFromFocus = event.type === "focusin";
+            tipShownAt = Date.now();
             tip.replaceChildren(node("b", info.label), node("p", info.description));
             if (info.impact) tip.append(node("p", info.impact));
             const container = target.closest("dialog") || document.body;
             container.append(tip);
             tip.hidden = false;
-            const box = target.getBoundingClientRect();
-            const left = Math.max(8, Math.min(box.left, innerWidth - tip.offsetWidth - 8));
-            const below = box.bottom + 8;
-            tip.style.left = left + "px";
-            tip.style.top = (below + tip.offsetHeight < innerHeight ? below : Math.max(8, box.top - tip.offsetHeight - 8)) + "px";
+            positionTip(target);
         }
 
         function dialog({title, message, content, actions, wide = false, error = false, signal, protectBackdrop}) {
@@ -680,7 +689,7 @@
                 {note: "Saving a draft is blocked until these issues are resolved."},
             );
             addTier(
-                "File export blocked (offline draft still available)",
+                "File export blocked (offline draft still available) — Display use blocked",
                 collect(review.errors),
                 "review-section-export workspace-warning",
             );
@@ -715,9 +724,17 @@
                 {badgeText: "Warning", badgeClass: "badge-warn"},
             );
 
+            const profileWarnings = [
+                ...(Array.isArray(review.export_issues) ? review.export_issues : []),
+                ...(Array.isArray(review.activation_issues) ? review.activation_issues : []),
+            ].filter(item => item && item.tier === "spec_profile");
+            const combinedNewWarnings = [
+                ...(Array.isArray(review.new_warnings) ? review.new_warnings : []),
+                ...profileWarnings,
+            ];
             // Warnings are deduplicated against all blocking, trial-confirmable, and stress tiers above.
             for (const [title, warnings, expanded] of [
-                ["New warnings", review.new_warnings, true],
+                ["New warnings", combinedNewWarnings, true],
                 ["Warnings from the original", review.existing_warnings, false],
             ]) {
                 const messages = collect(warnings);
@@ -1427,9 +1444,15 @@
             document.addEventListener("pointerout", event => {
                 if (tipTarget?.contains(event.target)) hideTip();
             });
-            document.addEventListener("scroll", hideTip, true);
+            document.addEventListener("scroll", () => {
+                if (tipTarget && !tip.hidden && tipFromFocus && Date.now() - tipShownAt < 200 && document.activeElement === tipTarget) {
+                    positionTip(tipTarget);
+                    return;
+                }
+                hideTip();
+            }, true);
             document.addEventListener("keydown", event => {
-                if (event.key === "Escape" && tipTarget) {
+                if (event.key === "Escape" && tipTarget && !tip.hidden && !event.target?.closest?.("dialog[open]")) {
                     event.preventDefault();
                     event.stopImmediatePropagation();
                     hideTip();

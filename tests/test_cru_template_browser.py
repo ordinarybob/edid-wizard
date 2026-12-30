@@ -87,8 +87,21 @@ def test_template_accepts_a_reviewed_draft_without_authorizing_the_reopened_byte
     assert client.post("/api/export", json={**delivery(reopened), **options}).status_code == 400
 
 
+def _set_device(screen, raw):
+    screen.devices[browser_workspace.PORT] = raw
+    screen.page.evaluate("() => EDIDWIZ.workspace.refreshConnectors(true)")
+
+
+def _open_export_cru(page):
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
+    details = page.locator("#modal-root[open] details.export-cru-details")
+    details.wait_for()
+    if details.get_attribute("open") is None:
+        details.locator("> summary").click()
+
+
 def _template(page):
-    page.locator("#mod-export-btn").click()
+    _open_export_cru(page)
     action = page.locator("#export-download")
     mode = page.locator("#mod-export-template")
     mode.check()
@@ -106,7 +119,7 @@ def test_template_browser_downloads_only_selected_defaults_and_preserves_a_live_
     current = _edid(_cta("41 10"), _cta("41 04"))
     complete = _edid(_cta("41 13"), _cta("41 04"), _cta("41 01"), _cta("41 1f"))
     expected = _edid(count=4) + bytes(128) + current[256:]
-    display_page.devices[browser_workspace.PORT] = current
+    _set_device(display_page, current)
     page = expert.start(display_page, current, live=True)
     before = page.evaluate("EDIDWIZ.workspace.snapshot()")
     panel, mode, action = _template(page)
@@ -145,7 +158,7 @@ def test_template_browser_downloads_only_selected_defaults_and_preserves_a_live_
     assert request["draft"] is True and request["format"] == fmt and request["edid_hex"] == current.hex()
     assert page.evaluate("EDIDWIZ.workspace.snapshot()") == before
     assert page.evaluate("EDIDWIZ.workspace.readyForDevice()") and not display_page.bodies("/api/write")
-    page.locator("#mod-export-btn").click()
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
     assert not mode.is_checked() and page.locator("#mod-export-format").input_value() == "bin"
     with page.expect_download() as normal:
         action.click()

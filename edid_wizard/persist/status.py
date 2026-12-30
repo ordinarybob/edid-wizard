@@ -730,7 +730,7 @@ def get_persistence_status(
         if reload_id:
             issues.append(
                 f"Previous files restored, but reloading services failed for {connector}. "
-                f"Run sudo edid-wizard retry-service-reload {connector} --reload-id {reload_id} --confirm."
+                f"Run sudo edid-wizard retry-service-reload {connector} --recovery-id {reload_id} --dry-run."
             )
         else:
             journal_path = roots.journal(connector)

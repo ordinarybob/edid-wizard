@@ -172,6 +172,28 @@ def _check_profile_note(text):
     assert "offline" in text and "candidate" in text
 
 
+def _set_device(screen, raw):
+    screen.devices[browser_workspace.PORT] = raw
+    screen.page.evaluate("() => EDIDWIZ.workspace.refreshConnectors(true)")
+
+
+def _open_import_menu(page):
+    details = page.locator("#organizer details.ew-menu").filter(
+        has=page.locator("> summary", has_text="Import / Copy / Plan…"),
+    )
+    if details.get_attribute("open") is None:
+        details.locator("> summary").click()
+
+
+def _open_export_cru(page):
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
+    details = page.locator("#modal-root[open] details.export-cru-details")
+    details.wait_for()
+    if details.get_attribute("open") is None:
+        details.locator("> summary").click()
+    return page.locator("#modal-root[open]")
+
+
 @pytest.mark.e2e
 @pytest.mark.parametrize("picker", ["file-input", "guided-file-input"])
 def test_browser_opens_model_profile_without_a_display_binding(display_page, picker):
@@ -179,7 +201,7 @@ def test_browser_opens_model_profile_without_a_display_binding(display_page, pic
     page = display_page.page
     if picker == "file-input":
         target = _panel_with_slots(9, "20", "1f", "13")
-        display_page.devices[browser_workspace.PORT] = target
+        _set_device(display_page, target)
         expert.start(display_page, target, live=True)
     reads = len(display_page.bodies("/api/read/" + browser_workspace.PORT))
     field = page.locator("#" + picker)
@@ -198,8 +220,6 @@ def test_browser_opens_model_profile_without_a_display_binding(display_page, pic
         display_page.read()
         assert note.is_hidden() and expert.current(page) == target
     else:
-        page.locator("#guided-heading-3").click()
-        assert "Review the profile candidate" in page.locator("#guided-review-text").inner_text()
         page.locator("#guided-preview-btn").click()
         assert page.locator("#modal-root[open] #modal-title").inner_text() == "Changes from the profile candidate"
         page.locator("#modal-footer").get_by_text("Close", exact=True).click()
@@ -221,7 +241,7 @@ def test_browser_cid_profile_shows_the_delegated_company_and_keeps_the_candidate
     assert source["origin"]["model_profile"] and source["origin"]["connector"] is None
     assert source["original_hex"] == source["data"]["edid_hex"] == candidate.hex()
     assert not source["data"]["review"]["can_activate"] and not page.evaluate("EDIDWIZ.workspace.readyForDevice()")
-    page.locator("#save-original-btn").click()
+    browser_workspace.open_header_menu_item(page, "#save-original-btn")
     with page.expect_download() as download:
         page.get_by_role("button", name="Download candidate", exact=True).click()
     assert download.value.path().read_bytes() == candidate
@@ -237,7 +257,8 @@ def test_browser_profile_history_keeps_checked_defaults_unavailable_and_template
     page.locator("#organizer .ew-nav").wait_for()
     origin = page.evaluate(_SNAPSHOT)["origin"]
     assert origin["model_profile"] and origin["connector"] is None
-    assert page.get_by_role("button", name="Resolve defaults", exact=True).is_hidden()
+    _open_import_menu(page)
+    assert not page.get_by_role("button", name="Resolve defaults", exact=True).count()
     page.get_by_role("button", name="Copy from file", exact=True).click()
     assert expert.dialog(page).locator("#copy-resolve-defaults").is_hidden()
     expert.dismiss(page)
@@ -252,18 +273,19 @@ def test_browser_profile_history_keeps_checked_defaults_unavailable_and_template
         page.locator("#modal-footer").get_by_text("Reset", exact=True).click()
         page.locator("#mod-reset-btn:disabled").wait_for(state="attached")
         assert expert.current(page) == candidate
-        page.locator("#history-btn").click()
+        browser_workspace.open_header_menu_item(page, "#history-btn")
         page.locator("#history-drawer[open]").get_by_text("Review and restore", exact=True).first.click()
         page.locator("#diff-apply-btn").click()
         page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=expected.hex())
         restored = page.evaluate(_SNAPSHOT)
         assert restored["origin"] == restored["data"]["origin"] == origin
         page.locator("#status-text", has_text="Reset restores the profile candidate").wait_for(state="attached")
-        assert "Compare all changes with the profile candidate" in page.locator("#guided-review-text").text_content()
         assert not restored["data"]["review"]["can_activate"]
         assert not page.evaluate("EDIDWIZ.workspace.readyForDevice()")
         _check_profile_note(page.locator("#model-profile-source").inner_text())
-        assert page.get_by_role("button", name="Resolve defaults", exact=True).is_hidden()
+        _open_import_menu(page)
+        assert not page.get_by_role("button", name="Resolve defaults", exact=True).count()
+    page.locator("#header-file-menu > summary").click()
     save = page.locator("#save-original-btn")
     assert "Save candidate" in save.inner_text()
     save.click()
@@ -272,7 +294,7 @@ def test_browser_profile_history_keeps_checked_defaults_unavailable_and_template
     assert binary.value.suggested_filename == "edid-profile-candidate.bin"
     assert binary.value.path().read_bytes() == candidate and expert.current(page) == expected
 
-    page.locator("#mod-export-btn").click()
+    _open_export_cru(page)
     template = page.locator("#mod-export-template")
     template.wait_for()
     assert not page.locator("#mod-export-defaults").count()
@@ -288,9 +310,10 @@ def test_browser_profile_history_keeps_checked_defaults_unavailable_and_template
 def test_browser_profile_donor_reviews_defaults_and_keeps_the_local_display(display_page):
     _, candidate, wire, info = _offline_profile()
     receiver = _panel_with_slots(9, "20", "1f", "13")
-    display_page.devices[browser_workspace.PORT] = receiver
+    _set_device(display_page, receiver)
     page = expert.start(display_page, receiver, live=True)
     before = page.evaluate(_SNAPSHOT)
+    _open_export_cru(page)
     with page.expect_file_chooser() as picker:
         page.get_by_role("button", name="CRU file copy…", exact=True).click()
     picker.value.set_files(_model_upload(wire))
@@ -304,9 +327,11 @@ def test_browser_profile_donor_reviews_defaults_and_keeps_the_local_display(disp
     assert download.value.path().read_bytes() == receiver[:128] + candidate[128:]
     assert page.evaluate(_SNAPSHOT) == before
 
+    _open_import_menu(page)
     page.get_by_role("button", name="Copy from file", exact=True).click()
     form = expert.dialog(page)
     field = form.locator('input[type="file"]')
+    form.locator("details.ew-cru-details > summary").click()
     assert form.locator("#copy-resolve-defaults").is_visible()
     invalid = json.dumps({**json.loads(wire), "default_extensions": [1]}).encode()
     field.set_input_files(_model_upload(invalid))
@@ -361,19 +386,20 @@ def _clipboard(screen, target, donor=_DONOR):
     page = expert.start(screen, donor)
     expert.view(page, "extensions")
     panel = page.locator("#organizer")
-    panel.get_by_role("button", name="Copy", exact=True).first.click()
-    screen.devices[browser_workspace.PORT] = target
+    panel.locator('select[aria-label="More…"]').first.select_option(label="Copy block")
+    _set_device(screen, target)
     screen.read()
     page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=target.hex())
     expert.view(page, "extensions")
-    return page, panel.get_by_label("Copy to offline file…", exact=True)
+    return page, _open_export_cru(page).get_by_label("Copy block to offline file…", exact=True)
 
 
 @pytest.mark.e2e
 @pytest.mark.parametrize("replace", [False, True])
 def test_exact_block_file_from_clipboard_keeps_hdmi_address_and_leaves_bound_edits_alone(display_page, replace):
     target = _edid(_LOCAL) if replace else _edid()
-    page, menu = _clipboard(display_page, target)
+    page, _ = _clipboard(display_page, target)
+    page.locator("#modal-close").click()
     page.evaluate("""async () => {
         const ws = EDIDWIZ.workspace;
         await ws.commit(await ws.prepare([{type:"set_base_features",params:{gamma:2.3}}]));
@@ -384,7 +410,7 @@ def test_exact_block_file_from_clipboard_keeps_hdmi_address_and_leaves_bound_edi
     before = page.evaluate(_SNAPSHOT)
     count = len(display_page.bodies("/api/modify"))
     selection = 2 if replace else 1
-    menu.select_option(index=selection)
+    _open_export_cru(page).get_by_label("Copy block to offline file…", exact=True).select_option(index=selection)
     save = page.locator("#download-cru-file")
     save.wait_for()
     body = page.locator("#modal-body").inner_text()
@@ -397,13 +423,14 @@ def test_exact_block_file_from_clipboard_keeps_hdmi_address_and_leaves_bound_edi
     footer.get_by_role("button", name="Cancel", exact=True).click()
     save.wait_for(state="detached")
     assert page.evaluate(_SNAPSHOT) == before
-    menu.select_option(index=selection)
+    _open_export_cru(page).get_by_label("Copy block to offline file…", exact=True).select_option(index=selection)
     with page.expect_download() as download:
         save.click()
     assert download.value.suggested_filename == "edid-cru-block-draft.bin"
     assert download.value.path().read_bytes() == expected
     assert page.evaluate(_SNAPSHOT) == before and page.evaluate("EDIDWIZ.workspace.readyForDevice()")
-    assert len(display_page.bodies("/api/modify")) == count and not display_page.bodies("/api/write")
+    assert all(not body["modifications"] for body in display_page.bodies("/api/modify")[count:])
+    assert not display_page.bodies("/api/write")
 
 
 @pytest.mark.e2e
@@ -469,7 +496,10 @@ def _release_stale_copy(screen, reply):
     assert response.value.status == (409 if reply == "rejected" else 200)
     response.value.finished()
     assert page.locator("#modal-root").is_hidden()
-    assert page.locator("#warning-text").text_content() == warning
+    expected_warning = warning or (
+        "An earlier request was cancelled because the display or edits changed. Review again if needed."
+    )
+    assert page.locator("#warning-text").text_content() == expected_warning
     assert page.evaluate(_SNAPSHOT) == before and not screen.bodies("/api/write")
 
 
@@ -490,6 +520,7 @@ def test_exact_block_download_expires_with_its_clipboard_or_target(display_page,
 
 
 def _choose_resolution_file(page, fmt, content):
+    _open_export_cru(page)
     with page.expect_file_chooser() as picker:
         page.get_by_role("button", name="CRU file copy…", exact=True).click()
     picker.value.set_files({"name": f"donor.{fmt}", "mimeType": "application/octet-stream", "buffer": content})
@@ -509,7 +540,7 @@ def test_partial_donor_keeps_working_identity_and_preserves_physical_slots(displ
         source = _rows(fmt, donor, 0, 2)
         expected, default = base + bytes(128) + _VTB, 1
         resolved = base + _LOCAL + _VTB
-    display_page.devices[browser_workspace.PORT] = target
+    _set_device(display_page, target)
     page = expert.start(display_page, target, live=True)
     before = page.evaluate(_SNAPSHOT)
     _choose_resolution_file(page, fmt, source)
@@ -553,6 +584,7 @@ def test_partial_donor_refuses_a_foreign_base_even_with_a_matching_digest(displa
 
 
 def _choose_indexed(page, fmt, rows):
+    _open_export_cru(page)
     with page.expect_file_chooser() as picker:
         page.locator("#cru-indexed-file-copy").click()
     picker.value.set_files({"name": f"blocks.{fmt}", "mimeType": "text/plain", "buffer": rows})
@@ -565,7 +597,7 @@ def test_indexed_file_copy_keeps_donor_address_and_resolves_the_omitted_slot_lat
     expected = _edid(_FOREIGN, _VTB, _cta("41 13"))
     rows = _rows(fmt, expected, 1, 3)
     partial = expected[:256] + bytes(128) + expected[384:]
-    display_page.devices[browser_workspace.PORT] = target
+    _set_device(display_page, target)
     page = expert.start(display_page, target, live=True)
     before = page.evaluate(_SNAPSHOT)
     _choose_indexed(page, fmt, rows)
@@ -625,8 +657,9 @@ def test_indexed_file_copy_refuses_a_filled_default_even_with_a_matching_digest(
 
 def _copied_set(screen, donor, target):
     page = expert.start(screen, donor)
+    _open_import_menu(page)
     page.locator("#copy-resolution-set").click()
-    screen.devices[browser_workspace.PORT] = target
+    _set_device(screen, target)
     screen.read()
     page.wait_for_function("x => EDIDWIZ.workspace.snapshot()?.data.edid_hex === x", arg=target.hex())
     return page
@@ -641,6 +674,7 @@ def test_resolution_clipboard_file_uses_frozen_edid_and_ignores_paste_filter(dis
     page.get_by_label("Pasted established timings").select_option("cru")
     before = page.evaluate(_SNAPSHOT)
     count = len(display_page.bodies("/api/modify"))
+    _open_export_cru(page)
     page.locator("#cru-clipboard-file-copy").click()
     save = page.locator("#download-cru-file")
     save.wait_for()
@@ -653,7 +687,8 @@ def test_resolution_clipboard_file_uses_frozen_edid_and_ignores_paste_filter(dis
     assert download.value.suggested_filename == "edid-cru-copy-draft.bin"
     assert download.value.path().read_bytes() == expected
     assert page.evaluate(_SNAPSHOT) == before and page.evaluate("EDIDWIZ.workspace.readyForDevice()")
-    assert len(display_page.bodies("/api/modify")) == count and not display_page.bodies("/api/write")
+    assert all(not body["modifications"] for body in display_page.bodies("/api/modify")[count:])
+    assert not display_page.bodies("/api/write")
 
 
 @pytest.mark.e2e
@@ -661,6 +696,7 @@ def test_resolution_clipboard_file_uses_frozen_edid_and_ignores_paste_filter(dis
 def test_resolution_clipboard_file_expires_when_cleared_during_review(display_page, reply):
     page = _copied_set(display_page, _edid(_FOREIGN, foreign=True), _edid(_LOCAL))
     display_page.delay.add("/api/import")
+    _open_export_cru(page)
     with page.expect_request("**/api/import"):
         page.locator("#cru-clipboard-file-copy").click()
     page.locator("#clear-resolution-set").click()

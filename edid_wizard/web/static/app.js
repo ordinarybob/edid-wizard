@@ -106,7 +106,7 @@
             case "write":
                 commands.push(`sudo ${cli} write ${conn} edid-modified.bin --dry-run`);
                 if (context?.allowExport !== false) {
-                    exportNote = "Export a reviewed binary file first (edid-modified.bin), then preview it in a terminal:";
+                    exportNote = "Export a reviewed file first, or run the preview command with sudo in a terminal (edid-modified.bin):";
                 }
                 break;
             case "write-group": {
@@ -168,7 +168,7 @@
                 break;
             case "retry-service-reload":
                 if (!commands.length && context?.recovery_id) {
-                    commands.push(`sudo ${cli} retry-service-reload ${conn} --recovery-id ${context.recovery_id} --confirm`);
+                    commands.push(`sudo ${cli} retry-service-reload ${conn} --recovery-id ${context.recovery_id} --dry-run`);
                 }
                 break;
             case "signal":
@@ -195,9 +195,10 @@
         const polkitDetail = detail.polkit_detail ?? capabilities?.polkit_detail ?? "";
         const open = options.open ?? (capabilities?.polkit_available !== true);
         const box = ui.node("div", null, "guided-install-review");
-        box.append(ui.node("p", polkitReasonText(reason, polkitDetail)));
+        box.append(ui.node("p", "Administrator access is needed. " + polkitReasonText(reason, polkitDetail)));
         const {commands, exportNote} = needsSudoCommands(context);
         if (exportNote) box.append(ui.node("p", exportNote));
+        else if (!commands.length) box.append(ui.node("p", "Export a reviewed file first, or run the preview command with sudo in a terminal."));
         if (commands.length) {
             const details = ui.node("details", null, "guided-command");
             details.open = Boolean(open);
@@ -331,24 +332,30 @@
         if (detail?.exit_code != null && detail.exit_code !== "") metaParts.push("Exit code: " + String(detail.exit_code));
         if (typeof detail?.request_id === "string" && detail.request_id.trim()) metaParts.push("Request ID: " + detail.request_id.trim());
         const hintText = typeof detail?.hint === "string" && detail.hint.trim() ? detail.hint.trim() : "";
-        const alertParts = [message];
-        if (hintText && !message.includes(hintText)) alertParts.push(hintText);
-        if (metaParts.length) alertParts.push(metaParts.join(" · "));
-        const fullAlert = alertParts.join(" — ");
-        notify(message, "error");
-        const hasOpenDialog = Boolean(document.querySelector("dialog[open]"));
+        const fallbackParts = [message];
+        if (hintText && !message.includes(hintText)) fallbackParts.push(hintText);
+        if (detail?.needs_sudo) {
+            fallbackParts.push("Administrator access is needed, and desktop authentication (Polkit) is not configured for this installation. Export a reviewed file first, or run the preview command with sudo in a terminal.");
+        } else if (detail?.rollback_failed) {
+            fallbackParts.push("Check the reported display state before attempting another change.");
+        }
+        if (detail?.backup_path) fallbackParts.push(`Recovery backup: ${detail.backup_path}`);
+        if (metaParts.length) fallbackParts.push(metaParts.join(" · "));
+        const fullAlert = fallbackParts.join("\n");
+        const hasOpenDialog = Boolean(document.querySelector("#modal-root[open]"));
         if (hasOpenDialog) {
+            notify(fullAlert, "error");
             if (typeof ui.showTopAlert === "function") ui.showTopAlert(fullAlert, "error");
-            else notify(fullAlert, "error");
             return;
         }
+        notify(message, "error");
         if (detail?.committed === false && Array.isArray(detail.applied_before_error)) {
             const discarded = formatAppliedBeforeError(error);
             const text = [discarded ? `${message}\n${discarded}` : message,
                 hintText, metaParts.join(" · ")].filter(Boolean).join("\n");
             ui.dialog({title: "Review failed", message: text, error: true}).catch(() => {
+                notify(fullAlert, "error");
                 if (typeof ui.showTopAlert === "function") ui.showTopAlert(fullAlert, "error");
-                else notify(text, "error");
             });
             return;
         }
@@ -397,8 +404,8 @@
         const title = detail.rollback_failed ? "Recovery needs attention" :
             detail.needs_sudo ? "Administrator access required" : "Operation failed";
         ui.dialog({title, message, content, error: true}).catch(() => {
+            notify(fullAlert, "error");
             if (typeof ui.showTopAlert === "function") ui.showTopAlert(fullAlert, "error");
-            else notify(fullAlert, "error");
         });
     }
 
@@ -617,8 +624,8 @@
         if (trials.isUnknown?.()) return "trial_unknown";
         if (trials.isActive?.()) return "trial_active";
         if (trials.isActing?.()) return "trial_action";
-        if (!bound) return "invalidated";
         if (selector.value !== original.origin.connector) return "different_connector_selected";
+        if (!bound) return "invalidated";
         return "";
     }
 
@@ -628,15 +635,16 @@
 
     function updateControls() {
         const busy = sessionBusy();
+        const actionBusy = preparingBatch || trials.busy() || api.recovery?.busy();
         const edited = hasEdits();
-        selector.disabled = busy || !connectors.length;
+        selector.disabled = actionBusy || !connectors.length;
         const readBtn = $("read-btn");
-        if (readBtn) readBtn.disabled = busy || loading || !selector.value;
+        if (readBtn) readBtn.disabled = actionBusy || !selector.value;
         const refreshBtn = $("refresh-btn");
         if (refreshBtn) refreshBtn.disabled = busy;
         $("display-sources-btn").disabled = busy || (!selector.value && !connectors.length);
         const fileBtn = $("file-label");
-        if (fileBtn) fileBtn.disabled = busy;
+        if (fileBtn) fileBtn.disabled = fileBlocked();
         const recoverFileBtn = $("recover-file-btn");
         if (recoverFileBtn) recoverFileBtn.disabled = busy;
         const wizardsBtn = $("wizards-btn");
@@ -667,7 +675,7 @@
         const marked = api.statusBar?.marked().length || 0;
         const ownerCount = api.statusBar?.owners?.().length || 0;
         draftButton.textContent = "Saved copies (" + drafts.size + ")" + (marked ? " · " + marked + " marked" : "");
-        draftButton.disabled = !(drafts.size || marked) || busy;
+        draftButton.disabled = !(drafts.size || marked) || loading || preparingBatch || Boolean(api.recovery?.busy?.());
         const multiBtn = $("multi-display-btn");
         if (multiBtn) {
             const multiEnabled = !busy && (drafts.size >= 1 || ownerCount >= 1 || marked >= 1);
@@ -701,7 +709,7 @@
             rReason === "" ? conn :
             rReason === "marked_for_removal" ? `${conn} · marked for removal` :
             rReason === "trial_active" ? `${conn} · trial active` :
-            rReason === "trial_unknown" ? `${conn} · recheck trials` :
+            rReason === "trial_unknown" ? (!bound ? `${conn} · offline · recheck trials` : `${conn} · recheck trials`) :
             rReason === "trial_action" ? `${conn} · trial busy` :
             rReason === "loading" ? `${conn} · reading…` :
             rReason === "different_connector_selected" ? `${conn} · switch back to ${conn} or re-read` :
@@ -730,7 +738,7 @@
             rReason === "invalidated" ? `Re-read ${conn} before testing or installing.` :
             rReason === "loading" ? "Wait for the current read to finish." :
             !current.review.changed ? "Make a change before starting a trial or installing." : "";
-        const writeReason = bindingBlock || (!current?.review?.can_activate ? current.review.activation_errors.join(" ") : "");
+        const writeReason = bindingBlock || (current && !current.review?.can_activate ? (current.review.activation_errors || []).join(" ") : "");
         const writeBtn = $("mod-write-btn");
         if (writeBtn) {
             writeBtn.disabled = !current || !!writeReason || busy;
@@ -812,15 +820,12 @@
     }
 
     function selected() {
-        if (loading) {
-            cancelLoad();
-            notify("Connector selection changed while reading. Read the selected display when ready.", "warning");
-            return;
-        }
-        updateControls();
-        announce("edid-workspace-change");
-        if (original?.origin?.connector && selector.value !== original.origin.connector) {
-            notify(`Viewing ${selector.value || "another connector"}. Switch back to ${original.origin.connector} or re-read to apply changes.`, "info", {preserveAlert: true});
+        if (loading || original?.origin?.connector) {
+            invalidate();
+            notify("The selected connector changed. Read it before applying an override.", "warning");
+        } else {
+            updateControls();
+            announce("edid-workspace-change");
         }
     }
 
@@ -1478,10 +1483,7 @@
         try {
             return await action(check);
         } catch (error) {
-            if (error?.name === "StaleReview") {
-                notify("An earlier request was cancelled because the display or edits changed. Review again if needed.", "warning");
-                return;
-            }
+            if (error?.name === "StaleReview") return;
             throw error;
         }
     }
@@ -1550,6 +1552,8 @@
             if (activeSnap && activeSnap.original_hex !== original.edid_hex) invalidate();
             notify(removals.length ? "Selected displays verified. Review startup changes before saving." :
                 "Selected displays verified. Review the proposed edits before testing them.");
+            bound = false;
+            updateControls();
             await api.batch.review(snapshots, removals);
         } finally {
             preparingBatch = false;
@@ -1559,6 +1563,10 @@
 
     function sessionBusy() {
         return loading || preparingBatch || trials.busy() || api.recovery?.busy();
+    }
+
+    function fileBlocked() {
+        return preparingBatch || trials.busy();
     }
 
     async function cancelAll() {
@@ -2067,31 +2075,55 @@
             content.append(ui.node("p", "Only the EDID data was read. The installer was never run."));
     }
 
-    function reviewCopiedBlock(block, report, content) {
+    function reviewCopiedBlock(reference, block, report, content) {
         const {source, sourceIndex, index} = block;
-        const add = index === undefined;
-        if (report.source_index !== sourceIndex || report.index !== (index ?? null) ||
-            typeof report.draft_hex !== "string") {
-            throw new Error("The draft does not match the requested block copy.");
-        }
         const incoming = source.slice(256 * sourceIndex, 256 * (sourceIndex + 1));
+        const parts = report.draft_hex.match(/.{256}/g).slice(1);
+        const data = parts.filter(hex => !hex.startsWith("f0"));
+        const before = reference.data.document.extensions.filter(ext => ext.tag !== 240);
+        const add = index === undefined;
+        // Count data slots independently of generated maps. An existing identical block cannot prove insertion.
+        const later = before.findIndex(ext => ext.tag === 0x70 && (incoming.startsWith("02") ||
+            (incoming.startsWith("70") && Number.parseInt(incoming[2], 16) < Number.parseInt(ext.raw[2], 16))));
+        const copied = add ? data[later < 0 ? before.length : later] : parts[index - 1];
+        if (report.source_index !== sourceIndex || report.index !== (index ?? null) ||
+            typeof report.draft_hex !== "string" ||
+            report.draft_hex.slice(0, 252) !== reference.data.edid_hex.slice(0, 252) ||
+            data.length !== before.length + Number(add) || copied !== incoming) {
+            throw new Error("The draft does not contain the requested block in the reviewed layout.");
+        }
         content.append(ui.node("p", (add ? "Insert a new block" : "Replace block " + index) +
             " with all 128 bytes of " + block.label + ". Check the extension order, counts and timing links.",
             "workspace-message"));
         if (incoming.startsWith("10")) {
-            content.append(ui.node("p", "If this block includes VTB standard timings, ensure all eight base " +
-                "standard timing slots are filled before checked export or display use.", "workspace-warning"));
+            if (incoming.slice(8, 10) !== "00" && reference.data.document.base.standard_timings.length < 8) {
+                content.append(ui.node("p", "If this block includes VTB standard timings, ensure all eight base " +
+                    "standard timing slots are filled before checked export or display use.", "workspace-warning"));
+            }
         } else {
             content.append(ui.node("p", "This includes any HDMI physical address and display identifiers in " +
                 "that block. They may belong to a different input or display.", "workspace-warning"));
         }
     }
 
-    function reviewDraftSlots(report, content, indexed) {
+    function reviewDraftSlots(reference, report, draft, content, indexed) {
         const {copied_blocks: copied, default_extensions: defaults, declared_count: count, complete} = report;
+        // Only a visible HF-EEODB in the first CTA can carry the count instead of byte 126.
+        const hdmi = draft[128] === 2 && draft[129] >= 3 && draft[130] >= 7 && draft[130] <= 127 &&
+            draft[132] === 0xe2 && draft[133] === 0x78;
         if (!Number.isInteger(count) || !Array.isArray(copied) || !Array.isArray(defaults) ||
-            complete !== (defaults.length === 0)) {
-            throw new Error("The draft response did not identify the extension slots.");
+            count > 7 || !coversExtensions(count, copied, defaults) ||
+            complete !== (defaults.length === 0) || Boolean(report.diff) !== complete ||
+            (indexed && report.draft_hex.slice(0, 252) !== reference.data.edid_hex.slice(0, 252)) ||
+            draft[126] !== (hdmi ? 1 : count) || (hdmi && draft[134] !== count) ||
+            draft.length !== ((copied.at(-1) ?? 0) + 1) * 128) {
+            throw new Error("The draft does not match the working base and declared extension positions.");
+        }
+        for (let i = 0; i < draft.length / 128; i++) {
+            const block = draft.subarray(i * 128, (i + 1) * 128);
+            if ((block.reduce((a, b) => a + b, 0) & 255) || (i && block.some(Boolean) !== copied.includes(i))) {
+                throw new Error("The draft has unexpected bytes or a bad checksum in block " + i + ".");
+            }
         }
         content.append(ui.node("p", (indexed ? "The draft keeps the working base and declares " :
             "The draft declares ") + count +
@@ -2125,6 +2157,9 @@
             const slots = indexed || partial;
             if (report.can_activate !== false || ["review_token", "review", "origin", "connector", "edid_hex"]
                 .some(key => key in report) || report.target_sha256 !== reference.data.document.sha256 ||
+                (slots ? "donor_sha256" in report || "model_profile" in report :
+                    !validDigest(report.donor_sha256) || !report.diff || "default_extensions" in report) ||
+                (clip && report.donor_sha256 !== report.input_sha256) ||
                 report.input_sha256 !== await digestOf(await file.arrayBuffer()))
                 throw new Error("The draft does not match the selected files. Select the source again.");
             const draft = await verifiedBytes(report.draft_hex, report.draft_sha256);
@@ -2133,9 +2168,18 @@
                 const note = modelProfileNote(report.model_profile, report.donor_sha256);
                 content.append(ui.node("p", note, "workspace-message"));
             }
-            if (block) reviewCopiedBlock(block, report, content);
+            if (block) reviewCopiedBlock(reference, block, report, content);
             else if (!indexed) {
+                const recipient = await verifiedBytes(reference.data.edid_hex, report.target_sha256);
+                // Before byte 35 only digital 1.4 depth/color and the fitted range bit may change.
+                const digital = recipient[19] === 4 && (recipient[20] & 0x80);
+                if (recipient.subarray(0, 35).some((value, index) => {
+                    const allowed = index === 20 && digital ? 0x70 : index === 24 ? (digital ? 0x19 : 1) : 0;
+                    return (draft[index] ^ value) & ~allowed;
+                })) throw new Error("The draft does not match the working display.");
                 if (clipboard) {
+                    if (report.draft_hex.slice(256) !== clipboard.source.slice(256))
+                        throw new Error("The draft does not match the copied extensions or working display.");
                     content.append(ui.node("p", "This offline file uses only the EDID bytes saved when you copied " +
                         clipboard.label + ". Later edits and the paste options do not affect this copy."));
                 }
@@ -2147,7 +2191,7 @@
                     (partial ? "the supplied extensions" : "complete extensions") + ", including any HDMI physical " +
                     "address. These values may belong to another display or input.", "workspace-warning"));
             }
-            if (slots) reviewDraftSlots(report, content, indexed);
+            if (slots) reviewDraftSlots(reference, report, draft, content, indexed);
             const techBlock = renderTechnicalBlock([
                 {label: "Working EDID SHA-256", value: report.target_sha256, copyLabel: "Copy"},
                 {label: file.name + " SHA-256", value: report.input_sha256, copyLabel: "Copy"},
@@ -2275,13 +2319,21 @@
         const binary = options.format === "bin" || options.format === "cru-bin";
         if (binary) {
             const bytes = new Uint8Array(await blob.arrayBuffer());
-            if (!bytes.length || bytes.length % 128 !== 0) {
-                throw new Error("The download did not match the reviewed EDID.");
+            const defaults = options.format === "cru-bin" ? (options.template_extensions || options.default_extensions || []) : [];
+            const expected = await verifiedBytes(data.edid_hex, data.document.sha256);
+            if (options.template_extensions) {
+                // The declared count includes the missing blocks. Only one count and checksum can change.
+                const hdmi = data.document.extension_override != null;
+                const checksum = hdmi ? 255 : 127;
+                expected[hdmi ? 134 : 126] = Math.max(data.document.extensions.length, ...defaults);
+                expected[checksum] = -expected.subarray(checksum - 127, checksum).reduce((a, b) => a + b, 0);
             }
-            if (!options.template_extensions && !options.default_extensions) {
-                if (bytes.length !== data.size_bytes || await digestOf(bytes) !== data.document.sha256) {
-                    throw new Error("The download did not match the reviewed EDID.");
-                }
+            // Only trailing defaults are omitted. Interior defaults occupy a full zero block.
+            let size = data.size_bytes;
+            while (defaults.includes(size / 128 - 1)) size -= 128;
+            if (!bytes.length || bytes.length !== size || bytes.some((value, i) => defaults.includes(Math.floor(i / 128)) ?
+                value !== 0 : value !== expected[i])) {
+                throw new Error("The download did not match the reviewed EDID.");
             }
         }
         verifyPreview(preview);
@@ -2592,12 +2644,12 @@
         if (file && !sessionBusy()) run(() => recoverFile(file));
     });
     $("file-label")?.addEventListener("click", () => {
-        if (!sessionBusy()) $("file-input")?.click();
+        if (!fileBlocked()) $("file-input")?.click();
     });
     $("file-input")?.addEventListener("change", event => {
         const file = event.target.files[0];
         event.target.value = "";
-        if (file && !sessionBusy()) run(() => runQuickSourceAction(() => replaceSource(() => loadFile(file))));
+        if (file && !fileBlocked()) run(() => runQuickSourceAction(() => replaceSource(() => loadFile(file))));
     });
     selector.addEventListener("change", () => {
         userSelectedConnector = true;

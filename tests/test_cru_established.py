@@ -56,7 +56,7 @@ def test_cru_established_masked_and_exact_resets_preserve_other_edits():
 def test_browser_cru_established_presets_replace_three_bytes_only_on_request(display_page):
     source = _flags("a0 20 ad")
     page = ui.start(display_page, source)
-    page.get_by_label("Established list actions", exact=True).select_option(label="Edit CRU presets…")
+    page.get_by_label("Established list actions", exact=True).select_option(label="Edit preset modes…")
     form = ui.dialog(page)
     assert form.get_by_role("checkbox").count() == 11
     assert form.get_by_role("checkbox", checked=True).count() == 1
@@ -67,9 +67,9 @@ def test_browser_cru_established_presets_replace_three_bytes_only_on_request(dis
     ui.accept(page)
     assert ui.current(page) == _flags("00 01 00")
     for action, wire in [
-        ("Restore all 3 bytes", "a0 20 ad"), ("All CRU presets", "2f cf 00"),
-        ("Restore all 3 bytes", "a0 20 ad"), ("None (CRU)", "00 00 00"),
-        ("Reset CRU presets", "20 00 00"), ("Restore all 3 bytes", "a0 20 ad"),
+        ("Restore all 3 bytes", "a0 20 ad"), ("All 11 preset modes", "2f cf 00"),
+        ("Restore all 3 bytes", "a0 20 ad"), ("Clear all 3 established bytes", "00 00 00"),
+        ("Reset preset modes", "20 00 00"), ("Restore all 3 bytes", "a0 20 ad"),
         ("None", "00 00 2d"), ("Reset list", "a0 20 ad"),
     ]:
         _action(page, "Established", action)

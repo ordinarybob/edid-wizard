@@ -114,8 +114,10 @@ def test_expert_tmds_draft_consent_resets_and_repair_reenables_export(display_pa
     page.locator("#organizer .ew-block-link").first.click()
 
     def open_tmds():
-        menu = page.get_by_label("Edit…", exact=True).filter(has=page.locator("option", has_text=title))
+        menu = page.get_by_label("Edit section…", exact=True).filter(has=page.locator("option", has_text=title))
         menu.select_option(label=title)
+        compat = dialog(page).locator("details", has_text="Compatibility / offline draft options")
+        compat.locator("summary").click()
         assert dialog(page).locator("[data-field=allow_unassigned] option:checked").text_content() == "Default No"
         return dialog(page).locator(f"[data-field={field}]")
 
@@ -127,7 +129,7 @@ def test_expert_tmds_draft_consent_resets_and_repair_reenables_export(display_pa
     assert "TMDS" in review(page)
     accept(page, draft=True)
     assert current(page) == (_panel(legacy=255) if field == "clock_mhz" else _panel(forum=255))
-    page.locator("#mod-export-btn").click()
+    browser_workspace.open_header_menu_item(page, "#mod-export-btn")
     download = page.locator("#export-download")
     download.wait_for()
     assert download.is_disabled()

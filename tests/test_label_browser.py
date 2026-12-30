@@ -88,7 +88,7 @@ def test_transfer_fields_match_physical_records_without_showing_the_last_twice(d
         f"{i} · Transfer characteristics" for i in (1, 3, 4)
     ]
     assert records.locator(".ew-note").all_inner_texts() == expected
-    view(page, "fields")
+    view(page, "timings")
     fields = page.locator("#document-fields")
     fields.get_by_text("Extension 1 · DisplayID 1.2", exact=True).click()
     rows = fields.locator("tr", has_text="Transfer curves · Record")
@@ -109,7 +109,7 @@ def test_sdr_brightness_fields_keep_unspecified_values_and_highlight_each_pair(d
     record = _record(0x2E, bytes.fromhex("01 00 00 80 00 60"))
     source = _did(_UNRELATED, record).raw
     page = start(display_page, source)
-    view(page, "fields")
+    view(page, "timings")
     fields = page.locator("#document-fields")
     fields.get_by_text("Extension 1 · DisplayID 2.0", exact=True).click()
     fields.get_by_text("SDR brightness · Record 1", exact=True).click()

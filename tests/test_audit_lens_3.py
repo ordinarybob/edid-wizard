@@ -307,13 +307,14 @@ class TestDocumentControls:
         picker.value.set_files({
             "name": "small.bin", "mimeType": "application/octet-stream", "buffer": source,
         })
-        page.locator("#replace-document").click()
+        if page.locator("#replace-document").is_visible():
+            page.locator("#replace-document").click()
         page.locator("#status-loaded", has_text="128 bytes").wait_for(state="attached")
         expert.view(page, "timings")
         assert "DisplayID" not in page.get_by_label("Resolution block", exact=True).inner_text()
         assert "No declared limits" in page.locator('#organizer [data-prop="range"]').inner_text()
         assert _binary(page) == source
-        assert not screen.bodies("/api/modify")
+        assert all(not body["modifications"] for body in screen.bodies("/api/modify"))
         forms.apply_field(page, "model-code", "123")
         assert "Model 123" in page.locator('#organizer [data-prop="identity"]').inner_text()
         screen.failures["/api/parse"] = (400, {"error": "Simulated parse failure"})
@@ -362,7 +363,7 @@ class TestDocumentControls:
         row.locator('[data-field="refresh_rate"]').fill("60")
         text = expert.review(page)
         assert "256" in text and "16:9" in text and "[object Object]" not in text
-        expert.accept(page)
+        expert.accept(page, draft=True)
         assert expert.current(page)[50:54] == b"\x01\xc0\x01\x01"
         expert.control(page, "set_standard_timings").first.click()
         expert.set_field(page, "refresh_rate", "61")
@@ -373,14 +374,14 @@ class TestDocumentControls:
 
     def test_zero_pair_clears_image_size_without_an_unrelated_patch(self, display_page):
         page = expert.start(display_page)
-        page.get_by_label("More…", exact=True).first.select_option(label="Edit raw fields")
+        page.get_by_label("More…", exact=True).first.select_option(label="Edit wire fields")
         expert.set_field(page, "h_image_size_mm", 0)
         expert.dialog(page).get_by_role("button", name="Review changes").click()
         expert.dialog(page).locator(".ew-error", has_text="both image dimensions").wait_for()
         assert expert.current(page) == DISPLAY
         expert.set_field(page, "v_image_size_mm", 0)
         summary = expert.review(page)
-        assert "h_image_size_mm" in summary
+        assert "H image size (mm)" in summary and "V image size (mm)" in summary
         (op,) = display_page.bodies("/api/modify")[-1]["modifications"]
         assert op == {"type": "set_detailed_timing", "params": {
             "target": "base", "index": 0, "h_image_size_mm": 0, "v_image_size_mm": 0,
@@ -399,16 +400,16 @@ class TestDocumentControls:
         expert.control(page, "remove_video_mode").first.click()
         expert.review(page, direct=True)
         expert.accept(page)
-        assert expert.control(page, "add_video_mode").first.is_visible()
+        assert not page.locator("#organizer .ew-record").filter(has_text="TV resolutions").count()
         assert not expert.control(page, "remove_video_mode").count()
         for vic in (16, 219):
-            expert.control(page, "add_video_mode").first.click()
+            expert.select_option_matching(page.get_by_label("CTA controls…", exact=True), "Add video mode")
             d = expert.dialog(page)
             d.locator('[data-field="vic"]').select_option(str(vic))
             native = d.locator('[data-field="native"]')
             assert native.is_disabled() == (vic == 219)
             expert.review(page)
-            expert.accept(page)
+            expert.accept(page, draft=(vic == 219))
             if vic == 16:
                 assert expert.current(page) == source
         assert expert.current(page)[132:135] == b"\x42\x10\xdb"
@@ -430,6 +431,7 @@ class TestDocumentControls:
             allm.set_checked(state)
         expert.dismiss(page)
         expert.view(page, "timings")
+        page.get_by_label("Resolution block", exact=True).select_option("0")
         page.locator('#organizer [data-prop="identity"] select').select_option(label="Numeric serial")
         serial = expert.dialog(page).locator('[data-field="serial"]')
         serial.fill("3917286045")
@@ -438,7 +440,7 @@ class TestDocumentControls:
         _open_more_menu(page)
         record.click()
         with page.expect_download() as download:
-            page.locator("#record-download-btn").click()
+            browser_workspace.open_header_menu_item(page, "#record-download-btn")
         raw = download.value.path().read_bytes()
         assert b"3917286045" not in raw
         log = json.loads(raw)
@@ -454,6 +456,10 @@ class TestDocumentControls:
         donor = mod.set_model_code(lg_g4, 88)
         donor = mod.set_hdmi_physical_address(donor, "2.0.0.0")
         donor = mod.program_timing(donor, 2560, 1440, 100, target="displayid")
+        import_menu = page.locator("#organizer details.ew-menu").filter(
+            has=page.locator("summary", has_text="Import / Copy / Plan…")
+        ).first
+        import_menu.locator("> summary").click()
         expert.control(page, "copy_resolutions").click()
         expert.dialog(page).locator('input[type="file"]').set_input_files({
             "name": "donor.bin", "mimeType": "application/octet-stream", "buffer": donor.raw,
@@ -473,7 +479,7 @@ class TestDocumentControls:
         page.get_by_label("More…", exact=True).first.select_option(label="Copy")
         expert.select_did(page)
         page.get_by_role("button", name="Paste", exact=True).click()
-        assert "geometry" in expert.dialog(page).inner_text()
+        assert "copied geometry" in expert.dialog(page).inner_text()
         summary = expert.review(page)
         assert "Block 3" in summary
         expert.accept(page)
@@ -492,26 +498,27 @@ class TestGuidedControls:
     def test_failed_read_cannot_reopen_old_document_or_edit_old_display(self, display_page, lg_g4):
         screen, page = display_page, display_page.page
         screen.read(PORT)
-        page.locator("#guided-heading-1").click()
         page.locator("#guided-connector-select").select_option(ALT)
-        assert page.locator("#guided-body-1").is_visible()
+        assert page.locator("#guided-source-section").is_visible()
         screen.devices[ALT] = b""
         page.locator("#guided-read-btn").click()
         page.locator("#guided-step1-error").wait_for()
         page.locator("#guided-feedback").wait_for(state="hidden")
         assert not page.locator("#hex-viewer [data-offset]").count()
-        assert page.locator("#wizards-btn").is_disabled()
-        assert page.locator("#mod-persist-btn").is_disabled()
+        assert page.locator('[data-wizard-id="cap_refresh"]').is_disabled()
+        assert page.locator("#guided-persist-btn").is_disabled()
         page.evaluate("window.launchWizard('cap_refresh')")
-        assert page.locator("#wizard-dialog").is_hidden()
+        assert page.locator("#guided-inline-panel").is_hidden()
         assert not screen.bodies("/api/modify") and not screen.bodies(guide.PERSIST)
         second = mod.set_model_code(lg_g4, 88).raw
         screen.devices[ALT] = second
+        page.evaluate("EDIDWIZ.workspace.refreshConnectors(true)")
         page.locator("#guided-read-btn").click()
         page.locator('[data-wizard-id="cap_refresh"]').click()
         page.locator("#wiz-max-hz").fill("120")
-        wizard._review(screen)
-        wizard._commit(screen)
+        page.locator("#guided-inline-apply:enabled").wait_for()
+        page.locator("#guided-inline-apply").click()
+        page.locator("#guided-inline-panel").wait_for(state="hidden")
         (request,) = screen.bodies("/api/modify")
         assert request["origin"]["connector"] == ALT
         assert request["original_hex"] == request["edid_hex"] == second.hex()
@@ -536,15 +543,21 @@ class TestGuidedControls:
         page.locator("#modal-title", has_text="Installed for " + PORT).wait_for()
         page.keyboard.press("Escape")
         page.locator("#guided-feedback").wait_for(state="hidden")
+        page.locator("#status-manage-btn").click()
+        page.locator("#installations-dialog[open]").wait_for()
         recovery = page.locator("#guided-recovery-select")
         assert recovery.input_value() == PORT
-        page.locator("#connector-select").select_option(ALT)
+        page.locator("#installations-dialog-close").click()
+        page.locator("#guided-connector-select").select_option(ALT)
+        page.locator("#status-manage-btn").click()
+        page.locator("#installations-dialog[open]").wait_for()
         page.locator("#guided-confirm-btn:enabled").wait_for()
         assert recovery.input_value() == PORT and recovery.locator("option:enabled").count() == 2
         route = "/api/unpersist" if remove else "/api/confirm"
         trigger = page.locator("#guided-revert-btn" if remove else "#guided-confirm-btn")
         trigger.click()
         page.locator("#modal-title", has_text=PORT).wait_for()
+        page.locator("#modal-body details.guided-tech-details > summary").click()
         assert guide.RECORD in page.locator("#modal-body").inner_text()
         page.keyboard.press("Escape")
         page.locator("#guided-feedback").wait_for(state="hidden")
@@ -552,6 +565,7 @@ class TestGuidedControls:
         recovery.select_option(ALT)
         trigger.click()
         page.locator("#modal-title", has_text=ALT).wait_for()
+        page.locator("#modal-body details.guided-tech-details > summary").click()
         assert second_id in page.locator("#modal-body").inner_text()
 
         def recover(body):
@@ -575,7 +589,8 @@ class TestGuidedControls:
         screen.status[PORT] = guide._record()
         screen.status[ALT] = guide._record(installation_id="af" * 16)
         page.evaluate("EDIDWIZ.statusBar.refresh()")
-        page.locator("#guided-heading-5").click()
+        page.locator("#status-manage-btn").click()
+        page.locator("#installations-dialog[open]").wait_for()
         selector = page.locator("#guided-recovery-select")
         assert selector.input_value() == "" and page.locator("#guided-confirm-btn").is_disabled()
         selector.select_option(PORT)
@@ -595,6 +610,7 @@ class TestGuidedControls:
         selector.select_option(ALT)
         page.locator("#guided-confirm-btn").click()
         page.locator("#modal-title", has_text=ALT).wait_for()
+        page.locator("#modal-body details > summary", has_text="Technical details").click()
         assert "af" * 16 in page.locator("#modal-body").inner_text()
         page.keyboard.press("Escape")
         assert not screen.bodies("/api/confirm")
@@ -602,18 +618,17 @@ class TestGuidedControls:
     def test_rejected_guided_upload_stays_on_source_step(self, display_page):
         screen, page = display_page, display_page.page
         screen.read()
-        page.locator("#guided-heading-1").click()
         with page.expect_file_chooser() as chooser:
             page.locator("#guided-open-btn").click()
         chooser.value.set_files({"name": "bad.bin", "mimeType": "application/octet-stream", "buffer": b"invalid"})
         page.locator("#guided-step1-error").wait_for()
-        assert page.locator("#guided-body-1").is_visible()
-        assert page.locator("#guided-heading-2").is_disabled()
-        assert page.locator("#guided-heading-5").is_enabled()
+        assert page.locator("#guided-source-section").is_visible()
+        assert page.locator('[data-wizard-id="cap_refresh"]').is_disabled()
+        assert page.locator("#status-manage-btn").is_enabled()
         assert page.evaluate("EDIDWIZ.workspace.snapshot()") is None
         page.reload()
-        page.locator("#guided-heading-5").click()
-        assert page.locator("#guided-body-5").is_visible()
+        page.locator("#status-manage-btn").click()
+        assert page.locator("#installations-dialog[open]").is_visible()
 
     def test_all_five_cards_are_reachable_and_escape_dismisses_help_first(self, display_page):
         screen, page = display_page, display_page.page
@@ -623,29 +638,35 @@ class TestGuidedControls:
         assert cards.count() == 5
         for card in cards.all():
             card.click()
-            page.locator("#wizard-dialog[open]").wait_for()
-            page.locator("#wiz-cancel").click()
+            page.locator("#guided-inline-panel").wait_for(state="visible")
+            page.locator("#guided-inline-cancel").click()
+            page.locator("#guided-inline-panel").wait_for(state="hidden")
         page.locator('[data-wizard-id="fix-vrr-range"]').click()
+        before_vrr = len(screen.bodies("/api/modify"))
         low = page.locator("#wiz-vrr-min")
         low.scroll_into_view_if_needed()
+        low.blur()
         low.focus()
         tip = page.locator("#workspace-tooltip")
         tip.wait_for()
         assert "workspace-tooltip" in low.get_attribute("aria-describedby")
         page.keyboard.press("Escape")
-        assert tip.is_hidden() and page.locator("#wizard-dialog").is_visible()
+        assert tip.is_hidden() and page.locator("#guided-inline-panel").is_visible()
         assert low.evaluate("el => el === document.activeElement")
         high = page.locator("#wiz-vrr-max")
         low.fill("40.8")
         high.fill("120.9")
         for control, corrected in ((low, "48"), (high, "120")):
-            page.locator("#wiz-next").click()
-            assert page.locator("#wiz-error").is_visible() and page.locator("#wiz-review").is_hidden()
-            assert not screen.bodies("/api/modify")
+            page.locator("#guided-inline-live .wiz-help, #guided-inline-error").first.wait_for()
+            assert page.locator("#guided-inline-apply").is_disabled()
+            assert len(screen.bodies("/api/modify")) == before_vrr
             control.fill(corrected)
-        assert wizard._review(screen) == [{"type": "set_vrr_goal", "params": {"min_hz": 48, "max_hz": 120}}]
-        assert page.locator("#wiz-title").evaluate("el => el === document.activeElement")
-        wizard._commit(screen)
+        page.locator("#guided-inline-apply:enabled").wait_for()
+        assert screen.bodies("/api/modify")[-1]["modifications"] == [
+            {"type": "set_vrr_goal", "params": {"min_hz": 48, "max_hz": 120}},
+        ]
+        page.locator("#guided-inline-apply").click()
+        page.locator("#guided-inline-panel").wait_for(state="hidden")
         page.locator("#guided-preview-btn").click()
         page.locator("#modal-body .diff-byte-dump").first.wait_for()
         assert screen.bodies("/api/diff")[-1] == {
@@ -660,28 +681,32 @@ class TestGuidedControls:
         page.locator("#wiz-hdr-max_luminance").fill("700")
         average = page.locator("#wiz-hdr-max_frame_avg_luminance")
         average.fill("25")
-        page.locator("#wiz-next").click()
-        page.locator("#wiz-error").wait_for()
+        page.locator("#guided-inline-live", has_text="50").wait_for()
+        assert page.locator("#guided-inline-apply").is_disabled()
         assert not screen.bodies("/api/modify")
         average.fill("400")
         page.locator("#wiz-hdr-min_luminance").fill("0.1")
-        page.locator("#wiz-next").click()
-        page.locator("#wiz-error", has_text="space").wait_for()
-        assert page.locator("#wiz-review").is_hidden() and expert.current(page) == DISPLAY
+        page.locator("#guided-inline-live", has_text="space").wait_for()
+        assert page.locator("#guided-inline-apply").is_disabled()
+        assert expert.current(page) == DISPLAY
         [step] = screen.bodies("/api/modify")[-1]["modifications"]
         assert step == {"type": "set_hdr_static", "extension": 2, "params": {
             "record_index": 7, "max_luminance_cd_m2": 700, "max_frame_avg_luminance_cd_m2": 400,
             "min_luminance_cd_m2": 0.1,
         }}
-        page.locator("#wiz-cancel").click()
+        page.locator("#guided-inline-cancel").click()
+        if page.locator("#modal-root[open]").count():
+            page.locator("#modal-footer").get_by_role("button", name="Discard", exact=True).click()
+            page.locator("#modal-root").wait_for(state="hidden")
         page.locator('[data-wizard-id="custom-resolution"]').click()
+        page.locator("details.wiz-advanced > summary").click()
         page.locator("#wiz-timing-list").select_option("0")
         page.locator("#wiz-timing-action").select_option("replace-1")
         page.locator(".wiz-chip").first.click()
         page.locator("#wiz-width").fill("5120")
-        page.locator("#wiz-next").click()
-        page.locator("#wiz-error").wait_for()
-        assert page.locator("#wiz-review").is_hidden() and expert.current(page) == DISPLAY
+        page.locator("#guided-inline-live .wiz-warning").wait_for()
+        assert page.locator("#guided-inline-apply").is_disabled()
+        assert expert.current(page) == DISPLAY
 
     def test_freed_base_slot_is_reusable_by_the_resolution_wizard(self, display_page):
         screen = display_page
@@ -690,8 +715,9 @@ class TestGuidedControls:
         expert.review(page, direct=True)
         expert.accept(page)
         assert len(parse_edid(expert.current(page)).base.detailed_timings) == 1
-        page.locator("#wizards-btn").click()
-        page.locator(".wiz-choice", has_text="custom resolution").click()
+        browser_workspace.open_header_menu_item(page, "#wizards-btn")
+        page.locator(".wiz-choice", has_text="Add or replace a resolution").click()
+        page.locator("details.wiz-advanced > summary").click()
         destination = page.locator("#wiz-timing-list")
         destination.select_option("0")
         assert "1 free" in destination.locator("option:checked").inner_text()
@@ -699,7 +725,7 @@ class TestGuidedControls:
         page.locator(".wiz-chip").first.click()
         [step] = wizard._review(screen)
         assert step["params"]["target"] == "base"
-        assert "slot 2" in page.locator(".wiz-summary").inner_text()
+        assert "slot 2" in page.locator("#wiz-review .wiz-summary").inner_text()
         wizard._commit(screen)
         out = expert.current(page)
         assert out[:72] == DISPLAY[:72] and out[90:127] == DISPLAY[90:127] and out[128:] == DISPLAY[128:]

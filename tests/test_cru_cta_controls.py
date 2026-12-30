@@ -10,6 +10,7 @@ from edid_wizard.editor import edit_document
 from edid_wizard.layout import ExtensionSpaceError
 from edid_wizard.parser import parse_edid
 from edid_wizard.validation import validate_candidate, validate_draft, validate_export
+from tests import browser_workspace
 from tests import test_organizer_browser as ui
 from tests.test_cru_interchange_parity import _edid
 from tests.test_delivery import _fva_sink
@@ -116,7 +117,7 @@ def test_cru_speaker_recovery_browser_discloses_discarded_bytes_before_download(
     raw = _speaker_file("85 0f 00 f5 aa 55", embedded=True)
     expected = _speaker_file("83 0f 00 05", embedded=True)
     with page.expect_file_chooser() as picker:
-        page.locator("#recover-file-btn").click()
+        browser_workspace.open_header_menu_item(page, "#recover-file-btn")
     picker.value.set_files({"name": "input.bin", "mimeType": "application/octet-stream", "buffer": raw})
     page.locator("#download-recovery").wait_for()
     body = page.locator("#modal-body")
@@ -236,8 +237,16 @@ def _start(screen, raw):
     return page
 
 
+def _open_details(dialog, summary_text):
+    summary = dialog.locator("details:not([open]) > summary", has_text=summary_text)
+    if summary.count():
+        summary.first.click()
+
+
 def _menu(page, name):
-    page.get_by_label("Edit…", exact=True).filter(has=page.locator("option", has_text=name)).select_option(label=name)
+    page.get_by_label("Edit section…", exact=True).filter(
+        has=page.locator("option", has_text=name),
+    ).select_option(label=name)
 
 
 def _check_preview(page, expected):
@@ -279,14 +288,26 @@ def test_cru_cta_additions_charge_only_the_required_headers(display_page, embedd
     if embedded:
         panel.locator(".ew-record").filter(has_text="CTA collection").last.locator("summary").first.click()
     menu = panel.get_by_label("CTA controls…", exact=True)
-    choices = menu.locator("option").evaluate_all("items => Object.fromEntries(items.map(i => [i.text, !i.disabled]))")
+    raw_choices = menu.locator("option").evaluate_all("items => items.map(i => [i.text, !i.disabled])")
+
+    def find_choice(prefix):
+        matches = [
+            (text, enabled) for text, enabled in raw_choices
+            if text == prefix or text.startswith(prefix + " (") or text.startswith(prefix + " ·")
+        ]
+        assert len(matches) == 1, (prefix, raw_choices)
+        return matches[0]
+
     for label, needed in {
         "Add video mode": 1, "Add audio format": 3, "New list with other audio format": 4,
         "4:2:0-only TV resolutions": 3, "Speaker setup": 4, "Add HDMI support": 6,
-        "Add HDMI Forum capabilities": 8, "FreeSync range": 9, "Static HDR metadata": 4,
+        "FreeSync range": 9, "Static HDR metadata": 4,
         "Colorimetry": 4, "Video capability": 0,  # This record already exists.
     }.items():
-        assert choices[label] == (free >= needed), label
+        text, enabled = find_choice(label)
+        assert enabled == (free >= needed), (label, text, free)
+    forum_text, forum_enabled = find_choice("Add HDMI Forum capabilities")
+    assert not forum_enabled and "Add HDMI VSDB first" in forum_text
     for kind, stride in (("video_mode", 1), ("audio_format", 3)):
         buttons = panel.locator(f".ew-sublist [data-operation=add_{kind}]").all()
         assert len(buttons) == (2 if stride == 1 else 1)
@@ -294,7 +315,7 @@ def test_cru_cta_additions_charge_only_the_required_headers(display_page, embedd
             assert button.is_enabled() == (free >= stride)
         assert panel.locator(f".ew-sublist [data-operation=set_{kind}]").first.is_enabled()
         if free >= stride:
-            menu.select_option(label="Add " + kind.replace("_", " "))
+            browser_workspace.select_option_matching(menu, "Add " + kind.replace("_", " "))
             targets = ui.dialog(page).get_by_label("Destination list", exact=True)
             assert targets.locator("option").evaluate_all("opts => opts.map(o => !o.disabled)") == [
                 True, free >= stride + 1, True,
@@ -303,10 +324,6 @@ def test_cru_cta_additions_charge_only_the_required_headers(display_page, embedd
     assert panel.get_by_role("button", name="Convert to 4:2:0 only", exact=True).is_enabled() == (free >= 1)
     page.get_by_text("Show 1 audio formats", exact=True).click()
     assert panel.get_by_role("button", name="Add other format…").is_enabled() == (free >= 3)
-    if not embedded:
-        ui.view(page, "fields")
-        assert page.locator("#mod-add-audio-btn").is_enabled() == (free >= 3)
-        assert page.locator("#mod-add-video-btn").is_enabled() == (free >= 1)
     assert ui.current(page) == original and not display_page.bodies("/api/modify")
 
 
@@ -315,7 +332,7 @@ def test_cru_cta_full_tail_allows_exact_fit_in_an_earlier_list(display_page):
     data = _filled_cta_lists(bytes.fromhex("41 10 5f") + bytes(range(32, 63)), 1, False)
     original = _edid(_cta(data.hex()))
     page = _start(display_page, original)
-    page.get_by_label("CTA controls…", exact=True).select_option(label="Add video mode")
+    browser_workspace.select_option_matching(page.get_by_label("CTA controls…", exact=True), "Add video mode")
     menu = ui.dialog(page).get_by_label("Destination list", exact=True)
     assert menu.locator("option").evaluate_all("opts => opts.map(o => !o.disabled)") == [False, False, True, False]
     menu.select_option("0")
@@ -331,6 +348,7 @@ def test_tv_decimal_byte_preserves_native_boundaries(display_page, value):
     page = _start(display_page, _source("41 90").raw)
     page.get_by_text("Show 1 resolutions", exact=True).click()
     ui.control(page, "set_video_mode").click()
+    _open_details(ui.dialog(page), "Compatibility / numeric byte input")
     ui.set_field(page, "tv_input", "byte")
     assert ui.dialog(page).locator("[data-field=tv_byte]").input_value() == "144"
     ui.set_field(page, "tv_byte", 256)
@@ -358,7 +376,9 @@ def test_cru_other_audio_preserves_adjacent_descriptors(display_page, nested):
         group = page.locator("#organizer .ew-record").filter(has_text="CTA collection").last
         group.locator("summary").first.click()
     page.get_by_text("Show 3 audio formats", exact=True).click()
-    page.get_by_role("button", name="Edit other format…").click()
+    page.locator('#organizer .ew-sublist select[aria-label="More…"]').filter(
+        has=page.locator("option", has_text="Edit other format…"),
+    ).select_option(label="Edit other format…")
     ui.set_field(page, "other_audio_input", "extension")
     d = ui.dialog(page)
     assert d.locator("[data-field=other_channels]").input_value() == "28"
@@ -392,7 +412,12 @@ def test_cru_assigned_audio_requires_consent_for_each_code(display_page, nested)
         group = page.locator("#organizer .ew-record").filter(has_text="CTA collection").last
         group.locator("summary").first.click()
     page.get_by_text("Show 3 audio formats", exact=True).click()
-    page.get_by_role("button", name="Edit CRU fields…").nth(1).click()
+    audio_scope = group if nested else page.locator("#organizer")
+    audio_scope.locator(".ew-record").filter(
+        has=page.locator("summary", has_text="Show 3 audio formats"),
+    ).locator(".ew-sublist .ew-row").nth(1).get_by_label(
+        "More…", exact=True,
+    ).select_option(label="Edit CRU audio fields…")
     d = ui.dialog(page)
     assert d.locator("[data-field=other_audio_input]").input_value() == "extension"
     assert d.locator("[data-field=other_extension]").input_value() == "7"
@@ -448,15 +473,19 @@ def test_dra_requires_a_matching_original_profile():
 def test_distinguish_audio_profiles_before_removal(display_page, third, profile, markers):
     source = _edid(_cta(f"41 10 26 79 06 {third[0]} 79 06 {third[1]}"))
     page = _start(display_page, source)
-    buttons = page.locator("#mod-audio-list button")
-    descriptions = page.locator("#mod-audio-list .workspace-list-row span").all_text_contents()
-    assert buttons.count() == len(descriptions) == 2
-    for index, marker in enumerate(markers):
-        assert profile in descriptions[index] and marker in descriptions[index]
-        assert buttons.nth(index).get_attribute("aria-label") == "Remove " + descriptions[index]
     page.get_by_text("Show 2 audio formats", exact=True).click()
-    for marker in markers:
-        assert marker in page.locator("#organizer").inner_text()
+    rows = page.locator("#organizer .ew-record").filter(
+        has=page.locator("summary", has_text="Show 2 audio formats"),
+    ).locator(".ew-sublist .ew-row")
+    assert rows.count() == 2
+    descriptions = []
+    for index, marker in enumerate(markers):
+        row = rows.nth(index)
+        label_text = row.locator(".ew-description strong").inner_text()
+        caption_text = row.locator(".ew-description span").inner_text()
+        description = f"{label_text} · {caption_text}"
+        descriptions.append(description)
+        assert profile in description and marker in description
     ui.control(page, "remove_audio_format").nth(1).click()
     ui.review(page, direct=True)
     assert ui.dialog(page).locator("#ew-title").inner_text() == "Remove " + descriptions[1]
@@ -480,9 +509,12 @@ def test_cru_other_audio_count_does_not_override_assigned_layouts():
 def test_cru_other_audio_count_matches_fields_editor_and_restore(display_page, wire, label):
     original = _edid(_cta(f"41 10 23 {wire}"))
     page = _start(display_page, original)
-    assert label + " · 48 kHz" in page.locator("#mod-audio-list").text_content()
     page.get_by_text("Show 1 audio formats", exact=True).click()
-    assert page.locator("#organizer").get_by_text(label, exact=True).is_visible()
+    row = page.locator("#organizer .ew-record").filter(
+        has=page.locator("summary", has_text="Show 1 audio formats"),
+    ).locator(".ew-sublist .ew-row").first
+    assert label in row.locator(".ew-description strong").inner_text()
+    assert "48 kHz" in row.locator(".ew-description span").inner_text()
     page.get_by_role("button", name="Choose codec…").click()
     ui.set_field(page, "format_code", 15)
     ui.set_field(page, "format_code_extension", 7)
@@ -658,9 +690,12 @@ def test_cru_lpcm_layout_is_reviewed_with_the_audio_edit(display_page, edit):
         ui.set_field(page, "channels", 6)
         layout, expected = "5.1", _source("23 0d 04 01", "83 07 08 00").raw
     else:
-        page.get_by_label("CTA controls…", exact=True).select_option(label="Add audio format")
+        browser_workspace.select_option_matching(
+            page.get_by_label("CTA controls…", exact=True), "Add audio format",
+        )
         ui.set_field(page, "format_code", 1)
-        ui.dialog(page).get_by_role("button", name="Use CRU defaults", exact=True).click()
+        _open_details(ui.dialog(page), "Compatibility defaults")
+        ui.dialog(page).get_by_role("button", name="Use compatibility defaults", exact=True).click()
         layout, expected = "legacy-7.1", _source("23 0f 7f 07", "83 4f 00 00").raw
     choice = ui.dialog(page).locator("[data-field=speaker_layout]")
     assert choice.is_visible() and choice.input_value() == ""
@@ -691,19 +726,19 @@ def test_cru_lpcm_layout_is_reviewed_with_the_audio_edit(display_page, edit):
 def test_cru_video_capability_preset_is_optional_and_creation_only(display_page):
     page = _start(display_page, _source().raw)
     menu = page.get_by_label("CTA controls…", exact=True)
-    menu.select_option(label="Video capability")
+    browser_workspace.select_option_matching(menu, "Video capability")
     ui.set_field(page, "ce_overunderscan", 1)
     _check_preview(page, _source("e2 00 01").raw)
     ui.dismiss(page)
-    menu.select_option(label="Video capability")
-    preset = ui.dialog(page).get_by_role("button", name="Use CRU video capability defaults")
+    browser_workspace.select_option_matching(menu, "Video capability")
+    preset = ui.dialog(page).get_by_role("button", name="Use standard video capability defaults")
     ui.set_field(page, "it_overunderscan", 2)
     ui.set_field(page, "qs", "false")
     preset.click()
     ui.set_field(page, "ce_overunderscan", 1)
     _check_preview(page, _source("e2 00 c1").raw)
     ui.accept(page)
-    menu.select_option(label="Video capability")
+    browser_workspace.select_option_matching(menu, "Video capability")
     assert preset.count() == 0
     ui.set_field(page, "qy", "false")
     _check_preview(page, _source("e2 00 41").raw)
@@ -716,7 +751,8 @@ def test_cru_hdr_luminance_clearing_is_explicit(display_page, clear):
     page = _start(display_page, _source("e6 06 05 01 80 60 14").raw)
     ui.control(page, "set_hdr_static").click()
     ui.set_field(page, "eotf_hlg", "true")
-    toggle = ui.dialog(page).get_by_role("checkbox", name="Clear optional luminance fields")
+    toggle = ui.dialog(page).get_by_role("checkbox", name="Clear all optional luminance fields")
+    _open_details(ui.dialog(page), "Numeric luminance codes")
     toggle.check()
     codes = ui.dialog(page).locator("[data-field=luminance_codes]")
     assert codes.is_hidden()
@@ -732,20 +768,24 @@ def test_cru_speaker_and_colorimetry_presets_reset_staged_choices(display_page):
     page = _start(display_page, _source("83 01 00 a0").raw)
     ui.control(page, "set_speaker_allocation").click()
     d = ui.dialog(page)
+    _open_details(d, "Legacy / Annex V presets & reserved bits")
     ui.set_field(page, "clear_reserved_bits", "true")
-    d.get_by_role("button", name="Reset speaker choices").click()
-    assert d.locator("[data-field=clear_reserved_bits]").input_value() == ""
+    d.get_by_role("button", name="Clear all", exact=True).click()
+    assert not d.locator("[data-field=clear_reserved_bits]").is_checked()
+    _open_details(d, "Legacy / Annex V presets & reserved bits")
     ui.set_field(page, "clear_reserved_bits", "true")
-    d.get_by_role("button", name="Legacy 7.1").click()
+    d.get_by_role("button", name="Legacy 7.1", exact=True).click()
     _check_preview(page, _source("83 4f 00 00").raw)
     ui.accept(page)
-    page.get_by_label("CTA controls…", exact=True).select_option(label="Colorimetry")
+    browser_workspace.select_option_matching(page.get_by_label("CTA controls…", exact=True), "Colorimetry")
+    _open_details(d, "Reserved metadata bits")
     ui.set_field(page, "allow_unassigned", "true")
     ui.set_field(page, "md2", "true")
     ui.set_field(page, "dci_p3", "true")
-    d.get_by_role("button", name="Use CRU colorimetry defaults").click()
-    assert d.locator("[data-field=md2]").count() == 0
-    assert d.locator("[data-field=allow_unassigned]").input_value() == ""
+    d.get_by_role("button", name="Use standard defaults (xvYCC + MD0)", exact=True).click()
+    assert d.locator("[data-field=md2]").is_disabled()
+    assert not d.locator("[data-field=md2]").is_checked()
+    assert not d.locator("[data-field=allow_unassigned]").is_checked()
     _check_preview(page, _source("83 4f 00 00", "e3 05 03 01").raw)
     assert not display_page.bodies("/api/write")
 
@@ -783,6 +823,7 @@ def test_cru_dsc_independent_toggle_reviews_as_draft(display_page, action, field
 def test_cru_chunk_code_preserves_reserved_bits_and_uses_physical_units(display_page, code, tail):
     page = _start(display_page, _dsc_profile(False, "ff 65 c5"))
     _menu(page, "Maximum DSC chunk")
+    _open_details(ui.dialog(page), "Compatibility / chunk code input")
     ui.set_field(page, "chunk_input", "code")
     assert ui.dialog(page).locator("[data-field=chunk_code]").input_value() == "5"
     for invalid in ("0", "64"):
@@ -800,6 +841,7 @@ def test_cru_chunk_code_preserves_reserved_bits_and_uses_physical_units(display_
 def test_cru_blank_chunk_makes_short_dsc_group_readable(display_page, scdb):
     page = _start(display_page, _dsc_profile(scdb, "80 65"))
     _menu(page, "Maximum DSC chunk")
+    _open_details(ui.dialog(page), "Compatibility / chunk code input")
     ui.set_field(page, "chunk_input", "code")
     assert ui.dialog(page).locator("[data-field=chunk_code]").input_value() == ""
     _check_preview(page, _dsc_profile(scdb, "80 65 00"))
@@ -971,6 +1013,7 @@ def test_cru_tv_conversion_confirms_each_exception_in_both_directions(display_pa
     ):
         page.get_by_role("button", name=label, exact=True).click()
         d = ui.dialog(page)
+        _open_details(d, "Compatibility / offline draft options")
         assert d.locator("[data-field=allow_unassigned]").input_value() == ""
         assert d.locator("[data-field=allow_repeats]").input_value() == ""
         ui.set_field(page, "allow_repeats", "true")
@@ -996,13 +1039,15 @@ def test_cru_repeated_tv_byte_requires_explicit_draft(display_page):
     page = _start(display_page, source)
     page.get_by_text("Show 1 resolutions", exact=True).click()
     page.get_by_role("button", name="Add TV resolution", exact=True).click()
+    _open_details(ui.dialog(page), "Compatibility / numeric byte input")
     ui.set_field(page, "tv_input", "byte")
     ui.set_field(page, "tv_byte", 144)
     _rejected(page, "already present")
+    _open_details(ui.dialog(page), "Compatibility / offline draft options")
     ui.set_field(page, "allow_repeats", "true")
     expected = _edid(_cta("42 10 90"))
     assert "Repeated CTA VIC 16" in _check_preview(page, expected)
-    ui.accept(page, draft=True)
+    ui.accept(page)
     assert ui.current(page) == expected
     assert not display_page.bodies("/api/write") and not display_page.errors
 
@@ -1011,7 +1056,9 @@ def test_cru_repeated_tv_byte_requires_explicit_draft(display_page):
 def test_cru_other_can_start_a_new_list_with_no_named_format(display_page):
     source = _source("41 10")
     page = _start(display_page, source.raw)
-    page.get_by_label("CTA controls…", exact=True).select_option(label="New list with other audio format")
+    browser_workspace.select_option_matching(
+        page.get_by_label("CTA controls…", exact=True), "New list with other audio format",
+    )
     ui.set_field(page, "other_audio_input", "other")
     ui.set_field(page, "other_flags", 256)
     _rejected(page, "from 0 to 255")
@@ -1028,7 +1075,7 @@ def test_cru_hdmi_default_controls_review_exact_wire_bytes(display_page, forum, 
     legacy = "67 03 0c 00 00 00 00 44"
     source = _source(legacy) if forum else _source()
     page = _start(display_page, source.raw)
-    page.get_by_label("CTA controls…", exact=True).select_option(label=action)
+    browser_workspace.select_option_matching(page.get_by_label("CTA controls…", exact=True), action)
     ui.set_field(page, "cru_defaults", "true")
     expected = _source(legacy, "67 d8 5d c4 01 78 80 00") if forum else _source(legacy)
     _check_preview(page, expected.raw)
@@ -1053,7 +1100,11 @@ def test_hdmi_compatibility_labels_select_the_intended_wire_fields(display_page,
         enable = ["Supports ACP/ISRC", "Supports dual-link DVI", "30-bit deep color (10 bpc)"]
         expected = _source("67 03 0c 00 00 00 91 44", extended)
     for caption in enable:
-        dialog.get_by_label(caption, exact=True).select_option("true")
+        control = dialog.get_by_label(caption, exact=True)
+        if forum:
+            control.select_option("true")
+        else:
+            control.select_option("true")
     _check_preview(page, expected.raw)
     assert not display_page.bodies("/api/write")
 
@@ -1071,8 +1122,9 @@ def test_cru_tmds_presets_leave_content_flags_and_frl_intact(display_page, title
     d = ui.dialog(page)
     d.get_by_role("button", name="Clear maximum").click()
     assert d.locator(f"[data-field={name}]").input_value() == "0"
-    d.get_by_role("button", name=f"CRU default ({preset} MHz)").click()
+    d.get_by_role("button", name=f"Standard max ({preset} MHz)").click()
     assert d.locator(f"[data-field={name}]").input_value() == str(preset)
+    _open_details(d, "Compatibility / offline draft options")
     assert d.locator("[data-field=allow_unassigned]").input_value() == ""
     _check_preview(page, profile(68, 100) if preset == 340 else profile(50, 120))
     assert not display_page.bodies("/api/write")

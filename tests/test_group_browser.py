@@ -1,6 +1,7 @@
 """Exercise group confirmation through the browser, authenticated HTTP and simulated DRM endpoints."""
 
 import hashlib
+import re
 from functools import partial
 
 import pytest
@@ -56,7 +57,9 @@ def _review(screen):
     for name in candidate:
         section = reviews.filter(has_text=name)
         digest = hashlib.sha256(bytes.fromhex(candidate[name])).hexdigest()
-        assert digest in section.locator(".workspace-digest").inner_text()
+        assert digest == section.locator(
+            ".workspace-review dt:text-is('SHA-256') + dd code.workspace-digest"
+        ).text_content().strip()
         inherited = section.locator(".workspace-review details", has_text="Warnings from the original")
         assert not inherited.evaluate("el => el.open")
         assert inherited.text_content().count("horizontal rates span") == 1
@@ -141,8 +144,11 @@ def test_group_trial_round_trip(group, live, decision, monkeypatch):
     writes = group.bodies("/api/write-group")
     assert len(writes) == 1 and writes[0]["confirm"] is True and writes[0]["timeout_seconds"] == 45
     assert {d["connector"]: d["edid_hex"] for d in writes[0]["displays"]} == expected
-    assert panel.locator("h4").all_inner_texts() == [d["connector"] for d in writes[0]["displays"]]
-    assert panel.locator(".workspace-digest").count() == 2
+    assert [h.split(" ")[0] for h in panel.locator("h4").all_inner_texts()] == [
+        d["connector"] for d in writes[0]["displays"]
+    ]
+    digests = panel.locator(".workspace-digest").all_inner_texts()
+    assert all(hashlib.sha256(bytes.fromhex(h)).hexdigest() in digests for h in expected.values())
     for name in expected:
         assert device.node(name).read_bytes().hex() == expected[name]
         assert (device.drm / name / "edid").read_bytes().hex() == expected[name]
@@ -345,7 +351,7 @@ def test_group_next_boot_review_and_recovery(group, live, outcome):
     if outcome == "cancel":
         page.keyboard.press("Escape")
         page.locator("#modal-root").wait_for(state="hidden")
-        page.locator("#drafts-btn:enabled").wait_for()
+        page.locator("#drafts-btn:enabled").wait_for(state="attached")
         assert group.bodies(endpoint) == [preview]
         assert not group.status
     else:
@@ -392,6 +398,7 @@ def test_group_next_boot_review_and_recovery(group, live, outcome):
         page.locator("#status-manage-btn", has_text="2 pending").click()
         for row in installed:
             page.locator("#guided-recovery-select:enabled").select_option(row["connector"])
+            page.locator("#guided-recovery-details details.guided-tech-details > summary").click()
             details = page.locator("#guided-recovery-details").inner_text()
             assert row["installation_id"] in details and row["backup_path"] in details
             assert page.locator("#guided-confirm-btn").is_disabled()
@@ -456,14 +463,14 @@ def test_group_boot_checks_each_previous_installation(group, live, case):
     for name in expected:
         card = page.locator("#modal-body .trial-card").filter(has_text=name)
         if name in previous:
-            box = card.get_by_role("checkbox", name=previous[name])
+            box = _approval_box(card, "Replace", name, previous[name])
             assert not box.is_checked() and confirm.is_disabled()
             box.check()
         else:
             assert "New systemd installation" in card.inner_text()
             assert card.get_by_role("checkbox").count() == 0
     assert confirm.is_enabled()
-    first = page.get_by_role("checkbox", name=previous[DP])
+    first = _approval_box(page.locator("#modal-body .trial-card").filter(has_text=DP), "Replace", DP, previous[DP])
     first.uncheck()
     assert confirm.is_disabled()
     first.check()
@@ -539,6 +546,12 @@ def _choose_mixed_draft(group):
     return expected
 
 
+def _approval_box(card, verb, connector, installation_id):
+    found = card.locator("dt:text-is('Installation ID') + dd code.workspace-digest").text_content().strip()
+    assert found == installation_id
+    return card.get_by_role("checkbox", name=re.compile(rf"^{verb}.*{re.escape(connector)}"))
+
+
 def _approve_mixed_review(page, unplugged, removed_id, old_id):
     confirm = page.locator("#confirm-group-boot")
     cards = page.locator("#modal-body .trial-card")
@@ -549,12 +562,12 @@ def _approve_mixed_review(page, unplugged, removed_id, old_id):
     assert "pending trial" in removed.inner_text().lower()
     assert "backup" in page.locator("#modal-body").inner_text().lower()
     assert removed.locator(".diff-byte-pane").count() == 0
-    approval = removed.get_by_role("checkbox", name=removed_id)
+    approval = _approval_box(removed, "Remove", unplugged, removed_id)
     assert not approval.is_checked()
     approval.check()
     if old_id:
         assert confirm.is_disabled()
-        cards.filter(has_text=DP).get_by_role("checkbox", name=old_id).check()
+        _approval_box(cards.filter(has_text=DP), "Replace", DP, old_id).check()
     assert confirm.is_enabled()
     approval.uncheck()
     assert confirm.is_disabled()
