@@ -23,15 +23,25 @@ def encode_pnp_id(letters: str, *, allow_nonletters: bool = False) -> bytes:
         raise ValueError("allow_nonletters must be a boolean")
     if len(letters) != _PNP_ID_LENGTH:
         raise ValueError(
-            f"PNP ID must be exactly {_PNP_ID_LENGTH} characters, "
+            f"PNP ID must be exactly {_PNP_ID_LENGTH} characters (for example 'GSM'), "
             f"got {len(letters)} ({letters!r})"
         )
     if allow_nonletters:
         if not all("@" <= c <= "_" for c in letters):
-            raise ValueError("CRU manufacturer codes must be in the ASCII range @ through _")
+            raise ValueError(
+                "CRU manufacturer codes must use uppercase A-Z or symbols @ [ \\ ] ^ _ "
+                f"(ASCII range '@' through '_'; for example 'GSM'), got {letters!r}"
+            )
     elif not all("A" <= c <= "Z" for c in letters):
+        upper = letters.upper()
+        hint = (
+            f"; try uppercase {upper!r}"
+            if letters.isalpha() and upper != letters and all("A" <= c <= "Z" for c in upper)
+            else ""
+        )
         raise ValueError(
-            f"PNP ID must contain only uppercase A-Z letters, got {letters!r}"
+            f"PNP ID must contain only uppercase A-Z letters (for example 'GSM'), "
+            f"got {letters!r}{hint}"
         )
 
     c1 = ord(letters[0]) - _LETTER_OFFSET

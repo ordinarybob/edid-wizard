@@ -26,6 +26,7 @@ _ROW_KEYS = {
     "set_infoframes": ("infoframe_type", "oui", "flags_hex"),
     "set_display_device": ("x", "y"),
     "set_speaker_locations": ("channel", "speaker_id", "active", "coordinates"),
+    "set_room_configuration": ("channel", "speaker_id", "active", "coordinates"),
     "set_hdmi_audio": ("format_code", "channels", "sample_rates_khz", "format_flags"),
 }
 
@@ -79,6 +80,33 @@ def describe_parameters(setter: Setter) -> dict[str, dict[str, Any]]:
     return result
 
 
+_TYPE_LABELS: dict[str, str] = {
+    "int": "int (a whole number)",
+    "bool": "a boolean (true or false)",
+    "str": "text",
+    "float": "a finite number",
+    "hex": "even-length hexadecimal bytes (0-9, a-f)",
+    "list": "a list",
+    "tuple": "a fixed-length list",
+    "object": "an object (key-value map)",
+}
+
+
+def _type_hint(t: Any) -> str:
+    desc = _describe(t)
+    kind = desc["type"]
+    if kind == "enum":
+        choices = ", ".join(map(repr, desc["choices"]))
+        return f"one of {choices}"
+    if kind == "union":
+        return " or ".join(_type_hint(a) for a in get_args(t) if a is not NoneType)
+    return str(_TYPE_LABELS.get(kind, kind))
+
+
+def _field_label(key: str) -> str:
+    return key if ("[" in key or "." in key) else key.replace("_", " ")
+
+
 def _decode(key: str, value: Any, t: Any) -> Any:
     origin, args = get_origin(t), get_args(t)
     if origin in (UnionType, Union):
@@ -92,7 +120,8 @@ def _decode(key: str, value: Any, t: Any) -> Any:
                 return _decode(key, value, ty)
             except ValueError:
                 pass
-        raise ValueError(f"Invalid value for {key}")
+        expected = " or ".join(_type_hint(ty) for ty in choices)
+        raise ValueError(f"Invalid value for {_field_label(key)}: expected {expected}")
     if origin is Literal:
         if any(type(value) is type(k) and value == k for k in args):
             return value
@@ -111,7 +140,7 @@ def _decode(key: str, value: Any, t: Any) -> Any:
                 return value
         except OverflowError:
             pass
-        raise ValueError(f"{key} must be a finite number")
+        raise ValueError(f"{_field_label(key)} must be a finite number (not NaN or Infinity)")
     if t is bytes and isinstance(value, str) and re.fullmatch(r"(?:[0-9a-fA-F]{2})*", value):
         return bytes.fromhex(value)
     if origin in (list, Sequence) and isinstance(value, list):
@@ -120,36 +149,53 @@ def _decode(key: str, value: Any, t: Any) -> Any:
         if len(args) == 2 and args[1] is Ellipsis:
             args = (args[0],) * len(value)
         if len(value) != len(args):
-            raise ValueError(f"{key} needs {len(args)} values")
+            raise ValueError(f"{_field_label(key)} requires {len(args)} values, got {len(value)}")
         return tuple(_decode(f"{key}[{i}]", v, args[i]) for i, v in enumerate(value))
     if origin in (Mapping, dict) and isinstance(value, dict):
         return {_decode(key, k, args[0]): _decode(f"{key}.{k}", v, args[1]) for k, v in value.items()}
-    raise ValueError(f"Field {key!r} must be {_describe(t)['type']}")
+    raise ValueError(f"Field {key!r} must be {_type_hint(t)}")
 
 
 def _timing_rows(rows: Any, keys: tuple[str, ...]) -> list[Any]:
     if not isinstance(rows, list):
-        raise ValueError("Expected a timing list")
+        raise ValueError("Expected a list of timing entries")
+    expected_keys = set(keys)
     result = []
     for row in rows:
         if isinstance(row, dict):
-            if set(row) != set(keys):
-                raise ValueError(f"Timing fields must be {', '.join(keys)}")
+            row_keys = set(row)
+            if row_keys != expected_keys:
+                missing = sorted(expected_keys - row_keys)
+                extra = sorted(row_keys - expected_keys)
+                details: list[str] = []
+                if missing:
+                    details.append(f"missing {', '.join(missing)}")
+                if extra:
+                    details.append(f"unexpected {', '.join(extra)}")
+                suffix = f" ({'; '.join(details)})" if details else ""
+                raise ValueError(f"Timing fields must be {', '.join(keys)}{suffix}")
             row = [row[k] for k in keys]
         result.append(row)
     return result
 
 
-def parameters(setter: Setter, params: dict[str, Any]) -> dict[str, Any]:
+def parameters(setter: Setter, params: dict[str, Any], *, label: str | None = None) -> dict[str, Any]:
     fields = _fields(setter)
     unexpected = params.keys() - fields.keys()
     if unexpected:
-        raise ValueError(f"Unknown parameter for {setter.__name__}: {min(unexpected)!r}")
+        op_label = label if label is not None else setter.__name__.replace("_", " ")
+        unknown = ", ".join(sorted(unexpected))
+        if fields:
+            valid = ", ".join(sorted(fields))
+            raise ValueError(f"Unknown parameter for {op_label}: {unknown}. Valid parameters: {valid}")
+        raise ValueError(f"Unknown parameter for {op_label}: {unknown}. This operation takes no parameters")
     result: dict[str, Any] = {}
     for name, (ty, param) in fields.items():
         if name not in params:
             if param.default is inspect.Parameter.empty:
-                raise ValueError(f"Missing required parameter {name!r}")
+                friendly = _field_label(name)
+                detail = f" ({friendly})" if friendly != name else ""
+                raise ValueError(f"Missing required parameter {name!r}{detail}")
             continue
         value = params[name]
         if name == "timings" and setter.__name__ in _ROW_KEYS:

@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from itertools import groupby
 
+from .._validation_contract import NOMINAL_RATE_TOLERANCE_HZ, rate_within_integer_bounds
 from ..layout import (
+    ExtensionSpaceError,
     Record,
     checksum_block,
     collections,
@@ -19,9 +21,9 @@ from ..layout import (
 from ..parser import ESTABLISHED_TIMINGS, EdidData
 from ..parser.base import _descriptor_issues, parse_cvt_timing
 from ..parser.models import CvtTiming, StandardTiming, VtbBlock
-from ..signals import Inventory, Mode, detailed_signal, displayid_signals, displayid_slots, video_code
-from ..video_formats import _first_descriptor, cap_video_formats
-from ._common import replace_extension
+from ..signals import Inventory, Mode, Signal, detailed_signal, displayid_signals, displayid_slots, video_code
+from ..video_formats import _first_descriptor, cap_video_formats, decode_video_formats
+from ._common import format_block_label, replace_extension
 from ._cta_records import rewrite_collections
 from ._cta_timings import _type8_first
 from ._cta_video import check_video_links, remap_vfd_references, remap_video_references, remap_vtdb_references
@@ -33,7 +35,98 @@ from .base import (
     set_established_timings_iii,
     set_standard_timings,
 )
-from .dtd import _order, _remap, _timings, _write_list
+from .dtd import _encode_dtd, _order, _remap, _timings, _write_list
+
+
+def _exceeds_cap(hz: float, cap: int, *, nominal: bool) -> bool:
+    if nominal and cap > 0:
+        return not rate_within_integer_bounds(0.0, hz, 0.0, cap, tolerance_hz=NOMINAL_RATE_TOLERANCE_HZ)
+    return hz > cap
+
+
+def _is_borderless(row: bytes) -> bool:
+    return row[15] == 0 and row[16] == 0
+
+
+def _try_encode_signal_as_dtd(sig: Signal) -> bytes | None:
+    """Encode a surviving Signal as a borderless separate-sync DTD if it fits E-EDID limits."""
+    if not sig.pixel_clock_khz or not sig.h_total or not sig.v_total or len(sig.sync) < 6:
+        return None
+    clock_raw = sig.pixel_clock_khz
+    clock_f = float(clock_raw)
+    clock = int(round(clock_f / 10.0) * 10)
+    if clock <= 0 or clock > 655350 or abs(clock - clock_f) > 5:
+        return None
+    h_active = sig.width
+    h_blank = sig.h_total - sig.width
+    h_fp, h_sw, v_fp, v_sw = sig.sync[:4]
+    h_pol, v_pol = bool(sig.sync[4]), bool(sig.sync[5])
+    if sig.interlaced:
+        if sig.height % 2 or (sig.v_total - sig.height) % 2 or v_fp % 2 or v_sw % 2:
+            return None
+        v_active = sig.height // 2
+        v_blank = (sig.v_total - sig.height) // 2
+        v_fp //= 2
+        v_sw //= 2
+    else:
+        v_active = sig.height
+        v_blank = sig.v_total - sig.height
+    if (
+        min(h_active, h_blank, v_active, v_blank, h_sw, v_sw) <= 0
+        or max(h_active, h_blank, v_active, v_blank) > 4095
+        or h_fp < 0
+        or v_fp < 0
+        or max(h_fp, h_sw) > 1023
+        or max(v_fp, v_sw) > 63
+        or h_fp + h_sw > h_blank
+        or v_fp + v_sw > v_blank
+    ):
+        return None
+    return _encode_dtd(
+        pixel_clock_khz=clock,
+        h_active=h_active,
+        h_blanking=h_blank,
+        h_front_porch=h_fp,
+        h_sync_width=h_sw,
+        v_active=v_active,
+        v_blanking=v_blank,
+        v_front_porch=v_fp,
+        v_sync_width=v_sw,
+        h_sync_positive=h_pol,
+        v_sync_positive=v_pol,
+        interlaced=sig.interlaced,
+    )
+
+
+def _synthesize_slot0_dtd(
+    before: Inventory, removed: set[Mode], max_hz: int, *, nominal: bool,
+) -> tuple[bytes, Signal] | None:
+    """Pick the highest-priority surviving non-4:2:0-only timing that fits a borderless base slot-0 DTD."""
+    surviving = [
+        m for m in before.modes
+        if m not in removed and m.source != "DTD" and not m.source.endswith("4:2:0 only")
+    ]
+    buckets = (
+        [m for m in surviving if m.source in ("DisplayID 03", "DisplayID 22", "CTA DisplayID")],
+        [m for m in surviving if m.source.endswith("VIC") and not m.source.endswith("HDMI VIC")],
+        surviving,
+    )
+    for bucket in buckets:
+        # Prefer progressive, exact 10 kHz clocks before falling back to rounded or interlaced.
+        ranked = sorted(
+            bucket,
+            key=lambda m: (
+                m.signal.interlaced,
+                bool(float(m.signal.pixel_clock_khz) % 10) if m.signal.pixel_clock_khz else True,
+            ),
+        )
+        for mode in ranked:
+            raw = _try_encode_signal_as_dtd(mode.signal)
+            if raw is not None:
+                sig = detailed_signal(raw)
+                if not _exceeds_cap(sig.ceiling_hz, max_hz, nominal=nominal):
+                    return raw, sig
+    return None
 
 
 def rewrite_displayid(edid: EdidData, transform: Callable[[Record], bytes | None]) -> EdidData:
@@ -52,28 +145,60 @@ def rewrite_displayid(edid: EdidData, transform: Callable[[Record], bytes | None
     return edid
 
 
-def _detailed(edid: EdidData, removed: set[Mode]) -> EdidData:
+def _detailed(
+    edid: EdidData, before: Inventory, removed: set[Mode], cap: int,
+    *, nominal: bool = True, synthesized: list[Signal] | None = None,
+) -> EdidData:
     # Earlier descriptor edits can move slots. Match the selected signals,
     # including DTDs whose faster Linux clock alone exceeds the cap.
     drop = {m.signal for m in removed if m.source == "DTD"}
     if not drop:
         return edid
     order = _order(edid)
+    vtb_blocks = [e.index for e in edid.extensions if e.tag == 0x10]
     filtered: dict[int, list[bytes]] = {}
-    for block in [*order, *(e.index for e in edid.extensions if e.tag == 0x10)]:
+    for block in [*order, *vtb_blocks]:
         old = _timings(edid, block)
         base = edid.base.raw if block == 0 else b""
         keep = [i for i, row in enumerate(old) if detailed_signal(row, base=base) not in drop]
         filtered[block] = [old[i] for i in keep]
         if block in order:
             order[block] = [order[block][i] for i in keep]
-    # An EDID with a mandatory preferred timing can promote the first
-    # surviving CTA DTD without changing its priority or duplicating it.
+    # An EDID with a mandatory preferred timing needs a surviving slot-0 DTD.
+    # Prefer borderless CTA, then borderless VTB, then synthesis (or bordered CTA on <1.4).
     if not filtered[0] and edid.base.detailed_timings:
-        donor = next((b for b in order if b and filtered[b]), None)
-        if donor is not None:
-            filtered[0].append(filtered[donor].pop(0))
-            order[0].append(order[donor].pop(0))
+        promoted = False
+        for b in order:
+            if not b:
+                continue
+            slot = next((i for i, row in enumerate(filtered[b]) if _is_borderless(row)), None)
+            if slot is not None:
+                filtered[0].append(filtered[b].pop(slot))
+                order[0].append(order[b].pop(slot))
+                promoted = True
+                break
+        if not promoted:
+            for b in vtb_blocks:
+                slot = next((i for i, row in enumerate(filtered[b]) if _is_borderless(row)), None)
+                if slot is not None:
+                    filtered[0].append(filtered[b].pop(slot))
+                    order[0].append(None)
+                    promoted = True
+                    break
+        if not promoted and edid.base.edid_revision < 4:
+            donor = next((b for b in order if b and filtered[b]), None)
+            if donor is not None:
+                filtered[0].append(filtered[donor].pop(0))
+                order[0].append(order[donor].pop(0))
+                promoted = True
+        if not promoted:
+            synth = _synthesize_slot0_dtd(before, removed, cap, nominal=nominal)
+            if synth is not None:
+                row, sig = synth
+                filtered[0].append(row)
+                order[0].append(None)
+                if synthesized is not None:
+                    synthesized.append(sig)
     changed = False
     for block, rows in filtered.items():
         if rows != _timings(edid, block):
@@ -144,10 +269,19 @@ def _cta_timing_lists(edid: EdidData, before: Inventory, removed: set[Mode]) -> 
         for pos, modes in records.items():
             if removed.isdisjoint(modes):
                 continue
+            block_label = format_block_label(index, 2)
             if raw[1] not in (1, 2, 3):
-                raise ValueError(f"Unsupported CTA revision {raw[1]}")
+                raise ValueError(
+                    f"{block_label}: Unsupported CTA revision {raw[1]}. "
+                    "Convert or repair this extension to CTA revision 3 before capping the refresh rate."
+                )
             if issue := next(_descriptor_issues(rows[pos], edid.base.edid_revision, edid.base.raw[24]), None):
-                raise ValueError(f"CTA extension {index}, descriptor {pos}: {issue}")
+                clean_issue = issue.rstrip(".")
+                raise ValueError(
+                    f"CTA extension {index}, descriptor {pos} ({block_label}, descriptor {pos + 1}): "
+                    f"{clean_issue}. Repair or remove this descriptor in the CTA editor before capping "
+                    "the refresh rate."
+                )
             rows[pos] = _filter_descriptor(rows[pos], modes, removed)
         # Preserve the header, all data blocks and reserved bytes, including
         # legacy CTA revisions. Only the unused descriptor tail is zero-filled.
@@ -193,10 +327,10 @@ def _standard(edid: EdidData, before: Inventory, removed: set[Mode]) -> EdidData
 
 def _did_payload(
     tag: int, flags: int, payload: bytes, cap: int, positions: list[int | None] | None = None,
-    *, projected: set[int] | None = None,
+    *, projected: set[int] | None = None, nominal: bool = True,
 ) -> bytes | None:
     modes = list(displayid_signals(tag, flags, payload))
-    remove = {i for i, signal, _ in modes if signal.ceiling_hz > cap}
+    remove = {i for i, signal, _ in modes if _exceeds_cap(signal.ceiling_hz, cap, nominal=nominal)}
     if projected:
         remove.update(projected)
     if positions is not None:
@@ -217,10 +351,11 @@ def _did_payload(
     return b"".join(row for i, row in enumerate(displayid_slots(tag, flags, payload)) if i not in remove)
 
 
-def _cta(edid: EdidData, cap: int, removed: set[int]) -> EdidData:
+def _cta(edid: EdidData, cap: int, removed: set[int], *, nominal: bool = True) -> EdidData:
     svds: list[int | None] = []
     vtdbs: list[int | None] = []
     count = 0
+    vfdb_splits: list[str] = []
     # Native resolution has one reference and optional image size. Preferences
     # use all remaining bytes. Either can precede or follow the first VFDB.
     references = frozenset(
@@ -246,15 +381,44 @@ def _cta(edid: EdidData, cap: int, removed: set[int]) -> EdidData:
                     kept.append(value)
             return encode_cta(r.tag, (b"" if regular else p[:1]) + bytes(kept)) if kept else None
         if r.tag == 7 and p[0] in (0x22, 0x23, 0x2A):
-            result = _did_payload(p[0], p[1], p[2:], cap, None if p[0] == 0x23 else vtdbs)
+            result = _did_payload(
+                p[0], p[1], p[2:], cap, None if p[0] == 0x23 else vtdbs, nominal=nominal,
+            )
             return encode_cta(7, p[:2] + result) if result else None
         if r.tag == 6:
             formats = cap_video_formats(p, cap, references=references)
+            if formats and len(formats) > len(p):
+                old_vfdb = decode_video_formats(p)
+                new_vfdb = decode_video_formats(formats)
+                old_counts: dict[int, int] = {}
+                new_counts: dict[int, int] = {}
+                for desc in old_vfdb.descriptors:
+                    old_counts[desc.rid] = old_counts.get(desc.rid, 0) + 1
+                for desc in new_vfdb.descriptors:
+                    new_counts[desc.rid] = new_counts.get(desc.rid, 0) + 1
+                split_rids = [
+                    f"RID {rid} ({old_counts.get(rid, 0)}->{new_counts[rid]} descriptors)"
+                    for rid in new_counts
+                    if new_counts[rid] > old_counts.get(rid, 0)
+                ]
+                growth = len(formats) - len(p)
+                detail = ", ".join(split_rids) if split_rids else "descriptor layout"
+                vfdb_splits.append(f"{detail}, +{growth} byte(s)")
             references = frozenset()  # Only the first VFDB can be referenced.
             return encode_cta(6, formats) if formats else None
         return r.wire
 
-    result = rewrite_collections(edid, transform)
+    try:
+        result = rewrite_collections(edid, transform)
+    except ExtensionSpaceError as exc:
+        if vfdb_splits:
+            raise ExtensionSpaceError(
+                f"{exc} Capping to {cap} Hz splits shared-multiplier Video Format Data Block (VFDB) "
+                f"descriptor(s): {'; '.join(vfdb_splits)}. "
+                "Free those bytes in the CTA extension (for example, remove an unused DTD or data block) "
+                "or edit the Video Format Data Block first."
+            ) from exc
+        raise
     if result is edid:
         return edid
     result = remap_video_references(result, svds, removed_vics=sorted(removed))
@@ -268,7 +432,10 @@ def _cta(edid: EdidData, cap: int, removed: set[int]) -> EdidData:
     return result
 
 
-def filter_timings(edid: EdidData, before: Inventory, cap: int, removed: set[Mode]) -> EdidData:
+def filter_timings(
+    edid: EdidData, before: Inventory, cap: int, removed: set[Mode],
+    *, nominal: bool = True, synthesized: list[Signal] | None = None,
+) -> EdidData:
     if not removed:
         return edid
     # Match identical DisplayID records even if the preceding CTA wrapper
@@ -276,7 +443,9 @@ def filter_timings(edid: EdidData, before: Inventory, cap: int, removed: set[Mod
     projected: dict[bytes, set[int]] = {}
     vics = set()
     for mode in removed:
-        if mode.source in ("DisplayID 24", "DisplayID 2A") and mode.signal.ceiling_hz <= cap:
+        if mode.source in ("DisplayID 24", "DisplayID 2A") and not _exceeds_cap(
+            mode.signal.ceiling_hz, cap, nominal=nominal,
+        ):
             record = displayid_records(edid.extension(mode.block).raw)[mode.record]
             projected.setdefault(record.wire, set()).add(mode.slot)
         if (mode.source.endswith(("VIC", "4:2:0 only")) and not mode.source.endswith("HDMI VIC")
@@ -299,8 +468,8 @@ def filter_timings(edid: EdidData, before: Inventory, cap: int, removed: set[Mod
         edid = set_established_timings_iii(edid, selected)
     edid = _standard(edid, before, removed)
     edid = _cta_timing_lists(edid, before, removed)
-    edid = _detailed(edid, removed)
-    edid = _cta(edid, cap, vics)
+    edid = _detailed(edid, before, removed, cap, nominal=nominal, synthesized=synthesized)
+    edid = _cta(edid, cap, vics, nominal=nominal)
     return rewrite_displayid(edid, lambda r: _did_payload(
-        r.tag, r.revision or 0, r.payload, cap, projected=projected.get(r.wire),
+        r.tag, r.revision or 0, r.payload, cap, projected=projected.get(r.wire), nominal=nominal,
     ))

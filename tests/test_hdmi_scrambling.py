@@ -7,7 +7,7 @@ from edid_wizard import modifier as mod
 from edid_wizard.editor import review_document
 from edid_wizard.format import format_hf_vsdb
 from edid_wizard.interchange import copy_indexed_extensions
-from edid_wizard.layout import checksum_block, cta_records, encode_cta
+from edid_wizard.layout import checksum_block, cta_records, encode_cta, pack_cta
 from edid_wizard.parser import EdidData, parse_edid
 from edid_wizard.signals import Signal
 from edid_wizard.validation import (
@@ -98,7 +98,10 @@ def test_unknown_forum_version_refuses_indirect_refresh_and_depth_edits(scdb):
         mod.set_vrr_goal(_forum_v2(variable), 0, 0)
 
     deep = mod.set_hdmi_forum_features(original, dc_420_30bit=True)
-    assert deep.raw != original.raw and mod.limit_color_depth(deep, 8).raw == original.raw
+    # D1.29: limit_color_depth(8) also sets undefined EDID 1.4 base depth (0) to 8 bpc (0xA0).
+    limited = mod.limit_color_depth(deep, 8)
+    assert deep.raw != original.raw and limited.raw[128:] == original.raw[128:]
+    assert limited.raw[20] == 0xA0 and limited.base.features.video_input.bit_depth == 8
     with pytest.raises(ValueError, match="Unsupported HDMI Forum version 2"):
         mod.limit_color_depth(_forum_v2(deep), 8)
 
@@ -339,7 +342,7 @@ def test_reserved_frl_codes_remain_inspectable_but_cannot_authorize_delivery(cod
         (_sink(frl=code, dsc=9), f"Reserved FRL selector {code}"),
         (_sink(scdb=True, frl=9, dsc=code), f"Reserved DSC FRL selector {code}"),
     ):
-        assert issue in invalid.cta.hf_vsdb.issues
+        assert any(issue in msg for msg in invalid.cta.hf_vsdb.issues)
         assert "reserved" in format_hf_vsdb(invalid).values()
         for validate in (validate_export, validate_candidate):
             with pytest.raises(ValueError, match=issue):
@@ -354,14 +357,21 @@ def test_unsupported_dsc_slice_codes_are_distinct_from_reserved_frl_rates(code):
     data[11] = 8 << 4 | code
     raw = sink.raw[:128] + cta(video.wire, hdmi.wire, encode_cta(forum.tag, data))
     invalid = parse_edid(raw)
-    issue = f"Unsupported DSC slice selector {code}"
+    issue = f"Unsupported DSC slice selector {code} (valid: 0–7, up to 16 slices at 400 MHz)"
     assert invalid.cta.hf_vsdb.issues == [issue]
     fields = format_hf_vsdb(invalid)
     assert fields["DSC Max Slices"] == fields["DSC Clock Per Slice (MHz)"] == "unsupported"
     assert fields["DSC FRL (Gbit/s)"] == "80"
-    for validate in (validate_export, validate_candidate):
-        with pytest.raises(ValueError, match=issue):
-            validate(invalid.raw, invalid.raw)
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
+    for validate, report_fn in (
+        (validate_export, validate_export_report),
+        (validate_candidate, validate_candidate_report),
+    ):
+        rep = report_fn(invalid.raw, invalid.raw)
+        assert rep.ok and any(i.code == "existing_hf_selector" for i in rep.warnings)
+        with pytest.raises(ValueError, match=f"Unsupported DSC slice selector {code}"):
+            validate(sink.raw, invalid.raw)
 
 
 @pytest.mark.parametrize(("code", "full", "half"), [
@@ -413,13 +423,30 @@ def test_frl_reference_audio_can_need_another_packet_one_khz_below_the_boundary(
         proposed = parse_edid(_frl_profile(16, displayid(record), frl=frl))
         return mod.set_block_map(proposed, True).raw
 
+    def _with_4pkt_audio(raw: bytes) -> bytes:
+        out = bytearray(raw)
+        for i in range(1, len(raw) // 128):
+            start = i * 128
+            if out[start] == 0x02:
+                blk = bytes(out[start:start + 128])
+                records = (*(r.wire for r in cta_records(blk)), encode_cta(1, b"\x78\x04\x58"))
+                out[start:start + 128] = pack_cta(blk, records, flags=blk[3] | 0x40)
+        return bytes(out)
+
     source = _frl_profile(16, frl=frl)
     one, two = timing(752_705), timing(752_704)
     validate_draft(two, edited_from=source)
+    audio_source = _with_4pkt_audio(source)
+    audio_one = _with_4pkt_audio(one)
+    audio_two = _with_4pkt_audio(two)
     for validate in (validate_export, validate_candidate):
+        # D3.1: audio-less sink has 64 tri-byte reserve, so 96 px blanking fits 752,704 kHz.
         validate(source, one)
+        validate(source, two)
+        # Audio-capable sink needs the extra packet above 752,704 kHz.
+        validate(audio_source, audio_one)
         with pytest.raises(ValueError, match="uncompressed HDMI link budget"):
-            validate(source, two)
+            validate(audio_source, audio_two)
 
 
 @pytest.mark.parametrize("frl", [8, 9])
@@ -511,6 +538,136 @@ def test_frl_model_requires_a_complete_line_and_known_rate_and_depth():
         assert not _frl.uncompressed_fits(mode, selector)
         assert not _frl.dsc_fits(mode, selector, 4, 960, 192)
         assert _frl.primary(mode, selector, 4, 960, 128) is None
+
+
+def test_frl_diagnose_uncompressed_audio_blanking_and_cvt_rb():
+    rb2_4k144 = Signal(3840, 2160, 144, pixel_clock_khz=1_306_206, h_total=3920, v_total=2314)
+    audioless = _frl.diagnose_uncompressed_fit(rb2_4k144, 6, audio_hz=0, packets_per_sample=0)
+    assert audioless.fits and audioless.reason == "ok"
+    assert (audioless.blank_tribytes, audioless.required_blank_tribytes) == (80, 64)
+    assert (audioless.audio_hz, audioless.audio_packets) == (0, 0)
+    assert _frl.uncompressed_fits(rb2_4k144, 6, audio_hz=0, packets_per_sample=0)
+
+    with_audio = _frl.diagnose_uncompressed_fit(rb2_4k144, 6, audio_hz=48_000, packets_per_sample=1)
+    assert not with_audio.fits and with_audio.reason == "audio_blanking_shortfall"
+    assert (with_audio.blank_tribytes, with_audio.required_blank_tribytes) == (80, 96)
+    assert (with_audio.audio_hz, with_audio.audio_packets) == (48_000, 1)
+    assert "80" in with_audio.detail and "96" in with_audio.detail
+    assert "CVT-RB v1" in with_audio.remediation and "96" in with_audio.remediation
+
+    half_rb2 = _frl.diagnose_uncompressed_fit(rb2_4k144, 6, only_420=True, audio_hz=0, packets_per_sample=0)
+    assert not half_rb2.fits and half_rb2.reason == "audio_blanking_shortfall"
+    assert (half_rb2.blank_tribytes, half_rb2.required_blank_tribytes) == (40, 64)
+    assert "192 px" in half_rb2.remediation
+
+    rb1_4k144 = Signal(3840, 2160, 144, pixel_clock_khz=1_332_750, h_total=4000, v_total=2314)
+    rb1_fit = _frl.diagnose_uncompressed_fit(rb1_4k144, 6, audio_hz=48_000, packets_per_sample=1)
+    assert rb1_fit.fits and rb1_fit.reason == "ok"
+    assert (rb1_fit.blank_tribytes, rb1_fit.required_blank_tribytes) == (160, 96)
+    assert _frl.uncompressed_fits(rb1_4k144, 6)
+
+    rb1_half = _frl.diagnose_uncompressed_fit(rb1_4k144, 6, only_420=True, audio_hz=48_000, packets_per_sample=1)
+    assert not rb1_half.fits and rb1_half.reason == "audio_blanking_shortfall"
+    assert (rb1_half.blank_tribytes, rb1_half.required_blank_tribytes) == (80, 96)
+
+
+def test_frl_diagnose_uncompressed_capacity_metering_and_limits():
+    edge = Signal(3840, 2160, 1_166_000_000 / (3936 * 2250), pixel_clock_khz=1_166_000, h_total=3936, v_total=2250)
+    capacity = _frl.diagnose_uncompressed_fit(edge, 4)
+    assert not capacity.fits and capacity.reason == "line_capacity_exceeded"
+    assert (capacity.used_tribytes, capacity.available_tribytes) == (5839, 5838)
+    assert "4:2:0-only" in capacity.remediation
+
+    low_clock = Signal(1920, 1080, 500_000_000 / (2020 * 1125), pixel_clock_khz=500_000, h_total=2020, v_total=1125)
+    low_capacity = _frl.diagnose_uncompressed_fit(low_clock, 1)
+    assert not low_capacity.fits and low_capacity.reason == "line_capacity_exceeded"
+    assert "4:2:0-only" not in low_capacity.remediation
+
+    meter = Signal(3840, 2160, 1_273_317_000 / (4400 * 2250), pixel_clock_khz=1_273_317, h_total=4400, v_total=2250)
+    overflow = _frl.diagnose_uncompressed_fit(meter, 4)
+    assert not overflow.fits and overflow.reason == "metering_overflow"
+    assert overflow.borrow_tribytes == 401
+    assert (overflow.used_tribytes, overflow.available_tribytes) == (5897, 5976)
+
+    blank_over = Signal(768, 1024, 486_742_000 / (1536 * 1066), pixel_clock_khz=486_742, h_total=1536, v_total=1066)
+    blank_res = _frl.diagnose_uncompressed_fit(blank_over, 1)
+    assert not blank_res.fits and blank_res.reason == "metering_overflow"
+    assert blank_res.borrow_tribytes == 1 and "blanking" in blank_res.detail
+
+    high_rate = _frl.diagnose_uncompressed_fit(meter, 7)
+    assert not high_rate.fits and high_rate.reason == "unsupported_rate"
+    assert "48 Gbit/s" in high_rate.detail
+    assert _frl.diagnose_uncompressed_fit(meter, 0).reason == "unsupported_rate"
+    assert _frl.diagnose_uncompressed_fit(meter, 4, bpc=6).reason == "invalid_geometry"
+    assert _frl.diagnose_uncompressed_fit(Signal(3840, 2160, 120, pixel_clock_khz=1_188_000), 4).reason == (
+        "invalid_geometry"
+    )
+    assert _frl.diagnose_uncompressed_fit(meter, 4, audio_hz=0, packets_per_sample=1).reason == "invalid_geometry"
+
+
+def test_audio_stream_for_edid_variants():
+    base = _sink(frl=6).raw[:128]
+    assert _frl.audio_stream_for_edid(parse_edid(edid())) == (0, 0)
+    assert _frl.audio_stream_for_edid(_sink(frl=6)) == (0, 0)
+
+    def with_cta(*records: bytes, flags: int = 0x40) -> EdidData:
+        wire = b"".join(records)
+        block = checksum_block(bytes([2, 3, 4 + len(wire), flags]) + wire + bytes(124 - len(wire)))
+        return parse_edid(base + block)
+
+    assert _frl.audio_stream_for_edid(with_cta(flags=0x40)) == (48_000, 1)
+    assert _frl.audio_stream_for_edid(with_cta(encode_cta(1, bytes([0x09, 0x02, 0x07])))) == (48_000, 1)
+    assert _frl.audio_stream_for_edid(with_cta(encode_cta(1, bytes([0x0F, 0x04, 0x07])))) == (48_000, 1)
+    assert _frl.audio_stream_for_edid(with_cta(encode_cta(1, bytes([0x0F, 0x44, 0x07])))) == (192_000, 1)
+    assert _frl.audio_stream_for_edid(with_cta(encode_cta(1, bytes([0xFF, 0x84, 0x6F])))) == (48_000, 4)
+    assert _frl.audio_stream_for_edid(with_cta(encode_cta(1, bytes([0x67, 0x04, 0x01])))) == (192_000, 1)
+    mixed_hz, mixed_pkt = _frl.audio_stream_for_edid(
+        with_cta(encode_cta(1, bytes([0x09, 0x44, 0x07, 0xFF, 0x84, 0x6F])))
+    )
+    assert mixed_hz * mixed_pkt == 192_000
+    assert _frl.audio_stream_for_edid(with_cta(encode_cta(4, bytes([0x01, 0x00, 0x00])))) == (48_000, 1)
+    assert _frl.audio_stream_for_edid(with_cta(encode_cta(7, bytes([19, 0x00, 0x01, 0x00, 0x00])))) == (48_000, 1)
+    assert _frl.audio_stream_for_edid(with_cta(encode_cta(7, b"\x11\x46\xd0\x00\x01\x00"))) == (48_000, 1)
+    hdmi_3d_audio = encode_cta(7, bytes([18, 0x00, 0x01, 0x01, 0x1F, 0x04, 0x07, 0x01, 0x00, 0x00, 0x30]))
+    assert _frl.audio_stream_for_edid(with_cta(hdmi_3d_audio)) == (48_000, 4)
+
+    nested_silent = parse_edid(edid(displayid("81 00 02 41 10")))
+    nested_192k = parse_edid(edid(displayid("81 00 04 23 0f 44 07")))
+    nested_32ch = parse_edid(edid(displayid("81 00 04 23 ff 84 6f")))
+    assert _frl.audio_stream_for_edid(nested_silent) == (0, 0)
+    assert _frl.audio_stream_for_edid(nested_192k) == (192_000, 1)
+    assert _frl.audio_stream_for_edid(nested_32ch) == (48_000, 4)
+
+
+def test_frl_diagnose_dsc_fit_reasons():
+    ark = Signal(3840, 2160, 1_697_380_000 / (4400 * 2338), pixel_clock_khz=1_697_380, h_total=4400, v_total=2338)
+    shortfall = _frl.diagnose_dsc_fit(ark, 2, 8, 480, 163, audio_hz=192_000, packets_per_sample=1)
+    assert not shortfall.fits and shortfall.reason == "audio_blanking_shortfall"
+    assert (shortfall.blank_tribytes, shortfall.required_blank_tribytes) == (72, 96)
+    assert (shortfall.audio_hz, shortfall.audio_packets) == (192_000, 1)
+
+    ok = _frl.diagnose_dsc_fit(ark, 3, 8, 480, 192, audio_hz=192_000, packets_per_sample=1)
+    assert ok.fits and ok.reason == "ok"
+    assert (ok.blank_tribytes, ok.required_blank_tribytes) == (280, 96)
+
+    fast = Signal(7680, 4320, 100, pixel_clock_khz=4_752_000, h_total=10560, v_total=4500)
+    capacity = _frl.diagnose_dsc_fit(fast, 3, 8, 960, 96)
+    assert not capacity.fits and capacity.reason == "line_capacity_exceeded"
+    assert (capacity.used_tribytes, capacity.available_tribytes) == (2976, 2882)
+
+    meter = _frl.diagnose_dsc_fit(fast, 5, 8, 960, 135)
+    assert not meter.fits and meter.reason == "metering_overflow"
+    assert meter.borrow_tribytes == 401
+
+    for count, width in ((0, 960), (4, 0), (4, 959), (4, 1280)):
+        assert _frl.diagnose_dsc_fit(ark, 3, count, width, 192).reason == "slice_geometry_invalid"
+    assert _frl.diagnose_dsc_fit(ark, 7, 8, 480, 192).reason == "unsupported_rate"
+    assert _frl.diagnose_dsc_fit(ark, 0, 8, 480, 192).reason == "unsupported_rate"
+    assert _frl.diagnose_dsc_fit(ark, 3, 8, 480, 0).reason == "invalid_geometry"
+    assert _frl.diagnose_dsc_fit(Signal(3840, 2160, 120, pixel_clock_khz=1_188_000), 3, 8, 480, 192).reason == (
+        "invalid_geometry"
+    )
+    assert _frl.diagnose_dsc_fit(ark, 3, 8, 480, 192, audio_hz=0, packets_per_sample=1).reason == "invalid_geometry"
 
 
 def test_alignment_cost_is_reserved_after_repeat_compression():

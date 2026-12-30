@@ -406,8 +406,13 @@ def test_cru_property_omissions_are_only_an_offline_draft_for_edid_13(include):
     assert bool(result.base.monitor_name) == ("name" in include)
     assert bool(result.base.display_range_limits) == ("range" in include)
     review = review_document(source, result.raw)
-    assert review["can_draft"] and not review["valid_export"] and not review["can_activate"]
-    assert any("requires" in error for error in review["errors"])
+    if "range" in include:
+        # D3.16: omitting EDID 1.3 monitor name is a spec_profile warning, not a hard blocker.
+        assert review["can_draft"] and review["valid_export"] and review["can_activate"]
+        assert any("monitor name" in w for w in review["warnings"])
+    else:
+        assert review["can_draft"] and not review["valid_export"] and not review["can_activate"]
+        assert any("requires" in error for error in review["errors"])
 
 
 @pytest.mark.parametrize(("revision", "formula"), [
@@ -1242,8 +1247,12 @@ def test_repaired_hdmi_codes_allow_file_export_but_do_not_authorize_activation(c
     original = doc(codes)
     cleared = doc(b"")
     review = review_document(original, cleared)
-    assert review["valid_export"] and not review["can_activate"]
-    assert review["activation_errors"]
+    if codes == b"\x01\x01":
+        # D3.3: repairing duplicate HDMI VIC is allowed for both export and activation.
+        assert review["valid_export"] and review["can_activate"]
+    else:
+        assert review["valid_export"] and not review["can_activate"]
+        assert review["activation_errors"]
     assert not review_document(cleared, original)["valid_export"]
 
 
@@ -1476,15 +1485,14 @@ def test_displayid_convert_preserves_every_timing_slot_and_nested_cta_selection(
 
 
 @pytest.mark.parametrize(("version", "record", "reason"), [
-    # Product IDs use PNP letters in 1.x and a vendor OUI in 2.x. Neither may be silently discarded.
-    (0x12, _record(0, b"ABC" + bytes(9)) + _record(3, _timing(14850)), "tag 0x00"),
+    # 2.x -> 1.x Product IDs and unmapped/invalid records cannot be converted.
     (0x20, _record(0x20, bytes.fromhex("01 23 45") + bytes(9)) + _record(0x22, _timing(148500)), "tag 0x20"),
     (0x12, _record(3, _timing(1 << 24)), "pixel_clock_khz"),
     (0x12, _record(3, _timing(14850)[:3] + b"\x04" + _timing(14850)[4:]), "explicitly preferred"),
     (0x12, _record(3, _timing(14850)[:3] + b"\x94" + _timing(14850)[4:]), "progressive"),
     (0x12, _record(3, _timing(14850)[:3] + b"\xa4" + _timing(14850)[4:]), "stereo"),
     (0x12, _record(3, _timing(14850)) + _record(0x81, b"\x41\x10", 1), "0x81"),
-    (0x12, _record(3, _timing(14850)) + _record(1, bytes(12)), "0x01"),
+    (0x12, _record(3, _timing(14850)) + _record(1, bytes(12)), "RGBW"),
     (0x12, _record(3, _timing(14850)) + _record(0x6D, b"opaque"), "0x6D"),
     (0x20, _record(0x22, _timing(148501)), "multiple of 10"),
     (0x20, _record(0x22, _timing(148500), 2), "flags 0x02"),
@@ -1520,10 +1528,13 @@ def test_displayid_convert_refuses_ambiguous_chains_roles_and_insufficient_space
         with pytest.raises(ValueError, match="one DisplayID"):
             change(_edid(original[128:], sibling), "extension", "to-displayid-2", 1, **fields)
     valid = _record(3, _timing(14850))
-    for role in (2, 3, 4, 5, 6):
+    repeater = _section(valid.ljust(121, b"\0"), version=0x12, product=5)
+    with pytest.raises(ValueError, match="product type"):
+        change(_edid(repeater), "extension", "to-displayid-2", 1, **fields)
+    for role in (2, 3, 4, 6):
         other = _section(valid.ljust(121, b"\0"), version=0x12, product=role)
-        with pytest.raises(ValueError, match="product type"):
-            change(_edid(other), "extension", "to-displayid-2", 1, **fields)
+        converted = change(original[:128] + other, "extension", "to-displayid-2", 1, **fields)
+        assert parse_edid(converted).displayid.version_major == 2
     full = _section(_record(3, _timing(14850) * 5).ljust(121, b"\0"), version=0x12, product=0)
     with pytest.raises(ValueError, match="enough space"):
         change(original[:128] + full, "extension", "to-displayid-2", 1, **fields)
@@ -1680,7 +1691,6 @@ def test_convert_tv_list_accepts_exactly_thirty_codes_and_keeps_sibling_selectio
     ("41 10", "41 04 e2 0f 01", "capability map"),
     ("41 10", "6b 03 0c 00 10 00 00 44 20 80 01 00", "HDMI 3D"),
     ("41 5f", "6b 03 0c 00 10 00 00 44 20 00 20 01", "HDMI resolution"),
-    ("41 10 00", "", "exactly"),
     ("41 10" + (" 7f" + " 01" * 31) * 3 + " 78" + " 01" * 24, "", "space"),
 ])
 def test_convert_tv_list_refuses_loss_without_changing_the_document(data, sibling, reason):

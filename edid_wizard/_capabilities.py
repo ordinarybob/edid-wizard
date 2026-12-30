@@ -11,8 +11,22 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from itertools import islice
 
+from ._validation_contract import (
+    ValidationIssue,
+    ValidationScope,
+    h_rate_within_integer_bounds,
+    rate_within_integer_bounds,
+)
 from .modes import CTA_MODES, DMT_MODES, DMT_STANDARD_CODES
-from .parser import AUDIO_EXTENSION_NAMES, CtaBlock, DisplayIdBlock, EdidData, ShortAudioDescriptor
+from .parser import (
+    AUDIO_EXTENSION_NAMES,
+    AUDIO_FORMAT_NAMES,
+    CtaBlock,
+    DisplayIdBlock,
+    EdidData,
+    ShortAudioDescriptor,
+)
+from .parser._common import SPEAKERS
 from .parser._cta_audio import audio_extension_issue, hdmi_audio_issue, parse_audio_data_block, speaker_location_issues
 from .parser._cta_vesa import display_device_issues
 from .parser.base import base_declaration_issues
@@ -79,6 +93,216 @@ _CTA_EXTENDED_SINGLETONS = {
 _ESTABLISHED_DMTS = frozenset((4, 5, 6, 8, 9, 10, 11, 15, 16, 17, 18, 36))
 _CTA_DMT_VICS = {0x52: 16, 0x55: 4}
 
+_DIGITAL_INTERFACE_NAMES = {
+    0: "undefined",
+    1: "DVI",
+    2: "HDMI-a",
+    3: "HDMI-b",
+    4: "MDDI",
+    5: "DisplayPort",
+}
+_HDMI_3D_STRUCTURE_NAMES = {
+    0: "frame packing",
+    1: "field alternative",
+    2: "line alternative",
+    3: "side-by-side (full)",
+    4: "L+depth",
+    5: "L+depth+graphics",
+    6: "top-and-bottom",
+    8: "side-by-side (half)",
+}
+_HF_FEATURE_BITS: dict[int, str] = {
+    0x00000080: "SCDC Present",
+    0x00000040: "Read Request",
+    0x00000020: "Cable Status",
+    0x00000010: "Color Content bpc",
+    0x00000008: "Scramble <=340 Mcsc",
+    0x00000004: "3D Independent View",
+    0x00000002: "3D Dual View",
+    0x00000001: "3D OSD Disparity",
+    0x00000800: "UHD VIC",
+    0x00800000: "FAPA End Extended",
+    0x00400000: "QMS",
+    0x00100000: "CinemaVRR",
+    0x00080000: "Negative MVRR",
+    0x00040000: "FVA",
+    0x00020000: "ALLM",
+    0x00010000: "FAPA",
+    0x20000000: "QMS-TFRmax",
+    0x10000000: "QMS-TFRmin",
+}
+_HDMI_CONTENT_BITS: dict[int, str] = {
+    0x0080: "Supports_AI",
+    0x0001: "Dual-link DVI",
+    0x0100: "Content type Graphics",
+    0x0200: "Content type Photo",
+    0x0400: "Content type Cinema",
+    0x0800: "Content type Game",
+}
+_COLORIMETRY_BITS = (
+    "xvYCC601", "xvYCC709", "sYCC601", "opYCC601", "opRGB", "BT.2020 cYCC", "BT.2020 YCC", "BT.2020 RGB",
+    "MD0", "MD1", "MD2", "MD3", "Default RGB", "sRGB", "ICtCp", "DCI-P3",
+)
+_HDR_BITS: dict[int, str] = {
+    0x0001: "Traditional SDR EOTF",
+    0x0002: "Traditional HDR EOTF",
+    0x0004: "PQ (ST 2084) EOTF",
+    0x0008: "HLG EOTF",
+    0x0100: "Static Metadata Type 1",
+}
+_DISPLAY_PM_BITS: dict[int, str] = {
+    0x80: "DPMS Standby",
+    0x40: "DPMS Suspend",
+    0x20: "DPMS Active-Off",
+}
+_ANALOG_SYNC_BITS: dict[int, str] = {
+    0x08: "separate sync",
+    0x04: "composite sync",
+    0x02: "sync-on-green",
+    0x01: "serration",
+}
+_BASE_COLOR_BITS: dict[int, str] = {
+    0x08: "YCbCr 4:4:4",
+    0x10: "YCbCr 4:2:2",
+}
+_CTA_HEADER_BITS: dict[int, str] = {
+    0x40: "Basic Audio",
+    0x20: "YCbCr 4:4:4",
+    0x10: "YCbCr 4:2:2",
+}
+_DID_PANEL_BITS: dict[int, str] = {
+    0x80: "deinterlacing",
+    0x40: "backlight control",
+    0x20: "separate audio input",
+    0x10: "audio supported",
+    0x08: "fixed pixel format",
+    0x04: "aspect-ratio-preserving scaling",
+    0x02: "gamma in display params",
+    0x01: "dithering",
+}
+
+
+def _vic_text(vic: int) -> str:
+    mode = CTA_MODES.get(vic)
+    if mode is None:
+        return f"CTA VIC {vic}"
+    scan = "i" if mode.interlaced else "p"
+    return f"CTA VIC {vic} ({mode.width}×{mode.height}{scan} {mode.refresh_hz:g} Hz)"
+
+
+def _oui_text(data: bytes) -> str:
+    if len(data) < 3:
+        return data.hex(" ")
+    return f"{data[2]:02X}-{data[1]:02X}-{data[0]:02X}"
+
+
+def _bit_names(bits: int, table: dict[int, str] | tuple[str, ...]) -> list[str]:
+    names: list[str] = []
+    if isinstance(table, dict):
+        for mask, label in table.items():
+            if bits & mask:
+                names.append(label)
+                bits &= ~mask
+    else:
+        for index, label in enumerate(table):
+            mask = 1 << index
+            if bits & mask:
+                names.append(label)
+                bits &= ~mask
+    bit = 0
+    while bits:
+        if bits & 1:
+            names.append(f"bit {bit}")
+        bits >>= 1
+        bit += 1
+    return names
+
+
+def _decode_flag_diff(name: str, added: int, old_bits: int, new_bits: int) -> str:
+    if name in ("DisplayID input depth", "DisplayID native depth"):
+        old_depth = old_bits.bit_length()
+        new_depth = new_bits.bit_length()
+        return f"{name} ({new_depth}-bit requested, original advertises {old_depth or 'unspecified'}-bit)"
+    if name == "HDMI Forum features":
+        labels = _bit_names(added, _HF_FEATURE_BITS)
+        return f"HDMI Forum features: {', '.join(labels)} (not advertised by original display)"
+    if name == "HDMI Forum support":
+        return "HDMI Forum support optional capability bytes (original display omits bytes beyond the header)"
+    if name == "HDMI content and interface":
+        labels = _bit_names(added, _HDMI_CONTENT_BITS)
+        return f"HDMI content/interface flag(s) {', '.join(labels)}"
+    if name == "HDMI 3D support":
+        return "HDMI 3D Present flag"
+    if "speaker allocation" in name:
+        labels = _bit_names(added, tuple(s.upper() for s in SPEAKERS))
+        return f"{name}: {', '.join(labels)}"
+    if name.startswith("colorimetry"):
+        labels = _bit_names(added, _COLORIMETRY_BITS)
+        return f"{name}: {', '.join(labels)}"
+    if name.startswith("HDR transfer functions or metadata"):
+        labels = _bit_names(added, _HDR_BITS)
+        return f"{name}: {', '.join(labels)}"
+    if name.startswith("selectable ") and "quantization" in name:
+        table = {0x80: "QY (YCbCr selectable quantization)", 0x40: "QS (RGB selectable quantization)"}
+        labels = _bit_names(added, table)
+        return f"{name}: {', '.join(labels)}"
+    if name == "display power management":
+        return f"display power management: {', '.join(_bit_names(added, _DISPLAY_PM_BITS))}"
+    if name == "analog synchronization":
+        return f"analog synchronization: {', '.join(_bit_names(added, _ANALOG_SYNC_BITS))}"
+    if name == "DFP compatibility":
+        return "DFP 1.x compatibility flag"
+    if name == "base color formats":
+        return f"base color formats: {', '.join(_bit_names(added, _BASE_COLOR_BITS))}"
+    if name == "CTA audio or color formats":
+        return f"CTA audio or color formats ({', '.join(_bit_names(added, _CTA_HEADER_BITS))})"
+    if name == "DisplayID panel features":
+        return f"DisplayID panel features: {', '.join(_bit_names(added, _DID_PANEL_BITS))}"
+    return f"{name} (new bits 0x{added:X})"
+
+
+def _audio_codec_name(sad: ShortAudioDescriptor) -> str:
+    if sad.format_code == 15 and sad.format_code_extension is not None:
+        ext_name = AUDIO_EXTENSION_NAMES.get(sad.format_code_extension, f"extension {sad.format_code_extension}")
+        return f"{ext_name} (format 15, extension {sad.format_code_extension})"
+    name = AUDIO_FORMAT_NAMES.get(sad.format_code, f"format {sad.format_code}")
+    return f"{name} (format {sad.format_code})"
+
+
+def _audio_exceed_reason(descriptor: ShortAudioDescriptor, originals: list[ShortAudioDescriptor]) -> str:
+    same = [
+        source
+        for source in originals
+        if (source.format_code, source.format_code_extension)
+        == (descriptor.format_code, descriptor.format_code_extension)
+    ]
+    if not same:
+        return "codec is absent from the original display"
+    reasons: list[str] = []
+    if descriptor.max_channels and all((s.max_channels or 0) < descriptor.max_channels for s in same):
+        best = max((s.max_channels or 0) for s in same)
+        reasons.append(f"channels {descriptor.max_channels} > original {best}")
+    if descriptor.max_bitrate_kbps and all((s.max_bitrate_kbps or 0) < descriptor.max_bitrate_kbps for s in same):
+        best = max((s.max_bitrate_kbps or 0) for s in same)
+        reasons.append(f"max bitrate {descriptor.max_bitrate_kbps} kbps > original {best} kbps")
+    new_rates = set(descriptor.sample_rates_khz)
+    if new_rates and all(not new_rates.issubset(s.sample_rates_khz) for s in same):
+        extra = sorted(new_rates - set().union(*(s.sample_rates_khz for s in same)))
+        if extra:
+            reasons.append(f"sample rate(s) {', '.join(f'{r:g} kHz' for r in extra)} not advertised")
+    new_depths = set(descriptor.bit_depths)
+    if new_depths and all(not new_depths.issubset(s.bit_depths) for s in same):
+        extra_d = sorted(new_depths - set().union(*(s.bit_depths for s in same)))
+        if extra_d:
+            reasons.append(f"bit depth(s) {', '.join(f'{d}-bit' for d in extra_d)} not advertised")
+    if descriptor.profile is not None and all(s.profile != descriptor.profile for s in same):
+        reasons.append(f"profile {descriptor.profile} differs from original")
+    if descriptor.level is not None and all(s.level != descriptor.level for s in same):
+        reasons.append(f"level {descriptor.level} exceeds or differs from original")
+    if not reasons:
+        reasons.append("format flags or combination differ from the original descriptor")
+    return "; ".join(reasons)
+
 
 def _singleton_name(row: _Record) -> str | None:
     if row.tag == 7:
@@ -105,7 +329,7 @@ def _singleton_name(row: _Record) -> str | None:
         return f"HDR10+ version {value.application_version}"
     # Identical records necessarily repeat any private identifier. A common
     # OUI alone does not establish a duplicate when the layouts are unknown.
-    return f"vendor-specific tag {row.tag} ({row.payload.hex(' ')})"
+    return f"vendor-specific tag {row.tag} OUI {_oui_text(row.payload)} ({row.payload.hex(' ')})"
 
 
 def _cta_timing_issues(row: _Record, document: EdidData) -> Iterator[str]:
@@ -117,7 +341,15 @@ def _cta_timing_issues(row: _Record, document: EdidData) -> Iterator[str]:
     tag, flags = p[:2]
     if issue := displayid_timing_issue(tag, flags, cta=True):
         if tag == 0x22 and flags & 8:
-            yield f"CTA Type VII reserves the DisplayID DSC pass-through flag (payload {p.hex(' ')})"
+            dims = ""
+            if isinstance(row.decoded, list) and row.decoded:
+                first = row.decoded[0]
+                if isinstance(first, DisplayIdTiming):
+                    dims = f" ({first.h_active}×{first.v_active}@{first.pixel_clock_khz}kHz)"
+            yield (
+                f"CTA Type VII reserves the DisplayID DSC pass-through flag{dims}. "
+                "Clear DSC pass-through on this CTA Type VII timing."
+            )
         else:
             yield f"CTA timing block: {issue}"
         if tag == 0x23:
@@ -130,7 +362,11 @@ def _cta_timing_issues(row: _Record, document: EdidData) -> Iterator[str]:
                 yield "CTA Type VII requires progressive timing"
             if t.aspect_code > 8 or t.stereo == 3:
                 yield "Reserved CTA Type VII aspect ratio or stereo code"
-            if (not t.interlaced and not t.stereo and t.pixel_clock_khz <= 655350
+            # D3.20: nested DisplayID 0x81 collections cannot hold 18-byte DTDs,
+            # and non-square/wide aspect codes (64:27, 256:135, undefined) cannot
+            # be represented faithfully in a DTD without aspect metadata.
+            if (not isinstance(row, DisplayIdCtaRecord) and t.aspect_code <= 5
+                    and not t.interlaced and not t.stereo and t.pixel_clock_khz <= 655350
                     and t.pixel_clock_khz % 10 == 0
                     and max(t.h_active, t.h_blank, t.v_active, t.v_blank) <= 4095
                     and max(t.h_front_porch, t.h_sync_width) <= 1023
@@ -142,7 +378,10 @@ def _cta_timing_issues(row: _Record, document: EdidData) -> Iterator[str]:
             pair = DMT_STANDARD_CODES.get(code)
             start = 2 + 2 * t.slot
             if flags & 8 and p[start:start + 2] != pair:
-                yield f"CTA Type VIII uses a zero-extended DMT ID {code} instead of a Standard Timing pair"
+                yield (
+                    f"CTA Type VIII stores DMT {code} in a 2-byte zero-extended ID "
+                    "instead of its Standard Timing pair"
+                )
             if code in _ESTABLISHED_DMTS:
                 yield f"Use the base Established Timings bit for DMT {code} instead of CTA Type VIII"
             elif code in _CTA_DMT_VICS:
@@ -365,14 +604,20 @@ def _hdmi_displayid_issues(document: EdidData) -> Iterator[str]:
         if ext.tag != 0x70:
             continue
         if ext.index < last_cta:
-            yield "HDMI DisplayID extensions must follow all CTA extensions"
+            yield (
+                f"Extension {ext.index}: HDMI DisplayID extensions must follow all CTA extensions "
+                f"(move after CTA extension {last_cta})"
+            )
         if ext.index <= count:
             continue
         # A map lists only the next 126 tags. Its last byte is the checksum.
         mapping = document.extension(1 if ext.index <= 127 else 128)
         offset = ext.index - mapping.index
         if mapping.tag != 0xF0 or not 1 <= offset <= 126 or mapping.raw[offset] != ext.tag:
-            yield "HDMI DisplayID extension must be counted by HF-EEODB or listed in a block map"
+            yield (
+                f"Extension {ext.index}: HDMI DisplayID extension must be counted by HF-EEODB "
+                "or listed in a block map"
+            )
 
 
 def _speaker_issues(audio: list[ShortAudioDescriptor], mask: int, *, hdmi: bool) -> Iterator[str]:
@@ -504,7 +749,17 @@ def _displayport_issues(document: EdidData, original: EdidData | None, *, activa
             for ext in original.extensions if isinstance(ext.decoded, DisplayIdBlock)
             for port in ext.decoded.displayport
         ):
-            yield f"Original display does not advertise the DisplayPort DSC target of {target:g} bits per pixel"
+            prior_targets = sorted({
+                port.dsc_target_bpp
+                for ext in original.extensions if isinstance(ext.decoded, DisplayIdBlock)
+                for port in ext.decoded.displayport
+                if port.dsc_target_bpp is not None
+            })
+            prior_text = ", ".join(f"{value:g} bpp" for value in prior_targets) or "none"
+            yield (
+                f"Original display does not advertise the DisplayPort DSC target of {target:g} bits per pixel "
+                f"(original target: {prior_text}). Restore the original target or save as an offline draft."
+            )
 
 
 @dataclass
@@ -617,7 +872,11 @@ def cid_manufacturer(document: EdidData) -> str:
         if isinstance(row.decoded, ProductInformation) and row.decoded.identifier is not None
     )
     if len(companies) != 1:
-        raise ValueError("Conflicting CID manufacturer identifiers. Review the product identification records.")
+        listed = ", ".join(sorted(companies))
+        raise ValueError(
+            f"Conflicting CID manufacturer identifiers ({listed}). "
+            "Make CTA Product Information and DisplayID 2.x product identification agree on one manufacturer ID."
+        )
     return next(iter(companies))
 
 
@@ -645,8 +904,8 @@ def declaration_issues(
             for interface in section.interfaces:
                 if rate := interface.minimum_420_khz:
                     errors.append(
-                        f"DisplayID 4:2:0 minimum pixel rate {rate} kHz must be zero "
-                        "when CTA restricts 4:2:0 timings"
+                        f"DisplayID 4:2:0 minimum pixel rate {rate} kHz (DisplayID 0x26 interface) must be zero "
+                        "when CTA restricts 4:2:0 timings (set minimum_420_khz to 0 first)"
                     )
     seen: set[str] = set()
     # Check the entire room across physical CTA and embedded collections.
@@ -784,7 +1043,10 @@ def declaration_issues(
     hdmi = _hdmi_audio(document, target)
     errors.extend(_speaker_issues(audio, first_mask or 0, hdmi=hdmi))
     if hdmi and "room configuration" not in seen and any(sad.format_code_extension == 13 for sad in audio):
-        errors.append("The editor’s HDMI profile for CTA LPCM 3D audio requires a Room Configuration Data Block")
+        errors.append(
+            "The editor’s HDMI profile for CTA LPCM 3D audio requires a Room Configuration Data Block. "
+            "Add a Room Configuration Data Block or remove the LPCM 3D audio descriptor."
+        )
     errors.extend(_room_audio_issues(document, original))
     return errors
 
@@ -860,27 +1122,239 @@ def _unsupported_cta_collections(document: EdidData) -> Counter[tuple[int, int, 
     )
 
 
-def check_declarations(original: EdidData, final: EdidData, *, activation: bool = False) -> None:
-    """Preserve existing quirks, but do not create or multiply them."""
-    # Point to a reserved field even if it was added in a duplicate block.
+def _declaration_tier(message: str) -> tuple[str, bool, str]:
+    """Classify declaration_issues strings into (code, is_spec_profile_warning, remediation)."""
+    if message == "EDID 1.3 requires a monitor name descriptor.":
+        return (
+            "edid13_missing_monitor_name",
+            True,
+            "Optional authoring preference; add a 0xFC monitor name descriptor if a label is desired.",
+        )
+    if message.startswith("Editor policy for HDMI DSC with "):
+        return (
+            "hdmi_dsc_8k_slice_policy",
+            True,
+            "Authoring policy; select 4 or more DSC slices (selector 3+) for broad HDMI 2.1 sink compatibility.",
+        )
+    if message.startswith("The editor’s HDMI profile for CTA LPCM 3D audio requires a Room Configuration"):
+        return (
+            "hdmi_lpcm3d_room_config_policy",
+            False,
+            "Add a Room Configuration Data Block or remove the LPCM 3D audio descriptor.",
+        )
+    if message.startswith("Repeated short video reference "):
+        return (
+            "repeated_svr_preference",
+            True,
+            "Remove duplicate entries from the Video Format Preference Data Block to tidy priority ordering.",
+        )
+    if message.endswith("fits in an 18-byte detailed timing"):
+        return (
+            "cta_type_vii_dtd_preference",
+            True,
+            "Authoring preference; store in an 18-byte DTD slot when available, or keep in CTA Type VII.",
+        )
+    if message.startswith((
+        "Use the base Established Timings bit for DMT ",
+        "Use CTA VIC ",
+        "Use an available base Standard Timing slot for DMT ",
+        "CTA Type VIII DMT ",
+        "CTA Type VIII stores DMT ",
+    )):
+        return (
+            "cta_type_viii_slot_preference",
+            True,
+            "Authoring preference; use the suggested base/CTA slot when space permits.",
+        )
+    if message.startswith((
+        "The editor uses gamma 2.2 for new EDID sRGB declarations",
+    )):
+        return (
+            "base_metadata_profile",
+            True,
+            "Metadata authoring preference; update the base field only if needed for strict spec tools.",
+        )
+    if message.startswith((
+        "EDID Wizard requires EDID 1.3 or later for clearing gamma.",
+        "Invalid EDID 1.3 manufacture week ",
+        "Invalid EDID 1.4 manufacture week ",
+        "Invalid EDID 1.4 manufacture or model year ",
+    )):
+        return (
+            "base_metadata_reserved",
+            False,
+            "Use a valid EDID manufacture week, year, or revision for this field.",
+        )
+    if "HDMI DisplayID extension" in message:
+        return (
+            "hdmi_displayid_layout",
+            False,
+            "Place DisplayID extensions after all CTA extensions and add a block map or HF-EEODB as needed.",
+        )
+    if "HDMI Forum SCDB must be in physical CTA extension 1" in message:
+        return (
+            "hf_scdb_placement",
+            False,
+            "Move the HDMI Forum SCDB into physical CTA extension 1 "
+            "(on EDID 1.3 with a Block Map at extension 1, switch to an HF-EEODB extension override "
+            "or use HF-VSDB instead).",
+        )
+    if "HDMI support must be in the first CTA extension" in message:
+        return (
+            "hdmi_vsdb_placement",
+            False,
+            "Move the HDMI VSDB into the first CTA extension.",
+        )
+    if "HDMI Forum capabilities must immediately follow HDMI support" in message:
+        return (
+            "hf_vsdb_adjacency",
+            False,
+            "Place the HDMI Forum VSDB/SCDB immediately after the HDMI VSDB in the same collection.",
+        )
+    if message.startswith("Invalid manufacturer ID"):
+        return (
+            "invalid_manufacturer_id",
+            False,
+            "Use three ASCII letters A-Z and clear byte 8 bit 7.",
+        )
+    if message.startswith("Duplicate CTA "):
+        return (
+            "duplicate_cta_singleton",
+            False,
+            "Remove the duplicate data block so only one effective instance remains.",
+        )
+    return ("declaration_issue", False, "")
+
+
+def _format_declaration_entries(
+    document: EdidData, *, original: EdidData | None = None, activation: bool = False,
+) -> list[tuple[str, str]]:
+    """Return (message, location) pairs matching declaration_issues ordering."""
+    # Keep exact wording of declaration_issues for standards checks, while
+    # attaching best-effort physical locations for structured reports.
+    raw_issues = declaration_issues(document, original=original, activation=activation)
+    located: list[tuple[str, str]] = []
+    for message in raw_issues:
+        loc = ""
+        if message.startswith("Extension "):
+            head = message.split(":", 1)[0]
+            loc = head
+        elif "HDMI Forum SCDB must be in physical CTA extension 1" in message:
+            for ext in document.extensions:
+                if isinstance(ext.decoded, CtaBlock) and ext.decoded.hf_vsdb and ext.decoded.hf_vsdb.is_scdb:
+                    loc = f"Extension {ext.index}"
+                    break
+        elif "HDMI support must be in the first CTA extension" in message:
+            for ext in document.extensions:
+                if isinstance(ext.decoded, CtaBlock) and ext.decoded.hdmi_vsdb:
+                    loc = f"Extension {ext.index}"
+        elif "DisplayID" in message:
+            for ext in document.extensions:
+                if isinstance(ext.decoded, DisplayIdBlock):
+                    loc = f"Extension {ext.index}"
+                    break
+        elif message.startswith(("Duplicate CTA ", "Reserved HDR ", "Reserved Speaker ", "Reserved Room ")):
+            loc = "CTA extension"
+        located.append((message, loc))
+    return located
+
+
+def declaration_report_issues(
+    original: EdidData,
+    final: EdidData,
+    *,
+    activation: bool = False,
+    scope: ValidationScope = "export",
+) -> list[ValidationIssue]:
+    """Collect all new declaration issues grouped by structural vs spec-profile tier."""
+    issues: list[ValidationIssue] = []
     flags = _reserved_colorimetry(final) - _reserved_colorimetry(original)
     if flags:
-        raise ValueError(f"CTA-861.7 reserves colorimetry bit MD{min(flags)}. Save new flags as an offline draft.")
+        for bit in sorted(flags):
+            issues.append(ValidationIssue(
+                code="reserved_colorimetry_md",
+                tier="structural_integrity",
+                scope=scope,
+                message=f"CTA-861.7 reserves colorimetry bit MD{bit}. Clear this bit or save as an offline draft.",
+                remediation=f"Clear colorimetry metadata bit MD{bit}.",
+            ))
     if repeats := _repeated_video_entries(final) - _repeated_video_entries(original):
-        tag, vic = min(repeats)
-        kind = "regular" if tag == 2 else "4:2:0-only"
-        raise ValueError(f"Repeated CTA VIC {vic} in one {kind} TV resolution list requires an offline draft")
-    _check_adaptive_data(original, final)
+        for (tag, vic), count in sorted(repeats.items()):
+            kind = "regular" if tag == 2 else "4:2:0-only"
+            issues.append(ValidationIssue(
+                code="repeated_cta_vic",
+                tier="spec_profile",
+                scope=scope,
+                message=(
+                    f"Repeated {_vic_text(vic)} ({count} extra) in one {kind} TV resolution list. "
+                    "Consider removing the duplicate entry."
+                ),
+                remediation=f"Remove duplicate {_vic_text(vic)} entries from the {kind} Video Data Block.",
+            ))
+    try:
+        _check_adaptive_data(original, final)
+    except ValueError as exc:
+        issues.append(ValidationIssue(
+            code="adaptive_sync_trailing_bytes",
+            tier="structural_integrity",
+            scope=scope,
+            message=str(exc),
+            remediation="Preserve the original Adaptive-Sync trailing bytes or save as an offline draft.",
+        ))
     if _unsupported_cta_collections(final) - _unsupported_cta_collections(original):
-        raise ValueError("Unsupported DisplayID CTA collection header. Keep the original record or repair it.")
-    # An inherited invalid PNP field is no longer the same device ID after a product edit.
-    if (original.raw[10:12] != final.raw[10:12]
-            and (final.raw[8] & 128 or not final.base.manufacturer_id.isalpha())):
-        raise ValueError("A device ID with a reserved bit or nonletter manufacturer codes requires an offline draft")
-    issues = declaration_issues(final, original=original, activation=activation)
-    added = Counter(issues) - Counter(declaration_issues(original))
-    if added:
-        raise ValueError(next(iter(added)))
+        issues.append(ValidationIssue(
+            code="unsupported_displayid_cta_header",
+            tier="structural_integrity",
+            scope=scope,
+            message="Unsupported DisplayID CTA collection header. Keep the original record or repair it.",
+            remediation="Set the DisplayID 0x81 wrapper revision byte to 0 or revert the change.",
+        ))
+    if original.raw[10:12] != final.raw[10:12] and (final.raw[8] & 128 or not final.base.manufacturer_id.isalpha()):
+        is_reserved_bit = bool(final.raw[8] & 128)
+        issues.append(ValidationIssue(
+            code="invalid_pnp_id",
+            tier="structural_integrity",
+            scope=scope,
+            message=(
+                f"Device manufacturer ID '{final.base.manufacturer_id}' uses "
+                f"{'a reserved bit (high bit in byte 8)' if is_reserved_bit else 'nonletter characters'}."
+            ),
+            location="Base block bytes 8-11",
+            remediation="Use three ASCII letters A-Z and clear byte 8 bit 7.",
+        ))
+    final_entries = _format_declaration_entries(final, original=original, activation=activation)
+    final_counts = Counter(msg for msg, _ in final_entries)
+    prior_counts = Counter(declaration_issues(original))
+    remaining = final_counts - prior_counts
+    emitted: Counter[str] = Counter()
+    for message, loc in final_entries:
+        if emitted[message] >= remaining.get(message, 0):
+            continue
+        emitted[message] += 1
+        code, is_profile, remediation = _declaration_tier(message)
+        issues.append(ValidationIssue(
+            code=code,
+            tier="spec_profile" if is_profile else "structural_integrity",
+            scope=scope,
+            message=message,
+            location=loc,
+            remediation=remediation,
+        ))
+    return issues
+
+
+def check_declarations(original: EdidData, final: EdidData, *, activation: bool = False) -> None:
+    """Preserve existing quirks, but do not create or multiply them."""
+    issues = declaration_report_issues(
+        original, final, activation=activation, scope="activation" if activation else "export",
+    )
+    blocking = [
+        issue.message
+        for issue in issues
+        if issue.tier in ("structural_integrity", "hardware_safety", "trial_confirmable")
+    ]
+    if blocking:
+        raise ValueError("\n".join(blocking))
 
 
 def _same_audio_profile(new: ShortAudioDescriptor, old: ShortAudioDescriptor) -> bool:
@@ -1187,6 +1661,7 @@ class _Claims:
     legacy_cta: set[tuple[int, int, bytes, bytes | None]] = field(default_factory=set)
     legacy_after_vision: tuple[int, ...] = ()
     last_vision_low_latency: bool = False
+    mdelta_cleared: bool = False
 
     def linux_speaker_issues(self, document: EdidData, original: EdidData | None = None) -> set[str]:
         mask = self.flags.get("speaker allocation in the first Linux block", 0)
@@ -1244,7 +1719,8 @@ class _Claims:
             self.flag("HDMI Forum features", data[5] | ((data[6] & 8) << 8) |
                       ((data[7] & ~0x20) << 16) | ((data[10] & 0x30) << 24))
             if (value.vrr_enabled or value.cinema_vrr or value.qms) and not value.m_delta:
-                self.flag("HDMI VRR without the MDelta rate-of-change preference", 1)
+                # D3.17: MDelta is an advisory frame-rate-change preference, not a hard blocker.
+                self.mdelta_cleared = True
         elif isinstance(value, HdmiVsdb):
             self.addresses.add(value.source_physical_address)
             data = p.ljust(8, b"\0")
@@ -1462,78 +1938,317 @@ def drm_tile(document: EdidData) -> tuple[bytes, bool] | None:
     return (selected, single_monitor) if selected is not None else None
 
 
+def _vision_diff_text(vision: DolbyVisionVsdb, originals: list[DolbyVisionVsdb]) -> str:
+    a = vision.profile
+    if not originals:
+        return f"Dolby Vision version {vision.version} is absent from the original display"
+    if a is None:
+        return f"Dolby Vision version {vision.version} payload differs from the original display"
+    diffs: list[str] = []
+    for source in originals:
+        b = source.profile
+        if b is None:
+            continue
+        if a.target_min_nits != b.target_min_nits:
+            diffs.append(f"min nits {a.target_min_nits} vs original {b.target_min_nits}")
+        if a.target_max_nits != b.target_max_nits:
+            diffs.append(f"max nits {a.target_max_nits} vs original {b.target_max_nits}")
+        if a.rgb_444_depth not in (0, b.rgb_444_depth):
+            diffs.append(f"RGB 4:4:4 depth {a.rgb_444_depth} vs original {b.rgb_444_depth}")
+        if diffs:
+            break
+    detail = f" ({'; '.join(diffs)})" if diffs else ""
+    return (
+        f"Dolby Vision version {vision.version} capabilities differ from or exceed "
+        f"the original display profile{detail}"
+    )
+
+
+def _amd_diff_text(amd: AmdVsdb, originals: list[AmdVsdb]) -> str:
+    same = [s for s in originals if s.version == amd.version]
+    if not same:
+        return f"AMD FreeSync VSDB version {amd.version} is absent from the original display"
+    prior = same[0]
+    parts = [
+        f"requested {amd.min_refresh_rate_hz}–{amd.max_refresh_rate_hz} Hz "
+        f"(original {prior.min_refresh_rate_hz}–{prior.max_refresh_rate_hz} Hz)"
+    ]
+    if amd.version == 3 and amd.legacy_max_refresh_rate_hz != prior.legacy_max_refresh_rate_hz:
+        parts.append(
+            f"legacy max {amd.legacy_max_refresh_rate_hz} Hz vs original {prior.legacy_max_refresh_rate_hz} Hz"
+        )
+    if amd.freesync_supported != prior.freesync_supported:
+        parts.append(f"enabled={amd.freesync_supported} vs original {prior.freesync_supported}")
+    return (
+        f"AMD display features (FreeSync v{amd.version}) exceed "
+        f"the original display profile ({'; '.join(parts)})"
+    )
+
+
+def _range_summary(span: DisplayIdRange) -> str:
+    h_part = (
+        f", H {span.min_h_khz:g}–{span.max_h_khz:g} kHz"
+        if span.min_h_khz is not None and span.max_h_khz is not None
+        else ""
+    )
+    return f"{span.min_clock_khz / 1000:g}–{span.max_clock_khz / 1000:g} MHz, {span.min_hz}–{span.max_hz} Hz{h_part}"
+
+
+def check_hardware_claims_report(
+    original: EdidData, final: EdidData, *, scope: ValidationScope = "activation",
+) -> list[ValidationIssue]:
+    """Collect structured hardware-claim mismatches and advisory tweaks."""
+    issues: list[ValidationIssue] = []
+    old_nd, new_nd = _drm_non_desktop(original), _drm_non_desktop(final)
+    if old_nd != new_nd:
+        # D3.17: Allow toggling Linux non-desktop via explicit trial-confirmable opt-in.
+        issues.append(ValidationIssue(
+            code="linux_non_desktop_changed",
+            tier="trial_confirmable",
+            scope=scope,
+            message=(
+                f"Linux non-desktop designation changed from {old_nd} to {new_nd} "
+                "(Microsoft Display VSDB or DisplayID product type 7/8). "
+                "Confirm explicitly for a supervised timed trial and verify desktop/VR headset routing."
+            ),
+            remediation="Revert the Microsoft Display VSDB or DisplayID product type if unintended.",
+            confirmable_for_trial=True,
+        ))
+    old_mso, new_mso = drm_mso(original), drm_mso(final)
+    if old_mso[1] != new_mso[1]:
+        issues.append(ValidationIssue(
+            code="edp_mso_overlap_changed",
+            tier="hardware_safety",
+            scope=scope,
+            message=(
+                f"Changing the Linux eDP multi-SST pixel overlap from {old_mso[1]} px to {new_mso[1]} px "
+                "requires offline editing."
+            ),
+            remediation="Restore the original DisplayID VESA MSO overlap value.",
+        ))
+    if original.raw[20] & 128 and original.base.edid_revision < 3 and original.raw[20] != final.raw[20]:
+        issues.append(ValidationIssue(
+            code="legacy_digital_input_changed",
+            tier="hardware_safety",
+            scope=scope,
+            message=(
+                f"Changing the digital input byte before EDID 1.3 "
+                f"(0x{original.raw[20]:02X} → 0x{final.raw[20]:02X}) requires offline editing."
+            ),
+            location="Base block byte 20",
+            remediation="Restore base block byte 20 to match the original display.",
+        ))
+    issues.extend(_check_profiles_report(original, final, _Claims.read(original), _Claims.read(final), scope=scope))
+    if _unsupported_cta_collections(original):
+        issues.extend(_check_profiles_report(
+            original, final,
+            _Claims.read(original, supported_only=True),
+            _Claims.read(final, supported_only=True),
+            scope=scope,
+        ))
+    return issues
+
+
 def check_hardware_claims(original: EdidData, final: EdidData) -> None:
     """Reject new signal formats or device identities without original evidence."""
-    if _drm_non_desktop(original) != _drm_non_desktop(final):
-        raise ValueError("Changing the display's Linux non-desktop designation requires offline editing")
-    if drm_mso(original)[1] != drm_mso(final)[1]:
-        raise ValueError("Changing the Linux eDP multi-SST pixel overlap requires offline editing")
-    if original.raw[20] & 128 and original.base.edid_revision < 3 and original.raw[20] != final.raw[20]:
-        raise ValueError("Changing the digital input byte before EDID 1.3 requires offline editing")
-    _check_profiles(original, final, _Claims.read(original), _Claims.read(final))
-    if _unsupported_cta_collections(original):
-        # Check the Linux-visible order above, including opaque vendor sequences.
-        # Also require independent evidence for claims promoted out of unknown
-        # wrappers. Do not renumber the SVDs or change which fields Linux reads.
-        _check_profiles(original, final, _Claims.read(original, supported_only=True),
-                        _Claims.read(final, supported_only=True))
+    issues = check_hardware_claims_report(original, final, scope="activation")
+    blocking = [
+        issue.message
+        for issue in issues
+        if issue.tier in ("structural_integrity", "hardware_safety", "trial_confirmable")
+    ]
+    if blocking:
+        raise ValueError("\n".join(blocking))
 
 
-def _check_profiles(original: EdidData, final: EdidData, old: _Claims, new: _Claims) -> None:
+def _check_profiles_report(
+    original: EdidData,
+    final: EdidData,
+    old: _Claims,
+    new: _Claims,
+    *,
+    scope: ValidationScope = "activation",
+) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
+
+    def add(
+        code: str,
+        message: str,
+        *,
+        tier: str = "hardware_safety",
+        location: str = "",
+        remediation: str = "",
+        confirmable: bool = False,
+    ) -> None:
+        issues.append(ValidationIssue(
+            code=code,
+            tier=tier,  # type: ignore[arg-type]
+            scope=scope,
+            message=message,
+            location=location,
+            remediation=remediation,
+            confirmable_for_trial=confirmable,
+        ))
+
+    if new.mdelta_cleared and not old.mdelta_cleared:
+        add(
+            "hdmi_vrr_mdelta_cleared",
+            "HDMI Forum MDelta rate-of-change preference is cleared while VRR/CinemaVRR/QMS is enabled. "
+            "MDelta is advisory; test frame-rate transitions for flicker before persisting.",
+            tier="advisory",
+            remediation="Re-enable MDelta in the HF-VSDB/SCDB if you see VRR brightness flicker.",
+        )
     if (original.raw[20] & 128 and original.base.edid_revision >= 4
             and (final.raw[20] & 15) not in (0, original.raw[20] & 15)):
-        raise ValueError("Digital interface differs from the target display")
+        old_if = _DIGITAL_INTERFACE_NAMES.get(original.raw[20] & 15, f"code {original.raw[20] & 15}")
+        new_if = _DIGITAL_INTERFACE_NAMES.get(final.raw[20] & 15, f"code {final.raw[20] & 15}")
+        add(
+            "digital_interface_mismatch",
+            f"Digital interface differs from the target display (requested {new_if}, original {old_if}).",
+            location="Base block byte 20",
+            remediation=f"Restore digital interface to {old_if} or undefined.",
+        )
     if not original.raw[20] & 128 and (original.raw[20] ^ final.raw[20]) & 0x70:
-        raise ValueError("Analog voltage or blanking differs from the target display")
-    # The first PIDB supplies the display name. Later records must not
-    # introduce a new identifier even when a duplicate was already present.
+        add(
+            "analog_signal_mismatch",
+            f"Analog voltage or blanking setup differs from the target display "
+            f"(byte 20: 0x{final.raw[20]:02X} vs original 0x{original.raw[20]:02X}).",
+            location="Base block byte 20",
+            remediation="Restore base block byte 20 voltage/setup bits.",
+        )
     product = final.product_information
     if new.product_ids - old.product_ids or (
         product and (not original.product_information or product.identifier != original.product_information.identifier)
     ):
-        raise ValueError("CTA product identifier differs from the target")
-    if new.identities - old.identities:
-        raise ValueError("DisplayID product identity differs from the target")
-    check_cid_match(original, final)
-    if new.addresses - old.addresses:
-        raise ValueError("HDMI physical address differs from the target")
-    if added := new.linux_speaker_issues(final, original) - old.linux_speaker_issues(original):
-        raise ValueError(f"The first Linux block has no usable speaker positions. {min(added)}")
+        old_id = original.product_information.identifier if original.product_information else "none"
+        new_id = product.identifier if product else ", ".join(sorted(new.product_ids - old.product_ids))
+        add(
+            "cta_product_id_mismatch",
+            f"CTA product identifier differs from the target (requested {new_id}, original {old_id}).",
+            remediation="Keep the original CTA Product Information identifier.",
+        )
+    if new_ident := new.identities - old.identities:
+        add(
+            "displayid_identity_mismatch",
+            f"DisplayID product identity differs from the target "
+            f"(new: {sorted(new_ident)}, original: {sorted(old.identities) or 'none'}).",
+            remediation="Restore the original DisplayID product identity record.",
+        )
+    try:
+        check_cid_match(original, final)
+    except ValueError as exc:
+        add("cid_manufacturer_mismatch", str(exc), remediation="Match the original CID manufacturer ID.")
+    if new_addr := new.addresses - old.addresses:
+        add(
+            "hdmi_physical_address_mismatch",
+            f"HDMI physical address differs from the target "
+            f"(requested {', '.join(sorted(new_addr))}, original {', '.join(sorted(old.addresses)) or 'none'}).",
+            remediation="Restore the original HDMI VSDB physical address.",
+        )
+    if added_spk := new.linux_speaker_issues(final, original) - old.linux_speaker_issues(original):
+        add(
+            "linux_speaker_block_empty",
+            f"The first Linux block has no usable speaker positions. {min(added_spk)}",
+            remediation="Add a nonempty Speaker Allocation Data Block in the first CTA block.",
+        )
     for name, bits in new.flags.items():
-        if bits & ~old.flags.get(name, 0):
-            raise ValueError(f"Original display does not advertise the requested {name}")
-    if new.panel_profiles - old.panel_profiles:
-        raise ValueError("Original display does not advertise this DisplayID 2.x panel profile (scan, speakers, "
-                         "native pixel counts and colors)")
+        old_bits = old.flags.get(name, 0)
+        added_bits = bits & ~old_bits
+        if added_bits:
+            decoded = _decode_flag_diff(name, added_bits, old_bits, bits)
+            add(
+                f"capability_flag:{name}",
+                f"Original display does not advertise the requested {decoded}.",
+                remediation="Revert the newly enabled feature flag or save as an offline draft.",
+            )
+    if new_panels := new.panel_profiles - old.panel_profiles:
+        features, w, h, chrom = sorted(new_panels)[0]
+        scan = "non-standard scan" if features & 3 else "normal scan"
+        coords = "CIE 1976 u'v'" if features & 0x40 else "CIE 1931 xy"
+        speakers = "no integrated speakers" if features & 0x04 else "integrated speakers"
+        add(
+            "displayid_panel_profile_mismatch",
+            f"Original display does not advertise this DisplayID 2.x panel profile "
+            f"({w}×{h}, {scan}, {coords}, {speakers}, chromaticity {chrom}).",
+            remediation="Restore the original DisplayID 2.x display parameters.",
+        )
     previous, requested = cta_420_vics(original), cta_420_vics(final)
-    if new.half - old.half or requested - previous:
-        raise ValueError("4:2:0 advertised for a video mode without original 4:2:0 support")
+    if added_half := (new.half - old.half) | (requested - previous):
+        labels = ", ".join(_vic_text(v) for v in sorted(added_half))
+        add(
+            "cta_420_unsupported",
+            f"4:2:0 advertised for video mode(s) without original 4:2:0 support: {labels}.",
+            remediation="Remove the new 4:2:0 map/block entry for those VICs.",
+        )
     if previous and not requested and any(i.ycbcr420 for i in new.interfaces):
-        raise ValueError("Cannot verify 4:2:0 support beyond the original CTA timing set")
-    # Permit a repair to the display's advertised set and preserve any
-    # inherited interpretation, but never add a new unsupported DRM mode.
-    if new.drm_half - previous - old.drm_half:
-        raise ValueError("Linux DRM would enable 4:2:0 for an unsupported video mode")
-    if new.stereo - old.stereo:
-        raise ValueError("HDMI 3D structure exceeds the original support for a video mode")
-    if (new.drm_stereo - old.drm_stereo).difference(old.stereo):
-        raise ValueError("Linux DRM would enable HDMI 3D for an unsupported video mode")
-    if new.video_format_420 - old.video_format_420:
-        raise ValueError("Original display does not advertise 4:2:0 for this timing")
-    if (old.half - old.full).intersection(new.full):
-        raise ValueError("The original display advertises this video mode only in 4:2:0")
-    if new.dynamic_hdr - old.dynamic_hdr:
-        raise ValueError("New dynamic HDR metadata is not supported by the original display")
+        add(
+            "displayid_420_unverified",
+            "Cannot verify DisplayID 4:2:0 support beyond the original CTA timing set.",
+            remediation="Retain the CTA 4:2:0 restriction or clear DisplayID interface 4:2:0 support.",
+        )
+    if added_drm_half := new.drm_half - previous - old.drm_half:
+        labels = ", ".join(_vic_text(v) for v in sorted(added_drm_half))
+        add(
+            "drm_420_unsupported",
+            f"Linux DRM would enable 4:2:0 for unsupported video mode(s): {labels}.",
+            remediation="Adjust the 4:2:0 capability map order so DRM maps only supported VICs.",
+        )
+    if added_stereo := new.stereo - old.stereo:
+        parts = [
+            f"{_vic_text(vic)} {_HDMI_3D_STRUCTURE_NAMES.get(struct, f'structure {struct}')} (detail {detail})"
+            for vic, struct, detail in sorted(added_stereo)
+        ]
+        add(
+            "hdmi_3d_unsupported",
+            f"HDMI 3D structure exceeds original support: {', '.join(parts)}.",
+            remediation="Remove the newly added HDMI 3D structure entries.",
+        )
+    if added_drm_stereo := (new.drm_stereo - old.drm_stereo).difference(old.stereo):
+        parts = [
+            f"{_vic_text(vic)} {_HDMI_3D_STRUCTURE_NAMES.get(struct, f'structure {struct}')} (detail {detail})"
+            for vic, struct, detail in sorted(added_drm_stereo)
+        ]
+        add(
+            "drm_3d_unsupported",
+            f"Linux DRM would enable HDMI 3D for unsupported video mode(s): {', '.join(parts)}.",
+            remediation="Check the first 16 SVD positions referenced by the HDMI VSDB 3D mask.",
+        )
+    if added_vfdb := new.video_format_420 - old.video_format_420:
+        pairs = ", ".join(f"RID {rid} @ {rate} Hz" for rid, rate in sorted(added_vfdb))
+        add(
+            "vfdb_420_unsupported",
+            f"Original display does not advertise 4:2:0 for video format(s): {pairs}.",
+            remediation="Clear the 4:2:0 flag on the Video Format Data Block or remove the added format.",
+        )
+    if promoted_420 := (old.half - old.full).intersection(new.full):
+        labels = ", ".join(_vic_text(v) for v in sorted(promoted_420))
+        add(
+            "cta_420_only_promoted",
+            f"The original display advertises {labels} only in 4:2:0, not full-rate RGB/4:4:4.",
+            remediation="Move the VIC back to the 4:2:0-only Video Data Block.",
+        )
+    if added_dhdr := new.dynamic_hdr - old.dynamic_hdr:
+        types = ", ".join(f"type 0x{code:04X}" for code, _ in sorted(added_dhdr))
+        add(
+            "dynamic_hdr_unsupported",
+            f"New dynamic HDR metadata ({types}) is not supported by the original display.",
+            remediation="Restore the original HDR Dynamic Metadata Data Block.",
+        )
     if new.video_suffixes - old.video_suffixes or any(
         suffix and old.first_video_suffix.get(tag) != suffix for tag, suffix in new.first_video_suffix.items()
     ):
-        raise ValueError("Cannot verify new trailing bytes in CTA video capability or colorimetry data")
+        add(
+            "cta_video_suffix_unverified",
+            "Cannot verify new trailing bytes in CTA video capability or colorimetry data.",
+            remediation="Preserve the original trailing bytes or save as an offline draft.",
+        )
     for amd in new.amd:
         if not any(_amd_subset(amd, source) for source in old.amd):
-            raise ValueError("AMD display features differ from or exceed the original display profile")
-    # Amlogic U-Boot decodes CTA length 0x19 as v0 and overwrites one
-    # profile across versions. Keep the sequence for first/last readers
-    # when this opaque layout occurs, or remove Dolby Vision altogether.
+            add(
+                "amd_freesync_exceeded",
+                _amd_diff_text(amd, old.amd),
+                remediation="Keep the AMD FreeSync range and flags within the original advertisement.",
+            )
     check_vision_order = bool(new.vision_order) and any(
         v.version == 0 and v.profile is None and len(v.raw_payload) == 24 for v in old.vision_order
     )
@@ -1544,77 +2259,174 @@ def _check_profiles(original: EdidData, final: EdidData, old: _Claims, new: _Cla
             for current, prior in zip(new.vision_order, old.vision_order, strict=True)
         )
     ):
-        raise ValueError("Cannot verify a changed Dolby Vision sequence containing a long v0 record")
+        add(
+            "dolby_vision_long_v0_order",
+            "Cannot verify a changed Dolby Vision sequence containing a long v0 record. "
+            "Restore the original Dolby Vision block order, or remove Dolby Vision altogether.",
+            remediation="Keep the original Dolby Vision sequence unchanged, or remove Dolby Vision altogether.",
+        )
     if not new.retains_opaque_order(old) or new.first_vendor.items() - old.first_vendor.items():
-        raise ValueError("Cannot verify the changed vendor-specific data or device record against the original display")
+        add(
+            "vendor_data_unverified",
+            "Cannot verify the changed vendor-specific data or device record against the original display.",
+            remediation="Preserve the original vendor block bytes and order, or save as an offline draft.",
+        )
     if new.legacy_cta - old.legacy_cta:
-        raise ValueError("Cannot verify a change to legacy CTA data before or overlapping detailed timings")
-    # Any visible legacy prefix after the last known profile could overwrite
-    # it. Without decoding private data, only a retained suffix of that list
-    # cannot expose an earlier legacy selector. A known low-latency profile
-    # must also keep every possible later override.
+        add(
+            "legacy_cta_changed",
+            "Cannot verify a change to legacy CTA data before or overlapping detailed timings.",
+            remediation="Restore the original legacy CTA extension bytes.",
+        )
     tail = new.legacy_after_vision
     if tail and old.legacy_after_vision[-len(tail):] != tail:
-        raise ValueError("Cannot verify a newly exposed legacy CTA record after a Dolby Vision change")
+        add(
+            "dolby_vision_legacy_tail",
+            "Cannot verify a newly exposed legacy CTA record after a Dolby Vision change.",
+            remediation="Keep the original order of CTA blocks after the Dolby Vision VSDB.",
+        )
     if new.last_vision_low_latency and (not old.last_vision_low_latency or tail != old.legacy_after_vision):
-        raise ValueError("Cannot verify Dolby Vision low latency in the last eligible CTA block")
+        add(
+            "dolby_vision_low_latency_changed",
+            "Cannot verify Dolby Vision low latency in the last eligible CTA block.",
+            remediation="Restore the original Dolby Vision block placement and low-latency bit.",
+        )
     if new.opaque_displayid - old.opaque_displayid:
-        raise ValueError("Cannot verify a changed DisplayID record against the original display")
-    if (tile := drm_tile(final)) is not None and tile != drm_tile(original):
-        raise ValueError("Changing the tile topology selected by Linux DRM requires offline editing")
+        tags = ", ".join(f"0x{tag:02X}" for tag, _, _ in sorted(new.opaque_displayid - old.opaque_displayid))
+        add(
+            "opaque_displayid_changed",
+            f"Cannot verify changed DisplayID record (opaque tag(s) {tags}) against the original display.",
+            remediation="Preserve the original DisplayID record bytes or save as an offline draft.",
+        )
+    old_tile, new_tile = drm_tile(original), drm_tile(final)
+    if new_tile is not None and new_tile != old_tile:
+        # D3.17: Editing tile topology requires explicit trial-confirmable opt-in.
+        old_grid = f"{(old_tile[0][1] >> 4) + 1}×{(old_tile[0][1] & 15) + 1}" if old_tile else "none"
+        new_grid = f"{(new_tile[0][1] >> 4) + 1}×{(new_tile[0][1] & 15) + 1}"
+        add(
+            "displayid_tile_topology_changed",
+            f"DisplayID tile topology selected by Linux DRM changed (grid {old_grid} → {new_grid}). "
+            "Confirm explicitly for a supervised timed trial and verify multi-tile monitor stitching.",
+            tier="trial_confirmable",
+            remediation="Restore the original tile topology if the desktop splits into separate tiles.",
+            confirmable=True,
+        )
     if new.room_count > old.room_count or new.speakers - old.speakers:
-        raise ValueError("Speaker configuration exceeds the original display profile")
+        detail = []
+        if new.room_count > old.room_count:
+            detail.append(f"room speaker count {new.room_count} > original {old.room_count}")
+        if added_locs := new.speakers - old.speakers:
+            detail.append(f"new speaker location(s) {sorted(added_locs)}")
+        add(
+            "speaker_config_exceeded",
+            f"Speaker configuration exceeds the original display profile ({'; '.join(detail)}).",
+            remediation="Keep speaker count and active speaker locations within the original configuration.",
+        )
     for index, device in enumerate(new.devices):
-        # CTA-861-I §7.6. An ignored DDDB cannot authorize a wider first device record.
         device_sources = old.devices if index else old.devices[:1]
         if device not in device_sources and not any(_device_subset(device, source) for source in device_sources):
-            raise ValueError("VESA display device exceeds the original display profile")
+            add(
+                "vesa_dddb_exceeded",
+                f"VESA display device descriptor exceeds the original display profile "
+                f"(clock {device.min_clock_mhz}–{device.max_clock_mhz} MHz, "
+                f"input depth {device.interface_bit_depth}-bit, panel depth {device.display_bit_depth}-bit).",
+                remediation="Restore the original VESA Display Device Data Block fields.",
+            )
     for version, profiles in new.vision.items():
-        # CTA-861-I section 7.6. Each known version has its own first effective profile.
         originals = old.vision.get(version, [])
         for index, vision in enumerate(profiles):
             candidates = originals if index else originals[:1]
             if not any(_vision_subset(vision, source) for source in candidates):
-                raise ValueError("Dolby Vision capabilities differ from or exceed the original display profile")
+                add(
+                    "dolby_vision_exceeded",
+                    _vision_diff_text(vision, candidates),
+                    remediation="Keep Dolby Vision fields within the original advertised profile.",
+                )
     for frames in new.frames:
         if not any(_frames_subset(frames, source) for source in old.frames):
-            raise ValueError("InfoFrame capabilities exceed the original display profile")
+            add(
+                "infoframe_exceeded",
+                f"InfoFrame capabilities exceed the original display profile "
+                f"(additional VSIFs: {frames.additional_vsifs}).",
+                remediation="Restore the original InfoFrame Data Block entries.",
+            )
     for index, streams in enumerate(new.multistream):
-        # CTA-861-I §7.6 applies the same first-block rule to the HDMI ADB.
         sources = old.multistream if index else old.multistream[:1]
         if not any(_multistream_subset(streams, source) for source in sources):
-            raise ValueError("HDMI audio streams exceed the original display profile")
+            add(
+                "hdmi_audio_exceeded",
+                f"HDMI audio streams exceed the original display profile (max streams: {streams.max_streams}).",
+                remediation="Keep HDMI Audio Data Block streams and descriptors within the original profile.",
+            )
     for descriptor in new.audio:
         if not any(_same_audio_profile(descriptor, source) for source in old.audio):
-            raise ValueError(f"Audio format {descriptor.format_code} exceeds the original display profile")
+            reason = _audio_exceed_reason(descriptor, old.audio)
+            add(
+                "cta_audio_exceeded",
+                f"Audio format {descriptor.format_code} exceeds the original display profile "
+                f"({_audio_codec_name(descriptor)}: {reason}).",
+                remediation="Keep audio channels, rates, bit depths, and bitrates within the original descriptor.",
+            )
     for interface in new.interfaces:
         if not any(_interface_subset(interface, source) for source in old.interfaces):
-            raise ValueError("DisplayID interface capabilities exceed the original display profile")
+            add(
+                "displayid_interface_exceeded",
+                f"DisplayID interface capabilities exceed the original display profile "
+                f"(RGB {interface.rgb}, 4:4:4 {interface.ycbcr444}, "
+                f"4:2:2 {interface.ycbcr422}, 4:2:0 {interface.ycbcr420}).",
+                remediation="Keep DisplayID interface depths and color/EOTF flags within the original profile.",
+            )
     for levels in new.luminance:
         if not levels.supported_by(old.luminance):
             kind = "native luminance" if levels.mode is not None else "SDR brightness"
-            raise ValueError(f"DisplayID {kind} exceeds the original display profile")
-    if _sdr_conflicts(new.luminance) - _sdr_conflicts(old.luminance):
-        raise ValueError("DisplayID SDR brightness conflicts with the panel's native luminance")
+            add(
+                "displayid_luminance_exceeded",
+                f"DisplayID {kind} ({levels.minimum}–{levels.full}/{levels.peak} cd/m²) "
+                "exceeds the original display profile.",
+                remediation="Keep luminance values within the original display's range.",
+            )
+    if conflicts := _sdr_conflicts(new.luminance) - _sdr_conflicts(old.luminance):
+        label, value, limit = sorted(conflicts)[0]
+        add(
+            "displayid_sdr_native_conflict",
+            f"DisplayID SDR brightness conflicts with the panel's native luminance "
+            f"({label} {value:g} cd/m² vs native limit {limit:g} cd/m²).",
+            remediation="Adjust SDR brightness bounds so they sit within the native luminance range.",
+        )
     for span in new.ranges:
         if span not in old.ranges and not any(_within(span, source) for source in old.ranges):
-            raise ValueError("DisplayID timing range exceeds the original display profile")
+            prior_text = "; ".join(_range_summary(s) for s in old.ranges) or "none"
+            add(
+                "displayid_range_exceeded",
+                f"DisplayID timing range ({_range_summary(span)}) exceeds the original display profile ({prior_text}).",
+                remediation="Narrow the DisplayID timing range to fit within the original range.",
+            )
     for band in new.adaptive:
         if band not in old.adaptive and not any(_adaptive_subset(band, source) for source in old.adaptive):
-            raise ValueError("DisplayID adaptive sync exceeds the original display profile")
+            prior_text = "; ".join(f"{b.min_hz}–{b.max_hz} Hz" for b in old.adaptive) or "none"
+            add(
+                "displayid_adaptive_sync_exceeded",
+                f"DisplayID adaptive sync ({band.min_hz}–{band.max_hz} Hz) exceeds the original display profile "
+                f"({prior_text}).",
+                remediation="Keep Adaptive-Sync refresh bounds and flags within the original descriptor.",
+            )
+    return issues
 
 
 def _in_range(s: Signal, span: DisplayIdRange, previous: DisplayIdRange | None = None) -> bool:
     vblank = s.v_blanking // (2 if s.interlaced else 1)
+    min_v_ok = not span.min_hz or rate_within_integer_bounds(s.floor_hz, s.floor_hz, span.min_hz, float("inf"))
+    max_v_ok = not span.max_hz or rate_within_integer_bounds(s.ceiling_hz, s.ceiling_hz, 0.0, span.max_hz)
+    min_h_ok = not span.min_h_khz or h_rate_within_integer_bounds(s.h_rate_khz, span.min_h_khz, float("inf"))
+    max_h_ok = not span.max_h_khz or h_rate_within_integer_bounds(s.h_rate_khz, 0.0, span.max_h_khz)
     checks = (
         ("min_clock_khz", s.pixel_clock_khz >= span.min_clock_khz),
         ("max_clock_khz", s.pixel_clock_khz <= span.max_clock_khz),
-        # Match the E-EDID safety policy for edited limits, including nominal CTA rates.
-        ("min_hz", s.floor_hz >= span.min_hz),
-        ("max_hz", s.ceiling_hz <= span.max_hz),
+        # Match the E-EDID nominal integer rounding policy (D3.2).
+        ("min_hz", min_v_ok),
+        ("max_hz", max_v_ok),
         ("interlaced", not s.interlaced or span.interlaced is True),
-        ("min_h_khz", not span.min_h_khz or s.h_rate_khz >= span.min_h_khz),
-        ("max_h_khz", not span.max_h_khz or s.h_rate_khz <= span.max_h_khz),
+        ("min_h_khz", min_h_ok),
+        ("max_h_khz", max_h_ok),
         ("min_h_blank", s.h_blanking >= (span.min_h_blank or 0)),
         ("min_v_blank", vblank >= (span.min_v_blank or 0)),
     )
@@ -1622,15 +2434,49 @@ def _in_range(s: Signal, span: DisplayIdRange, previous: DisplayIdRange | None =
 
 
 def timing_ranges(document: EdidData) -> list[DisplayIdRange]:
-    """Static DisplayID 1.x ranges. Dynamic 2.x ranges describe adaptive operation."""
-    return [r for e in document.extensions if isinstance(e.decoded, DisplayIdBlock) and e.decoded.version_major == 1
-            for r in e.decoded.timing_ranges if r.min_h_khz is not None]
+    """Static DisplayID 1.x ranges, or DisplayID 2.x 0x25 bounds when no base 0xFD exists."""
+    static = [
+        r for e in document.extensions if isinstance(e.decoded, DisplayIdBlock) and e.decoded.version_major == 1
+        for r in e.decoded.timing_ranges if r.min_h_khz is not None
+    ]
+    if static or document.base.display_range_limits is not None:
+        return static
+    return [
+        r for e in document.extensions if isinstance(e.decoded, DisplayIdBlock) and e.decoded.version_major == 2
+        for r in e.decoded.timing_ranges if r.min_h_khz is None and r.max_clock_khz > 0
+    ]
+
+
+def _range_mismatch_reasons(s: Signal, span: DisplayIdRange, *, added: bool) -> list[str]:
+    vblank = s.v_blanking // (2 if s.interlaced else 1)
+    reasons: list[str] = []
+    if s.pixel_clock_khz < span.min_clock_khz:
+        reasons.append(f"clock {float(s.pixel_clock_khz) / 1000:.3f} MHz < min {span.min_clock_khz / 1000:g} MHz")
+    if s.pixel_clock_khz > span.max_clock_khz:
+        reasons.append(f"clock {float(s.pixel_clock_khz) / 1000:.3f} MHz > max {span.max_clock_khz / 1000:g} MHz")
+    if span.min_hz and not rate_within_integer_bounds(s.floor_hz, s.floor_hz, span.min_hz, float("inf")):
+        reasons.append(f"vertical {s.floor_hz:.3f} Hz < min {span.min_hz} Hz")
+    if span.max_hz and not rate_within_integer_bounds(s.ceiling_hz, s.ceiling_hz, 0.0, span.max_hz):
+        reasons.append(f"vertical {s.ceiling_hz:.3f} Hz > max {span.max_hz} Hz")
+    if s.interlaced and span.interlaced is not True:
+        reasons.append("interlaced timing is not allowed by this range")
+    if span.min_h_khz and not h_rate_within_integer_bounds(s.h_rate_khz, span.min_h_khz, float("inf")):
+        reasons.append(f"horizontal {s.h_rate_khz:.3f} kHz < min {span.min_h_khz:g} kHz")
+    if span.max_h_khz and not h_rate_within_integer_bounds(s.h_rate_khz, 0.0, span.max_h_khz):
+        reasons.append(f"horizontal {s.h_rate_khz:.3f} kHz > max {span.max_h_khz:g} kHz")
+    if s.h_blanking < (span.min_h_blank or 0):
+        reasons.append(f"H blanking {s.h_blanking} px < min {span.min_h_blank} px")
+    if vblank < (span.min_v_blank or 0):
+        reasons.append(f"V blanking {vblank} lines < min {span.min_v_blank} lines")
+    if added and span.discrete:
+        reasons.append("range is marked discrete (supports only separately listed timings)")
+    return reasons
 
 
 def check_displayid_timing(
     s: Signal, limits: list[DisplayIdRange], *, added: bool = False, previous: list[DisplayIdRange] | None = None,
 ) -> None:
-    """One static range must cover the whole signal. A discrete span lists supported modes separately."""
+    """One range must cover the whole signal. A discrete span lists supported modes separately."""
     if not limits or any(_in_range(s, r) and not (added and r.discrete) for r in limits):
         return
     # Keep a pre-existing discrepancy only while every offending bound
@@ -1639,4 +2485,12 @@ def check_displayid_timing(
         _within(r, source) and _in_range(s, r, source) for r in limits for source in previous
     ):
         return
-    raise ValueError(f"Timing {s.label} outside DisplayID timing ranges")
+    details = []
+    for index, span in enumerate(limits, 1):
+        reasons = _range_mismatch_reasons(s, span, added=added)
+        label = f"range {index} ({_range_summary(span)})"
+        details.append(f"{label}: {', '.join(reasons) or 'not covered'}")
+    raise ValueError(
+        f"Timing {s.label} is outside DisplayID timing ranges ({'; '.join(details)}). "
+        "Adjust the timing to fit within the advertised range or save as an offline draft."
+    )

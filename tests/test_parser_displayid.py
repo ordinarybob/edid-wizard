@@ -203,16 +203,22 @@ class TestDisplayIdParsing:
         with pytest.raises(ValueError, match="DisplayID block checksum invalid"):
             parse_displayid_block(bytes(block))
 
-    def test_parse_displayid_section_checksum_error_cites_computed_sum(self):
-        """Error message must cite the computed sum and 'expected 0 mod 256'."""
+    def test_parse_displayid_section_checksum_error_cites_expected_byte(self):
+        """Error message must report the exact replacement checksum byte and sum mod 256."""
         block = bytearray(_build_displayid_block())
         block[5] ^= 0x01
         block[127] = compute_checksum(bytes(block))
+        end = 5 + block[2]
+        expected_byte = (256 - sum(block[1:end])) & 0xFF
+        remainder = sum(block[1:end + 1]) & 0xFF
         with pytest.raises(ValueError) as exc_info:
             parse_displayid_block(bytes(block))
         msg = str(exc_info.value)
+        assert f"stored=0x{block[end]:02X}" in msg
+        assert f"expected=0x{expected_byte:02X}" in msg
+        assert f"computed=0x{expected_byte:02X}" in msg
+        assert f"sum mod 256 = {remainder}" in msg
         assert "expected 0 mod 256" in msg
-        assert "computed" in msg
 
     def test_parse_displayid_oversize_length_raises(self):
         """Section length > 121 must raise ValueError (corrupt extension)."""
@@ -610,3 +616,38 @@ class TestDisplayIdTimings:
         assert not block.enumerated_timings
         assert limits.min_clock_khz == 10 and limits.max_clock_khz == 148500
         assert (limits.min_hz, limits.max_hz, limits.min_h_blank, limits.min_v_blank) == (48, 120, 64, 10)
+
+
+class TestDisplayIdReadableDiagnostics:
+    """D2.34: DisplayID diagnostics include record names, field names, and bounds."""
+
+    def test_record_warnings_include_human_names(self):
+        parsed = _record(0x26, bytes(4))
+        assert any("Display interface features (DisplayID 0x26)" in w for w in parsed.parse_warnings)
+
+        bad_tile = bytearray(22)
+        bad_tile[0] = 0x80
+        bad_tile[1] = 0x00  # 1x1
+        bad_tile[2] = 0x10  # col=1, row=0 (outside 1x1)
+        parsed_tile = _record(0x28, bytes(bad_tile))
+        assert any("Tiled display (DisplayID 0x28)" in w and "(1, 0) outside grid (1×1)" in w
+                   for w in parsed_tile.parse_warnings)
+
+        bad_range = _record(0x25, bytes.fromhex("ff0000 000000 50 30 00"))
+        assert any("Dynamic timing range (DisplayID 0x25)" in w and "kHz" in w and "Hz" in w
+                   for w in bad_range.parse_warnings)
+
+        bad_adaptive = _record(0x2B, bytes.fromhex("08 00 78 30 00 00"))
+        assert any("reserved" in w.lower() and "0x08" in w for w in bad_adaptive.parse_warnings)
+
+        bad_dp = _record(0x7E, bytes.fromhex("3a 02 92 01"))
+        assert any("Vendor data (DisplayID 0x7E)" in w and "expected 5 or 7" in w
+                   for w in bad_dp.parse_warnings)
+
+    def test_color_issues_name_color_space_and_native_gamma(self):
+        from edid_wizard.parser.displayid import displayid_color_issues
+
+        section = _record(0x26, bytes.fromhex("00 00 00 00 00 00 00 00 01 67"))
+        issues = list(displayid_color_issues((section,)))
+        assert any("DisplayID EOTF 7 requires a native gamma" in issue and "BT.2020 / Native gamma" in issue
+                   for issue in issues)

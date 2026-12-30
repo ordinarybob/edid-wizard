@@ -188,8 +188,12 @@ def test_malformed_fields_remain_inspectable_but_cannot_activate(offset: int, da
     assert any(issue in w for w in info.parse_warnings)
     assert any("Extension 1: DI-EXT" in w for w in document.parse_warnings)
     assert dict(format_all_fields(document))["DI-EXT Payload"] == block[1:127].hex(" ").upper()
+    from edid_wizard.validation import validate_candidate_report
+
+    rep = validate_candidate_report(raw, raw)
+    assert rep.ok and any(i.code == "di_ext_warning" for i in rep.warnings)
     with pytest.raises(ValueError, match="DI-EXT"):
-        validate_candidate(raw, raw)
+        validate_candidate(_edid(_CRT), raw)
 
 
 def test_damaged_or_unknown_layout_is_opaque() -> None:

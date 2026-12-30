@@ -97,3 +97,24 @@ def test_hdmi_audio_form_preserves_hidden_bits_until_raw_repair(lg_g4, nested, o
     wire[offset] &= ~mask
     wire[2] = 6
     assert set_hdmi_audio(clean, 3, non_mixed=True, **fields).raw == _edid(lg_g4, wire.hex(), nested=nested).raw
+
+
+def test_audio_parser_diagnostics_name_codecs_slots_and_bounds():
+    from edid_wizard.parser._cta_audio import audio_extension_issue, hdmi_audio_issue, parse_hdmi_audio
+
+    ac4_issue = audio_extension_issue(12, 0, 0x01, 0)
+    assert ac4_issue is not None
+    assert "AC-4" in ac4_issue and "32 kHz" in ac4_issue
+
+    mpegh_level = audio_extension_issue(11, 6, 0x04, 0)
+    assert mpegh_level is not None
+    assert "MPEG-H 3D" in mpegh_level and "0–5" in mpegh_level
+
+    aac_flag = audio_extension_issue(4, 0, 0x04, 0x01)
+    assert aac_flag is not None
+    assert "MPEG-4 HE AAC" in aac_flag and "bit(s) 0" in aac_flag
+
+    bad_hdmi = bytes.fromhex("00 01 02 0b 04 01 0f 00 00 10")
+    hdmi_msg = hdmi_audio_issue(bad_hdmi, parse_hdmi_audio(bad_hdmi))
+    assert hdmi_msg is not None
+    assert "descriptor #1" in hdmi_msg and "got 2" in hdmi_msg

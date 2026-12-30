@@ -9,11 +9,16 @@ import math
 import pytest
 
 from edid_wizard.timing import (
+    MANUAL_FIELD_TYPES,
+    PRESET_METHODS,
+    TIMING_METHOD_GROUPS,
+    TIMING_METHODS,
     MarginTiming,
     TimingParams,
     calculate_cvt,
     calculate_cvt_rb,
     calculate_cvt_rb2,
+    calculate_cvt_rb3,
     calculate_gtf,
     calculate_timing,
 )
@@ -132,12 +137,12 @@ class TestCVTMargins:
 
 
 class TestCVTRB2:
-    def test_legacy_interlaced_rates_are_fields_per_second(self):
-        # Compatibility calculation only. CVT 2.0 and 2.1 restrict RB2 to progressive scan.
-        timing = calculate_cvt_rb2(1920, 1080, 60, interlaced=True)
-        assert (timing.h_total, timing.v_total, timing.pixel_clock_khz) == (2000, 1113, 66780)
-        assert (timing.refresh_rate, timing.frame_rate) == (60, 30)
-        assert timing.as_dtd()["v_blanking"] == 16
+    def test_interlaced_rb2_and_rb3_rejected_with_suggestion(self):
+        # CVT-RB2 interlaced remains supported for standards/timing/formulas.csv vector parity.
+        rb2_i = calculate_timing(1920, 1080, 60, method="cvt-rb2", interlaced=True)
+        assert rb2_i.interlaced is True
+        with pytest.raises(ValueError, match=r"progressive.*cvt.*automatic-hdtv"):
+            calculate_timing(1920, 1080, 60, method="cvt-rb3", interlaced=True)
 
     def test_1920x1080_60(self):
         tp = calculate_cvt_rb2(1920, 1080, 60.0)
@@ -468,7 +473,7 @@ class TestP37VBackPorchMin:
 
 
 class TestInterlaced:
-    @pytest.mark.parametrize("fn", [calculate_cvt, calculate_cvt_rb, calculate_cvt_rb2, calculate_gtf])
+    @pytest.mark.parametrize("fn", [calculate_cvt, calculate_cvt_rb, calculate_gtf])
     def test_interlaced_field_counts(self, fn):
         t = fn(1920, 1080, 60, interlaced=True)
         raw = t.as_dtd()
@@ -765,3 +770,79 @@ class TestVSyncLinesExact:
         assert calculate_cvt_rb(h, v, 60).v_sync_width == lines
         assert calculate_cvt_rb2(h, v, 60).v_sync_width == 8
         assert calculate_gtf(h, v, 60).v_sync_width == 3
+
+
+class TestStage3ATimingContracts:
+    def test_cvt_rb3_method_and_groups(self):
+        assert TIMING_METHODS["cvt-rb3"] == "VESA CVT-RB3"
+        assert "cvt-rb3" in PRESET_METHODS
+        grouped = [name for _, items in TIMING_METHOD_GROUPS for name in items]
+        assert len(grouped) == len(set(grouped)) == len(TIMING_METHODS)
+        assert set(grouped) == set(TIMING_METHODS)
+        assert calculate_timing(2560, 1440, 144, method="cvt-rb3") == calculate_cvt_rb3(2560, 1440, 144)
+
+    def test_zero_front_porch_allowed_for_dtd_and_rejected_for_displayid(self):
+        manual = {
+            "h_front_porch": 0, "h_sync_width": 44, "h_sync_positive": True, "h_blanking": 280,
+            "v_front_porch": 0, "v_sync_width": 5, "v_sync_positive": True, "v_blanking": 45,
+        }
+        timing = calculate_timing(1920, 1080, 60, method="manual", manual=manual, dtd=True)
+        wire = timing.as_dtd()
+        assert (wire["h_front_porch"], wire["v_front_porch"]) == (0, 0)
+        assert (timing.h_back_porch, timing.v_back_porch) == (236, 40)
+        for kind in (1, 7):
+            with pytest.raises(ValueError, match=r"Horizontal front porch \(h_front_porch\)=0"):
+                timing.as_displayid(kind)
+        with pytest.raises(ValueError, match=r"Horizontal sync width \(h_sync_width\)=0"):
+            calculate_timing(1920, 1080, 60, method="manual", manual={**manual, "h_sync_width": 0})
+        with pytest.raises(ValueError, match=r"Vertical front porch \(v_front_porch\)=-1"):
+            calculate_timing(1920, 1080, 60, method="manual", manual={**manual, "v_front_porch": -1})
+
+    def test_timing_errors_use_friendly_labels_values_and_fixes(self):
+        with pytest.raises(ValueError, match=r"Vertical front porch \(v_front_porch\)=89.*0 and 63"):
+            calculate_timing(2560, 1440, 144, method="cvt-rb2").as_dtd()
+        bad_h = TimingParams(148500, 1920, 100, 80, 40, 1080, 45, 4, 5, True, True, False)
+        with pytest.raises(
+            ValueError,
+            match=r"Horizontal front porch \(80\) \+ sync width \(40\) = 120 exceeds blanking "
+            r"\(horizontal blanking is 100\)",
+        ) as h_exc:
+            bad_h.as_dtd()
+        assert "DisplayID" not in str(h_exc.value)
+        bad_i = TimingParams(74250, 1920, 280, 88, 44, 1079, 45, 4, 10, True, True, True)
+        with pytest.raises(ValueError, match=r"Interlaced Vertical active lines \(v_active\).*1079") as i_exc:
+            bad_i.as_dtd()
+        assert "DisplayID" not in str(i_exc.value)
+        bad_parity = TimingParams(74250, 1920, 280, 88, 44, 1080, 44, 3, 5, True, True, True)
+        with pytest.raises(ValueError, match="Make front porch and sync even") as p_exc:
+            bad_parity.as_dtd()
+        assert "DisplayID" not in str(p_exc.value)
+        with pytest.raises(ValueError, match=r"Pixel clock \(kHz\).*655350.*DisplayID"):
+            calculate_timing(3840, 2160, 144, method="cvt-rb2").as_dtd()
+
+        base_manual = {
+            "h_front_porch": 88, "h_sync_width": 44, "h_sync_positive": True, "h_blanking": 280,
+            "v_front_porch": 4, "v_sync_width": 5, "v_sync_positive": True, "v_blanking": 45,
+        }
+        with pytest.raises(ValueError, match=r"Horizontal blanking \(h_blanking\)=0 must be at least 1"):
+            calculate_timing(1920, 1080, 60, method="manual", manual={**base_manual, "h_blanking": 0})
+        with pytest.raises(ValueError, match="Unsupported manual timing field.*h_blank") as unk_exc:
+            calculate_timing(1920, 1080, 60, method="manual", manual={**base_manual, "h_blank": 80})
+        for key in MANUAL_FIELD_TYPES:
+            assert key in str(unk_exc.value)
+        with pytest.raises(ValueError, match=r"Valid methods: .*cvt-rb3"):
+            calculate_timing(1920, 1080, 60, method="no-such-method")
+        with pytest.raises(ValueError, match=r"441–459 µs gap.*300–440 µs or 460–705 µs"):
+            calculate_cvt_rb3(1920, 1080, 60, min_vblank_us=450)
+
+    def test_implicit_errors_include_mode_values_and_suggestions(self):
+        from edid_wizard import _implicit
+
+        with pytest.raises(ValueError, match=r"1920×1080 @ 60 Hz.*both C and J are 0"):
+            _implicit._gtf(1920, 1080, 60, bytes([0, 1, 0, 0, 0, 128, 0]), drm=False)
+        with pytest.raises(ValueError, match=r"1920×1080 @ 1 Hz.*duty=.*CVT-RB"):
+            _implicit._gtf(1920, 1080, 1, None, drm=False)
+        with pytest.raises(ValueError, match=r"1920×1080 @ 2000 Hz.*period=.*CVT-RB"):
+            _implicit._cvt(1920, 1080, 2000, reduced=False)
+        with pytest.raises(ValueError, match=r"16-bit Linux DRM.*70000×1000 @ 60 Hz"):
+            _implicit._gtf(70000, 1000, 60, None, drm=True)

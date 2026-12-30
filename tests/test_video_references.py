@@ -109,11 +109,14 @@ def test_new_duplicates_block_delivery_but_allow_inspection_and_repair(lg_g4, fi
 
 
 def test_svr_uniqueness_is_local_to_the_priority_list(lg_g4):
+    from edid_wizard.validation import validate_export_report
+
     source = _doc(lg_g4, _cta("42 90 04 e2 08 10"), _nested("e3 0d 04 10"))
     duplicate = _doc(lg_g4, source.cta.raw, _nested("e4 0d 10 04 10"))
     validate_export(source.raw, source.raw)
-    with pytest.raises(ValueError, match="Repeated short video reference 16"):
-        validate_export(source.raw, duplicate.raw)
+    # D3.16: repeated SVR in VFPDB is a spec_profile warning.
+    rep = validate_export_report(source.raw, duplicate.raw)
+    assert any(i.tier == "spec_profile" and "Repeated short video reference 16" in i.message for i in rep.warnings)
     with pytest.raises(ValueError, match="Repeated short video reference"):
         set_video_preferences(source.with_cta_collection(2, 0), [16, 4, 16])
     repaired = set_video_preferences(duplicate.with_cta_collection(2, 0), [4, 16])
@@ -237,11 +240,14 @@ def test_type8_preserves_imported_timings_and_guides_new_declarations(lg_g4, wir
     issued = _doc(lg_g4, _cta(wire))
     assert issued.cta.displayid_enumerated_timings[0].code == code
     assert set_cta_type8(issued, [code]).raw == issued.raw
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
     validate_draft(issued.raw)
-    for validate in (validate_export, validate_candidate):
-        validate(issued.raw, issued.raw)
-        with pytest.raises(ValueError, match=reason):
-            validate(source.raw, issued.raw)
+    # D3.16: CTA Type VIII slot preferences are spec_profile warnings.
+    for report_fn in (validate_export_report, validate_candidate_report):
+        assert report_fn(issued.raw, issued.raw).ok
+        rep = report_fn(source.raw, issued.raw)
+        assert any(i.tier == "spec_profile" and reason in i.message for i in rep.warnings)
     if code == 59:
         check_declarations(_filled(source), _filled(issued))
 
@@ -381,8 +387,9 @@ def test_replacing_a_selected_cta_collection_with_a_native_type_x_releases_its_s
 def test_whole_type7_copy_shifts_references_and_full_type_x_refuses_an_extra_slot():
     row = f"fa 2a00 {_X1} {_X1} {_X2} {_X2}"
     doc = _document(_cta("e3 0d 91 95"), _nested(f"{_TYPE7} {row}")).with_cta_collection(2, 0)
-    with pytest.raises(ValueError, match="Type VII"):
-        move_cta_timing(doc, 0, 0, 1, copy=True)
+    # D2.44: copy=True on Type VII inserts a sibling Type VII record at destination 1 (after slot 0).
+    dup = move_cta_timing(doc, 0, 0, 1, copy=True)
+    assert dup.raw == _document(_cta("e3 0d 91 96"), _nested(f"{_TYPE7} {_TYPE7} {row}")).raw
     with pytest.raises(ValueError, match="four descriptors"):
         move_cta_timing(doc, 1, 0, 0, copy=True)
     with pytest.raises(ValueError, match="New CTA Type VII"):
@@ -484,15 +491,29 @@ def test_cta_type7_detailed_timing_precision_and_reserved_dsc(lg_g4, nested):
     source = _doc(lg_g4, _nested(_TYPE7) if nested else _cta(_TYPE7))
     if nested:
         source = source.with_cta_collection(1, 0)
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
+    with pytest.raises(ValueError, match="DSC pass-through"):
+        set_cta_type7(source, dsc_passthrough=True)
     for edited, reason in [
         (set_cta_type7(source, pixel_clock_khz=148500), "18-byte detailed timing"),
-        (set_cta_type7(source, dsc_passthrough=True), "DSC pass-through"),
+        (set_cta_type7(source, dsc_passthrough=True, allow_unassigned=True), "DSC pass-through"),
     ]:
         validate_draft(edited.raw)
-        for validate in (validate_export, validate_candidate):
-            validate(edited.raw, edited.raw)
-            with pytest.raises(ValueError, match=reason):
-                validate(source.raw, edited.raw)
+        if reason == "18-byte detailed timing":
+            # D3.20 skips DTD preference inside nested DisplayID 0x81; D3.16 warns on physical CTA.
+            for report_fn in (validate_export_report, validate_candidate_report):
+                assert report_fn(edited.raw, edited.raw).ok
+                rep = report_fn(source.raw, edited.raw)
+                if nested:
+                    assert rep.ok and not any(reason in i.message for i in rep.issues)
+                else:
+                    assert any(i.tier == "spec_profile" and reason in i.message for i in rep.warnings)
+        else:
+            for validate in (validate_export, validate_candidate):
+                validate(edited.raw, edited.raw)
+                with pytest.raises(ValueError, match=reason):
+                    validate(source.raw, edited.raw)
 
 
 @pytest.mark.parametrize("nested", [False, True])

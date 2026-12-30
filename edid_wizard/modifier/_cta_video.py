@@ -7,12 +7,13 @@ from collections.abc import Callable, Iterator, Sequence
 from decimal import Decimal
 
 from .._capabilities import _Claims
-from ..layout import Record, collections, encode_cta
+from ..layout import ExtensionSpaceError, Record, collections, encode_cta
 from ..modes import CTA_MODES, DMT_MODES
 from ..parser._common import OUI_HDMI
 from ..parser.displayid import displayid_code, displayid_timing_issue
 from ..parser.models import CtaBlock, EdidData
 from ..signals import displayid_slots, video_code
+from ._common import format_choices, format_vic
 from ._cta_records import (
     find_record,
     insert_item,
@@ -38,7 +39,9 @@ def _svd(vic: int, native: bool = False, *, allow_unassigned: bool = False) -> i
         raise ValueError(f"VIC must be a defined CTA-861-I code (1-127 or 193-219), got {vic}")
     if boolean("native", native):
         if not 1 <= vic <= 64:
-            raise ValueError("CTA-861-I §7.5.1 permits a native flag only for VICs 1-64")
+            raise ValueError(
+                f"CTA-861-I §7.5.1 permits a native flag only for VICs 1-64 (got {format_vic(vic)})"
+            )
         return 128 | vic
     return vic
 
@@ -135,7 +138,11 @@ def _map_payload(indices: list[int], count: int, *, all_modes: bool) -> bytes | 
     if all_modes or (len(indices) == count and max(indices) >= 240):
         return b"\x0f"
     if max(indices) >= 240:
-        raise ValueError("A partial 4:2:0 capability map cannot reference an SVD after position 240")
+        high = max(indices)
+        raise ValueError(
+            f"A partial 4:2:0 capability map cannot reference 0-based SVD index {high} "
+            f"(the {high + 1}th video mode; valid partial range is 0-based indices 0–239 / 1-based slots 1–240)"
+        )
     bits = sum(1 << bit for bit in indices)
     return b"\x0f" + bits.to_bytes((bits.bit_length() + 7) // 8, "little")
 
@@ -181,10 +188,16 @@ def _remap_references(
         if timings is not None and 145 <= value <= 160:
             slot = value - 145
             if slot >= len(timings):
-                raise ValueError("Short video reference points past the old CTA timing list")
+                raise ValueError(
+                    f"Short video reference {value} points to timing slot {slot}, "
+                    f"past the old CTA timing list (CTA Type VII/X length {len(timings)})"
+                )
             target = timings[slot]
             if target is not None and target >= 16:
-                raise ValueError("Cannot reference a CTA Type VII/X timing beyond the first 16")
+                raise ValueError(
+                    f"Cannot reference CTA Type VII/X timing slot {target} "
+                    f"(beyond the first 16 timings supported by SVR 145–160)"
+                )
             return None if target is None else 145 + target
         if 161 <= value <= 175:
             if drop_vfd or (first_format is not None and not supports_video_reference(first_format, value)):
@@ -204,7 +217,11 @@ def _remap_references(
             all_modes = len(p) == 1
             bits = int.from_bytes(p[1:], "little")
             if bits >> len(video):
-                raise ValueError("4:2:0 capability map points outside the previous SVD list")
+                bad = [i for i in range(len(video), bits.bit_length()) if bits & (1 << i)]
+                raise ValueError(
+                    f"4:2:0 capability map points outside the previous SVD list "
+                    f"(list length {len(video)}; out-of-range 0-based indices: {format_choices(bad)})"
+                )
             new = sorted(v for i, v in enumerate(video) if v is not None and (all_modes or bits & (1 << i)))
             if all_modes and len(new) == count and count:
                 return r.wire
@@ -225,7 +242,18 @@ def _relink_video_edit(
     removed: int | None = None, y420_only: bool = False,
 ) -> EdidData:
     """A regular SVD edit may drop only links belonging to the removed slot."""
-    result = remap_video_references(edited, positions, removed_vics=None if removed is None else [removed])
+    try:
+        result = remap_video_references(edited, positions, removed_vics=None if removed is None else [removed])
+    except ExtensionSpaceError as exc:
+        from .hdmi import _will_expand_3d_mask
+
+        if removed is not None and not y420_only and _will_expand_3d_mask(source, positions):
+            raise ExtensionSpaceError(
+                "Not enough space in CTA extension: preserving HDMI 3D while removing a VIC in slots 1–16 "
+                "expands 3D_Multi_present from 1 (no mask) to 2 (adds a 2-byte 3D_MASK, +1 byte net after "
+                "freeing 1 VDB byte). Free 1 more byte in the CTA extension or adjust HDMI 3D first."
+            ) from exc
+        raise
     if not y420_only:
         check_video_links(source, result, removed=set() if removed is None else {removed})
     return result
@@ -246,7 +274,16 @@ def check_video_links(
             (before.drm_half, after.drm_half),
         ):
             if new - old or old - new - removed:
-                raise ValueError("Edit would redirect the 4:2:0 capability map")
+                parts = []
+                if gained := sorted(new - old):
+                    parts.append(f"would gain 4:2:0: {format_choices(format_vic(v) for v in gained)}")
+                if lost := sorted(old - new - removed):
+                    parts.append(f"would lose 4:2:0: {format_choices(format_vic(v) for v in lost)}")
+                raise ValueError(
+                    f"Edit would redirect the 4:2:0 capability map ({'; '.join(parts)}). "
+                    "Positional 4:2:0 maps differ across physical CTA vs embedded DisplayID 0x81 ordering "
+                    "(Linux reads physical CTA blocks first, capped at 64 SVDs), or a duplicate map would shift."
+                )
     if stereo:
         # The EDID model counts repeated declarations. Each Linux link occurs once.
         for prior, updated in (
@@ -254,7 +291,16 @@ def check_video_links(
             (Counter(before.drm_stereo), Counter(after.drm_stereo)),
         ):
             if updated - prior or any(vic not in removed for vic, _, _ in prior - updated):
-                raise ValueError("Edit would redirect HDMI 3D support")
+                parts = []
+                if gained_3d := sorted({vic for vic, _, _ in updated - prior}):
+                    parts.append(f"would gain 3D: {format_choices(format_vic(v) for v in gained_3d)}")
+                if lost_3d := sorted({vic for vic, _, _ in prior - updated if vic not in removed}):
+                    parts.append(f"would lose 3D: {format_choices(format_vic(v) for v in lost_3d)}")
+                raise ValueError(
+                    f"Edit would redirect HDMI 3D support ({'; '.join(parts)}). "
+                    "Positional HDMI 3D indices (slots 0–15) differ across physical CTA vs embedded DisplayID "
+                    "0x81 ordering (Linux reads physical CTA blocks first), or a duplicate entry would shift."
+                )
 
 
 def _video_list(y420_only: bool) -> tuple[int, bytes]:
@@ -267,8 +313,15 @@ def _before_video_edit(edid: EdidData, vic: int, y420_only: bool, allow_repeats:
     regular = _vics(edid)
     restricted = _vics(edid, restricted=True)
     same, other = (restricted, regular) if y420_only else (regular, restricted)
-    if vic in other or (not allow_repeats and vic in same):
-        raise ValueError(f"VIC {vic} already present in the EDID")
+    if vic in other:
+        other_name = "regular" if y420_only else "4:2:0-only"
+        raise ValueError(
+            f"VIC {vic} ({format_vic(vic)}) is already present in the {other_name} Video Data Block. "
+            f"Use move_video_encoding(..., to_y420_only={not y420_only}) to move it between lists."
+        )
+    if not allow_repeats and vic in same:
+        same_name = "4:2:0-only" if y420_only else "regular"
+        raise ValueError(f"VIC {vic} ({format_vic(vic)}) is already present in the {same_name} Video Data Block")
     return regular
 
 
@@ -308,9 +361,13 @@ def remove_video_mode(
         # require their defined VIC, never the raw high-bit representation.
         matches = [item] if video_code(item[2][0]) == vic else []
     if not matches:
-        raise ValueError(f"VIC {vic} not found in Video Data Block")
+        list_name = "4:2:0-only Video Data Block" if y420_only else "Video Data Block"
+        raise ValueError(f"VIC {vic} ({format_vic(vic)}) not found in {list_name}")
     if len(matches) > 1:
-        raise ValueError(f"VIC {vic} occurs more than once, select a record_index and index")
+        slots = format_choices(f"record_index {r}, index {slot}" for r, slot, _ in matches)
+        raise ValueError(
+            f"VIC {vic} ({format_vic(vic)}) occurs more than once ({slots}); select record_index and index"
+        )
     row, slot, _ = matches[0]
     result = replace_item(edid, tag, row, slot, b"", prefix=prefix)
     # Only regular SVDs occupy slots in positional maps. Either kind can be
@@ -331,8 +388,9 @@ def set_video_mode(
     boolean("allow_repeats", allow_repeats)
     row, slot, data = item_at(list_items(edid, tag, record_index, prefix=prefix), index)
     old = video_code(data[0])
+    effective_native = (129 <= data[0] <= 192 and (vic is None or 1 <= vic <= 64)) if native is None else native
     value = _svd(
-        old if vic is None else vic, 129 <= data[0] <= 192 if native is None else native,
+        old if vic is None else vic, effective_native,
         allow_unassigned=allow_unassigned,
     )
     if data == bytes([value]):
@@ -365,21 +423,83 @@ def move_video_mode(
     return _relink_video_edit(edid, result, positions)
 
 
+def move_video_encoding(
+    edid: EdidData, index: int, *, to_y420_only: bool, record_index: int | None = None,
+) -> EdidData:
+    """Atomically move one VIC between regular VDB and 4:2:0-only VDB, preserving VFPDB/NVRDB links."""
+    target_y420 = boolean("to_y420_only", to_y420_only)
+    src_tag, src_prefix = _video_list(not target_y420)
+    dst_tag, dst_prefix = _video_list(target_y420)
+    row, slot, data = item_at(list_items(edid, src_tag, record_index, prefix=src_prefix), index)
+    raw_byte = data[0]
+    vic = video_code(raw_byte)
+    src_name = "regular" if target_y420 else "4:2:0-only"
+    dst_name = "4:2:0-only" if target_y420 else "regular"
+    if vic in _vics(edid, restricted=target_y420):
+        raise ValueError(f"{format_vic(vic)} is already present in the {dst_name} Video Data Block")
+    duplicates = _vics(edid, restricted=not target_y420).count(vic)
+    if duplicates > 1:
+        raise ValueError(
+            f"{format_vic(vic)} appears {duplicates} times in the {src_name} Video Data Block; "
+            "remove duplicate entries before moving it"
+        )
+    if target_y420:
+        from ..signals import HDMI_VICS, hdmi_codes
+
+        for group in collections(edid):
+            for item in group:
+                if item.tag == 3 and item.payload.startswith(OUI_HDMI) and any(
+                    HDMI_VICS.get(v) == vic for v in hdmi_codes(item.payload)
+                ):
+                    raise ValueError(
+                        f"An HDMI resolution requires its matching regular TV resolution ({format_vic(vic)})"
+                    )
+        removed_at = _start(edid, row) + slot
+        step1 = replace_item(edid, src_tag, row, slot, b"", prefix=src_prefix)
+        positions: list[int | None] = list(range(len(_vics(step1))))
+        positions.insert(removed_at, None)
+        # Do not pass removed_vics so VFPDB/NVRDB keep pointing at this VIC once added to 4:2:0-only.
+        try:
+            step2 = remap_video_references(step1, positions)
+        except ExtensionSpaceError as exc:
+            from .hdmi import _will_expand_3d_mask
+
+            if _will_expand_3d_mask(edid, positions):
+                raise ExtensionSpaceError(
+                    "Not enough space in CTA extension: moving a VIC from slots 1–16 to 4:2:0-only expands "
+                    "HDMI 3D_Multi_present from 1 to 2 (adds a 2-byte 3D_MASK). Free more space in the CTA "
+                    "extension or adjust HDMI 3D first."
+                ) from exc
+            raise
+        result, _ = insert_item(step2, dst_tag, bytes([raw_byte]), None, None, prefix=dst_prefix)
+        check_video_links(edid, result, removed={vic})
+        return result
+    before_count = len(_vics(edid))
+    step1 = replace_item(edid, src_tag, row, slot, b"", prefix=src_prefix)
+    step2, local = insert_item(step1, dst_tag, bytes([raw_byte]), None, None, prefix=dst_prefix)
+    at = _start(step1) + local
+    return _relink_video_edit(edid, step2, [i + int(i >= at) for i in range(before_count)])
+
+
 def set_y420_capability_map(
-    edid: EdidData, svd_indices: list[int], *, all_modes: bool = False, record_index: int | None = None,
+    edid: EdidData, svd_indices: list[int] | None = None, *, all_modes: bool = False,
+    record_index: int | None = None,
 ) -> EdidData:
     """Set global zero-based SVD positions. Empty clears the map unless all_modes is set."""
     match = find_record(edid, 7, b"\x0f", record_index)
     count = len(_vics(edid))
-    if not isinstance(svd_indices, (list, tuple)):
-        raise ValueError("Expected a list of 4:2:0 SVD positions")
-    indices = [integer("SVD position", i, 0, count - 1) for i in svd_indices]
-    if len(indices) != len(set(indices)):
-        raise ValueError("Duplicate SVD position in 4:2:0 capability map")
     if boolean("all_modes", all_modes):
-        if not count or indices and sorted(indices) != list(range(count)):
-            raise ValueError("All-modes 4:2:0 requires a nonempty video list and no partial map")
+        if not count:
+            raise ValueError("All-modes 4:2:0 requires at least one regular video mode in the EDID")
         indices = list(range(count))
+    else:
+        if svd_indices is None:
+            svd_indices = []
+        if not isinstance(svd_indices, (list, tuple)):
+            raise ValueError("Expected a list of 4:2:0 SVD positions")
+        indices = [integer("SVD position", i, 0, count - 1) for i in svd_indices]
+        if len(indices) != len(set(indices)):
+            raise ValueError("Duplicate SVD position in 4:2:0 capability map")
     payload = _map_payload(indices, count, all_modes=all_modes)
     if match and payload and len(payload) > 1 and match[1].payload[1:].rstrip(b"\0") == payload[1:]:
         return edid
@@ -448,7 +568,18 @@ def check_reference(edid: EdidData, value: int) -> int:
         payload = next((r.payload for group in groups for r in group if r.tag == 7 and r.payload[0] == 0x23), None)
         if _type8_code(payload) is not None:
             return value
-    raise ValueError(f"Short video reference {value} is reserved or points to a missing mode")
+    dtd_count = len(edid.base.detailed_timings) + sum(
+        len(e.decoded.detailed_timings) for e in edid.extensions if isinstance(e.decoded, CtaBlock)
+    )
+    vtdb_total = sum(vtdb_count(g) for g in groups)
+    raise ValueError(
+        f"Short video reference {value} is reserved or points to a missing mode "
+        f"(valid SVR ranges: 1–127 and 193–219 = CTA VICs, "
+        f"129–144 = base/CTA DTDs [{dtd_count} present], "
+        f"145–160 = CTA Type VII/X timings [{vtdb_total} present], "
+        "161–175 = first Video Format Data Block rates, "
+        "254 = first CTA Type VIII DMT)"
+    )
 
 
 def set_video_preferences(
@@ -480,10 +611,16 @@ def set_native_video_resolution(
         values = []
         for value in (width_mm, height_mm):
             if type(value) not in (int, float) or value is None or not 0 < value <= 65535:
-                raise ValueError("Supply both native dimensions in millimeters")
+                raise ValueError(
+                    "Supply both native dimensions in millimeters (0 < value <= 65535 mm whole, "
+                    "or <= 6553.5 mm in 0.1 mm steps)"
+                )
             values.append(Decimal(str(value)))
         unit = 1 if all(v == int(v) for v in values) else 10
         if any(v * unit != int(v * unit) or v * unit > 65535 for v in values):
-            raise ValueError("Image size requires 16-bit millimeters or tenths of a millimeter")
+            raise ValueError(
+                f"Image size must fit in 16-bit fields: 1–65535 mm (whole mm) or 0.1–6553.5 mm (0.1 mm steps); "
+                f"got {width_mm} × {height_mm} mm"
+            )
         extra = bytes([129 if unit == 1 else 1]) + b"".join(int(v * unit).to_bytes(2, "little") for v in values)
     return write_record(edid, match[0] if match else None, 7, bytes([8, ref]) + extra)

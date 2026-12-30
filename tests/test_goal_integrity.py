@@ -1,5 +1,6 @@
 """Whole-document goals on DisplayPort, embedded CTA and mixed timing sources."""
 
+import re
 from collections import Counter
 
 import pytest
@@ -51,9 +52,9 @@ def _fixed(doc):
     return Counter(mode.signal for mode in inventory(doc).modes)
 
 
-def _confirmed(source, result, goal, *args):
-    assert goal(source, *args).raw == result.raw
-    assert goal(result, *args).raw == result.raw
+def _confirmed(source, result, goal, *args, **kwargs):
+    assert goal(source, *args, **kwargs).raw == result.raw
+    assert goal(result, *args, **kwargs).raw == result.raw
     validate_candidate(source.raw, result.raw)
 
 
@@ -113,12 +114,16 @@ def test_explicit_vrr_rejects_unreachable_inherited_maximum(lg_g4, low):
     assert _fixed(result) == _fixed(source)
 
 
-def test_nominal_hdmi_maximum_survives_a_cap_but_is_not_an_exact_goal(lg_g4):
+def test_nominal_hdmi_maximum_survives_a_cap_and_unchanged_vrr_goal(lg_g4):
     assert 143.98 < max(m.signal.hz for m in inventory(lg_g4).supported()) < 144
     assert lg_g4.cta.hf_vsdb.vrr_max_hz == 144
     assert cap_refresh(lg_g4, 144).raw == lg_g4.raw
-    with pytest.raises(ValueError, match="HDMI VRR maximum of 144 Hz exceeds the achievable"):
-        set_vrr_goal(lg_g4, 48, 144)
+    result = set_vrr_goal(lg_g4, 48, 144)
+    _confirmed(lg_g4, result, set_vrr_goal, 48, 144)
+    assert result.cta.hf_vsdb.vrr_min_hz == 48
+    assert result.cta.hf_vsdb.vrr_max_hz == 144
+    with pytest.raises(ValueError, match="exceeds"):
+        set_vrr_goal(lg_g4, 48, 145)
 
 
 @pytest.mark.parametrize("low", [48, 50])
@@ -217,10 +222,12 @@ def test_linux_range_must_cover_each_retained_fixed_mode(lg_g4):
         set_vrr_goal(source, 50, 100)
     with pytest.raises(ValueError, match="lower minimum"):
         set_vrr_goal(source, 61, 120)
-    limited = cap_refresh(source, 100)
-    _confirmed(source, limited, cap_refresh, 100)
-    assert not inventory(limited).above(100)
-    assert not limited.displayid.adaptive_sync  # Even the nominal 100 Hz RB3 mode exceeds this cap.
+    limited = cap_refresh(source, 100, strict=True)
+    _confirmed(source, limited, cap_refresh, 100, strict=True)
+    assert not inventory(limited).above(100, nominal=False)
+    assert not limited.displayid.adaptive_sync  # Strict cap removes the +350 ppm 100 Hz RB3 timing.
+    nom_limited = cap_refresh(source, 100)
+    assert [(r.min_hz, r.max_hz) for r in nom_limited.displayid.adaptive_sync] == [(48, 100)]
     assert all(s.ceiling_hz <= 100 for s in drm_inferred_modes(limited, inventory(limited)))
     restricted = set_vrr_goal(limited, 50, 100)
     _confirmed(limited, restricted, set_vrr_goal, 50, 100)
@@ -406,7 +413,7 @@ def test_six_bpc_requires_a_compatible_digital_interface(lg_g4):
         original = doc.raw
         message = inspect_document(doc)["six_bpc_restriction"]
         assert "8 bits" in message
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match=re.escape(message)):
             limit_color_depth(doc, 6)
         assert doc.raw == original
         _confirmed(doc, limit_color_depth(doc, 8), limit_color_depth, 8)

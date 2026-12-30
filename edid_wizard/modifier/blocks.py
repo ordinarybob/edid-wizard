@@ -11,6 +11,7 @@ from typing import Literal
 
 from .._invariants import check_extension, validate_complete_edid
 from ..layout import (
+    Record,
     checksum_block,
     cta_collection,
     cta_extension_override,
@@ -27,7 +28,17 @@ from ..layout import (
 from ..parser import CtaBlock, EdidData, parse_edid
 from ..parser.displayid import displayid_version_issue
 from ..parser.localized import validate_localized
-from ._common import rebind, replace_extension
+from ._common import (
+    CTA_TAG_NAMES,
+    OUI_HDMI,
+    OUI_HF_VSDB,
+    TAG_EXTENDED,
+    TAG_VSDB,
+    format_block_label,
+    format_choices,
+    rebind,
+    replace_extension,
+)
 from ._cta_records import enable_basic_audio
 from ._descriptors import is_timing
 from ._positions import relink
@@ -65,9 +76,22 @@ def _new_block(kind: str, other: Sequence[bytes]) -> bytes:
     raise ValueError(f"Unknown extension type {kind!r}")
 
 
+def _is_hdmi_vsdb(record: Record) -> bool:
+    return record.tag == TAG_VSDB and record.payload.startswith(OUI_HDMI)
+
+
+def _is_hf_record(record: Record) -> bool:
+    return (
+        (record.tag == TAG_VSDB and record.payload.startswith(OUI_HF_VSDB))
+        or (record.tag == TAG_EXTENDED and record.payload.startswith(b"\x79"))
+    )
+
+
 def _position(value: int, length: int, *, append: bool = False) -> None:
-    if type(value) is not int or not 0 <= value < length + int(append):
-        raise ValueError(f"List index {value} is out of range")
+    high = length + int(append) - 1
+    if type(value) is not int or not 0 <= value <= high:
+        bounds = f"valid: 0–{high}" if high >= 0 else "list is empty"
+        raise ValueError(f"List index {value} is out of range ({bounds})")
 
 
 def _content(edid: EdidData) -> list[bytes]:
@@ -368,7 +392,7 @@ def set_block_map(edid: EdidData, enabled: bool) -> EdidData:
     if type(enabled) is not bool:
         raise ValueError("An explicit block map setting is required")
     if extension_override(edid.raw) is not None:
-        raise ValueError("Disable HF-EEODB before requesting a block map")
+        raise ValueError("Disable HF-EEODB (\"Extension count override\") before requesting a block map")
     blocks = _content(edid)
     if len(blocks) < 2 and enabled:
         raise ValueError("At least two data extensions are needed for a block map")
@@ -397,7 +421,9 @@ def edit_record(
     elif ext.tag == 0x70:
         before = displayid_records(ext.raw)
     else:
-        raise ValueError("A CTA or DisplayID section is required")
+        raise ValueError(
+            f"A CTA or DisplayID section is required (got {format_block_label(index, ext.tag)})"
+        )
     records = [r.wire for r in before]
     origins: list[int | None] = list(range(len(records)))
     if (action in ("add", "replace")) != (wire is not None):
@@ -409,9 +435,18 @@ def edit_record(
             raise ValueError("Choose the record to edit")
         position = len(records)
     _position(position, len(records), append=action == "add")
+    is_cta = ext.tag == 2 or collection_index is not None
     if action in ("add", "replace"):
         if not wire or not isinstance(wire, bytes):
             raise ValueError("Expected an encoded data block")
+        if is_cta and action == "add" and 0 < position < len(before) and _is_hdmi_vsdb(
+            before[position - 1],
+        ) and _is_hf_record(before[position]):
+            raise ValueError(
+                f"Cannot insert a record between HDMI VSDB (record {position - 1}) and "
+                f"HDMI Forum VSDB/SCDB (record {position}); they must stay immediately adjacent. "
+                f"Insert before record {position - 1} or after record {position}."
+            )
         if action == "replace" and wire == records[position]:
             return edid
         records[position:position + int(action == "replace")] = [wire]
@@ -425,9 +460,37 @@ def edit_record(
                 raise ValueError("Choose a destination")
             destination = position + 1
         _position(destination, len(records), append=action == "copy")
-        value = records[position] if action == "copy" else records.pop(position)
-        records.insert(destination, value)
-        origins.insert(destination, None if action == "copy" else origins.pop(position))
+        paired = (
+            is_cta
+            and action == "move"
+            and position + 1 < len(before)
+            and _is_hdmi_vsdb(before[position])
+            and _is_hf_record(before[position + 1])
+        )
+        if paired:
+            pair_wires = records[position:position + 2]
+            pair_origins = origins[position:position + 2]
+            del records[position:position + 2], origins[position:position + 2]
+            insert_at = min(destination, len(records))
+            records[insert_at:insert_at] = pair_wires
+            origins[insert_at:insert_at] = pair_origins
+        else:
+            value = records[position] if action == "copy" else records.pop(position)
+            records.insert(destination, value)
+            origins.insert(destination, None if action == "copy" else origins.pop(position))
+            if is_cta:
+                for i in range(len(before) - 1):
+                    if (
+                        _is_hdmi_vsdb(before[i])
+                        and _is_hf_record(before[i + 1])
+                        and i in origins
+                        and (i + 1) in origins
+                        and origins.index(i + 1) != origins.index(i) + 1
+                    ):
+                        raise ValueError(
+                            f"Cannot separate HDMI VSDB (record {i}) and HDMI Forum VSDB/SCDB (record {i + 1}); "
+                            "move HDMI VSDB to move both together instead of inserting between them."
+                        )
     else:
         raise ValueError(f"Unknown data-block action {action!r}")
     if records == [r.wire for r in before] and origins == list(range(len(before))):
@@ -451,7 +514,7 @@ def edit_record(
         block = pack_cta(ext.raw, records)
         after = cta_records(block)
         if cta_extension_override(ext.raw) != cta_extension_override(block):
-            raise ValueError("Use the extension override control to change HF-EEODB")
+            raise ValueError("Use the Extension count override control (HF-EEODB) to change extension count")
     else:
         block = pack_displayid(ext.raw, records)
         after = displayid_records(block)
@@ -480,7 +543,13 @@ def set_cta_header(
     flags = edid.cta.raw[3]
     sections = [e for e in edid.extensions if e.tag == 2]
     if basic_audio is False and _has_audio(e.raw for e in edid.extensions):
-        raise ValueError("Remove audio and speaker records before disabling basic audio")
+        audio_locs = [
+            f"extension {e.index} record {i} ({CTA_TAG_NAMES.get(r.tag, f'tag {r.tag}')})"
+            for e in edid.extensions for g in record_groups(e.raw) for i, r in enumerate(g)
+            if requires_basic_audio(r.tag, r.payload)
+        ]
+        detail = f" ({format_choices(audio_locs)})" if audio_locs else ""
+        raise ValueError(f"Remove audio and speaker records before disabling basic audio{detail}")
     for value, mask in ((underscan, 128), (basic_audio, 64), (ycbcr444, 32), (ycbcr422, 16)):
         if value is not None:
             if not isinstance(value, bool):

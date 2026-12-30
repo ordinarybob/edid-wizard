@@ -77,6 +77,17 @@ class TestEncodeValidation:
         with pytest.raises(ValueError, match="uppercase A-Z"):
             encode_pnp_id(bad)
 
+    def test_validation_errors_include_examples_and_case_hints(self) -> None:
+        with pytest.raises(ValueError, match=r"GSM.*try uppercase 'LGD'"):
+            encode_pnp_id("lgd")
+        with pytest.raises(ValueError) as exc_info:
+            encode_pnp_id("L!G")
+        assert "GSM" in str(exc_info.value) and "try uppercase" not in str(exc_info.value)
+        with pytest.raises(ValueError, match="GSM"):
+            encode_pnp_id("AB")
+        with pytest.raises(ValueError, match=r"uppercase A-Z or symbols @ \[ \\ \] \^ _"):
+            encode_pnp_id("L!G", allow_nonletters=True)
+
 
 class TestDecodeValidation:
     @pytest.mark.parametrize("bad", [b"", b"\x00", b"\x00\x00\x00"])

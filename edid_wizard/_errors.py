@@ -14,6 +14,23 @@ when lockdown blocks debugfs writes — callers that catch
 
 from __future__ import annotations
 
+from ._validation_contract import ValidationIssue, ValidationReport
+
+
+class ValidationError(ValueError):
+    """Structured validation failure that remains backwards-compatible with ValueError callers."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        report: ValidationReport | None = None,
+        issues: tuple[ValidationIssue, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.report = report
+        self.issues = issues or (report.issues if report is not None else ())
+
 
 class PersistError(Exception):
     """Base for all persistence-subsystem errors."""

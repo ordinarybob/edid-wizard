@@ -47,3 +47,14 @@ def test_long_v0_allows_identical_copy_removal_and_in_place_reductions(lg_g4):
     validate_export(sandwich, reordered)
     with pytest.raises(ValueError, match="Dolby Vision"):
         validate_candidate(sandwich, reordered)
+
+
+def test_long_v0_diagnostic_explains_length_0x19_versus_0x15():
+    from edid_wizard.parser.cta import _parse_dolby_vision_vsvdb
+
+    parsed = _parse_dolby_vision_vsvdb(bytes.fromhex(_LONG)[2:])
+    assert parsed.version == 0
+    assert parsed.profile is None
+    assert parsed.issues
+    assert "CTA length 0x19" in parsed.issues[0]
+    assert "CTA length 0x15" in parsed.issues[0]

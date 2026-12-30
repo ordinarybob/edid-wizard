@@ -229,6 +229,8 @@ def test_selective_transfer_retains_all_local_strings_even_when_sections_shift()
     donor = _edid(source_cta, _block(_HEADER + _row(b"Other")), _block(_HEADER + _row(b"Two", locale=_JPN)))
     assert edit.copy_resolutions(target, donor).raw == _edid(source_cta, neutral, specific)
     assert edit.copy_extension(target, donor, 1, index=2).raw == _edid(neutral, source_cta, specific)
+    # Target-local DI-EXT and LS-EXT survive when donor omits them (D2.31).
+    assert edit.copy_resolutions(target, _edid()).raw == _edid(neutral, specific)
     with pytest.raises(ValueError, match="Choose a CTA"):
         edit.copy_extension(target, donor, 2, index=1)
     with pytest.raises(ValueError, match="table size"):
@@ -269,7 +271,7 @@ def test_capacity_is_measured_in_encoded_bytes_and_indices_are_checked() -> None
         with pytest.raises(ValueError, match="index"):
             edit.set_localized_strings(full, index, table, serial="Y")
     for params in ({"language": "EN"}, {"language": "A ß"}, {"country": 1000}, {"country": -1},
-                   {"country": True}, {"encoding": "UTF-32LE"}, {"before": 0}, {"model": "\ud800"}):
+                   {"country": True}, {"encoding": "UTF-32LE"}, {"before": 1}, {"model": "\ud800"}):
         with pytest.raises(ValueError):
             edit_document(_edid(), [{"type": "add_localized_table", "params": {"model": "A", **params}}])
     with pytest.raises(ValueError, match="Supply"):

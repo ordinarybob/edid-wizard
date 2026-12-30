@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from ..layout import collections
-from ..modes import DMT_MODES
+from ..layout import collections, encode_cta
+from ..modes import DMT_MODES, DMT_STANDARD_CODES
+from ..parser.displayid import displayid_code
 from ..parser.models import EdidData
 from ..signals import displayid_aspect_code, displayid_signals, displayid_slots
-from ._cta_records import find_record, preceding_groups, selected, write_record
+from ._common import CTA_TAG_NAMES, format_choices
+from ._cta_records import find_record, preceding_groups, selected, write_record, write_records
 from ._cta_video import _type8_code, remap_vtdb_references, vtdb_count
 from ._descriptors import boolean, integer
 from ._displayid_formula import type10_descriptor
@@ -27,8 +29,15 @@ def _read(
     number, record = match
     data = record.payload
     mask = {0x22: 8, 0x23: 40, 0x2A: 16}[tag]
-    if len(data) < 2 or data[1] & ~mask != _REVISIONS[tag]:
-        raise ValueError(f"Unsupported revision or flags in CTA timing block {number}")
+    if len(data) < 2:
+        raise ValueError(
+            f"CTA timing block at record_index {number} is too short ({len(data)} bytes, need at least 2)"
+        )
+    if data[1] & ~mask != _REVISIONS[tag]:
+        raise ValueError(
+            f"Unsupported revision or flags in CTA timing block at record_index {number} "
+            f"(got 0x{data[1]:02X}, expected revision {_REVISIONS[tag]} with allowed flag mask 0x{mask:02X})"
+        )
     return number, data[1], list(displayid_slots(tag, data[1], data[2:]))
 
 
@@ -94,13 +103,20 @@ def set_cta_type7(
     interlaced: bool = False, ycbcr420: bool | None = None, dsc_passthrough: bool | None = None,
     stereo: int | None = None, aspect_code: int | None = None,
     h_blanking: int | None = None, v_blanking: int | None = None,
+    allow_unassigned: bool = False,
 ) -> EdidData:
     """Edit one progressive Type VII detailed timing, or create a new high-precision timing."""
+    manual = boolean("allow_unassigned", allow_unassigned)
     if boolean("interlaced", interlaced):
         raise ValueError("CTA Type VII detailed timings must be progressive")
     number, flags, items = _read(edid, 0x22, record_index, create)
     if items and items[0][3] & 0x10:
         raise ValueError("CTA Type VII requires progressive timing. Repair this interlaced record with the raw editor.")
+    if dsc_passthrough is True and not manual:
+        raise ValueError(
+            "CTA Type VII reserves the DisplayID DSC pass-through flag (CTA-861.7 requires flags byte 0x02). "
+            "Pass allow_unassigned=True for an offline draft, or dsc_passthrough=False to clear an inherited bit."
+        )
     flags = _apply_bit(flags, 8, dsc_passthrough)
     hb, vb = _blank("h_blank", h_blank, h_blanking), _blank("v_blank", v_blank, v_blanking)
     if not items:
@@ -136,11 +152,29 @@ def set_cta_type8(
     """Set DMT IDs, using assigned VESA Standard Timing pairs when wide is selected."""
     number, flags, previous = _read(edid, 0x23, record_index, create)
     flags = _apply_bit(_apply_bit(flags, 8, wide), 32, ycbcr420)
-    if not isinstance(codes, (list, tuple)) or any(type(c) is not int or c not in DMT_MODES for c in codes):
+    if not isinstance(codes, (list, tuple)):
         raise ValueError("Expected a list of VESA DMT timing codes")
+    invalid = [c for c in codes if type(c) is not int or c not in DMT_MODES]
+    if invalid:
+        raise ValueError(f"Unknown VESA DMT timing code(s): {format_choices(invalid)}")
     if len(codes) != len(set(codes)):
-        raise ValueError("Duplicate DMT code in CTA Type VIII block")
-    items = _dmt_pairs(codes, previous) if flags & 8 else [bytes([code]) for code in codes]
+        dupes = sorted({c for c in codes if codes.count(c) > 1})
+        raise ValueError(f"Duplicate DMT code in CTA Type VIII block: {format_choices(dupes)}")
+    if flags & 8:
+        saved = {displayid_code(0x23, 8, item): item for item in previous if len(item) == 2}
+        missing = [c for c in codes if c not in saved and c not in DMT_STANDARD_CODES]
+        if missing:
+            labels = format_choices(
+                f"DMT {c} ({DMT_MODES[c].width}x{DMT_MODES[c].height}@{DMT_MODES[c].refresh_hz:g} Hz)"
+                for c in missing
+            )
+            raise ValueError(
+                f"The following DMT mode(s) have no two-byte Standard Timing code: {labels}. "
+                "Use wide=False (1-byte timing codes) or keep those modes in a separate 1-byte sibling list."
+            )
+        items = _dmt_pairs(codes, previous)
+    else:
+        items = [bytes([code]) for code in codes]
     return _write(edid, number, 0x23, flags, items, len(previous), [])
 
 
@@ -176,7 +210,15 @@ def _timing_record(edid: EdidData, record_index: int) -> tuple[int, int, list[by
     _, _, records = selected(edid)
     row = records[integer("record_index", record_index, 0, len(records) - 1)]
     if row.tag != 7 or row.payload[0] not in _REVISIONS:
-        raise ValueError("Select a CTA Type VII, VIII or X timing record")
+        found = (
+            f"extended tag 0x{row.payload[0]:02X}"
+            if row.tag == 7 and row.payload
+            else CTA_TAG_NAMES.get(row.tag, f"tag {row.tag}")
+        )
+        raise ValueError(
+            f"record_index {record_index} is {found}; select a CTA Type VII (0x22), VIII (0x23), or X (0x2A) "
+            "timing record"
+        )
     tag = row.payload[0]
     _, flags, items = _read(edid, tag, record_index, False)
     return tag, flags, items
@@ -198,7 +240,15 @@ def move_cta_timing(edid: EdidData, record_index: int, index: int, destination: 
     integer("index", index, 0, count - 1)
     integer("destination", destination, 0, count - 1 + int(boolean("copy", copy)))
     if copy and tag == 0x22:
-        raise ValueError("Each CTA Type VII record holds one timing, copy the full record")
+        index_ext, _, rows = selected(edid)
+        start = sum(vtdb_count(group) for group in preceding_groups(edid, index_ext)) + vtdb_count(rows[:record_index])
+        total = sum(vtdb_count(group) for group in collections(edid))
+        insert_at = start + destination
+        positions: list[int | None] = [i + int(i >= insert_at) for i in range(total)]
+        records = [r.wire for r in rows]
+        records.insert(record_index + destination, encode_cta(7, bytes([0x22, flags]) + items[index]))
+        result = write_records(edid, records)
+        return remap_vtdb_references(result, positions)
     # Editor policy mirrors set_cta_type8. Separate records may repeat a DMT.
     if copy and tag == 0x23:
         raise ValueError("Duplicate DMT code in CTA Type VIII block. Copy the full record instead.")

@@ -13,7 +13,7 @@ Safety invariants enforced:
 #   from edid_wizard.modifier import set_max_frl_rate, serialize, ...
 
 from ..video_formats import set_video_formats
-from ._common import EdidData, recalculate_checksum
+from ._common import EdidData, quantize_displayid_luminance, recalculate_checksum
 from .base import (  # noqa: F401
     remove_display_descriptor,
     set_base_features,
@@ -46,6 +46,7 @@ from .cta import (  # noqa: F401
     add_video_mode,
     move_audio_format,
     move_cta_timing,
+    move_video_encoding,
     move_video_mode,
     remove_audio_format,
     remove_cta_timing,
@@ -131,6 +132,8 @@ from .hdmi import (  # noqa: F401
 from .lists import edit_list
 from .localized import add_localized_table, remove_localized_table, set_localized_strings
 from .program import (
+    PlannedTiming,
+    plan_timing,
     program_timing,
 )
 from .transfer import (
@@ -171,6 +174,7 @@ __all__: list[str] = [
     "set_video_preferences",
     "set_native_video_resolution",
     "set_video_mode",
+    "move_video_encoding",
     "move_video_mode",
     "set_speaker_locations",
     "set_room_configuration",
@@ -192,6 +196,8 @@ __all__: list[str] = [
     "move_displayid_timing",
     "remove_displayid_timing",
     "add_displayid_timing",
+    "PlannedTiming",
+    "plan_timing",
     "program_timing",
     "remove_display_descriptor",
     "set_cvt_timings",
@@ -215,6 +221,7 @@ __all__: list[str] = [
     "add_resolution_preset",
     "add_video_mode",
     "insert_cta_block",
+    "quantize_displayid_luminance",
     "recalculate_checksum",
     "remove_audio_format",
     "remove_detailed_timing",

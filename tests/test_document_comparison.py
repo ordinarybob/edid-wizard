@@ -478,6 +478,8 @@ def test_conflicting_hdmi_records_do_not_present_an_inferred_limit():
     response = client.post("/api/modify", json={"edid_hex": original.hex(), "modifications": [added]})
     assert response.status_code == 200
     document, review = response.json["document"], response.json["review"]
-    assert document["limits"] is None and "Conflicting HDMI capability blocks" in document["warnings"]
+    assert document["limits"] is None and any(
+        "Conflicting HDMI capability blocks" in w for w in document["warnings"]
+    )
     assert not review["valid_export"] and not review["can_activate"]
-    assert "Conflicting HDMI capability blocks" in review["errors"]
+    assert any("Conflicting HDMI capability blocks" in e for e in review["errors"])

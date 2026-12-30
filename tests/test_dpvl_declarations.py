@@ -224,9 +224,13 @@ def test_resolution_copy_keeps_local_dpvl_when_extensions_move(local):
 def test_resolution_copy_rejects_unpaired_dpvl(local_count, donor_count):
     target = _source(extensions=(_packet(),) * local_count)
     donor = _source(extensions=(_packet(bytes(22)),) * donor_count)
-    reason = "Cannot copy foreign" if donor_count > local_count else "Copy would remove"
-    with pytest.raises(ValueError, match=f"{reason} DPVL-EXT"):
-        copy_resolutions(target, donor.raw)
+    if donor_count > local_count:
+        with pytest.raises(ValueError, match="Cannot copy foreign DPVL-EXT"):
+            copy_resolutions(target, donor.raw)
+    else:
+        # D2.31: unconflicting target-local DPVL-EXT blocks are retained when donor omits them.
+        copied = copy_resolutions(target, donor.raw)
+        assert [e.raw for e in copied.extensions if e.tag == 0x60] == [_packet()] * local_count
     assert cru_file_copy(target.raw, donor.raw)[128:] == donor.raw[128:]
 
 

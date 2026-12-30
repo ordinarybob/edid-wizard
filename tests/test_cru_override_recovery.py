@@ -469,7 +469,7 @@ def test_cru_property_pack_preserves_timing_and_prioritizes_range_name_serial():
     assert packed.raw == checksum_block(bytes(expected))
     assert copy_resolutions(packed, packed.raw, cru_mask=True).raw == packed.raw
     duplicate = _edid(descriptors=_NAME + _NAME + _DUMMY)
-    with pytest.raises(ValueError, match=r"^Ambiguous base descriptor 0xFC in slots \[2, 3\]$"):
+    with pytest.raises(ValueError, match=r"^Ambiguous base descriptor \(Monitor Name\) in slots 2, 3\."):
         copy_resolutions(parse_edid(duplicate), duplicate, cru_mask=True)
 
 
@@ -823,13 +823,14 @@ def test_empty_cru_audio_selection_can_be_repaired_only_offline(embedded, broken
 
     source, repaired = document(broken), document(fixed)
     validate_draft(source)
+    # D3.3: repairing an untouched factory quirk succeeds; introducing a defect still blocks.
     validate_export(source, repaired)
     with pytest.raises(ValueError, match=issue):
         validate_export(repaired, source)
     with pytest.raises(ValueError, match=issue):
-        validate_candidate(source, repaired)
+        validate_candidate(repaired, source)
     with pytest.raises(ValueError, match="Speaker Allocation"):
-        validate_export(document("0f 00 00"), repaired)
+        validate_export(repaired, document("0f 00 00"))
 
 
 @pytest.mark.parametrize("extensions", [1, 2])
@@ -1522,3 +1523,51 @@ def test_browser_extracts_one_complete_copy_without_replacing_the_active_edid(di
     assert download.value.path().read_bytes() == raw
     assert expert.current(page) == original and not page.evaluate("EDIDWIZ.workspace.hasEdits()")
     assert not display_page.bodies("/api/write") and not display_page.bodies("/api/modify")
+
+
+def test_stage3a_rollback_replays_previous_override_on_policy_warning(live, monkeypatch, caplog):
+    import logging
+
+    from edid_wizard import system
+
+    device = live.device
+    device.node().write_bytes(device.previous)
+    real_validate = system.validate_connector_candidate
+    block_policy = False
+
+    def check_policy(connector, original, candidate, **kwargs):
+        if block_policy and candidate == device.previous:
+            raise ValueError("strict 0.5.2 policy check")
+        return real_validate(connector, original, candidate, **kwargs)
+
+    monkeypatch.setattr(system, "validate_connector_candidate", check_policy)
+    with (
+        caplog.at_level(logging.WARNING),
+        system.write_trial(DP, device.candidate, confirm=True, activate=True, **device.options),
+    ):
+        block_policy = True
+    assert device.node().read_bytes() == device.previous
+    assert live.active.read_bytes() == device.original
+    assert any("Replaying previous working override" in r.message for r in caplog.records)
+
+
+def test_stage3a_rollback_still_clears_slot_on_capacity_failure(live, monkeypatch):
+    from edid_wizard import system
+
+    device = live.device
+    device.node().write_bytes(device.previous)
+    real_capacity = system.validate_driver_capacity
+    block_capacity = False
+
+    def check_capacity(connector, data, **kwargs):
+        if block_capacity and data == device.previous:
+            raise ValueError("override exceeds driver capacity")
+        return real_capacity(connector, data, **kwargs)
+
+    monkeypatch.setattr(system, "validate_driver_capacity", check_capacity)
+    with (
+        pytest.raises((ValueError, system.OverrideRollbackError)),
+        system.write_trial(DP, device.candidate, confirm=True, activate=True, **device.options),
+    ):
+        block_capacity = True
+    assert device.node().read_bytes() == b""

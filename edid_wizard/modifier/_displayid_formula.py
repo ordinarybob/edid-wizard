@@ -4,22 +4,35 @@ from __future__ import annotations
 
 from ..parser.models import EdidData
 from ..signals import displayid_aspect_code, displayid_signals
+from ._common import format_choices
 from ._descriptors import integer
 from ._displayid_section import _flag, _reject, _required, _Section
 
 _FORMULAS = ("cvt", "cvt-rb", "cvt-rb2", "cvt-rb3")
 _TAGS = {3: 5, 5: 0x11, 9: 0x24, 10: 0x2A}
+_RB3_VBLANK_CTA = "460–705 µs in steps of 35 µs (460, 495, 530, 565, 600, 635, 670, 705)"
+_RB3_VBLANK_FULL = "300–440 µs in steps of 20 µs or 460–705 µs in steps of 35 µs"
 
 
 def _rb3(h_blank: int, min_vblank_us: int, cta: bool) -> tuple[int, int, int]:
     """Inverse of the RB3 blanking codes, including the two negative horizontal deltas."""
-    integer("h_blank", h_blank, 80, 200)
-    integer("min_vblank_us", min_vblank_us, 460 if cta else 300, 705)
+    schedule = _RB3_VBLANK_CTA if cta else _RB3_VBLANK_FULL
+    if type(h_blank) is not int or not 80 <= h_blank <= 200 or h_blank % 8:
+        raise ValueError(
+            f"CVT-RB3 horizontal blanking ({h_blank}) must be 80–200 pixels in steps of 8 pixels"
+        )
+    low_vblank = 460 if cta else 300
+    if type(min_vblank_us) is not int or not low_vblank <= min_vblank_us <= 705:
+        raise ValueError(
+            f"CVT-RB3 minimum vertical blanking ({min_vblank_us} µs) is outside the valid schedule: {schedule}"
+        )
     alternate = min_vblank_us < 460
     base, step = (300, 20) if alternate else (460, 35)
     duration, remainder = divmod(min_vblank_us - base, step)
-    if h_blank % 8 or remainder or duration > 7:
-        raise ValueError("RB3 requires 8-pixel horizontal steps and a representable vertical blanking time")
+    if remainder or duration > 7:
+        raise ValueError(
+            f"CVT-RB3 minimum vertical blanking ({min_vblank_us} µs) is not on the valid schedule: {schedule}"
+        )
     high = h_blank >= 144
     delta = (h_blank - (160 if high else 80)) // 8
     if delta < 0:
@@ -51,7 +64,7 @@ def _stereo(data: bytearray, stereo: int | None) -> None:
     if stereo is not None:
         data[0] = (data[0] & ~0x60) | (integer("stereo", stereo, 0, 2) << 5)
     if data[0] & 0x60 == 0x60:
-        raise ValueError("Reserved DisplayID stereo code")
+        raise ValueError("Reserved DisplayID stereo code 3 (allowed: 0 none, 1 field-sequential, 2 3D supported)")
 
 
 def type10_descriptor(
@@ -60,12 +73,17 @@ def type10_descriptor(
     early_vsync: bool | None, video_optimized: bool | None, ycbcr420: bool | None, stereo: int | None, cta: bool,
 ) -> bytes:
     """Update a single Type X descriptor without narrowing its physical stride."""
-    if len(raw) not in ((6, 7) if cta else (6, 7, 8)):
-        raise ValueError("Invalid Type X timing size")
+    valid_sizes = (6, 7) if cta else (6, 7, 8)
+    if len(raw) not in valid_sizes:
+        allowed = format_choices(valid_sizes)
+        raise ValueError(
+            f"Invalid Type X timing size: got {len(raw)} bytes "
+            f"(expected {allowed} bytes for {'CTA' if cta else 'DisplayID'})"
+        )
     data = bytearray(raw.ljust(8, b"\0"))
     old = data[0] & 7
     if method is not None and method not in _FORMULAS:
-        raise ValueError(f"Type X formula must be one of {_FORMULAS}")
+        raise ValueError(f"Type X formula must be one of {format_choices(_FORMULAS)} (got {method!r})")
     formula = old if method is None else _FORMULAS.index(method)
     if old >= len(_FORMULAS) or data[7] & 254:
         raise ValueError("Reserved Type X formula or unsupported flags")
@@ -132,7 +150,11 @@ def _type3(
     if height is not None:
         _, signal, _ = next(displayid_signals(5, 1, result))
         if signal.height != height:
-            raise ValueError("Type III height does not match the width and aspect code")
+            actual_w = (data[1] + 1) * 8
+            raise ValueError(
+                f"Type III height ({height} px) does not match the width ({actual_w} px) "
+                f"and aspect code {data[0] & 15} (computed height: {signal.height} px)"
+            )
     return result
 
 
@@ -147,9 +169,11 @@ def set_displayid_formula(
     """Edit a Type III, V, IX or X formula, or insert a descriptor at a local index.
 
     New Type III defaults to CVT, Type V and IX to CVT-RB2, and Type X to CVT-RB3.
+    When switching the formula on an existing Type X descriptor, leftover options
+    that do not apply to the new formula are ignored.
     """
     if type(timing_type) is not int or timing_type not in _TAGS:
-        raise ValueError("Formula timing_type must be 3, 5, 9 or 10")
+        raise ValueError(f"Formula timing type must be 3, 5, 9, or 10 (got {timing_type!r})")
     tag = _TAGS[timing_type]
     section = _Section(edid)
     row, items = section.descriptors(tag, record_index, index, create)
@@ -169,6 +193,15 @@ def set_displayid_formula(
         _reject("Type III", stereo=stereo, alternate_rate=alternate_rate)
         items[index] = _type3(raw, h_active, v_active, refresh_hz, method, aspect_code, preferred, interlaced)
     elif timing_type == 10:
+        if raw and method in _FORMULAS and _FORMULAS.index(method) != (raw[0] & 7):
+            # Ignore irrelevant leftover kwargs when switching formula on an existing descriptor.
+            if method != "cvt-rb3":
+                h_blank = None
+                early_vsync = None
+            if method not in ("cvt-rb3", "cvt-rb2"):
+                min_vblank_us = None
+            if method != "cvt-rb2":
+                alternate_rate = None
         items[index] = type10_descriptor(
             raw or b"\x03" + bytes(5), width=h_active, height=v_active, refresh_hz=refresh_hz, method=method,
             h_blank=h_blank, min_vblank_us=min_vblank_us, early_vsync=early_vsync,
@@ -177,14 +210,16 @@ def set_displayid_formula(
     else:
         if timing_type == 5:
             if method is not None and method != "cvt-rb2":
-                raise ValueError("Type V only supports standard cvt-rb2")
+                raise ValueError(f"Type V only supports standard cvt-rb2 (got {method!r})")
             data = bytearray(raw or bytes(7))
             _flag(data, 0, preferred, 128, "preferred")
         else:
             data = bytearray(raw or b"\x02" + bytes(5))
             if method is not None:
                 if method not in _FORMULAS[:3]:
-                    raise ValueError("Type IX requires cvt, cvt-rb or cvt-rb2")
+                    raise ValueError(
+                        f"Type IX requires one of {format_choices(_FORMULAS[:3])} (got {method!r})"
+                    )
                 data[0] = (data[0] & 248) | _FORMULAS.index(method)
         _stereo(data, stereo)
         _flag(data, 0, alternate_rate, 16, "alternate_rate")

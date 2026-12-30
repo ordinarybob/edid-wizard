@@ -384,8 +384,11 @@ def test_capacity_and_truncated_neighbor_rejection():
         _add(_did(_record(0x6E, bytes(96))))
     damaged = _did(_record(0x22, _TIMING), _record(0x21, bytes(28)))
     assert damaged.displayid.parse_warnings
+    # Unrelated malformed record does not block removing the valid timing (D2.28),
+    # while targeting the malformed record itself still raises.
+    assert not remove_displayid_timing(damaged, 0).displayid.timings
     with pytest.raises(ValueError, match="29 bytes"):
-        remove_displayid_timing(damaged, 0)
+        set_displayid_parameters(damaged, gamma=2.0)
     future = _record(0x21, bytes(30), 2)
     doc = _did(_record(0x22, _TIMING), future)
     assert doc.displayid.display_params is None and doc.displayid.parse_warnings
@@ -513,7 +516,7 @@ def test_v2_parameters_preserve_units_chromaticity_and_half_precision():
     {"native_color_depth": 14}, {"chromaticity": [1.0] * 8}, {"chromaticity": [0.1] * 8},
     {"chromaticity": [0.0] * 6}, {"gamma": float("nan")}, {"gamma": 2.345},
     {"gamma": 3.55}, {"min_luminance": 0.1}, {"min_luminance": -0.0},
-    {"technology": 3}, {"color_depth": 10}, {"dark_theme": True}, {"h_pixel_count": 1024},
+    {"technology": 3}, {"color_depth": 10}, {"h_pixel_count": 1024},
     {"aspect_ratio": 1.7}, {"h_image_size_um": 12345}, {"h_image_size_um": 6553600},
 ])
 def test_reject_nonrepresentable_parameters(change):
@@ -892,8 +895,12 @@ def test_record_size_shared_by_edit_and_validation(tag, flags, size):
         validate_displayid_record(record)
     doc = _did(record.wire, version=0x13 if tag < 0x20 else 0x20)
     assert doc.displayid.parse_warnings and doc.displayid.data_blocks[0].payload == record.payload
-    with pytest.raises(ValueError):
-        _add(doc)
+    if tag in (3, 0x22):
+        with pytest.raises(ValueError):
+            _add(doc)
+    else:
+        # Unrelated malformed records do not block adding a valid timing (D2.28).
+        assert _add(doc).displayid.timings
 
 
 # DisplayID 2.1a Table 4-55 and the example on p.146, encoded independently.

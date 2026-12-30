@@ -108,7 +108,12 @@ def requires_basic_audio(tag: int, payload: bytes) -> bool:
 
 def encode_displayid(tag: int, revision: int, payload: bytes) -> bytes:
     if len(payload) > 118:
-        raise ExtensionSpaceError("DisplayID payload exceeds one EDID extension")
+        used = len(payload)
+        raise ExtensionSpaceError(
+            f"DisplayID payload exceeds one EDID extension: "
+            f"need {used} bytes, limit 118 bytes ({used - 118} bytes over). "
+            "Remove unused entries or place the record in another DisplayID extension."
+        )
     return bytes([tag, revision, len(payload)]) + bytes(payload)
 
 
@@ -123,7 +128,9 @@ def cta_collection(raw: bytes, start: int, end: int) -> Iterator[Record]:
             return
         stop = offset + 1 + (header & 31)
         if stop > end:
-            raise ValueError(f"CTA data block at offset {offset} crosses collection boundary {end}")
+            raise ValueError(
+                f"CTA data block at offset {offset} crosses collection boundary {end} (ends at byte {stop})"
+            )
         if header == 0xE0:
             raise ValueError(f"Missing CTA extended tag at offset {offset}")
         yield Record(offset, header >> 5, bytes(raw[offset + 1:stop]))
@@ -134,10 +141,10 @@ def cta_start(raw: bytes) -> int:
     _block(raw, 2)
     if raw[2] == 0:
         if any(raw[4:127]):
-            raise ValueError("CTA offset zero hides nonempty data")
+            raise ValueError("CTA offset zero hides nonempty data in bytes 4–126")
         return 4
     if not 4 <= raw[2] <= 127:
-        raise ValueError(f"CTA dtd_offset {raw[2]} must be 0 or 4..127")
+        raise ValueError(f"CTA detailed-timing start offset (dtd_offset) {raw[2]} must be 0 or 4–127")
     return raw[2]
 
 
@@ -183,8 +190,13 @@ def pack_cta(
     desc = cta_descriptors(raw) if descriptors is None else tuple(descriptors)
     if any(len(d) != 18 for d in desc):
         raise ValueError("CTA descriptors require exactly 18 bytes")
-    if len(db) + 18 * len(desc) > 123:
-        raise ExtensionSpaceError("Not enough space for data blocks and descriptors in CTA extension")
+    used = len(db) + 18 * len(desc)
+    if used > 123:
+        raise ExtensionSpaceError(
+            f"Not enough space for data blocks and descriptors in CTA extension: "
+            f"need {used} bytes, limit 123 bytes ({used - 123} bytes over). "
+            "Remove unused DTDs or data blocks, or place records in another extension."
+        )
     if flags is None:
         flags = raw[3]
     # Keep the existing collection and any reserved padding on a fixed-size edit.
@@ -231,8 +243,14 @@ def displayid_header_issue(sections: list[bytes], *, missing: int = 0) -> str | 
     for number, section in enumerate(sections[1:], 2):
         if section[3]:
             return f"{message}. Section {number} has product type {section[3]}, expected 0."
-    if bad_count or any(s[4] for s in sections[1:]):
-        return message
+    if bad_count:
+        return (
+            f"{message} (first section declares {count + 1} total section(s), "
+            f"found {len(sections)})"
+        )
+    for number, section in enumerate(sections[1:], 2):
+        if section[4]:
+            return f"{message}. Section {number} declares {section[4]} following section(s), expected 0."
     return None
 
 
@@ -240,23 +258,36 @@ def displayid_records(raw: bytes) -> tuple[Record, ...]:
     _block(raw, 0x70)
     length = raw[2]
     if length > 121:
-        raise ValueError(f"DisplayID payload length {length} exceeds maximum 121")
+        raise ValueError(
+            f"DisplayID payload length {length} exceeds maximum 121 bytes ({length - 121} bytes over)"
+        )
     end = 5 + length
     if sum(raw[1:end + 1]) & 255:
-        raise ValueError(f"DisplayID block checksum invalid (section checksum byte at offset {end})")
+        stored = raw[end]
+        expected = (-sum(raw[1:end])) & 255
+        raise ValueError(
+            f"DisplayID block checksum invalid (stored 0x{stored:02X}, expected 0x{expected:02X} "
+            f"at section byte {end}). Run 'edid-wizard repair' or use Review file recovery (--repair-checksums)."
+        )
     if any(raw[end + 1:127]):
-        raise ValueError("Nonzero padding after DisplayID section checksum")
+        raise ValueError(f"Nonzero padding after DisplayID section checksum (starting at byte {end + 1})")
     offset = 5
     records = []
     while offset < end and any(raw[offset:end]):
         if offset + 3 > end:
-            raise ValueError(f"Truncated DisplayID header at offset {offset}")
+            raise ValueError(
+                f"Truncated DisplayID header at byte {offset} "
+                f"(fewer than 3 header bytes before section end at byte {end})"
+            )
         tag, flags, size = raw[offset:offset + 3]
         if tag == size == 0:
-            raise ValueError(f"Invalid DisplayID padding at offset {offset}")
+            raise ValueError(f"Invalid DisplayID padding (zero tag and zero length) at byte {offset}")
         stop = offset + 3 + size
         if stop > end:
-            raise ValueError(f"DisplayID data block at offset {offset} truncated")
+            raise ValueError(
+                f"DisplayID data block at byte {offset} is truncated "
+                f"(ends at byte {stop}, section ends at byte {end})"
+            )
         records.append(Record(offset, tag, bytes(raw[offset + 3:stop]), flags))
         offset = stop
     return tuple(records)
@@ -269,7 +300,12 @@ def pack_displayid(raw: bytes, records: Iterable[bytes]) -> bytes:
         raise ValueError("DisplayID record has an inconsistent length")
     data = b"".join(parts)
     if len(data) > 121:
-        raise ExtensionSpaceError("Not enough space in DisplayID extension")
+        used = len(data)
+        raise ExtensionSpaceError(
+            f"Not enough space in DisplayID extension: "
+            f"need {used} bytes, limit 121 bytes ({used - 121} bytes over). "
+            "Remove unused records or place them in another DisplayID extension."
+        )
     # Fixed EDID sections keep their fill even after editing a completely full
     # collection. Preserve an imported compact layout instead of rewriting it.
     length = 121 if raw[2] == 121 else len(data)
@@ -291,14 +327,14 @@ def vtb_sections(raw: bytes) -> tuple[tuple[bytes, ...], tuple[bytes, ...], tupl
         nonlocal pos
         end = pos + count * size
         if end > 127:
-            raise ValueError("VTB-EXT records exceed the block boundary")
+            raise ValueError(f"VTB-EXT records exceed the 128-byte block boundary (end at byte {end}, limit 127)")
         records = tuple(raw[i:i + size] for i in range(pos, end, size))
         pos = end
         return records
 
     result = read(raw[2], 18), read(raw[3], 3), read(raw[4], 2)
     if any(raw[pos:127]):
-        raise ValueError("Unexpected bytes after VTB-EXT timings")
+        raise ValueError(f"Unexpected bytes after VTB-EXT timings starting at byte {pos}")
     return result
 
 

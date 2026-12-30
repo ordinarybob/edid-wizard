@@ -7,9 +7,12 @@ from decimal import Decimal
 from ..layout import collections
 from ..parser._cta_vesa import display_device_issues
 from ..parser.models import EdidData
+from ._common import format_choices
 from ._cta_records import find_record, selected, write_record
 from ._descriptors import boolean, integer
 from .base import _apply_bit, _number, _xy_code
+
+_CHANNEL_NAMES = ("white", "red", "green", "blue")
 
 
 def set_display_transfer(
@@ -18,18 +21,29 @@ def set_display_transfer(
     """Edit a white (0), red (1), green (2) or blue (3) DTCDB using absolute 10-bit levels."""
     integer("channel", channel, 0, 3)
     if not isinstance(points, (list, tuple)) or len(points) not in (8, 16, 32):
-        raise ValueError("A transfer curve requires 8, 16 or 32 levels, including the last value 1023")
+        got = len(points) if isinstance(points, (list, tuple)) else type(points).__name__
+        raise ValueError(
+            f"A transfer curve requires 8, 16, or 32 levels (got {got}), ending at the implied level 1023"
+        )
     values = [integer("transfer level", value, 0, 1023) for value in points]
     if values[0] > 63 or values[-1] != 1023:
-        raise ValueError("Start at 0–63 and end at the implied level 1023")
+        raise ValueError(
+            f"Transfer curve must start at 0–63 (got {values[0]}) and end at the implied level 1023 "
+            f"(got {values[-1]})"
+        )
     payload = bytearray([channel << 6 | values[0]])
     for pos in range(1, len(values) - 1):
         step = values[pos] - values[pos - 1]
         if not 0 <= step <= 255:
-            raise ValueError("Each stored transfer step must increase by 0–255 levels")
+            raise ValueError(
+                f"Transfer step from point {pos - 1} ({values[pos - 1]}) to point {pos} ({values[pos]}) "
+                f"is {step}; each stored step must increase by 0–255 levels"
+            )
         payload.append(step)
     _, _, rows = selected(edid)
-    matches = [i for i, row in enumerate(rows) if row.tag == 5 and row.payload and row.payload[0] >> 6 == channel]
+    all_curves = [i for i, row in enumerate(rows) if row.tag == 5]
+    matches = [i for i in all_curves if rows[i].payload and rows[i].payload[0] >> 6 == channel]
+    channel_name = _CHANNEL_NAMES[channel]
     if record_index is not None:
         find_record(edid, 5, b"", record_index)
         # Allow repair of an existing duplicate, but never retarget onto another curve.
@@ -37,14 +51,33 @@ def set_display_transfer(
             row.tag == 5 and row.payload and row.payload[0] >> 6 == channel
             for group in collections(edid) for row in group
         ):
-            raise ValueError("A curve for that channel already exists")
+            raise ValueError(f"A transfer curve for the {channel_name} channel already exists")
     elif len(matches) > 1:
-        raise ValueError("Specify record_index for repeated transfer curves on this channel")
+        raise ValueError(
+            f"Ambiguous transfer curves for the {channel_name} channel "
+            f"(matching record_index values: {format_choices(matches)}); specify record_index"
+        )
     elif matches:
         record_index = matches[0]
+    elif len(all_curves) == 1:
+        existing_idx = all_curves[0]
+        existing_ch = rows[existing_idx].payload[0] >> 6 if rows[existing_idx].payload else None
+        existing_label = _CHANNEL_NAMES[existing_ch] if existing_ch is not None else "unknown"
+        raise ValueError(
+            f"An EDID can have only one transfer curve (existing {existing_label} curve at "
+            f"record_index {existing_idx}). Pass record_index={existing_idx} to replace it."
+        )
+    elif len(all_curves) > 1:
+        raise ValueError(
+            f"Ambiguous transfer curves in this CTA collection "
+            f"(matching record_index values: {format_choices(all_curves)}); specify record_index"
+        )
     elif any(row.tag == 5 for group in collections(edid) for row in group):
         # Apply the CTA-861.7 Table 123 limit across native and embedded collections.
-        raise ValueError("An EDID can have only one transfer curve. Edit the existing curve using record_index")
+        raise ValueError(
+            "An EDID can have only one transfer curve. Edit the existing curve in its extension "
+            "or embedded collection using record_index."
+        )
     return write_record(edid, record_index, 5, bytes(payload))
 
 
@@ -95,9 +128,20 @@ def set_display_device(
         existing.update(display_device_issues(raw))
         data = bytearray(raw)
     else:
-        if None in (interface_type, interface_value, native_width_code, native_height_code, aspect_ratio,
-                    interface_bit_depth, display_bit_depth):
-            raise ValueError("Provide interface type and value, native format codes, aspect ratio and both bit depths")
+        required = {
+            "interface type": interface_type,
+            "interface value": interface_value,
+            "native width code": native_width_code,
+            "native height code": native_height_code,
+            "aspect ratio": aspect_ratio,
+            "interface bit depth": interface_bit_depth,
+            "display bit depth": display_bit_depth,
+        }
+        missing = [label for label, value in required.items() if value is None]
+        if missing:
+            raise ValueError(
+                f"New VESA Display Device block requires missing field(s): {format_choices(missing)}"
+            )
         data = bytearray(30)
     # Byte positions here follow the 30-byte structure after both CTA headers.
     for name, value, pos, shift, mask, maximum in (

@@ -1825,10 +1825,16 @@ class TestPart10LinkStatusQuarantineAndSignalStress:
             ),
             4,
         )
+        # D3.8: lowering FRL (5 -> 4) does NOT trigger multi_axis_link_timing_jump.
         tight_findings = diagnostics.assess_signal_stress(base_doc, tight_doc)
         codes = {f.code for f in tight_findings}
         assert "vblank_tight_stress" in codes
-        assert "multi_axis_link_timing_jump" in codes
+        assert "multi_axis_link_timing_jump" not in codes
+        # Expanding FRL (5 -> 6) with tighter blanking DOES trigger multi_axis_link_timing_jump.
+        expanded_doc = set_max_frl_rate(tight_doc, 6)
+        exp_codes = {f.code for f in diagnostics.assess_signal_stress(base_doc, expanded_doc)}
+        assert "vblank_tight_stress" in exp_codes
+        assert "multi_axis_link_timing_jump" in exp_codes
         # Warning-only candidate does NOT trigger the hard <150 us activation error.
         diagnostics.check_signal_stress_activation(DISPLAY, tight_doc.raw)
 

@@ -1267,7 +1267,7 @@ class TestHFVSDBExact:
         # Low nibble of 0x4A is 0xA = 10
         assert r.dsc_max_slices_code == 10
         assert r.dsc_max_slices == 0
-        assert "Unsupported DSC slice selector 10" in r.issues
+        assert any("Unsupported DSC slice selector 10" in issue for issue in r.issues)
 
     def test_dsc_max_slices_high_nibble_ignored(self):
         """dsc_max_slices must NOT include payload[11] bits 7:4."""

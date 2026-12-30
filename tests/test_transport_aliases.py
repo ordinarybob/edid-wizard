@@ -78,8 +78,11 @@ def test_full_vic_retains_its_fractional_dtd_clock_pair(vic, target):
         set_display_range_limits(original, min_h_rate_khz=32).raw,
         set_display_range_limits(candidate, min_h_rate_khz=32).raw,
     )
-    # An adjacent explicit clock is a new signal, even if DRM snaps it to the partner.
-    changed = set_detailed_timing(candidate, int(target == "base"), target=target, pixel_clock_khz=27030)
+    # D3.12: 27,030 kHz snaps within 5 kHz of VIC 2/3's 27,027 kHz partner and passes.
+    snapped = set_detailed_timing(candidate, int(target == "base"), target=target, pixel_clock_khz=27030)
+    validate_candidate(original.raw, snapped.raw)
+    # Beyond 5 kHz (27,040 kHz) is still rejected as absent from the original discrete modes.
+    changed = set_detailed_timing(candidate, int(target == "base"), target=target, pixel_clock_khz=27040)
     with pytest.raises(ValueError, match="absent from the original discrete display modes"):
         validate_candidate(original.raw, changed.raw)
 

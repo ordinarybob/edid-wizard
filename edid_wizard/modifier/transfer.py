@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 
 from .._capabilities import check_cid_match, drm_reads_vdb
 from ..layout import (
+    ExtensionSpaceError,
     Record,
     checksum_block,
+    cta_collection,
     cta_descriptors,
     cta_extension_override,
     cta_records,
@@ -30,7 +32,7 @@ from ..parser.cta import _is_microsoft_display_vsdb, _parse_3d_from_hdmi_vsdb
 from ..parser.displayid import _VESA_OUI, displayid_version_issue
 from ..signals import HDMI_VICS, hdmi_codes, video_code
 from ..video_formats import resolve_video_reference
-from ._common import rebind, rebind_replacement, replace_extension
+from ._common import format_choices, format_vic, rebind, rebind_replacement, replace_extension
 from ._cta_records import rewrite_collections
 from ._cta_video import _type8_code, _vtdb_targets, check_reference, remap_vtdb_references
 from ._descriptors import DUMMY, base_slots, is_padding, is_timing, matching_slots, pack_cru_properties
@@ -119,7 +121,7 @@ def _copy_slots(
     return b"".join(slots)
 
 
-def _cru_range_slots(source: bytes, revision: int) -> list[bytes]:
+def _cru_range_slots(source: bytes, revision: int, *, preserve_cvt_range: bool = False) -> list[bytes]:
     """CRU transfers five limits, then writes the recipient's range format."""
     rows = base_slots(source)
     for index in matching_slots(rows, 0xFD):
@@ -127,28 +129,48 @@ def _cru_range_slots(source: bytes, revision: int) -> list[bytes]:
         if issue := next(_descriptor_issues(row, source[19], source[24]), None):
             raise ValueError(issue)
         limits = parse_range_limits(row, source[19])
+        if preserve_cvt_range and source[19] == revision == 4 and limits.timing_support == 4:
+            rows[index] = row
+            continue
         # Reuse the editor's exactness and overflow checks. Never round a CVT
         # clock up or wrap an extended rate to fit an older EDID.
-        rows[index], _ = _range_descriptor(
-            revision, None, limits.min_v_rate_hz, limits.max_v_rate_hz, limits.min_h_rate_khz,
-            limits.max_h_rate_khz, limits.max_pixel_clock_mhz,
-        )
+        try:
+            rows[index], _ = _range_descriptor(
+                revision, None, limits.min_v_rate_hz, limits.max_v_rate_hz, limits.min_h_rate_khz,
+                limits.max_h_rate_khz, limits.max_pixel_clock_mhz,
+            )
+        except ValueError as exc:
+            if source[19] == revision == 4 and limits.timing_support == 4 and "multiple of 10" in str(exc):
+                raise ValueError(
+                    "CRU mode strips EDID 1.4 CVT display range mode to five frequency limits "
+                    "(each max pixel clock must be a multiple of 10 MHz), so donor max pixel clock "
+                    f"{limits.max_pixel_clock_mhz:g} MHz cannot fit. Pass preserve_cvt_range=True to keep "
+                    "the validated EDID 1.4 CVT 0xFD bytes."
+                ) from exc
+            raise
     return rows
 
 
 def _copy_base(
     target: EdidData, donor: EdidData, match_descriptors: bool, *, cru_properties: bool, file_layout: bool = False,
-    retained: Sequence[bytes] = (),
+    retained: Sequence[bytes] = (), preserve_cvt_range: bool = False,
 ) -> bytes:
     base = bytearray(target.base.raw)
     source = donor.base.raw
     old, new = source[19], base[19]
     _standards(source[38:54], old, new)
     base[35:54] = source[35:54]
-    rows = _cru_range_slots(source, new) if cru_properties else base_slots(source)
+    rows = (
+        _cru_range_slots(source, new, preserve_cvt_range=preserve_cvt_range)
+        if cru_properties else base_slots(source)
+    )
     # Only base EDID 1.4 adds the two borders to each total. The raw CRU draft copies bytes intentionally.
     if not file_layout and (old == 4) != (new == 4) and any(is_timing(row) and any(row[15:17]) for row in rows):
-        raise ValueError(f"Base timing borders change the totals between EDID 1.{old} and 1.{new}")
+        bordered = [i + 1 for i, row in enumerate(rows) if is_timing(row) and any(row[15:17])]
+        raise ValueError(
+            f"Base timing borders in slot(s) {format_choices(bordered)} change the totals "
+            f"between EDID 1.{old} and 1.{new}"
+        )
     base[54:126] = _copy_slots(
         rows, base_slots(target.base.raw), target, old, capacity=4, match_descriptors=match_descriptors,
         keep_source_size=file_layout,
@@ -267,7 +289,7 @@ def _copy_extensions(target: EdidData, donor: EdidData, *, defaults: frozenset[i
     # Keep display information, localized identity and DPVL packet capabilities with the recipient.
     # Match whole blocks by tag, including any DPVL version we cannot decode.
     local_info = {tag: [e.raw for e in available if e.tag == tag] for tag in (0x40, 0x50, 0x60)}
-    result = []
+    result: list[bytes] = []
     for ext in donor.extensions:
         if ext.index in defaults:
             result.append(target.extension(ext.index).raw)
@@ -275,8 +297,18 @@ def _copy_extensions(target: EdidData, donor: EdidData, *, defaults: frozenset[i
         if ext.tag in local_info:
             if not local_info[ext.tag]:
                 if ext.tag == 0x60:
-                    raise ValueError("Cannot copy foreign DPVL-EXT packet capabilities")
-                raise ValueError("Cannot copy foreign display information or localized strings")
+                    raise ValueError(
+                        f"Cannot copy foreign DPVL-EXT (Display Packet Video Link) packet capabilities "
+                        f"from donor extension {ext.index}"
+                    )
+                label = (
+                    "Display Information (DI-EXT)"
+                    if ext.tag == 0x40
+                    else "Localized Strings (LS-EXT, localized text)"
+                )
+                raise ValueError(
+                    f"Cannot copy foreign {label} from donor extension {ext.index}"
+                )
             result.append(local_info[ext.tag].pop(0))
             continue
         local = None
@@ -287,14 +319,67 @@ def _copy_extensions(target: EdidData, donor: EdidData, *, defaults: frozenset[i
         elif ext.tag == 0x70 and did.get(ext.raw[1] >> 4):
             local = did[ext.raw[1] >> 4].pop(0)
         result.append(_local_section(target, donor, ext.raw, local))
-    if local_info[0x60]:
-        raise ValueError("Copy would remove DPVL-EXT packet capabilities")
-    if any(local_info.values()):
-        raise ValueError("Copy would remove display information or localized strings")
-    if any(_display_identity(raw) for chain in did.values() for raw in chain):
-        raise ValueError("Copy would remove DisplayID product or connector information")
+    # Preserve unconflicting target-local DI-EXT, LS-EXT, and DPVL-EXT blocks when the donor omits them.
+    for tag in (0x40, 0x50, 0x60):
+        for leftover in local_info[tag]:
+            if len(result) >= 255:
+                raise ValueError(
+                    "Cannot preserve target-local metadata extensions: EDID cannot exceed 255 extensions"
+                )
+            result.append(leftover)
+    # Preserve unconflicting target-local DisplayID identity/interface records when the donor omits them.
+    for major, chain in sorted(did.items()):
+        saved_records = [rec for raw in chain for rec in _display_identity(raw)]
+        if not saved_records:
+            continue
+        candidates = [i for i, raw in enumerate(result) if raw[0] == 0x70 and raw[1] >> 4 == major]
+        if candidates:
+            placed = False
+            for target_pos in candidates:
+                dest_raw = result[target_pos]
+                dest_recs = list(displayid_records(dest_raw))
+                existing_local = [r.wire for r in dest_recs if _local_display_record(r)]
+                existing_tags = {r.tag for r in dest_recs if _local_display_record(r)}
+                extra = [
+                    w for w in saved_records
+                    if w not in existing_local
+                    and not (w[0] in (0x00, 0x01, 0x20, 0x21) and w[0] in existing_tags)
+                ]
+                non_local = [r.wire for r in dest_recs if not _local_display_record(r)]
+                try:
+                    result[target_pos] = pack_displayid(dest_raw, existing_local + extra + non_local)
+                    placed = True
+                    break
+                except ExtensionSpaceError:
+                    continue
+            if not placed:
+                raise ValueError(
+                    "Cannot preserve DisplayID product or connector information: insufficient space in DisplayID"
+                )
+        else:
+            if len(result) >= 255:
+                raise ValueError(
+                    "Cannot preserve DisplayID product or connector information: EDID cannot exceed 255 extensions"
+                )
+            template = chain[0]
+            head = bytes([0x70, template[1], 121, template[3], 0]).ljust(128, b"\0")
+            block = pack_displayid(head, saved_records)
+            insert_at = next(
+                (i for i, raw in enumerate(result) if raw[0] == 0x70 and raw[1] >> 4 > major),
+                len(result),
+            )
+            result.insert(insert_at, block)
     for raw in cta:
         _copy_slots((), cta_descriptors(raw), target, donor.base.edid_revision, capacity=0)
+    if result and cta_extension_override(result[0]) is not None:
+        patched = bytearray(result[0])
+        patched[6] = len(result)
+        result[0] = checksum_block(patched)
+    elif result and any(blk[0] == 0xF0 for blk in result):
+        for idx, blk in enumerate(result):
+            if blk[0] == 0xF0:
+                entries = bytes(b[0] for b in result[idx + 1:idx + 127])
+                result[idx] = checksum_block((b"\xf0" + entries).ljust(128, b"\0"))
     return b"".join(result)
 
 
@@ -350,16 +435,31 @@ def _retain_hardware(
 def _retain_carrier(result: EdidData, local: _Carrier, copied: _Carrier) -> EdidData:
     current, incoming = local.addresses, copied.addresses
     if bool(current) != bool(incoming):
-        raise ValueError("HDMI support must use the same carrier to preserve the local CEC physical address")
+        raise ValueError(
+            "HDMI support must use the same carrier to preserve the local CEC physical address "
+            f"(target has {len(current)} HDMI VSDB record(s), donor has {len(incoming)})"
+        )
     if len(set(current)) == 1:
         current = current[:1] * len(incoming)
     if len(current) != len(incoming):
-        raise ValueError("Ambiguous HDMI physical addresses across the selected extensions")
+        raise ValueError(
+            f"Ambiguous HDMI physical addresses across the selected extensions "
+            f"(target has {len(current)}, donor has {len(incoming)})"
+        )
     addresses = iter(current)
     saved_usage = iter(local.usage)
+    to_append: list[bytes] = []
+    field_labels = {2: "DDDB", 0x21: "PIDB", 8: "image size"}
     for tag, entries in local.fields.items():
         if any(any(entry) for entry in entries) and len(entries) != len(copied.fields[tag]):
-            raise ValueError("Cannot preserve the destination CTA product, device or image size information")
+            if tag in (2, 0x21) and not copied.fields[tag] and copied.blocks:
+                to_append.extend(entries)
+                continue
+            label = field_labels.get(tag, f"tag 0x{tag:02X}")
+            raise ValueError(
+                f"Cannot preserve the destination CTA product, device or image size information "
+                f"({label}: target has {len(entries)}, donor has {len(copied.fields[tag])})"
+            )
     saved = {tag: iter(entries) for tag, entries in local.fields.items()}
 
     def keep_local(record: Record) -> bytes | None:
@@ -375,7 +475,42 @@ def _retain_carrier(result: EdidData, local: _Carrier, copied: _Carrier) -> Edid
             return next(saved[p[0]], None)
         return record.wire
 
-    return rewrite_collections(result, keep_local, blocks=frozenset(copied.blocks))
+    updated = rewrite_collections(result, keep_local, blocks=frozenset(copied.blocks))
+    if to_append:
+        # Append preserved PIDB/DDDB records into the first available carrier block in copied.blocks.
+        placed = False
+        for blk_idx in sorted(copied.blocks):
+            ext = updated.extension(blk_idx)
+            try:
+                if ext.tag == 2 and ext.raw[1] == 3:
+                    rows = [r.wire for r in cta_records(ext.raw)] + to_append
+                    updated = replace_extension(updated, blk_idx, pack_cta(ext.raw, rows))
+                    placed = True
+                    break
+                if ext.tag == 0x70:
+                    recs = list(displayid_records(ext.raw))
+                    cta_pos = next((i for i, r in enumerate(recs) if r.tag == 0x81), None)
+                    if cta_pos is not None:
+                        child = recs[cta_pos]
+                        existing_wire = b"".join(
+                            r.wire for r in cta_collection(child.payload, 0, len(child.payload))
+                        )
+                        new_payload = existing_wire + b"".join(to_append)
+                        if len(new_payload) > 255:
+                            continue
+                        new_wire = bytes([0x81, child.revision or 0, len(new_payload)]) + new_payload
+                        new_recs = [r.wire for r in recs]
+                        new_recs[cta_pos] = new_wire
+                        updated = replace_extension(updated, blk_idx, pack_displayid(ext.raw, new_recs))
+                        placed = True
+                        break
+            except ValueError:
+                continue
+        if not placed:
+            raise ValueError(
+                "Not enough space to preserve destination CTA PIDB/DDDB metadata in the copied extensions"
+            )
+    return updated
 
 
 def _local_cta_header(target: EdidData, block: bytes, local: bytes | None, index: int | None) -> bytes:
@@ -579,9 +714,16 @@ def _remap_retained_timings(
     # A native prefix cannot skip a newly inserted timing, even an identical one.
     native = max((b[3] & 15 for b in blocks if b[0] == 2 and b[1] >= 2), default=0)
     if order[:native] != list(range(native)):
-        raise ValueError("Paste would redirect a native detailed timing. Copy all resolutions together.")
+        raise ValueError(
+            f"Paste would redirect a native detailed timing (native prefix count {native}). "
+            "Copy all resolutions together with copy_resolutions."
+        )
     if any(ref - 129 not in order for ref in refs if 129 <= ref <= 144):
-        raise ValueError("Paste would redirect a referenced detailed timing. Copy all resolutions together.")
+        missing_refs = format_choices(sorted(ref - 128 for ref in refs if 129 <= ref <= 144 and ref - 129 not in order))
+        raise ValueError(
+            f"Paste would redirect a referenced detailed timing (DTD #{missing_refs}). "
+            "Copy all resolutions together with copy_resolutions."
+        )
     return remap_dtd_references(after, order, blocks=retained, preserve=True)
 
 
@@ -596,14 +738,29 @@ def _check_links(
     if linked.hdmi_vics:
         linked.check_hdmi({vic for _, vic in new}, allow_unknown=True)
     positions = linked.positions
-    if any(i >= min(len(old), len(new)) or old[i] != new[i] for i in positions):
-        raise ValueError("Paste would redirect a 4:2:0 or HDMI 3D reference. Copy all resolutions together.")
+    shifted = sorted(i for i in positions if i >= min(len(old), len(new)) or old[i] != new[i])
+    if shifted:
+        i = shifted[0]
+        was = format_vic(old[i][1]) if i < len(old) else "missing"
+        now = format_vic(new[i][1]) if i < len(new) else "missing"
+        raise ValueError(
+            f"Paste would redirect a 4:2:0 or HDMI 3D reference at video slot {i} ({was} -> {now}). "
+            "Copy all resolutions together with copy_resolutions."
+        )
     if positions and drm_reads_vdb(after):
         # The document check above has already bounded every position.
         # Linux uses at most 64 map bits and 16 HDMI 3D slots.
         old_drm, new_drm = _drm_video(old), _drm_video(new)
-        if any(old_drm[i] != new_drm[i] for i in positions if i < 64):
-            raise ValueError("Paste would redirect a Linux 4:2:0 or HDMI 3D reference. Copy all resolutions together.")
+        drm_shifted = sorted(i for i in positions if i < 64 and old_drm[i] != new_drm[i])
+        if drm_shifted:
+            i = drm_shifted[0]
+            was = format_vic(old_drm[i][1]) if i < len(old_drm) else "missing"
+            now = format_vic(new_drm[i][1]) if i < len(new_drm) else "missing"
+            raise ValueError(
+                f"Paste would redirect a Linux 4:2:0 or HDMI 3D reference at Linux video slot {i} "
+                f"({was} -> {now}; Linux scans physical CTA blocks before embedded DisplayID 0x81). "
+                "Copy all resolutions together with copy_resolutions."
+            )
     for ref in linked.references:
         if (retained and 129 <= ref <= 160) or (old_owners is not None and 145 <= ref <= 160):
             # The retained records and supplied Type VII/X links have already been remapped.
@@ -615,7 +772,10 @@ def _check_links(
             check_reference(after, ref)
             continue
         if key not in original or key not in current or original[key][0] != current[key][0]:
-            raise ValueError("Paste would redirect a donor preference or native timing to another slot")
+            raise ValueError(
+                f"Paste would redirect a donor preference or native timing (reference {ref}) to another slot. "
+                "Copy all resolutions together with copy_resolutions."
+            )
         previous, revised = original[key][1], current[key][1]
         if previous == revised:
             continue
@@ -625,7 +785,10 @@ def _check_links(
             continue
         if key == 161 and resolve_video_reference(previous, ref) == resolve_video_reference(revised, ref):
             continue
-        raise ValueError("Paste would redirect a video preference or native timing. Copy all resolutions together.")
+        raise ValueError(
+            f"Paste would redirect a video preference or native timing (reference {ref}). "
+            "Copy all resolutions together with copy_resolutions."
+        )
 
 
 def _check_default_links(before: EdidData, after: EdidData, indices: Collection[int]) -> None:
@@ -663,12 +826,20 @@ def _check_indexed_links(
     linked = _linked_positions(blocks, len(video) + int(unseen))
     positions = linked.positions
     if any(i >= len(video) or video[i][0].owner >= missing for i in positions):
-        raise ValueError("A 4:2:0 or HDMI 3D reference may use another block. Supply the missing source blocks.")
+        omitted_ids = format_choices(i for i, _ in missing_video)
+        raise ValueError(
+            f"A 4:2:0 or HDMI 3D reference may use another block (missing source block(s): {omitted_ids}). "
+            "Supply the missing source blocks."
+        )
     if positions and missing_video and drm_reads_vdb(donor):
         drm = _drm_video(video)
         first = min((tag == 0x70, i) for i, tag in missing_video)
         if any(_drm_key(donor, drm[i][0].owner) >= first for i in positions if i < 64):
-            raise ValueError("A Linux 4:2:0 or HDMI 3D reference may use another block. Supply the source blocks.")
+            omitted_ids = format_choices(i for i, _ in missing_video)
+            raise ValueError(
+                f"A Linux 4:2:0 or HDMI 3D reference may use another block (missing source block(s): {omitted_ids}). "
+                "Supply the source blocks."
+            )
     regular = {vic for slot, vic in video if slot.owner in indices}
     linked.check_hdmi(regular, allow_unknown=template_defaults is not None)
     codes = regular | linked.only_420
@@ -727,8 +898,15 @@ def _replace_sections(original: EdidData, donor: EdidData, base: bytes, reserved
 
     for index in sorted(reserved):
         if not 1 <= index <= min(len(original.extensions), len(donor.extensions)):
-            raise ValueError(f"Missing extension {index}. Each display must supply the selected original block.")
-    raw = base + _copy_extensions(original, donor, defaults=reserved)
+            raise ValueError(
+                f"Missing extension {index} (target has {len(original.extensions)} extension(s), "
+                f"donor has {len(donor.extensions)}). Each display must supply the selected original block."
+            )
+    ext_bytes = _copy_extensions(original, donor, defaults=reserved)
+    ext_count = len(ext_bytes) // 128
+    if ext_count != base[126] and not (ext_bytes and cta_extension_override(ext_bytes[:128]) is not None):
+        base = checksum_block(base[:126] + bytes([ext_count, 0]))
+    raw = base + ext_bytes
     result = validated_document(_retain_hardware(original, parse_edid(raw), defaults=reserved).raw)
     for index in sorted(reserved):
         if result.extension(index).raw != original.extension(index).raw:
@@ -818,7 +996,7 @@ def cru_file_copy(
 def copy_resolutions(
     edid: EdidData, source: bytes, *, match_descriptors: bool = False, cru_mask: bool = False,
     retained_name: str | None = None, retained_serial: str | None = None,
-    restored_blocks: list[int] | None = None,
+    restored_blocks: list[int] | None = None, preserve_cvt_range: bool = False,
 ) -> EdidData:
     """Copy a complete set of timings and extensions while retaining the local display.
 
@@ -827,6 +1005,7 @@ def copy_resolutions(
     Retained text supplies previously excluded local values when the source
     requests those fields again. Existing local descriptors cannot be replaced.
     With cru_mask, match inclusion, pack property slots, set the range flag and filter established timings.
+    Pass preserve_cvt_range=True with cru_mask to keep validated EDID 1.4 CVT 0xFD bytes on 1.4 -> 1.4 copies.
     For a resolved partial override, restored_blocks identifies unchanged
     physical slots. Keep them out of metadata matching and preserve their bytes.
     Copy related timing ranges and compatible digital color format fields together.
@@ -835,9 +1014,11 @@ def copy_resolutions(
     from ..validation import validated_document
 
     if type(match_descriptors) is not bool:
-        raise ValueError("match_descriptors must be a boolean")
+        raise ValueError("Matching descriptor inclusion must be a boolean")
     if type(cru_mask) is not bool:
-        raise ValueError("cru_mask must be a boolean")
+        raise ValueError("CRU layout mask must be a boolean")
+    if type(preserve_cvt_range) is not bool:
+        raise ValueError("Preserving CVT range descriptor must be a boolean")
     if not isinstance(source, bytes):
         raise ValueError("A complete source EDID is required")
     target = validated_document(edid.raw)
@@ -861,11 +1042,17 @@ def copy_resolutions(
         retained = _retained_text(target.base.raw, donor.base.raw, retained_name, retained_serial)
     if source == edid.raw:
         if cru_mask:
-            filtered = _cru_base(target.base.raw, _cru_range_slots(target.base.raw, source[19])) + source[128:]
+            filtered = _cru_base(
+                target.base.raw,
+                _cru_range_slots(target.base.raw, source[19], preserve_cvt_range=preserve_cvt_range),
+            ) + source[128:]
             if filtered != source:
                 return rebind(edid, validated_document(filtered))
         return edid
-    base = _copy_base(target, donor, match_descriptors or cru_mask, cru_properties=cru_mask, retained=retained)
+    base = _copy_base(
+        target, donor, match_descriptors or cru_mask, cru_properties=cru_mask,
+        retained=retained, preserve_cvt_range=preserve_cvt_range,
+    )
     if cru_mask:
         base = _cru_base(base)
     if reserved:
@@ -874,7 +1061,11 @@ def copy_resolutions(
             return rebind_replacement(edid, checked)
         origins = [ext.index if ext.index in reserved else None for ext in checked.extensions if ext.tag != 0xF0]
         return rebind(edid, checked, origins=origins)
-    result = parse_edid(base + _copy_extensions(target, donor))
+    ext_bytes = _copy_extensions(target, donor)
+    ext_count = len(ext_bytes) // 128
+    if ext_count != base[126] and not (ext_bytes and cta_extension_override(ext_bytes[:128]) is not None):
+        base = checksum_block(base[:126] + bytes([ext_count, 0]))
+    result = parse_edid(base + ext_bytes)
     if extension_override(result.raw) is None:
         mapped = any(e.tag == 0xF0 for e in result.extensions)
         need_second = len(result.extensions) >= 128 and result.extension(128).tag != 0xF0
@@ -1014,5 +1205,8 @@ def _paste_checked(
     _check_links(target, result, retained, retained=True, new_owners=origins)
     _check_links(donor, result, [incoming.raw], old_owners=donor_owners, new_owners=result_owners)
     if require_exact and result.extension(destination).raw != incoming.raw:
-        raise ValueError("The destination requires changes to the copied block. Cannot paste all 128 bytes exactly.")
+        raise ValueError(
+            f"Destination extension {destination} requires changes to the copied block "
+            f"(from source extension {source_index}). Cannot paste all 128 bytes exactly."
+        )
     return rebind(target if result.raw == target.raw else localized, result)

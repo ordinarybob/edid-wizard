@@ -22,9 +22,10 @@ from ._cli_common import (
     preview_exit,
     read_drm_edid,
 )
+from ._errors import ValidationError
 from .backup import FILE_BACKUP_DIR, create_backup, restore_backup
 from .backup import _directory as _backup_directory
-from .diagnostics import compare_observations, observations
+from .diagnostics import assess_signal_stress, classified_observations, compare_observations, observations
 from .diff import diff_edid_fields_text
 from .interchange import (
     DEFAULT_EXPORT_FORMATS,
@@ -177,6 +178,27 @@ def cmd_diff(args: argparse.Namespace) -> int:
     return EX_OK
 
 
+def _observation_label(
+    meta: dict[str, object] | None,
+    *,
+    existing: set[str] | None,
+    message: str,
+) -> str:
+    tier = str(meta.get("tier", "spec_profile")) if meta is not None else "spec_profile"
+    code = str(meta.get("code", "")) if meta is not None else ""
+    if tier in ("structural_integrity", "hardware_safety"):
+        base = "Fatal"
+    elif code.startswith("drm_"):
+        base = "Driver limit"
+    elif tier == "advisory":
+        base = "Note"
+    else:
+        base = "Warning"
+    if existing is None:
+        return base
+    return "Existing warning" if message in existing else "New warning"
+
+
 @command
 def cmd_validate(args: argparse.Namespace) -> int:
     connector = getattr(args, "connector", None)
@@ -195,9 +217,14 @@ def cmd_validate(args: argparse.Namespace) -> int:
     issues: list[str] = []
     warnings: list[str] = []
     existing: set[str] | None = None
+    cat_obs: list[dict[str, object]] = []
+    stress_records: list[dict[str, str]] = []
+    stress_errors: list[str] = []
+    stress_warnings: list[str] = []
     try:
         data = load_edid(args.file, getattr(args, "input_format", "auto"))
         edid = parse_edid(data)
+        cat_obs = [item.to_dict() for item in classified_observations(edid)]
         if scope == "file":
             warnings = observations(edid)
             validation.validate_export(data, data)
@@ -210,20 +237,56 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 warnings = observations(edid)
                 raise
             warnings, existing = compare_observations(before, edid)
+            findings = assess_signal_stress(before, edid)
+            stress_records = [
+                {"severity": f.severity, "code": f.code, "message": f.message} for f in findings
+            ]
+            stress_errors = [f.message for f in findings if f.severity == "error"]
+            stress_warnings = [f.message for f in findings if f.severity != "error"]
+            issues.extend(stress_errors)
             warnings.extend(editor.validate_export_with_advice(before, edid))
             if connector is not None:
                 system.validate_connector_candidate(connector, baseline, data)
     except (ValueError, OSError) as exc:
-        issues.append(str(exc))
+        if isinstance(exc, ValidationError) and exc.report is not None:
+            active = (*exc.report.blocking, *exc.report.trial_confirmable)
+            if active:
+                for item in active:
+                    if item.message not in issues:
+                        issues.append(item.message)
+            else:
+                msg = str(exc)
+                if msg not in issues:
+                    issues.append(msg)
+        else:
+            msg = str(exc)
+            if msg not in issues:
+                issues.append(msg)
     if json_requested(args):
         groups = editor.warning_groups(warnings, existing) if existing is not None else {}
-        emit({"scope": scope, "target": target, "ok": not issues, "issues": issues, "warnings": warnings, **groups})
+        payload: dict[str, Any] = {
+            "scope": scope,
+            "target": target,
+            "ok": not issues,
+            "issues": issues,
+            "warnings": warnings,
+            "categorized_observations": cat_obs,
+            **groups,
+        }
+        if existing is not None or stress_records:
+            payload["signal_stress"] = stress_records
+            payload["signal_stress_errors"] = stress_errors
+            payload["signal_stress_warnings"] = stress_warnings
+        emit(payload)
     else:
+        obs_meta = {str(item["message"]): item for item in cat_obs}
         print(f"{'FAIL' if issues else 'PASS'} - {label}")
         for issue in issues:
             print(issue)
+        for stress_note in stress_warnings:
+            print(f"Warning (signal stress): {stress_note}")
         for note in warnings:
-            kind = "Warning" if existing is None else "Existing warning" if note in existing else "New warning"
+            kind = _observation_label(obs_meta.get(note), existing=existing, message=note)
             print(f"{kind}: {note}")
     return EX_GENERIC if issues else EX_OK
 

@@ -20,13 +20,15 @@ from ..parser.displayid import (
     cru_tile_record,
     decode_displayid_timing,
     displayid_code,
+    displayid_record_label,
     displayid_tag_issue,
     displayid_timing_issue,
     legacy_field_issues,
+    validate_displayid_record,
 )
 from ..parser.models import EdidData
 from ..signals import displayid_signals, displayid_slots
-from ._common import rebind, replace_extension
+from ._common import format_choices, quantize_displayid_luminance, rebind, replace_extension
 from ._displayid_compact import move_displayid_descriptor as move_displayid_descriptor
 from ._displayid_compact import remove_displayid_descriptor as remove_displayid_descriptor
 from ._displayid_compact import set_displayid_compact_timing as set_displayid_compact_timing
@@ -40,10 +42,13 @@ from ._displayid_section import _bool, _find_displayid_block_index, _flag, _inte
 def _manufacturer(value: str, v2: bool) -> bytes:
     if v2:
         if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9A-Fa-f]{2}-){2}[0-9A-Fa-f]{2}", value):
-            raise ValueError("DisplayID 2.x manufacturer must be an OUI such as AA-BB-CC")
+            raise ValueError(
+                "DisplayID 2.x manufacturer must be a 3-byte Organizationally Unique Identifier (OUI) "
+                "such as AA-BB-CC"
+            )
         return bytes.fromhex(value.replace("-", ""))
     if not isinstance(value, str) or not re.fullmatch(r"[A-Z]{3}", value):
-        raise ValueError("DisplayID 1.x manufacturer must be 3 uppercase ASCII letters")
+        raise ValueError("DisplayID 1.x manufacturer must be 3 uppercase ASCII letters (A–Z)")
     return value.encode("ascii")
 
 
@@ -89,14 +94,23 @@ def _convert_timing_record(record: Record, to_v2: bool) -> Record:
     if record.tag == 0x81 and not flags:
         return record
     if record.tag != (3 if to_v2 else 0x22) or flags not in (0, 1):
-        raise ValueError(f"Cannot convert DisplayID tag 0x{record.tag:02X} with flags 0x{flags:02X}")
+        raise ValueError(
+            f"Cannot convert {displayid_record_label(record.tag)} (tag 0x{record.tag:02X}) with flags 0x{flags:02X}"
+        )
     data = bytearray()
     for raw in displayid_slots(record.tag, flags, record.payload):
         t = decode_displayid_timing(raw, type7=not to_v2, flags=flags)
         if t.interlaced or t.stereo or t.aspect_code > 8:
-            raise ValueError("Conversion requires progressive, non-stereo timings with a valid aspect code")
-        if max(t.h_active + t.h_blank, t.v_active + t.v_blank) > 65535:
-            raise ValueError("DisplayID timing totals exceed the Linux DRM limit")
+            raise ValueError(
+                f"Conversion requires progressive, non-stereo timings with aspect code 0–8 "
+                f"(got interlaced={t.interlaced}, stereo={t.stereo}, aspect_code={t.aspect_code})"
+            )
+        h_total = t.h_active + t.h_blank
+        v_total = t.v_active + t.v_blank
+        if max(h_total, v_total) > 65535:
+            raise ValueError(
+                f"DisplayID timing totals exceed the Linux DRM limit of 65535 ({h_total}×{v_total})"
+            )
         data.extend(_timing_clock(t.pixel_clock_khz, to_v2) + raw[3:])
     return replace(record, tag=0x22 if to_v2 else 3, payload=bytes(data))
 
@@ -133,11 +147,17 @@ def _detailed(
         _bool("ycbcr420", ycbcr420)
     if flags & 7 >= 2:
         if preferred:
-            raise ValueError("This revision uses bit 7 for YCbCr 4:2:0, not preferred")
+            raise ValueError(
+                f"Type VII revision {flags & 7} uses bit 7 for YCbCr 4:2:0, not preferred "
+                "(set ycbcr420=False or omit record_index to move into a revision 0 record)"
+            )
         _flag(data, 3, ycbcr420, 128, "ycbcr420")
     else:
         if ycbcr420:
-            raise ValueError("YCbCr 4:2:0 requires Type VII revision 2")
+            raise ValueError(
+                "YCbCr 4:2:0 requires Type VII revision 2 "
+                "(set preferred=False or omit record_index to move into a revision 2 record)"
+            )
         _flag(data, 3, preferred, 128, "preferred")
     if stereo is not None:
         data[3] = (data[3] & ~0x60) | (_integer("stereo", stereo, 0, 2) << 5)
@@ -147,10 +167,27 @@ def _detailed(
     # Check the merged geometry, including untouched fields and both porches.
     timing = decode_displayid_timing(result, type7=type7, flags=flags)
     if result != raw and timing.stereo == 3:
-        raise ValueError("Reserved DisplayID stereo code")
+        raise ValueError("Reserved DisplayID stereo code 3 (allowed: 0 none, 1 field-sequential, 2 3D supported)")
     if timing.interlaced and timing.v_active % 2 and (interlaced is not None or v_active is not None):
-        raise ValueError("Interlaced v_active must be even")
+        raise ValueError(f"Interlaced vertical active lines must be even (got {timing.v_active})")
     return result
+
+
+def _coalesce_records(records: list[Record], rewritten: list[bool]) -> list[Record]:
+    """Merge immediately adjacent rewritten timing records sharing (tag, revision)."""
+    merged: list[Record] = []
+    merged_flags: list[bool] = []
+    for record, touched in zip(records, rewritten, strict=True):
+        if (
+            touched and merged and merged_flags[-1]
+            and merged[-1].tag in (3, 0x22)
+            and (merged[-1].tag, merged[-1].revision) == (record.tag, record.revision)
+        ):
+            merged[-1] = replace(merged[-1], payload=merged[-1].payload + record.payload)
+        else:
+            merged.append(record)
+            merged_flags.append(touched)
+    return merged
 
 
 def _index(index: int, size: int) -> int:
@@ -175,13 +212,56 @@ def set_displayid_timing(
     """Edit a Type I or VII timing in a selected list or in physical descriptor order."""
     section = _Section(edid)
     slots = section.timings(record_index)
-    row, start, _ = slots[_index(index, len(slots))]
+    row, start, stride = slots[_index(index, len(slots))]
     record = section.records[row]
     if issue := displayid_tag_issue(section.raw[1], record.tag):
         raise ValueError(f"Selected timing {issue}")
+    flags = (record.revision or 0) & 15
+    raw_desc = record.payload[start:start + 20]
+    existing_bit7 = bool(raw_desc[3] & 128)
+    cross_to_y420 = (
+        record.tag == 0x22 and (flags & 7) < 2 and ycbcr420 is True
+        and (preferred is False or (preferred is None and not existing_bit7))
+    )
+    cross_to_pref = (
+        record.tag == 0x22 and (flags & 7) >= 2 and preferred is True
+        and (ycbcr420 is False or (ycbcr420 is None and not existing_bit7))
+    )
+    if (cross_to_y420 or cross_to_pref) and record_index is None:
+        if preferred and ycbcr420:
+            raise ValueError("Cannot enable both preferred and YCbCr 4:2:0 on the same Type VII timing")
+        target_rev = 2 if cross_to_y420 else 0
+        new_flags = ((record.revision or 0) & ~7) | target_rev
+        updated_20 = _detailed(
+            raw_desc, type7=True, flags=new_flags & 15,
+            pixel_clock_khz=pixel_clock_khz, h_active=h_active, h_blank=_blank("h_blank", h_blank, h_blanking),
+            h_front_porch=h_front_porch, h_sync_width=h_sync_width, h_sync_positive=h_sync_positive,
+            v_active=v_active, v_blank=_blank("v_blank", v_blank, v_blanking), v_front_porch=v_front_porch,
+            v_sync_width=v_sync_width, v_sync_positive=v_sync_positive, interlaced=interlaced,
+            preferred=preferred, ycbcr420=ycbcr420, stereo=stereo, aspect_code=aspect_code,
+        )
+        new_rec = Record(0, 0x22, updated_20 + record.payload[start + 20:start + stride], new_flags)
+        pieces: list[Record] = []
+        if start > 0:
+            pieces.append(replace(record, payload=record.payload[:start]))
+        pieces.append(new_rec)
+        if start + stride < len(record.payload):
+            pieces.append(replace(record, payload=record.payload[start + stride:]))
+        rewritten = [False] * len(section.records)
+        section.records[row:row + 1] = pieces
+        rewritten[row:row + 1] = [True] * len(pieces)
+        section.records = _coalesce_records(section.records, rewritten)
+        return section.commit()
+    if (cross_to_y420 or cross_to_pref) and record_index is not None:
+        meaning = "YCbCr 4:2:0" if (flags & 7) >= 2 else "preferred"
+        needed = "revision 2" if cross_to_y420 else "revision 0 or 1"
+        raise ValueError(
+            f"Record {record_index} is Type VII revision {flags & 7} (bit 7 means {meaning}), "
+            f"but this change requires {needed}. Omit record_index to move the timing into a matching record."
+        )
     data = bytearray(record.payload)
     data[start:start + 20] = _detailed(
-        record.payload[start:start + 20], type7=record.tag == 0x22, flags=(record.revision or 0) & 15,
+        raw_desc, type7=record.tag == 0x22, flags=flags,
         pixel_clock_khz=pixel_clock_khz, h_active=h_active, h_blank=_blank("h_blank", h_blank, h_blanking),
         h_front_porch=h_front_porch, h_sync_width=h_sync_width, h_sync_positive=h_sync_positive,
         v_active=v_active, v_blank=_blank("v_blank", v_blank, v_blanking), v_front_porch=v_front_porch,
@@ -317,7 +397,11 @@ def move_displayid_timing(
         point = _insertion_point(destination, receiving, to_index)
         target = point[2]
         if destination_record_index is not None and target and target.revision != source.revision:
-            raise ValueError("The destination timing list uses different revision or descriptor flags")
+            raise ValueError(
+                f"The destination timing list (record {destination_record_index}, revision {target.revision or 0}) "
+                f"uses different revision or descriptor flags than the source (revision {source.revision or 0}). "
+                "Omit destination_record_index to split or create a matching list."
+            )
         result = _insert_descriptor(destination, *point, descriptor)
         if destination is not section:
             result = rebind(edid, result)
@@ -328,7 +412,8 @@ def move_displayid_timing(
     if index == to_index:
         return edid
     # Carry each descriptor's header along with it. Rebuild the affected rows
-    # only, splitting a row if two adjacent descriptors need different flags.
+    # only, splitting a row if two adjacent descriptors need different flags,
+    # then coalesce adjacent rewritten timing records sharing (tag, revision).
     descriptors = [
         replace(section.records[i], payload=section.records[i].payload[pos:pos + stride]) for i, pos, stride in slots
     ]
@@ -340,21 +425,34 @@ def move_displayid_timing(
             entries[-1] = replace(entries[-1], payload=entries[-1].payload + descriptor.payload)
         else:
             entries.append(descriptor)
+    rewritten = [False] * len(section.records)
     for i in reversed(rows):
         section.records[i:i + 1] = rows[i]
+        rewritten[i:i + 1] = [True] * len(rows[i])
+    section.records = _coalesce_records(section.records, rewritten)
     return section.commit()
 
 
+def _first_displayid_index(section: _Section) -> int | None:
+    return next(
+        (ext.index for ext in section.edid.extensions
+         if ext.tag == 0x70 and ext.index < section.index and ext.raw[1] >> 4 == section.raw[1] >> 4),
+        None,
+    )
+
+
 def _continuation(section: _Section) -> bool:
-    return any(ext.tag == 0x70 and ext.index < section.index and ext.raw[1] >> 4 == section.raw[1] >> 4
-               for ext in section.edid.extensions)
+    return _first_displayid_index(section) is not None
 
 
 def set_displayid_product_type(edid: EdidData, product_type: int) -> EdidData:
     """Set the product type (1.x) or primary use case (2.x) of the first DisplayID section."""
     section = _Section(edid)
-    if _continuation(section):
-        raise ValueError("Only the first DisplayID section may declare the product type")
+    if (first := _first_displayid_index(section)) is not None:
+        raise ValueError(
+            f"Only the first DisplayID section (extension {first}) may declare the product type; "
+            f"extension {section.index} is a continuation."
+        )
     block = bytearray(section.raw)
     block[3] = _integer("product_type", product_type, 1, len(_PRODUCT_TYPES[section.raw[1] >> 4]))
     return _rebuild_displayid_edid(edid, section.index, _recalculate_displayid_checksums(block))
@@ -367,19 +465,23 @@ def _check_legacy_fields(section: _Section, row: int, data: bytearray, added: bo
     inherited = set() if added else set(legacy_field_issues(version, record.tag, record.payload))
     for issue in legacy_field_issues(version, record.tag, bytes(data)):
         if issue not in inherited:
-            raise ValueError(f"DisplayID 1.x tag 0x{record.tag:02X}: {issue[0]}")
+            raise ValueError(f"{displayid_record_label(record.tag)} (1.x): {issue[0]}")
 
 
 def set_displayid_product_identity(
     edid: EdidData, *, manufacturer: str | None = None, product_code: int | None = None,
     serial_number: int | None = None, model_year: int | None = None, model_string: str | None = None,
-    week: int | None = None, create: bool = False,
+    week: int | None = None, create: bool = False, clear_model_year: bool = False,
 ) -> EdidData:
     """Write the three-byte vendor, little-endian numeric fields and length-delimited product ID."""
+    _bool("clear_model_year", clear_model_year)
     section = _Section(edid)
     row, data, added = section.singleton((0, 0x20), create, "Product Identification", 12)
-    if added and section.v2 and _continuation(section):
-        raise ValueError("Create product identification in the first DisplayID 2.x section")
+    if added and section.v2 and (first := _first_displayid_index(section)) is not None:
+        raise ValueError(
+            f"Create product identification in the first DisplayID 2.x section (extension {first}); "
+            f"extension {section.index} is a continuation."
+        )
     if added and (manufacturer is None or product_code is None):
         raise ValueError("A new product identity requires manufacturer and product_code")
     if added and not section.v2 and model_year is None:
@@ -393,29 +495,48 @@ def set_displayid_product_identity(
     if week is not None:
         last_week = 52 if section.v2 else 54
         data[9] = _integer("week", week, 0, 255 if week == 255 else last_week)
-    if model_year is not None:
+    if clear_model_year:
+        if not section.v2:
+            raise ValueError("Clearing the model year (wire byte 0) is only supported in DisplayID 2.x")
+        if model_year is not None:
+            raise ValueError("Specify either model_year or clear_model_year, not both")
+        if data[9] == 255:
+            raise ValueError("Cannot clear model_year when week is 255 (model-year tag requires 2015–2255)")
+        data[10] = 0
+    elif model_year is not None:
         data[10] = _integer("model_year", model_year, 2015 if section.v2 else 2000, 2255) - 2000
     if model_string is not None:
         if not isinstance(model_string, str) or not model_string.isprintable():
-            raise ValueError("model_string must contain printable characters")
+            raise ValueError("Model string must contain printable characters")
         if section.v2 and not model_string.isascii():
-            raise ValueError("DisplayID 2.x model_string must contain printable ASCII")
+            raise ValueError("DisplayID 2.x model string must contain printable ASCII")
         name = model_string.encode("utf-8")
         if len(name) > 106:
-            raise ValueError("model_string too long for one DisplayID extension")
+            raise ValueError(
+                f"model_string too long for one DisplayID extension ({len(name)} UTF-8 bytes; maximum 106 bytes)"
+            )
         data[12:12 + data[11]] = name
         data[11] = len(name)
         _check_legacy_fields(section, row, data, added)
     return section.update(row, data)
 
 
-def _luminance(name: str, value: float) -> bytes:
-    if type(value) not in (int, float) or not 0 < value <= 65504:
-        raise ValueError(f"{name} must be a finite positive half-precision value")
-    encoded = struct.pack("<e", value)
-    if struct.unpack("<e", encoded)[0] != value:
-        raise ValueError(f"{name} is not exactly representable in DisplayID half precision")
-    return encoded
+def _luminance(name: str, value: float, *, round_to_nearest: bool = False) -> bytes:
+    encoded, unpacked = quantize_displayid_luminance(value, name)
+    if round_to_nearest or unpacked == value:
+        return encoded
+    bits = struct.unpack("<H", encoded)[0]
+    if unpacked < value:
+        low_val = unpacked
+        high_val = float(struct.unpack("<e", struct.pack("<H", bits + 1))[0]) if bits < 0x7BFF else unpacked
+    else:
+        high_val = unpacked
+        low_val = float(struct.unpack("<e", struct.pack("<H", bits - 1))[0]) if bits > 1 else unpacked
+    raise ValueError(
+        f"{name} ({value:g} cd/m²) is not exactly representable in DisplayID 16-bit luminance format "
+        f"(nearest values: {low_val:g} and {high_val:g} cd/m²). "
+        f"Pass round_to_nearest=True to encode as {unpacked:g} cd/m²."
+    )
 
 
 def set_displayid_brightness(
@@ -423,11 +544,13 @@ def set_displayid_brightness(
     max_suggested_sdr_luminance: float | None = None, max_boost_sdr_luminance: float | None = None,
     clear_min_sdr_luminance: bool = False, clear_max_suggested_sdr_luminance: bool = False,
     clear_max_boost_sdr_luminance: bool = False, record_index: int | None = None, create: bool = False,
+    round_to_nearest: bool = False,
 ) -> EdidData:
     """Edit SDR brightness limits in cd/m². Each limit can be cleared independently."""
+    _bool("round_to_nearest", round_to_nearest)
     section = _Section(edid)
     row, added = section.select(0x2E, record_index, create, size=6)
-    # DisplayID 2.1a Table 4-55 uses negative zero for each unspecified limit.
+    # DisplayID 2.1a Table 4-55 uses 0x8000 for each unspecified limit.
     missing = b"\x00\x80"
     data = bytearray(missing * 3 if added else section.records[row].payload)
     for offset, name, value, clear in (
@@ -440,7 +563,7 @@ def set_displayid_brightness(
                 raise ValueError(f"Specify either {name} or clear_{name}")
             data[offset:offset + 2] = missing
         elif value is not None:
-            data[offset:offset + 2] = _luminance(name, value)
+            data[offset:offset + 2] = _luminance(name, value, round_to_nearest=round_to_nearest)
     return section.update(row, data)
 
 
@@ -452,18 +575,39 @@ def set_displayid_parameters(
     chromaticity: list[float] | None = None, max_luminance: float | None = None,
     peak_luminance: float | None = None, min_luminance: float | None = None,
     technology: int | None = None, dark_theme: bool | None = None, create: bool = False,
-    clear_luminance: bool = False,
+    clear_luminance: bool = False, round_to_nearest: bool = False, copy_base_chromaticity: bool = False,
 ) -> EdidData:
-    """Edit RGBW coordinates in native units. Clear all three native luminance values together."""
+    """Edit RGBW coordinates in native units. Clear all three native luminance values together.
+
+    When transitioning from all-unspecified native luminance (0x8000 × 3), supply
+    max_luminance, peak_luminance, and min_luminance together for a valid panel declaration.
+    """
+    _bool("round_to_nearest", round_to_nearest)
+    _bool("copy_base_chromaticity", copy_base_chromaticity)
     section = _Section(edid)
     row, data, added = section.singleton((1, 0x21), create, "Display Parameters", 29 if section.v2 else 12)
     flags = section.records[row].revision or 0
     gamma_at = 28 if section.v2 else 9
+    if copy_base_chromaticity:
+        if not section.v2:
+            raise ValueError("copy_base_chromaticity requires DisplayID 2.x")
+        if chromaticity is not None:
+            raise ValueError("Specify either chromaticity or copy_base_chromaticity, not both")
+        base_c = edid.base.chromaticity
+        if base_c is None:
+            raise ValueError("Base EDID has no chromaticity coordinates to copy")
+        chromaticity = [
+            base_c.red_x, base_c.red_y, base_c.green_x, base_c.green_y,
+            base_c.blue_x, base_c.blue_y, base_c.white_x, base_c.white_y,
+        ]
     if added:
         data[gamma_at] = 255
         if section.v2:
             if chromaticity is None:
-                raise ValueError("A new 2.x parameter record requires chromaticity")
+                raise ValueError(
+                    "A new 2.x parameter record requires chromaticity "
+                    "(pass 8 xy floats or copy_base_chromaticity=True)"
+                )
             if dark_theme is not None:
                 flags = 1
                 section.records[row] = replace(section.records[row], revision=flags)
@@ -477,14 +621,19 @@ def set_displayid_parameters(
         if value is not None:
             _integer(name, value, 0, 65535 * unit)
             if value % unit:
-                raise ValueError(f"{name} requires increments of {unit} micrometres")
+                raise ValueError(
+                    f"{name} ({value} µm) requires increments of {unit} micrometres"
+                )
             data[offset:offset + 2] = (value // unit).to_bytes(2, "little")
     if any(data[4:6]) != any(data[6:8]):
-        raise ValueError("Both native pixel counts must be specified together")
+        raise ValueError("Both native pixel counts (horizontal and vertical) must be specified together")
     if feature_bits is not None:
         data[8] = _integer("feature_bits", feature_bits)
         if section.v2 and feature_bits & 16:
-            raise ValueError("DisplayID 2.x feature_bits specify a reserved luminance mode")
+            raise ValueError(
+                f"DisplayID 2.x feature_bits (0x{feature_bits:02X}) specify a reserved luminance mode "
+                "(bit 4 must be zero; allowed luminance modes are 0 or 1)"
+            )
     if _bool("clear_luminance", clear_luminance):
         if not section.v2:
             raise ValueError("clear_luminance requires DisplayID 2.x")
@@ -504,11 +653,14 @@ def set_displayid_parameters(
             raise ValueError("DisplayID 2.x has no aspect ratio or overall dynamic depth field")
         if native_color_depth is not None:
             if type(native_color_depth) is not int or native_color_depth not in _NATIVE_DEPTHS:
-                raise ValueError(f"native_color_depth must be one of {_NATIVE_DEPTHS}")
+                raise ValueError(
+                    f"native_color_depth ({native_color_depth}) must be one of "
+                    f"{format_choices(_NATIVE_DEPTHS)} bpc"
+                )
             data[27] = (data[27] & ~7) | _NATIVE_DEPTHS.index(native_color_depth)
         if chromaticity is not None:
             if not isinstance(chromaticity, (list, tuple)) or len(chromaticity) != 8:
-                raise ValueError("chromaticity requires eight coordinates")
+                raise ValueError("Chromaticity requires eight xy coordinates (R, G, B, W)")
             coords = [_scaled("chromaticity", v, 4096, 0, 4095) for v in chromaticity]
             for i in range(4):
                 pair = coords[2 * i] | (coords[2 * i + 1] << 12)
@@ -518,11 +670,13 @@ def set_displayid_parameters(
             (25, "min_luminance", min_luminance),
         ):
             if luminance is not None:
-                data[at:at + 2] = _luminance(name, luminance)
+                data[at:at + 2] = _luminance(name, luminance, round_to_nearest=round_to_nearest)
         if technology is not None:
             data[27] = (data[27] & ~0x70) | (_integer("technology", technology, 0, 2) << 4)
         if dark_theme is not None and not flags & 7:
-            raise ValueError("dark_theme requires a revision 1 record")
+            # Auto-upgrade revision 0 Display Parameters record to revision 1 (matching creation).
+            flags = (flags & ~7) | 1
+            section.records[row] = replace(section.records[row], revision=flags)
         _flag(data, 27, dark_theme, 128, "dark_theme")
     else:
         if any(value is not None for value in (
@@ -628,7 +782,26 @@ def set_displayid_tiled_topology(
     if cru_layout:
         record = replace(section.records[index], payload=bytes(data))
         if not cru_tile_record(record):
-            raise ValueError("Invalid CRU tiled display fields")
+            reasons: list[str] = []
+            if record.tag not in (0x12, 0x28):
+                reasons.append(f"unexpected tag {displayid_record_label(record.tag)}")
+            if record.revision != 0:
+                reasons.append(f"revision must be 0 (got {record.revision})")
+            if len(data) != 22:
+                reasons.append(f"payload must be 22 bytes (got {len(data)})")
+            else:
+                if data[0] & 0x20:
+                    reasons.append("reserved capability bit 5 is set")
+                if data[0] & 0x04:
+                    reasons.append(f"unsupported single-tile behavior {data[0] & 7} (allowed: 0–3)")
+                if data[0] & 0x10:
+                    reasons.append(f"unsupported partial-tile behavior {(data[0] >> 3) & 3} (CRU supports 0 or 1)")
+                if bool(data[0] & 64) != bool(data[8]):
+                    reasons.append(
+                        f"bezel flag ({bool(data[0] & 64)}) disagrees with pixel multiplier ({data[8]})"
+                    )
+            detail = format_choices(reasons) or "unknown constraint"
+            raise ValueError(f"Invalid CRU tiled display fields: {detail}")
         section.records[index] = record
         return section.commit()
     _check_legacy_fields(section, index, data, added)
@@ -638,12 +811,20 @@ def set_displayid_tiled_topology(
 def _dmt_pairs(codes: list[int], previous: Iterable[bytes]) -> list[bytes]:
     """Encode Type VIII Standard Timing pairs, retaining imported legacy entries verbatim."""
     saved = {displayid_code(0x23, 8, item): item for item in previous if len(item) == 2}
-    pairs = []
+    pairs: list[bytes] = []
+    missing: list[int] = []
     for code in codes:
         pair = saved.get(code) or DMT_STANDARD_CODES.get(code)
         if pair is None:
-            raise ValueError(f"DMT {code} has no two-byte Standard Timing code. Use one-byte timing codes.")
-        pairs.append(pair)
+            missing.append(code)
+        else:
+            pairs.append(pair)
+    if missing:
+        label = "code" if len(missing) == 1 else "codes"
+        raise ValueError(
+            f"DMT {label} {format_choices(missing)} have no two-byte Standard Timing code. "
+            "Use one-byte timing codes or keep them in a separate one-byte sibling list."
+        )
     return pairs
 
 
@@ -655,7 +836,7 @@ def set_displayid_codes(
     section = _Section(edid)
     families = ("dmt", "cta", "hdmi")
     if family not in families:
-        raise ValueError("family must be dmt, cta or hdmi")
+        raise ValueError(f"Family must be one of {format_choices(families)} (got {family!r})")
     family_id = families.index(family)
     _bool("create", create)
     _bool("bitmap", bitmap)
@@ -673,19 +854,29 @@ def set_displayid_codes(
     ]
     if occurrence >= len(matches):
         if not create or occurrence != len(matches) or not codes:
-            raise ValueError("No such DisplayID code list")
+            raise ValueError(
+                f"No such DisplayID code list ({family}, occurrence {occurrence}; "
+                f"found {len(matches)} matching list(s)). Pass create=True to add one."
+            )
         row = len(section.records)
         flags = 0 if bitmap else (family_id << 6) | (0 if section.v2 else 1)
         section.records.append(Record(0, tag, b"", flags))
     else:
         row = matches[occurrence]
+        validate_displayid_record(section.records[row])
         flags = section.records[row].revision or 0
     if issue := displayid_timing_issue(tag, flags):
         raise ValueError(issue)
     if not isinstance(codes, (tuple, list)) or any(type(code) is not int for code in codes):
-        raise ValueError("codes must contain integers")
+        raise ValueError("Timing codes must be a list of integers")
     if len(codes) != len(set(codes)):
-        raise ValueError("Duplicate DisplayID timing codes")
+        seen: set[int] = set()
+        dups: list[int] = []
+        for code in codes:
+            if code in seen and code not in dups:
+                dups.append(code)
+            seen.add(code)
+        raise ValueError(f"Duplicate DisplayID timing codes: {format_choices(dups)}")
     if not codes:
         del section.records[row]
         return section.commit()

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
 from .._capabilities import _rows, hdmi_sink_profile, hdmi_tmds_advice
 from ..layout import Record, encode_cta
 from ..parser import OUI_HDMI, OUI_HF_VSDB, DisplayIdBlock, DisplayInfoBlock, EdidData
 from ..parser.cta import (
+    DSC_SLICES,
     FRL_GBPS,
     HF_FLAGS,
     OUI_AMD,
@@ -17,14 +19,73 @@ from ..parser.cta import (
     _parse_dolby_vision_vsvdb,
     _parse_hdmi_vsdb,
     _parse_hf_vsdb,
+    _pq_luminance,
     forum_version_issue,
 )
 from ..parser.models import HdmiVsdb, HfVsdb
 from ..signals import HDMI_VICS
+from ._common import format_choices, format_vic
 from ._cta_records import find_record, selected, write_record, write_records
 from ._cta_video import _vics, add_video_mode
 
 _SCDB = b"\x79\0\0"
+
+
+def _dsc_slices_legend() -> str:
+    return format_choices(
+        f"{idx}={slices} slices@{clock} MHz" if slices else "0=unspecified"
+        for idx, (slices, clock) in enumerate(DSC_SLICES)
+    )
+
+
+def _hdmi_vics_legend() -> str:
+    return format_choices(f"{code}={format_vic(vic)}" for code, vic in HDMI_VICS.items())
+
+
+def _pq_to_code(nits: float) -> int:
+    """Convert target luminance in cd/m² to the nearest 12-bit SMPTE ST 2084 PQ code."""
+    if type(nits) not in (int, float) or not math.isfinite(nits) or not 0 <= nits <= 10000:
+        raise ValueError(f"Target luminance must be a finite value between 0 and 10000 cd/m², got {nits!r}")
+    if nits == 0:
+        return 0
+    m1, m2 = 2610 / 16384, 2523 / 32
+    c1, c2, c3 = 3424 / 4096, 2413 / 128, 2392 / 128
+    lm = (nits / 10000) ** m1
+    pq = ((c1 + c2 * lm) / (1 + c3 * lm)) ** m2
+    return max(0, min(4095, round(float(pq) * 4095)))
+
+
+def _dsc_slices_selector(slices: int) -> int:
+    if type(slices) is not int or not 0 <= slices <= 7:
+        raise ValueError(f"DSC max slices selector must be 0-7, got {slices!r} ({_dsc_slices_legend()})")
+    return slices
+
+
+def _will_expand_3d_mask(edid: EdidData, positions: list[int | None]) -> bool:
+    """Return True if remapping positions turns HDMI 3D_Multi_present 1 into 2 (adding a 2-byte mask)."""
+    from ..layout import collections
+
+    size = sum(p is not None for p in positions)
+    for group in collections(edid):
+        for r in group:
+            if r.tag != 3 or not r.payload.startswith(OUI_HDMI):
+                continue
+            section = _hdmi_video(r.payload)
+            if section is None:
+                continue
+            start, pos, end = section
+            if not (r.payload[start] & 128) or (r.payload[start] >> 5 & 3) != 1 or pos + 2 > end:
+                continue
+            mask = (1 << min(16, len(positions))) - 1
+            mapped = 0
+            for bit in range(16):
+                if mask & (1 << bit) and bit < len(positions):
+                    target = positions[bit]
+                    if target is not None and 0 <= target < 16:
+                        mapped |= 1 << target
+            if mapped and mapped != (1 << min(16, size)) - 1:
+                return True
+    return False
 
 
 def hdmi_or_dvi_input(edid: EdidData) -> str | None:
@@ -79,7 +140,9 @@ def _bit(payload: bytearray, offset: int, mask: int, value: bool | None) -> None
 def _legacy(edid: EdidData, record_index: int | None) -> tuple[int, bytearray]:
     match = find_record(edid, 3, OUI_HDMI, record_index)
     if match is None:
-        raise ValueError("HDMI VSDB not found in CTA block")
+        raise ValueError(
+            "HDMI VSDB not found in CTA block (add legacy HDMI support with add_hdmi_support first)"
+        )
     index, record = match
     _parse_hdmi_vsdb(record.payload)
     _hdmi_video(record.payload)
@@ -98,9 +161,15 @@ def _forum(edid: EdidData, record_index: int | None) -> tuple[int, bytearray]:
     if record_index is not None:
         matches = [m for m in matches if type(record_index) is int and m[0] == record_index]
     if len(matches) > 1:
-        raise ValueError("Ambiguous HDMI Forum blocks, specify record_index")
+        indices = format_choices(i for i, _ in matches)
+        raise ValueError(
+            f"Ambiguous HDMI Forum blocks (matching record_index values: {indices}); specify record_index"
+        )
     if not matches:
-        raise ValueError("No HF-VSDB or SCDB in CTA block or selected record")
+        raise ValueError(
+            "No HF-VSDB (HDMI Forum block or SCDB) found in CTA block or selected record "
+            "(add one with add_hdmi_forum first)"
+        )
     index, record = matches[0]
     _parse_hf_vsdb(record.payload, require_v1=True)
     return index, bytearray(record.payload)
@@ -140,7 +209,11 @@ def add_hdmi_forum(edid: EdidData, *, scdb: bool = False, cru_defaults: bool = F
     _boolean(scdb, "scdb")
     index, _, rows = selected(edid)
     if scdb and (index != 1 or edid.cta_collection_index is not None):
-        raise ValueError("An HDMI Forum SCDB must be in physical extension 1")
+        raise ValueError(
+            "An HDMI Forum SCDB must be in physical extension 1. "
+            "On EDID 1.3 displays with a Block Map at extension 1, convert to HF-EEODB "
+            "or use HF-VSDB (scdb=False) instead."
+        )
     if any(_is_forum(row) for row in rows):
         raise ValueError("HDMI Forum capabilities already exist in this CTA extension")
     legacy, _ = _legacy(edid, None)
@@ -204,7 +277,10 @@ def _vrr_payload(payload: bytes, min_hz: int, max_hz: int, *, range_only: bool =
     _number(min_hz, 0, 48, "VRR min")
     _number(max_hz, 0, 1023, "VRR max")
     if max_hz and (not min_hz or max_hz < 100):
-        raise ValueError("VRR requires minimum 1-48 Hz and maximum 0 or 100-1023 Hz")
+        raise ValueError(
+            f"Invalid VRR range {min_hz}–{max_hz} Hz: minimum must be 1–48 Hz and maximum must be "
+            "0 (follows active mode refresh rate) or 100–1023 Hz. Use (0, 0) to disable VRR."
+        )
     data = bytearray(payload)
     if not min_hz and not range_only:
         # An explicit off request includes media switching. CinemaVRR permits
@@ -250,23 +326,71 @@ def set_hdmi_forum_features(
     dsc_16bpc: bool | None = None,
     dsc_12bpc: bool | None = None,
     dsc_10bpc: bool | None = None,
+    max_frl_rate: int | None = None,
+    max_tmds_character_rate_mhz: int | None = None,
+    dsc_frl_rate: int | None = None,
+    dsc_max_slices: int | None = None,
+    dsc_max_chunk_kb: int | None = None,
+    vrr_min_hz: int | None = None,
+    vrr_max_hz: int | None = None,
+    allow_unassigned: bool = False,
     keep_dsc_fields: bool = False,
     cru_packing: bool = False,
     record_index: int | None = None,
 ) -> EdidData:
-    """Edit Forum flags. Disable DSC and clear related fields by default, or edit them independently."""
+    """Edit Forum flags and coupled FRL, TMDS, VRR, and DSC 1.2 fields atomically in one validated call."""
     _boolean(keep_dsc_fields, "keep_dsc_fields")
+    _boolean(allow_unassigned, "allow_unassigned")
     index, data = _forum(edid, record_index)
+    if vrr_min_hz is not None or vrr_max_hz is not None:
+        cur_min = data[8] & 63 if len(data) >= 9 else 0
+        cur_max = ((data[8] & 192) << 2) | data[9] if len(data) >= 10 else 0
+        eff_min = cur_min if vrr_min_hz is None else vrr_min_hz
+        eff_max = cur_max if vrr_max_hz is None else vrr_max_hz
+        keep_vrr_flags = any(flag is True for flag in (negative_mvrr, cinema_vrr, qms, qms_tfr_min, qms_tfr_max))
+        data = bytearray(_vrr_payload(bytes(data), eff_min, eff_max, range_only=keep_vrr_flags))
     fields = locals()
     for name, (offset, mask) in HF_FLAGS.items():
         _bit(data, offset, mask, fields[name])
+    if max_frl_rate is not None:
+        _number(max_frl_rate, 0, len(FRL_GBPS) - 1, "Max FRL Rate")
+        _put(data, 6, 240, max_frl_rate << 4)
+    if max_tmds_character_rate_mhz is not None:
+        rate_code = _tmds(max_tmds_character_rate_mhz, forum=True, allow_unassigned=allow_unassigned)
+        _put(data, 4, 255, rate_code)
     if dsc_1p2 is False and not keep_dsc_fields:
-        if any((dsc_native_420, dsc_all_bpp, dsc_16bpc, dsc_12bpc, dsc_10bpc)):
-            raise ValueError("Cannot enable DSC format flags while disabling DSC 1.2")
+        conflicts = [
+            label for label, flag in (
+                ("dsc_native_420", dsc_native_420),
+                ("dsc_all_bpp", dsc_all_bpp),
+                ("dsc_16bpc", dsc_16bpc),
+                ("dsc_12bpc", dsc_12bpc),
+                ("dsc_10bpc", dsc_10bpc),
+                ("dsc_frl_rate", dsc_frl_rate),
+                ("dsc_max_slices", dsc_max_slices),
+                ("dsc_max_chunk_kb", dsc_max_chunk_kb),
+            ) if flag
+        ]
+        if conflicts:
+            raise ValueError(
+                f"Cannot enable DSC format flags ({format_choices(conflicts)}) while disabling DSC 1.2; "
+                "remove them or pass keep_dsc_fields=True"
+            )
         # Leave QMS transition flags, reserved chunk bits and short records intact.
         _put(data, 10, 0x4F, 0)
         _put(data, 11, 0xFF, 0)
         _put(data, 12, 0x3F, 0)
+    else:
+        if dsc_frl_rate is not None:
+            _number(dsc_frl_rate, 0, len(FRL_GBPS) - 1, "DSC FRL rate")
+            _put(data, 11, 240, dsc_frl_rate << 4)
+        if dsc_max_slices is not None:
+            _put(data, 11, 15, _dsc_slices_selector(dsc_max_slices))
+        if dsc_max_chunk_kb is not None:
+            _number(dsc_max_chunk_kb, 0, 64, "DSC max chunk KiB")
+            if dsc_max_chunk_kb == 1 and len(data) < 13:
+                data.extend(bytes(13 - len(data)))
+            _put(data, 12, 63, dsc_max_chunk_kb - 1 if dsc_max_chunk_kb else 0)
     return _replace(edid, index, _pack_forum(data, cru_packing))
 
 
@@ -295,7 +419,7 @@ def set_dsc_max_slices(
     edid: EdidData, slices: int, *, cru_packing: bool = False, record_index: int | None = None,
 ) -> EdidData:
     """Set the encoded selector 0–7, with separate eight-slice clock limits at 4 and 5."""
-    _number(slices, 0, 7, "DSC max slices selector")
+    _dsc_slices_selector(slices)
     index, data = _forum(edid, record_index)
     _put(data, 11, 15, slices)
     return _replace(edid, index, _pack_forum(data, cru_packing))
@@ -335,7 +459,10 @@ def _tmds(value: int, *, forum: bool, allow_unassigned: bool) -> int:
     maximum = 600 if forum else 340
     _number(value, 0, 1275 if allow_unassigned else maximum, label)
     if forum and not allow_unassigned and 0 < value <= 340:
-        raise ValueError("Forum TMDS character rate must be 0 or 345-600 MHz")
+        raise ValueError(
+            f"Forum TMDS character rate {value} MHz is invalid: use 0 (legacy ≤340 MHz TMDS without FRL) "
+            "or 345–600 MHz in 5 MHz steps (FRL 1 requires ≥345 MHz; FRL 2+ requires 600 MHz)."
+        )
     return value // 5
 
 
@@ -587,17 +714,32 @@ def set_hdmi_vics(
     for code in vics:
         _number(code, 0, 255, "HDMI VIC")
         if code not in HDMI_VICS and not allow_unassigned:
-            raise ValueError("HDMI VICs must be codes 1-4 unless unassigned codes are allowed in an offline draft")
+            raise ValueError(
+                f"Invalid HDMI VIC {code}: must be codes 1-4 ({_hdmi_vics_legend()}) "
+                "unless unassigned codes are allowed in an offline draft"
+            )
     if not allow_repeats and len(set(vics)) != len(vics):
-        raise ValueError("Duplicate HDMI VIC. Allow repeated codes for an offline draft or remove duplicates.")
+        dupes = sorted({v for v in vics if vics.count(v) > 1})
+        raise ValueError(
+            f"Duplicate HDMI VIC ({format_choices(dupes)}). "
+            "Allow repeated codes for an offline draft or remove duplicates."
+        )
     index, data = _legacy(edid, record_index)
     required = dict.fromkeys(HDMI_VICS[v] for v in vics if v in HDMI_VICS)
     present = set(_vics(edid))
     missing = [vic for vic in required if vic not in present]
     if missing and not add_missing_tv:
-        raise ValueError(f"Add matching CTA VICs before the HDMI list: {sorted(missing)}")
+        labels = format_choices(format_vic(v) for v in sorted(missing))
+        raise ValueError(
+            f"Add matching CTA VICs before the HDMI list: {labels} "
+            "(or pass add_missing_tv=True to add them automatically)"
+        )
     if add_missing_tv and (conflicts := required.keys() & set(_vics(edid, restricted=True))):
-        raise ValueError(f"Cannot add regular TV resolutions for 4:2:0-only CTA VICs: {sorted(conflicts)}")
+        labels = format_choices(format_vic(v) for v in sorted(conflicts))
+        raise ValueError(
+            f"Cannot add regular TV resolutions for 4:2:0-only CTA VICs: {labels}. "
+            "Use move_video_encoding(..., to_y420_only=False) to move them to a regular Video Data Block first."
+        )
 
     # Replacing the HDMI list first can free exactly the space the TV modes need.
     # Keep the subsequent 3D and 4:2:0 remaps, including those in this HDMI record.
@@ -627,8 +769,11 @@ def set_hdmi_3d(
     _number(structures_all, 0, 65535, "3D structure bitmap")
     if not enabled and (structures_all or mask is not None or entries):
         raise ValueError("Cannot advertise structures while disabling 3D")
-    if structures_all & ~0x817F:
-        raise ValueError("Reserved bit in HDMI 3D structure bitmap")
+    if bad_bits := structures_all & ~0x817F:
+        raise ValueError(
+            f"Reserved bit in HDMI 3D structure bitmap 0x{structures_all:04X} "
+            f"(reserved mask ~0x817F; disallowed bits 0x{bad_bits:04X}; valid bits: 0–6, 8, 15)"
+        )
     index, data = _legacy(edid, record_index)
     count = min(16, len(_vics(edid)))
     raw = bytearray()
@@ -637,6 +782,10 @@ def set_hdmi_3d(
         raw.extend(structures_all.to_bytes(2, "big"))
         flags |= 32 if mask is None else 64
     if mask is not None:
+        if count == 0:
+            raise ValueError(
+                "No regular SVDs exist for HDMI 3D mask indexing (add a video mode to a regular Video Data Block first)"
+            )
         _number(mask, 1, (1 << count) - 1, "HDMI 3D mask")
         if not structures_all:
             raise ValueError("A 3D mask needs common structures")
@@ -646,11 +795,19 @@ def set_hdmi_3d(
         if not isinstance(item, (list, tuple)) or len(item) != 3:
             raise ValueError("Expected HDMI 3D entries of (index, structure, detail)")
         pos, code, detail = item
+        if count == 0:
+            raise ValueError(
+                "No regular SVDs exist for HDMI 3D indexing (add a video mode to a regular Video Data Block first)"
+            )
         _number(pos, 0, count - 1, "3D SVD index")
         _number(code, 0, 8, "3D structure")
         _number(detail, 0, 10, "3D detail")
         if code == 7 or (code != 8 and detail) or 2 <= detail <= 5:
-            raise ValueError("Invalid HDMI 3D structure or detail")
+            raise ValueError(
+                f"Invalid HDMI 3D structure or detail at entry ({pos}, {code}, {detail}): "
+                "structure must be 0–6 or 8 (7 is reserved); detail must be 0 unless structure is 8 "
+                "(side-by-side half), which accepts detail 0, 1, or 6–10"
+            )
         if (pos, code) in seen:
             raise ValueError("Duplicate HDMI 3D entry")
         seen.add((pos, code))
@@ -699,6 +856,7 @@ def remap_3d(
         raise ValueError("Invalid or incomplete HDMI 3D structure map")
     data = bytearray()
     flags = 128
+    expanded_mask = False
     if multi:
         common = payload[pos : pos + 2]
         pos += 2
@@ -716,6 +874,7 @@ def remap_3d(
             data.extend(common)
             size = new_count if new_count is not None else sum(i is not None for i in positions)
             if multi == 2 or mapped != (1 << min(16, size)) - 1:
+                expanded_mask = multi == 1
                 flags |= 64
                 data.extend(mapped.to_bytes(2, "big"))
             else:
@@ -733,7 +892,16 @@ def remap_3d(
         pos += length
     if not data and payload[start + 1] & 31:
         flags = 0
-    return _videos(payload, vics=vics, stereo=bytes(data), stereo_flags=flags)
+    try:
+        return _videos(payload, vics=vics, stereo=bytes(data), stereo_flags=flags)
+    except ValueError as exc:
+        if expanded_mask and "exceeds 31 payload bytes" in str(exc):
+            raise ValueError(
+                "HDMI video data exceeds 31 payload bytes because preserving HDMI 3D while removing a VIC in "
+                "slots 1–16 expands 3D_Multi_present from 1 (no mask) to 2 (adds a 2-byte 3D_MASK). "
+                "Remove another VIC/3D entry or adjust HDMI 3D first."
+            ) from exc
+        raise
 
 
 def set_freesync_range(
@@ -743,12 +911,15 @@ def set_freesync_range(
     *,
     enabled: bool = True,
     version: int | None = None,
+    legacy_max_hz: int | None = None,
+    upgrade_version: bool = False,
     record_index: int | None = None,
 ) -> EdidData:
-    """Create or change an AMD FreeSync range without replacing version-specific metadata."""
+    """Create or change an AMD FreeSync range, optionally updating v3 legacy fallback or upgrading to v3."""
     match = find_record(edid, 3, OUI_AMD, record_index)
     payload = _freesync_payload(
-        match[1].payload if match else None, min_hz, max_hz, enabled=enabled, version=version
+        match[1].payload if match else None, min_hz, max_hz, enabled=enabled, version=version,
+        legacy_max_hz=legacy_max_hz, upgrade_version=upgrade_version,
     )
     return write_record(edid, match[0] if match else None, 3, payload)
 
@@ -761,28 +932,67 @@ def _freesync_payload(
     enabled: bool,
     version: int | None = None,
     restrict: bool = False,
+    legacy_max_hz: int | None = None,
+    upgrade_version: bool = False,
 ) -> bytes:
     _boolean(enabled, "enabled")
+    upgrade = _boolean(upgrade_version, "upgrade_version")
     _number(min_hz, 1, 255, "FreeSync minimum")
     _number(max_hz, min_hz, 4095, "FreeSync maximum")
     if version is not None:
         _number(version, 1, 3, "FreeSync version")
     if payload is not None:
         original = _parse_amd_vsdb(payload)
-        if original.version > 3 or version is not None and version != original.version:
-            raise ValueError("Replace the AMD record explicitly to change its version")
-        version = original.version
-        data = bytearray(payload)
-        change_max = original.max_refresh_rate_hz != max_hz
-        # A v3 panel may advertise a lower ceiling to legacy readers.
-        # Narrowing its extended range must never raise that ceiling.
-        restrict |= version == 3 and max_hz <= original.max_refresh_rate_hz
+        if original.version > 3:
+            raise ValueError(
+                f"AMD FreeSync version {original.version} cannot be edited in place; "
+                "replace the AMD record explicitly to change its version"
+            )
+        if version is not None and version != original.version:
+            if original.version in (1, 2) and version == 3 and upgrade:
+                data = bytearray(payload).ljust(15, b"\0")
+                data[3] = 3
+                change_max = True
+            else:
+                hint = (
+                    " Pass upgrade_version=True to upgrade v1/v2 to v3."
+                    if original.version in (1, 2) and version == 3
+                    else ""
+                )
+                raise ValueError(
+                    f"Existing AMD FreeSync record is version {original.version}, requested version {version}. "
+                    f"Replace the AMD record explicitly to change its version.{hint}"
+                )
+        else:
+            version = original.version
+            data = bytearray(payload)
+            change_max = original.max_refresh_rate_hz != max_hz
+            # A v3 panel may advertise a lower ceiling to legacy readers.
+            # Narrowing its extended range must never raise that ceiling.
+            restrict |= version == 3 and max_hz <= original.max_refresh_rate_hz
     else:
         version = version if version is not None else (3 if max_hz > 255 else 1)
         data = bytearray(OUI_AMD + bytes([version])).ljust({1: 8, 2: 13, 3: 15}[version], b"\0")
         change_max = True
     if version < 3 and max_hz > 255:
-        raise ValueError("FreeSync rates above 255 Hz require version 3")
+        raise ValueError(
+            f"FreeSync rates above 255 Hz require version 3 (got {max_hz} Hz on version {version}). "
+            "Pass version=3, upgrade_version=True to upgrade."
+        )
+    if legacy_max_hz is not None:
+        if version != 3:
+            raise ValueError(
+                f"legacy_max_hz applies only to FreeSync version 3 (current version: {version})"
+            )
+        _number(legacy_max_hz, 0, 255, "FreeSync legacy_max_hz")
+        if legacy_max_hz > max_hz:
+            raise ValueError(
+                f"FreeSync legacy_max_hz ({legacy_max_hz} Hz) cannot exceed max_hz ({max_hz} Hz)"
+            )
+        if enabled and 0 < legacy_max_hz < min_hz:
+            raise ValueError(
+                f"FreeSync minimum ({min_hz} Hz) would exceed legacy_max_hz ({legacy_max_hz} Hz)"
+            )
     _bit(data, 4, 1, enabled)
     data[5] = min_hz
     if change_max:
@@ -791,9 +1001,14 @@ def _freesync_payload(
             data[13] = max_hz & 255
             _put(data, 14, 3, (max_hz >> 8) & 3)
             _put(data, 20, 3, max_hz >> 10)
+    if legacy_max_hz is not None:
+        data[6] = legacy_max_hz
     updated = bytes(data)
     if restrict and enabled and 0 < updated[6] < min_hz and updated != payload:
-        raise ValueError("FreeSync minimum would exceed the legacy fallback maximum")
+        raise ValueError(
+            f"FreeSync minimum ({min_hz} Hz) would exceed the legacy fallback maximum ({updated[6]} Hz) "
+            f"on version 3. Pass legacy_max_hz (up to {min(255, max_hz)} Hz) to update it."
+        )
     return updated
 
 
@@ -801,47 +1016,120 @@ def set_dolby_vision(
     edid: EdidData,
     *,
     payload: bytes | None = None,
+    version: int | None = None,
     global_dimming: bool | None = None,
     yuv422_12bit: bool | None = None,
     target_min_pq: int | None = None,
     target_max_pq: int | None = None,
+    target_min_nits: float | None = None,
+    target_max_nits: float | None = None,
     record_index: int | None = None,
 ) -> EdidData:
-    """Edit one known Dolby Vision profile or supply a complete OUI-prefixed payload."""
+    """Edit one known Dolby Vision profile, create v0/v1/v2 with version, or supply a complete payload."""
+    if version is not None:
+        _number(version, 0, 2, "Dolby Vision version")
+    if target_min_pq is not None and target_min_nits is not None:
+        raise ValueError("Specify either target_min_pq or target_min_nits, not both")
+    if target_max_pq is not None and target_max_nits is not None:
+        raise ValueError("Specify either target_max_pq or target_max_nits, not both")
     match = find_record(edid, 7, b"\x01" + OUI_DOLBY, record_index)
     if payload is None:
-        if not match:
-            raise ValueError("A complete Dolby Vision payload is required for a new record")
-        payload = match[1].payload[1:]
+        if match:
+            payload = match[1].payload[1:]
+        elif version is not None:
+            size = {0: 17, 1: 7, 2: 7}[version]
+            initial = bytearray(size)
+            initial[0] = version << 5
+            payload = OUI_DOLBY + bytes(initial)
+        else:
+            raise ValueError(
+                "A complete Dolby Vision payload is required for a new record "
+                "(or pass version=0, 1, or 2 to create one with default fields)"
+            )
     if not isinstance(payload, bytes):
         raise ValueError("Dolby Vision payload must be bytes")
     profile = _parse_dolby_vision_vsvdb(payload).profile
     if profile is None:
-        raise ValueError("Unsupported Dolby Vision layout")
-    version = profile.version
+        raw_version = payload[3] >> 5 if len(payload) >= 4 else "?"
+        raise ValueError(
+            f"Unsupported Dolby Vision version {raw_version} layout ({len(payload)} payload bytes; "
+            "expected v0=20 bytes, v1=10 or 13 bytes, or v2>=10 bytes)"
+        )
+    if version is not None and version != profile.version:
+        raise ValueError(
+            f"Existing Dolby Vision record is version {profile.version}, requested version {version}"
+        )
+    active_version: int = profile.version
     data = bytearray(payload)
     _bit(data, 3, 1, yuv422_12bit)
-    _bit(data, 3 if version == 0 else 4, 1 if version == 1 else 4, global_dimming)
-    for slot, code in enumerate((target_min_pq, target_max_pq)):
-        if code is None:
+    _bit(data, 3 if active_version == 0 else 4, 1 if active_version == 1 else 4, global_dimming)
+    if active_version == 1:
+        if target_min_nits is not None:
+            if type(target_min_nits) not in (int, float) or not math.isfinite(target_min_nits):
+                raise ValueError(f"Dolby Vision v1 target_min_nits must be 0–1 cd/m², got {target_min_nits!r}")
+            if not 0 <= target_min_nits <= 1:
+                raise ValueError(
+                    f"Dolby Vision v1 target_min_nits must be 0–1 cd/m² (got {target_min_nits:g})"
+                )
+            code = max(0, min(127, round(127 * math.sqrt(target_min_nits))))
+            data[5] = (data[5] & 1) | (code << 1)
+        if target_max_nits is not None:
+            if type(target_max_nits) not in (int, float) or not math.isfinite(target_max_nits):
+                raise ValueError(f"Dolby Vision v1 target_max_nits must be 100–6450 cd/m², got {target_max_nits!r}")
+            if not 100 <= target_max_nits <= 6450:
+                raise ValueError(
+                    f"Dolby Vision v1 target_max_nits must be 100–6450 cd/m² in 50 cd/m² steps "
+                    f"(got {target_max_nits:g})"
+                )
+            code = max(0, min(127, round((target_max_nits - 100) / 50)))
+            data[4] = (data[4] & 1) | (code << 1)
+    else:
+        if target_min_nits is not None:
+            pq = _pq_to_code(target_min_nits)
+            target_min_pq = max(0, min(31, round(pq / 20))) * 20 if active_version == 2 else pq
+        if target_max_nits is not None:
+            pq = _pq_to_code(target_max_nits)
+            target_max_pq = 2055 + max(0, min(31, round((pq - 2055) / 65))) * 65 if active_version == 2 else pq
+    for slot, pq_code in enumerate((target_min_pq, target_max_pq)):
+        if pq_code is None:
             continue
-        _number(code, 0, 4095, "Dolby Vision PQ code")
-        if version == 1:
-            raise ValueError("Dolby Vision version 1 encodes luminance directly, without PQ codes")
-        if version == 0:
+        _number(pq_code, 0, 4095, "Dolby Vision PQ code")
+        if active_version == 1:
+            raise ValueError(
+                "Dolby Vision version 1 encodes luminance directly, without PQ codes; "
+                "use target_min_nits (0–1 cd/m²) or target_max_nits (100–6450 cd/m²)"
+            )
+        if active_version == 0:
             shift = 4 if slot == 0 else 0
-            _put(data, 16, 15 << shift, (code & 15) << shift)
-            data[17 + slot] = code >> 4
+            _put(data, 16, 15 << shift, (pq_code & 15) << shift)
+            data[17 + slot] = pq_code >> 4
         else:
-            origin, step = ((0, 20), (2055, 65))[slot]
-            value, remainder = divmod(code - origin, step)
+            origin, step, hi_code = ((0, 20, 620), (2055, 65, 4070))[slot]
+            value, remainder = divmod(pq_code - origin, step)
             if remainder or not 0 <= value <= 31:
-                raise ValueError("PQ code cannot be represented exactly by Dolby Vision version 2")
+                label = "minimum" if slot == 0 else "maximum"
+                if pq_code < origin:
+                    nearest = f"nearest valid: {origin} ({_pq_luminance(origin):.4g} cd/m²)"
+                elif pq_code > hi_code:
+                    nearest = f"nearest valid: {hi_code} ({_pq_luminance(hi_code):.4g} cd/m²)"
+                else:
+                    lower = origin + ((pq_code - origin) // step) * step
+                    upper = lower + step
+                    nearest = (
+                        f"nearest valid: {lower} ({_pq_luminance(lower):.4g} cd/m²) "
+                        f"or {upper} ({_pq_luminance(upper):.4g} cd/m²)"
+                    )
+                raise ValueError(
+                    f"Dolby Vision version 2 {label} PQ code {pq_code} cannot be represented exactly "
+                    f"(valid range {origin}–{hi_code}, step {step}; {nearest})."
+                )
             _put(data, 4 + slot, 248, value << 3)
     checked = _parse_dolby_vision_vsvdb(bytes(data)).profile
     if (
         checked and checked.target_min_pq is not None and checked.target_max_pq is not None
         and checked.target_min_pq > checked.target_max_pq
     ):
-        raise ValueError("Dolby Vision minimum PQ exceeds maximum PQ")
+        raise ValueError(
+            f"Dolby Vision minimum PQ exceeds maximum PQ ({checked.target_min_pq} > {checked.target_max_pq})"
+        )
     return write_record(edid, match[0] if match else None, 7, b"\x01" + bytes(data))

@@ -199,12 +199,21 @@ def test_linux_needs_one_mode_it_will_enumerate(extension):
 
 
 def test_vtb_standard_list_cannot_bypass_unused_base_slots():
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
+    clean = _raw(_checksum(bytes.fromhex("10 01 00 00 00 00 00")))
     raw = _raw(_checksum(bytes.fromhex("10 01 00 00 01 81 00")))
-    for validate in (
-        validate_draft, lambda data: validate_export(raw, data), lambda data: validate_candidate(raw, data),
+    with pytest.raises(ValueError, match="eight base standard"):
+        validate_draft(raw)
+    # D3.3: untouched factory VTB quirk passes with advisory; introducing it still blocks.
+    for report_fn, validate in (
+        (validate_export_report, validate_export),
+        (validate_candidate_report, validate_candidate),
     ):
+        rep = report_fn(raw, raw)
+        assert rep.ok and any(i.code == "vtb_link_issue" for i in rep.warnings)
         with pytest.raises(ValueError, match="eight base standard"):
-            validate(raw)
+            validate(clean, raw)
 
 
 @pytest.mark.parametrize("payload,reason", [
@@ -213,15 +222,23 @@ def test_vtb_standard_list_cannot_bypass_unused_base_slots():
     (b"\x22\x02\x14" + _VII[:4] + b"\xff\xff" + _VII[6:], "16-bit"),
 ])
 def test_linux_misinterpretation_is_an_activation_error_only(payload, reason):
+    from edid_wizard.validation import validate_candidate_report
+
     raw = _raw(_did(payload))
+    clean = _raw()
     validate_draft(raw)
     validate_export(raw, raw)
     assert any(reason in issue for issue in observations(parse_edid(raw)))
+    # D3.10: untouched factory DRM misread emits advisory; introducing it blocks activation.
+    rep = validate_candidate_report(raw, raw)
+    assert rep.ok and any(i.code == "existing_drm_mode_issue" and reason in i.message for i in rep.warnings)
     with pytest.raises(ValueError, match=reason):
-        validate_candidate(raw, raw)
+        validate_candidate(clean, raw)
 
 
 def test_linux_interlaced_fields_need_a_recognized_frame_size():
+    from edid_wizard.validation import validate_candidate_report
+
     data = bytearray(_raw())
     data[54:72] = bytes.fromhex("01 1d 80 18 71 1c 16 20 58 2c 25 00 48 20 42 00 00 9e")
     standard = _checksum(data)
@@ -230,8 +247,11 @@ def test_linux_interlaced_fields_need_a_recognized_frame_size():
     custom = _checksum(data)
     validate_draft(custom)
     validate_export(custom, custom)
+    # D3.10: untouched factory interlaced quirk emits advisory; introducing it blocks activation.
+    rep = validate_candidate_report(custom, custom)
+    assert rep.ok and any(i.code == "existing_drm_mode_issue" and "field height" in i.message for i in rep.warnings)
     with pytest.raises(ValueError, match="field height"):
-        validate_candidate(custom, custom)
+        validate_candidate(standard, custom)
 
 
 def test_revision_limits_digital_depth_edits_and_standard_timing_aspect():

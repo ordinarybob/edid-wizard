@@ -98,12 +98,12 @@ def test_caps_bound_both_mac_rates_and_count_interlaced_fields(hz, flags):
     interlace, = (m.signal for m in inventory(source).modes if m.signal.interlaced)
     assert (interlace.pixel_clock_khz, interlace.h_total, interlace.v_total) == (44900, 1264, 817)
     assert interlace.hz == pytest.approx(86.95753)
-    changed = cap_refresh(source, hz)
+    changed = cap_refresh(source, hz, strict=True)
     assert changed.raw[36:38] == bytes.fromhex(flags)
     validate_candidate(source.raw, changed.raw)
-    assert not inventory(changed).above(hz)
+    assert not inventory(changed).above(hz, nominal=False)
     assert all(s.ceiling_hz <= hz for s in drm_inferred_modes(changed, inventory(changed)))
-    assert cap_refresh(changed, hz).raw == changed.raw
+    assert cap_refresh(changed, hz, strict=True).raw == changed.raw
 
 
 def test_standard_pairs_match_assigned_dmt_modes_and_linux_exceptions():
@@ -307,7 +307,11 @@ def test_sam021d_forced_sync_enables_a_cta_partner_below_the_scan_floor():
     source, candidate = (_change(doc, 8, bytes.fromhex("4c 2d 1d 02")) for doc in (original, added))
     aliases = drm_mode_aliases(candidate, inventory(candidate), scan_limits=candidate.base.display_range_limits)
     assert [s.pixel_clock_khz for _, s in aliases] == [74250, 74176]
-    reject_both(source.raw, candidate.raw, r"1280×720p 59\.940 Hz outside vertical range")
+    # D3.2: 59.940 Hz matches nominal min_v=60; raising min_v to 61 still rejects it.
+    validate_candidate(source.raw, candidate.raw)
+    strict_src = set_display_range_limits(source, min_v_rate_hz=61)
+    strict_cand = set_display_range_limits(candidate, min_v_rate_hz=61)
+    reject_both(strict_src.raw, strict_cand.raw, r"1280×720p 59\.940 Hz outside vertical range")
 
 
 def test_vsc139c_forced_cvt_uses_raw_field_height_and_progressive_sync():
@@ -325,9 +329,14 @@ def test_vsc139c_forced_cvt_uses_raw_field_height_and_progressive_sync():
     assert not drm_mode_issues(ordinary, inventory(ordinary))[0]
     errors, _ = drm_mode_issues(source, inventory(source))
     assert any("field height" in message for message in errors)
+    from edid_wizard.validation import validate_candidate_report
+
     validate_export(source.raw, source.raw)
+    # D3.10: untouched factory interlaced quirk emits advisory; introducing it blocks activation.
+    rep = validate_candidate_report(source.raw, source.raw)
+    assert rep.ok and any(i.code == "existing_drm_mode_issue" and "field height" in i.message for i in rep.warnings)
     with pytest.raises(ValueError, match="field height"):
-        validate_candidate(source.raw, source.raw)
+        validate_candidate(ordinary.raw, source.raw)
 
 
 def _secondary_gtf_floor(minimum, slope):

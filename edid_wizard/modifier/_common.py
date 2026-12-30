@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+import struct
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 
 from ..layout import Record, checksum_block, cta_descriptors, cta_records, cta_start, displayid_records
+from ..modes import CTA_MODES
 from ..parser import (
     BLOCK_SIZE,
     OUI_HDMI,
@@ -23,11 +26,81 @@ from ..parser import (
 
 __all__ = [
     "BLOCK_SIZE", "OUI_HF_VSDB", "OUI_HDMI", "TAG_VSDB", "TAG_AUDIO", "TAG_VIDEO",
-    "TAG_SPEAKER", "TAG_EXTENDED", "EdidData", "compute_checksum", "parse_edid",
+    "TAG_SPEAKER", "TAG_EXTENDED", "CTA_TAG_NAMES", "DESCRIPTOR_TAG_NAMES", "EXTENSION_TAG_NAMES",
+    "EdidData", "compute_checksum", "parse_edid",
     "validate_checksum", "recalculate_checksum", "can_fit_in_cta", "find_cta_block_index",
     "find_hf_vsdb_header_offset", "find_hdmi_vsdb_header_offset", "find_cta_data_block",
     "rebuild_cta_edid", "rebuild_base_edid", "replace_extension",
+    "format_vic", "format_choices", "format_block_label", "quantize_displayid_luminance",
 ]
+
+CTA_TAG_NAMES: dict[int, str] = {
+    1: "Audio",
+    2: "Video",
+    3: "Vendor-Specific",
+    4: "Speaker Allocation",
+    5: "VESA Display Transfer",
+    6: "Video Format",
+    7: "Extended",
+}
+
+DESCRIPTOR_TAG_NAMES: dict[int, str] = {
+    0xFF: "Monitor Serial",
+    0xFE: "ASCII Text",
+    0xFD: "Display Range Limits",
+    0xFC: "Monitor Name",
+    0xFB: "Color Point",
+    0xFA: "Additional Standard Timings",
+    0xF9: "Display Color Management",
+    0xF8: "CVT 3-Byte Timings",
+    0xF7: "Established Timings III",
+    0x10: "Dummy",
+}
+
+EXTENSION_TAG_NAMES: dict[int, str] = {
+    0x02: "CTA-861",
+    0x10: "VTB-EXT",
+    0x40: "DI-EXT",
+    0x50: "LS-EXT",
+    0x60: "DPVL-EXT",
+    0x70: "DisplayID",
+    0xF0: "Block Map",
+}
+
+
+def format_vic(vic: int) -> str:
+    """Format a CTA-861 VIC with its human-readable resolution and refresh rate."""
+    mode = CTA_MODES.get(vic)
+    if mode is None:
+        return f"VIC {vic}"
+    scan = "i" if mode.interlaced else "p"
+    return f"{mode.width}x{mode.height}{scan}@{mode.refresh_hz:g} Hz (VIC {vic})"
+
+
+def format_choices(items: Iterable[object]) -> str:
+    """Format a sequence of options as plain comma-separated prose."""
+    return ", ".join(str(x) for x in items)
+
+
+def format_block_label(index: int, tag: int | None = None) -> str:
+    """Format a physical EDID block index as a plain-English label."""
+    if index == 0:
+        return "Base EDID"
+    name = EXTENSION_TAG_NAMES.get(tag, "Extension") if tag is not None else "Extension"
+    return f"{name} (extension {index})"
+
+
+def quantize_displayid_luminance(value: float, name: str = "Luminance") -> tuple[bytes, float]:
+    """Encode a finite positive cd/m² value into DisplayID 2.x 16-bit floating format."""
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 65504:
+        raise ValueError(f"{name} must be a finite value between >0 and 65504 cd/m²")
+    encoded = struct.pack("<e", value)
+    unpacked = float(struct.unpack("<e", encoded)[0])
+    if not math.isfinite(unpacked) or unpacked <= 0:
+        raise ValueError(
+            f"{name} ({value:g} cd/m²) is below the smallest positive DisplayID 16-bit value (about 0.00000006 cd/m²)"
+        )
+    return encoded, unpacked
 
 
 def recalculate_checksum(block: bytes) -> bytes:
@@ -59,7 +132,12 @@ def _find(raw: bytes, tag: int, prefix: bytes = b"") -> Record | None:
         return None
     matches = [r for r in cta_records(raw) if r.tag == tag and r.payload.startswith(prefix)]
     if len(matches) > 1:
-        raise ValueError(f"Ambiguous CTA tag {tag}: select the required record explicitly")
+        name = CTA_TAG_NAMES.get(tag, f"tag {tag}")
+        offsets = format_choices(r.offset for r in matches)
+        raise ValueError(
+            f"Ambiguous CTA tag: multiple CTA {name} data blocks found "
+            f"(at byte offsets {offsets}): select the required record explicitly"
+        )
     return matches[0] if matches else None
 
 
@@ -167,7 +245,7 @@ def replace_extension(
             if other.index == index or other.tag != 2 or other.raw[1] < 2:
                 continue
             if other.error or sum(other.raw) & 255:
-                raise ValueError("Cannot update a damaged sibling CTA header")
+                raise ValueError(f"Cannot update a damaged sibling CTA header in extension {other.index}")
             sibling = bytearray(other.raw)
             sibling[3] = block[3]
             start = other.index * BLOCK_SIZE

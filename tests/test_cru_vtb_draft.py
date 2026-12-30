@@ -69,9 +69,11 @@ def test_vtb_partial_base_repair_does_not_authorize_the_capture_or_other_edits()
         validate_draft(_edid(_vtb(_PAIR), _vtb(bytes.fromhex("81 c0"))), edited_from=raw)
     cleared = edit_list(parse_edid(raw), "standard", "clear", block=1).raw
     assert cleared == _edid(_vtb())
+    # D3.3: clearing the factory VTB quirk passes; re-introducing it blocks activation.
     validate_export(raw, cleared)
+    validate_candidate(raw, cleared)
     with pytest.raises(ValueError, match=_PRIORITY):
-        validate_candidate(raw, cleared)
+        validate_candidate(cleared, raw)
 
 
 def test_vtb_clear_and_reset_to_empty_leave_other_drafted_lists_alone():

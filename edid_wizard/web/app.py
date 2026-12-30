@@ -16,6 +16,7 @@ from .._naming import validate_connector
 from ..diff import compare_documents
 from ..format import hex_dump
 from ..layout import EDID_HEADER
+from ..modifier.dispatch import MODIFIER_REGISTRY
 from ..modifier.transfer import cru_extension_copy
 from ..parser import EdidData, parse_edid
 from ..parser._common import BIT_DEPTHS, SAMPLE_RATES_KHZ
@@ -498,6 +499,7 @@ def create_app() -> Flask:
         )
         if model_profile:
             review["can_activate"] = False
+            review["ok_for_supervised_trial"] = False
             review["activation_errors"] = [
                 "A model profile opens offline. Read the intended display before applying any change.",
                 *review["activation_errors"],
@@ -508,6 +510,7 @@ def create_app() -> Flask:
                 system.validate_driver_capacity(connector, edid.raw)
             except (OSError, ValueError) as exc:
                 review["can_activate"] = False
+                review["ok_for_supervised_trial"] = False
                 review["activation_errors"] = [
                     str(exc) if isinstance(exc, ValueError) else "Cannot check the display driver's EDID limit."
                 ]
@@ -968,8 +971,18 @@ def create_app() -> Flask:
         except editor.OperationError as exc:
             g.applied_before_error = [step["type"] for step in data["modifications"][:exc.index - 1]]
             name = data["modifications"][exc.index - 1].get("type")
+            extra = dict(getattr(g, "error_extra", None) or {})
+            extra.update(
+                operation_index=exc.index,
+                operation_type=name if isinstance(name, str) else None,
+            )
+            g.error_extra = extra
+            if len(data["modifications"]) == 1:
+                raise ValueError(exc.reason) from exc
             if isinstance(name, str):
-                raise ValueError(f"Operation {exc.index} ({name}): {exc.reason}") from exc
+                spec = MODIFIER_REGISTRY.get(name)
+                label = spec.error_label if spec is not None else name.replace("_", " ")
+                raise ValueError(f"Operation {exc.index} ({label}): {exc.reason}") from exc
             raise
         result = document(modified, original=original, connector=connector, model_profile=model_profile)
         result["applied"] = [step["type"] for step in data["modifications"]]

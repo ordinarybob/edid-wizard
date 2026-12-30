@@ -2,15 +2,34 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+
+from ..parser.displayid import displayid_record_label
 from ..parser.models import EdidData
+from ._common import format_choices
 from ._displayid_section import _flag, _integer, _reject, _required, _scaled, _Section
 
 
 def _code(name: str, value: int, bits: int, unit: int = 1) -> int:
-    _integer(name, value, unit, (1 << bits) * unit)
+    limit = (1 << bits) * unit
+    _integer(name, value, unit, limit)
     if value % unit:
-        raise ValueError(f"{name} must be a multiple of {unit}")
+        raise ValueError(f"{name}={value} must be a multiple of {unit} (valid range: {unit}–{limit})")
     return value // unit - 1
+
+
+def _nearest_type6_sizes(size_mm: int) -> tuple[int, int]:
+    low = 1
+    high = 65536
+    for multiplier in range(1, 17):
+        max_size = 4096 * multiplier
+        below = max(multiplier, min(max_size, (size_mm // multiplier) * multiplier))
+        above = min(max_size, max(multiplier, ((size_mm + multiplier - 1) // multiplier) * multiplier))
+        if below <= size_mm and below > low:
+            low = below
+        if above >= size_mm and above < high:
+            high = above
+    return low, high
 
 
 def _type6_image(data: bytearray, image_size_mm: int | None, aspect_ratio: float | None) -> None:
@@ -20,7 +39,7 @@ def _type6_image(data: bytearray, image_size_mm: int | None, aspect_ratio: float
         _integer("image_size_mm", image_size_mm, 0, 65536)
         if image_size_mm == 0:
             if aspect_ratio is not None:
-                raise ValueError("Cannot set the aspect ratio while clearing image size")
+                raise ValueError("Cannot set the aspect ratio while clearing image size (image_size_mm=0)")
             data[2] &= ~64
             del data[14:]
             return
@@ -31,7 +50,12 @@ def _type6_image(data: bytearray, image_size_mm: int | None, aspect_ratio: float
     if aspect_ratio is not None:
         encoded = _scaled("aspect_ratio", aspect_ratio, 256, 3, 765)
         if encoded % 3:
-            raise ValueError("Type VI image aspect ratio must use steps of 3/256")
+            step = Decimal(3) / Decimal(256)
+            nearest = max(1, min(255, round(Decimal(str(aspect_ratio)) / step))) * step
+            raise ValueError(
+                f"Type VI image aspect ratio ({aspect_ratio}) must use steps of 3/256 "
+                f"(about 0.01171875; nearest valid value: {float(nearest):.6g})"
+            )
         data[14] = encoded // 3
     if image_size_mm is not None:
         previous = (1 + (data[16] >> 4)) * (1 + data[15] + ((data[16] & 15) << 8))
@@ -43,7 +67,11 @@ def _type6_image(data: bytearray, image_size_mm: int | None, aspect_ratio: float
                 word = ((multiplier - 1) << 12) | (unit - 1)
                 data[15:17] = word.to_bytes(2, "little")
                 return
-        raise ValueError("Type VI image size cannot be encoded using a 12-bit value and multiplier")
+        low, high = _nearest_type6_sizes(image_size_mm)
+        raise ValueError(
+            f"Type VI image size {image_size_mm} mm cannot be encoded using a 12-bit value (1–4096) "
+            f"and multiplier (1–16); nearest representable sizes are {low} mm and {high} mm"
+        )
 
 
 def set_displayid_compact_timing(
@@ -124,23 +152,30 @@ def set_displayid_compact_timing(
     if stereo is not None:
         data[pos] = (data[pos] & ~0x60) | (_integer("stereo", stereo, 0, 2) << 5)
     if data[pos] & 0x60 == 0x60:
-        raise ValueError("Reserved DisplayID stereo code")
+        raise ValueError("Reserved DisplayID stereo code 3 (allowed: 0 none, 1 field-sequential, 2 3D supported)")
     if interlaced is not None or v_active is not None:
         # Both formats store the full-frame line count minus one.
         interlace_bit = 16 if short else 128
         active_low = data[7 if short else 5]
         if data[pos] & interlace_bit and not active_low & 1:
-            raise ValueError("Interlaced v_active must be even")
+            raise ValueError(f"Interlaced vertical active lines must be even (got odd value {v_active})")
     items[index] = bytes(data)
     return section.write_descriptors(row, items)
+
+
+_DESCRIPTOR_TAGS = (4, 5, 0x11, 0x13, 0x24, 0x2A, 0x2B)
 
 
 def _items(edid: EdidData, record_index: int, index: int) -> tuple[_Section, list[bytes]]:
     section = _Section(edid)
     _integer("record_index", record_index, 0, len(section.records) - 1)
     tag = section.records[record_index].tag
-    if tag not in (4, 5, 0x11, 0x13, 0x24, 0x2A, 0x2B):
-        raise ValueError("Select a compact timing, timing formula or Adaptive-Sync record")
+    if tag not in _DESCRIPTOR_TAGS:
+        allowed = format_choices(displayid_record_label(t) for t in _DESCRIPTOR_TAGS)
+        raise ValueError(
+            f"Record {record_index} ({displayid_record_label(tag)}) is not a compact timing, "
+            f"timing formula, or Adaptive-Sync record (allowed: {allowed})"
+        )
     _, items = section.descriptors(tag, record_index, index, False)
     return section, items
 

@@ -365,7 +365,7 @@ def _format_vrr(edid: EdidData | HfVsdb, *, raw: bool = False) -> str:
 
 def _link_summary(edid: EdidData, *, raw: bool = False) -> tuple[str, str, str, str]:
     """Report declarations across the document without guessing the HDMI version."""
-    limits = validation.link_limits(edid)
+    limits = validation.link_limits(edid, strict=True)
     hdmi = ["VSDB"] if limits.hdmi else []
     forum = next((row for group in collections(edid) for row in group if _is_forum(row)), None)
     dsc = "-"

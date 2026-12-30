@@ -254,11 +254,11 @@ def parse_standard_timing(pair: bytes, revision: int, *, offset: int | None = No
 
 def _standard_list(data: bytes, revision: int, warnings: list[str], *, start: int) -> list[StandardTiming]:
     result = []
-    for i in range(0, len(data), 2):
+    for slot, i in enumerate(range(0, len(data), 2), 1):
         try:
             timing = parse_standard_timing(data[i:i + 2], revision, offset=start + i)
         except ValueError as exc:
-            warnings.append(str(exc))
+            warnings.append(f"Standard timing slot {slot}: {exc}")
         else:
             if timing is not None:
                 result.append(timing)
@@ -291,25 +291,66 @@ def descriptor_order_issues(base: BaseBlock) -> Iterator[str]:
             yield f"Detailed timing at byte {54 + 18 * index} follows a display descriptor"
 
 
+_DESCRIPTOR_TAG_NAMES = {
+    0x10: "Dummy",
+    0xF7: "Established Timings III",
+    0xF8: "CVT 3-byte timing codes",
+    0xF9: "color management data",
+    0xFA: "Additional standard timings",
+    0xFB: "White point",
+    0xFC: "monitor name",
+    0xFD: "Display range limits",
+    0xFE: "Unspecified text",
+    0xFF: "Monitor serial number",
+}
+
+_RANGE_FIELD_NAMES = {
+    5: "minimum vertical rate",
+    6: "maximum vertical rate",
+    7: "minimum horizontal rate",
+    8: "maximum horizontal rate",
+}
+
+_RANGE_FORMULA_NAMES = {
+    0: "Default GTF",
+    1: "Range limits only",
+    2: "Secondary GTF",
+    4: "CVT",
+}
+
+
+def _descriptor_label(tag: int) -> str:
+    name = _DESCRIPTOR_TAG_NAMES.get(tag)
+    return f"{name} descriptor (0x{tag:02X})" if name else f"descriptor 0x{tag:02X}"
+
+
+def _range_formula_label(code: int) -> str:
+    name = _RANGE_FORMULA_NAMES.get(code)
+    return f"{name} (formula code 0x{code:02X})" if name else f"formula code 0x{code:02X}"
+
+
 def range_formula_issues(support: int, data: bytes) -> Iterator[str]:
     """E-EDID A1 table 3.20 and A2 tables 3.26–3.28. Offsets here start at byte 11."""
     if support in (0, 1) and data != b"\n      ":
-        yield f"Display range limits need LF and six spaces after the formula flag, found {data.hex(' ')}."
+        yield f"Display range limits need newline (0x0A) and six spaces after the formula flag, found {data.hex(' ')}."
     elif support == 2 and data[0]:
         yield f"Secondary GTF requires a zero reserved byte, found 0x{data[0]:02X}."
     elif support == 4:
         if not data[0] >> 4:
-            yield f"Invalid CVT version 0x{data[0]:02X} in the display range."
+            yield f"Invalid CVT version {data[0] >> 4}.{data[0] & 0x0F} (byte 0x{data[0]:02X}) in the display range."
         # Table 3.28 rounds the pixel clock up to a 10 MHz multiple in byte 9.
         correction = (data[1] >> 2) / 4
         if correction >= 10:
             yield f"CVT clock correction of {correction:g} MHz exceeds 9.75 MHz in the display range."
         if data[3] & 7:
-            yield f"Reserved CVT aspect support bits 0x{data[3] & 7:X} in the display range."
+            yield f"Reserved CVT aspect support bits 0x{data[3] & 7:X} in the display range (bits 2:0 must be zero)."
         if data[4] >> 5 > 4 or data[4] & 7:
-            yield f"Reserved CVT preference or blanking bits in display range byte 15 (0x{data[4]:02X})."
+            yield (
+                f"Reserved CVT preference or blanking bits in display range byte 15 "
+                f"(0x{data[4]:02X}; preferred aspect code {data[4] >> 5}, reserved low bits 0x{data[4] & 7:X})."
+            )
         if data[5] & 15:
-            yield f"Reserved CVT scaling bits 0x{data[5] & 15:X} in the display range."
+            yield f"Reserved CVT scaling bits 0x{data[5] & 15:X} in the display range (bits 3:0 must be zero)."
         if not data[6]:
             yield "The display range must specify a nonzero preferred CVT refresh rate."
 
@@ -329,25 +370,29 @@ def _range_issues(row: bytes, revision: int, features: int) -> Iterator[str]:
     if revision == 4:
         for pos in range(5, 9):
             if not row[pos]:
-                yield f"The EDID 1.4 display range reserves zero at byte {pos}."
+                yield f"The EDID 1.4 display range {_RANGE_FIELD_NAMES[pos]} (byte {pos}) cannot be zero."
         if not features & 1 and row[10] in (0, 2, 4):
-            yield f"Display range formula 0x{row[10]:02X} requires continuous frequency."
+            yield f"Display range formula {_range_formula_label(row[10])} requires continuous frequency."
     if row[10] not in ((0, 1, 2, 4) if revision == 4 else (0, 2)):
-        yield f"Reserved display range formula 0x{row[10]:02X} in EDID 1.{revision}."
+        allowed = "0, 1, 2, or 4" if revision == 4 else "0 or 2"
+        yield f"Reserved display range formula 0x{row[10]:02X} in EDID 1.{revision} (allowed: {allowed})."
     else:
         yield from range_formula_issues(row[10], row[11:])
 
 
 def _standard_issues(data: bytes, label: str) -> Iterator[str]:
     # Inspection tolerates firmware's 0000 padding. New unused slots must be 0101.
-    for i in range(0, len(data), 2):
+    for slot, i in enumerate(range(0, len(data), 2), 1):
         if not data[i]:
-            yield f"Reserved {label} standard timing 0x00{data[i + 1]:02X}. Use 0x0101 for an empty slot."
+            yield (
+                f"Reserved {label} standard timing in slot {slot} (0x00{data[i + 1]:02X}). "
+                "Use 0x0101 for an empty slot."
+            )
 
 
 def _header_issue(row: bytes) -> str | None:
     if row[2] or (row[3] != 0xFD and row[4]):
-        return f"Reserved header bytes in base descriptor 0x{row[3]:02X} ({row[:5].hex(' ')})."
+        return f"Reserved header bytes in base {_descriptor_label(row[3])} ({row[:5].hex(' ')})."
     return None
 
 
@@ -360,42 +405,60 @@ def _descriptor_issues(row: bytes, revision: int, flags: int) -> Iterator[str]:
         text, _, padding = row[5:].partition(b"\n")
         # A1 table 3.19 refers to code page 437. A2 tables 3.24, 3.25 and 3.29 use ASCII.
         if any(c < 32 or (revision == 4 and c > 126) for c in text) or padding.strip(b" "):
-            yield f"Invalid text or LF and space padding in descriptor 0x{tag:02X} ({row[5:].hex(' ')})."
+            yield (
+                f"Invalid text or newline (0x0A) and space padding in {_descriptor_label(tag)} "
+                f"({row[5:].hex(' ')})."
+            )
     elif tag == 0xFD:
         yield from _range_issues(row, revision, flags)
     elif tag == 0xFB:
         if revision == 4:
             if not row[5] or row[10] in (1, row[5]) or not row[10] and any(row[11:15]):
-                yield f"Invalid white point indices or unused point in descriptor 0xFB ({row[5:15].hex(' ')})."
+                yield (
+                    f"Invalid white point indices or unused point in {_descriptor_label(tag)} "
+                    f"({row[5:15].hex(' ')})."
+                )
             if row[6] & 240 or row[11] & 240:
-                yield f"Reserved white point bits in descriptor 0xFB ({row[6]:02X} {row[11]:02X})."
+                yield (
+                    f"Reserved white point bits in {_descriptor_label(tag)} "
+                    f"(byte 6=0x{row[6]:02X}, byte 11=0x{row[11]:02X})."
+                )
         if row[15:] != b"\n  ":
-            yield f"White point descriptor 0xFB must end in LF and two spaces, found {row[15:].hex(' ')}."
+            yield (
+                f"White point descriptor (0xFB) must end in LF (newline, 0x0A) and two spaces, "
+                f"found {row[15:].hex(' ')}."
+            )
     elif tag == 0xFA:
         yield from _standard_issues(row[5:17], "additional")
         if row[17] != 10:
-            yield f"Additional standard timing descriptor 0xFA must end in LF, found 0x{row[17]:02X}."
+            yield (
+                f"Additional standard timing descriptor (0xFA) must end in LF (newline, 0x0A), "
+                f"found 0x{row[17]:02X}."
+            )
     elif tag == 0xF9 and revision in (3, 4):
         if row[5] != 3:
-            yield f"Reserved color management descriptor 0xF9 version 0x{row[5]:02X}."
+            yield f"Reserved {_descriptor_label(tag)} version 0x{row[5]:02X} (expected 0x03)."
     elif 0x11 <= tag <= (0xF6 if revision == 4 else 0xF9):
-        yield f"Reserved descriptor 0x{tag:02X} in EDID 1.{revision} ({row[5:].hex(' ')})."
+        yield f"Reserved {_descriptor_label(tag)} in EDID 1.{revision} ({row[5:].hex(' ')})."
     elif tag == 0xF8:
         if row[5] != 1:
-            yield f"Reserved CVT descriptor 0xF8 version 0x{row[5]:02X}."
+            yield f"Reserved CVT descriptor (0xF8 3-byte timing codes) version 0x{row[5]:02X} (expected 0x01)."
         if not any(row[6:9]):
-            yield "Missing first CVT timing in descriptor 0xF8."
+            yield f"Missing first CVT timing in {_descriptor_label(tag)}."
         for pos in range(6, 18, 3):
             code = row[pos:pos + 3]
             if not code[0] and any(code):
-                yield f"Reserved CVT size code in descriptor 0xF8 ({code.hex(' ')})."
+                yield f"Reserved CVT size code in slot {pos // 3 - 1} of {_descriptor_label(tag)} ({code.hex(' ')})."
     elif tag == 0xF7:
         if row[5] != 10:
-            yield f"Reserved Established Timings III revision 0x{row[5]:02X}."
+            yield f"Reserved Established Timings III revision 0x{row[5]:02X} (expected 0x0A)."
         if row[11] & 15 or any(row[12:]):
-            yield f"Reserved bits in Established Timings III ({row[11] & 15:X} {row[12:].hex(' ')})."
+            yield (
+                f"Reserved bits in Established Timings III descriptor (0xF7) "
+                f"(byte 11 low nibble 0x{row[11] & 15:X}, trailing {row[12:].hex(' ')})."
+            )
     elif tag == 0x10 and revision == 4 and any(row[5:]):
-        yield f"Nonzero dummy descriptor payload ({row[5:].hex(' ')})."
+        yield f"Nonzero dummy descriptor (0x10) payload ({row[5:].hex(' ')})."
 
 
 def _analog_issue(block: bytes) -> str | None:
@@ -434,10 +497,15 @@ def base_declaration_issues(document: EdidData) -> Iterator[str]:
     # Existing one-extension overrides can still be read, replaced or removed.
     override = extension_override(document.raw)
     if override == 1:
-        yield "Redundant HF-EEODB. Author an override only for two or more extensions."
+        yield (
+            "Redundant HF-EEODB (HDMI Forum EDID Extension Override Data Block). "
+            "Author an override only for two or more extensions."
+        )
     if override is not None and document.raw[129] != 3:
-        yield (f"HF-EEODB count {override} in CTA revision {document.raw[129]}. "
-               "Use CTA revision 3 so readers agree on the number of extensions.")
+        yield (
+            f"HF-EEODB (HDMI Forum EDID Extension Override Data Block) count {override} in CTA revision "
+            f"{document.raw[129]}. Use CTA revision 3 so readers agree on the number of extensions."
+        )
     # DPVL 1.0 §5.2.1.1. Count each extension so a new copy cannot inherit an old exception.
     if base.edid_version == 1 and revision < 3:
         if b[23] == 255:
@@ -481,7 +549,10 @@ def base_declaration_issues(document: EdidData) -> Iterator[str]:
             yield "EDID 1.4 monochrome displays must set the RGB primary coordinates to zero."
         if not _has_extension_transfer(document):
             if b[23] == 255:
-                yield "EDID 1.4 gamma 0xFF requires transfer data in an extension block."
+                yield (
+                    "EDID 1.4 gamma 0xFF requires transfer data in an extension block "
+                    "(0xFF means defined in extension)."
+                )
             for descriptor in base.descriptors:
                 if isinstance(descriptor, DisplayDescriptor) and descriptor.tag == 0xFB:
                     row = descriptor.raw
@@ -493,15 +564,22 @@ def base_declaration_issues(document: EdidData) -> Iterator[str]:
                             x = (high_x << 2) | ((low >> 2) & 3)
                             y = (high_y << 2) | (low & 3)
                             yield (
-                                f"EDID 1.4 white point {row[pos]} gamma 0xFF requires transfer data in an extension. "
-                                f"The coordinates are x={x}/1024 and y={y}/1024."
+                                f"EDID 1.4 white point {row[pos]} gamma 0xFF requires transfer data in an extension "
+                                f"(0xFF means defined in extension). "
+                                f"The coordinates are x={x / 1024:.4f}, y={y / 1024:.4f} "
+                                f"(x={x}/1024 and y={y}/1024)."
                             )
     if b[24] & 4:
         if b[25:35] != SRGB_CHROMATICITY:
             yield f"The sRGB flag is set, but the chromaticity coordinates differ from sRGB ({b[25:35].hex(' ')})."
         if b[23] != 120:
             # Keep a different raw byte from inheriting an existing exception.
-            yield f"The editor uses gamma 2.2 for new EDID sRGB declarations. The file uses code 0x{b[23]:02X}."
+            gamma_text = (
+                "defined in extension (0xFF)"
+                if b[23] == 255
+                else f"{(100 + b[23]) / 100:.2f} (code 0x{b[23]:02X})"
+            )
+            yield f"The editor uses gamma 2.20 for new EDID sRGB declarations. The file specifies gamma {gamma_text}."
     yield from _standard_issues(b[38:54], "base")
     for descriptor in base.descriptors:
         if isinstance(descriptor, DisplayDescriptor):
@@ -535,7 +613,7 @@ def _parse_descriptors(block: bytes, *, parsed: BaseBlock | None = None) -> tupl
         duplicate = tag in seen and tag in (0xFC, 0xFD, 0xFF, 0xF7)
         seen.add(tag)
         if duplicate:
-            warnings.append(f"Duplicate base descriptor 0x{tag:02X} at byte {offset}")
+            warnings.append(f"Duplicate base {_descriptor_label(tag)} at byte {offset}")
         if issue := _header_issue(desc):
             warnings.append(f"Byte {offset}: {issue}")
         if tag == 0xFC and not duplicate:

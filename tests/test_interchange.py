@@ -11,13 +11,20 @@ from edid_wizard.interchange import (
     EXPORT_FORMATS,
     IMPORT_FORMATS,
     MAX_INPUT_BYTES,
+    _check_sparse_copy,
+    _indexed_layout,
+    checked_default_extensions,
     copy_resolutions,
     default_extension_indices,
     encode_default_export,
+    encode_default_template,
     export_edid,
     import_edid,
     load_edid,
+    open_document,
     resolve_defaults,
+    review_file_recovery,
+    review_recovery,
 )
 from edid_wizard.layout import cta_records, displayid_records, encode_displayid, pack_displayid
 from edid_wizard.modifier.transfer import copy_extension, copy_model_resolutions, cru_extension_copy, cru_file_copy
@@ -500,8 +507,11 @@ def test_nested_displayid_identity_and_cec_address():
     identity, nested = displayid_records(actual)
     assert identity.wire == product
     assert nested.payload == bytes.fromhex("65 03 0c 00 20 00 41 10")
-    with pytest.raises(ValueError, match="DisplayID product"):
+    with pytest.raises(ValueError, match="CEC physical address"):
         copy_resolutions(dst, _doc())
+    product_only = parse_edid(_doc(_display(product)))
+    preserved = copy_resolutions(product_only, _doc()).extensions[0].raw
+    assert displayid_records(preserved)[0].wire == product
 
 
 def test_duplicate_hdmi_and_ambiguous_topology():
@@ -515,3 +525,111 @@ def test_duplicate_hdmi_and_ambiguous_topology():
         copy_resolutions(target, _doc())
     with pytest.raises(ValueError, match="physical address"):
         copy_resolutions(parse_edid(_doc()), source)
+
+
+def test_stage3a_corrupted_binary_header_and_cp1252_inf():
+    raw = _doc(_cta("41 04"))
+    flipped = bytes([raw[0] ^ 1]) + raw[1:]
+    for fn in (lambda data: import_edid(data, "auto"), lambda data: review_file_recovery(data, "auto")):
+        with pytest.raises(ValueError, match=r"Invalid binary EDID header.*01 ff ff ff ff ff ff 00"):
+            fn(flipped)
+
+    inf = export_edid(raw, "inf").decode("ascii")
+    cp1252_inf = ("; Copyright © 2026 Vendor®\r\n" + inf).encode("cp1252")
+    assert import_edid(cp1252_inf, "auto") == raw
+    assert import_edid(cp1252_inf, "inf") == raw
+
+
+def test_stage3a_review_file_recovery_preserves_exe_slot_errors():
+    raw_a = _doc(_cta("41 04"))
+    raw_b = _doc(_cta("41 10"))
+    slot_a = _MARKER + raw_a.ljust(1024, b"\0")
+    slot_b = _MARKER + raw_b.ljust(1024, b"\0")
+    with pytest.raises(ValueError, match="Conflicting EDIDs in installer slots"):
+        review_file_recovery(b"MZ" + slot_a + slot_b)
+    with pytest.raises(ValueError, match="Expected at least two complete CRU slots"):
+        review_file_recovery(b"MZ" + slot_a)
+
+
+def test_stage3a_dat_inf_and_hex_errors_include_lines_tokens_and_routing():
+    raw = _doc(_cta("41 04"), _cta("41 10"))
+    sparse_dat = export_edid(raw, "dat").splitlines(keepends=True)
+    # Remove extension 1 rows (8 rows starting at line 12 index 11).
+    with pytest.raises(ValueError, match=r"Line 12:.*0x0080.*0x0100.*Resolve defaults.*Replace indexed"):
+        import_edid(b"".join(sparse_dat[:11] + sparse_dat[19:]))
+
+    sparse_inf_text = _sparse_inf((0, raw[:128]), (2, raw[256:]))
+    with pytest.raises(ValueError, match=r"missing block\(s\): 1.*Resolve defaults.*Replace indexed"):
+        import_edid(sparse_inf_text)
+
+    short_row = b"HKR,EDID_OVERRIDE,0,0x01," + raw[:127].hex(",").encode()
+    with pytest.raises(ValueError, match=r"Line 1:.*127 data byte"):
+        import_edid(short_row, "inf")
+
+    dup_inf = _sparse_inf((0, raw[:128]), (0, raw[:128]))
+    with pytest.raises(ValueError, match=r"Line 5: duplicate INF override block 0"):
+        import_edid(dup_inf, "inf")
+
+    zero_inf = _sparse_inf((0, raw[:128]), (1, bytes(128)))
+    with pytest.raises(ValueError, match=r"all-zero EDID block \(block\(s\): 1\)"):
+        resolve_defaults(raw, zero_inf, "inf")
+
+    mixed_hex = b"00 FF\n0x01 02\n"
+    with pytest.raises(ValueError, match=r"Line 2:.*mixed '0x' prefix at token '0x01'"):
+        import_edid(mixed_hex, "hex")
+
+
+def test_stage3a_cru_default_and_export_errors_preserve_root_causes():
+    first, second = _cta("41 04"), _cta("41 10")
+    original = _doc(first, second)
+    week_changed = bytearray(original[:127])
+    week_changed[16] = (week_changed[16] % 50) + 1
+    with pytest.raises(ValueError, match=r"manufacture week \d+ != \d+"):
+        resolve_defaults(original, _checked(bytes(week_changed)))
+
+    edited = _doc(first, _cta("41 13"))
+    with pytest.raises(ValueError, match="block bytes differ from the original display"):
+        checked_default_extensions(original, edited, [2])
+
+    nine_blocks = _doc(*[_cta()] * 8)
+    with pytest.raises(ValueError, match=r"exceeds the CRU installer \.exe limit of 8 blocks \(1024 bytes\)"):
+        import_edid(b"MZ data " + _MARKER + nine_blocks[:1024], "exe")
+
+    with pytest.raises(ValueError, match=r"HF-EEODB=2.*excludes indexed block 3"):
+        _indexed_layout(original[:128], _sparse_inf((1, _cta("e2 78 02")), (3, second)), "inf")
+
+    bad_map = _checked(b"\xf0\x70\x02")
+    with pytest.raises(ValueError, match=r"unexpected tag 0x02 at unused slot 3"):
+        _check_sparse_copy([original[:128], bad_map, first], ())
+
+    with pytest.raises(ValueError, match=r"missing extension\(s\): 3"):
+        encode_default_template(original, [4], "cru-bin")
+
+    source = _doc(_cta("42 04 10"), _cta("e2 0f 01"))
+    redirected = _doc(_cta("42 10 04"), _cta("e2 0f 01"))
+    with pytest.raises(ValueError, match=r"Default extensions have ambiguous references.*Details: "):
+        resolve_defaults(source, redirected[:256], "bin")
+
+
+def test_stage3a_open_document_and_review_recovery_non_activation():
+    import json
+
+    original = _doc(_cta("41 04 65 03 0c 00 10 00"), rev=4)
+    # Add an HDMI Forum VSDB capability not present in original so validate_candidate rejects it.
+    candidate = _doc(_cta("41 04 65 03 0c 00 10 00 67 d8 5d c4 01 78 80 00"), rev=4)
+    profile = json.dumps({
+        "format": "edid-wizard-model-v1",
+        "original_hex": original.hex(),
+        "candidate_hex": candidate.hex(),
+        "default_extensions": [],
+    }).encode()
+    loaded, meta = open_document(profile)
+    assert loaded == candidate and meta is not None and meta["default_extensions"] == []
+
+    # Bad checksum on block 0 with an unrelated stale CTA 4:2:0 reference (non-framing draft warning).
+    quirky = _doc(_cta("41 04 e2 0f 80"))
+    damaged = bytes([quirky[i] ^ (1 if i == 127 else 0) for i in range(len(quirky))])
+    report, draft = review_recovery(damaged, "bin")
+    assert report["can_repair"] is True and report["can_activate"] is False
+    assert draft == quirky
+    assert any("4:2:0" in issue or "VIC" in issue or "video" in issue.lower() for issue in report["issues"])

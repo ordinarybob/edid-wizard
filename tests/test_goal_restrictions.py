@@ -101,12 +101,14 @@ def test_cap_rechecks_the_standard_timing_uncovered_by_a_removed_detailed_timing
     source = program_timing(baseline(75), 1280, 800, 60.1, method="cvt-rb-standard")
     assert source.base.detailed_timings[1].pixel_clock_khz == 71230
     assert standard_clocks(source) == []
-    capped = cap_refresh(source, 60)
+    # Default nominal matching retains the 60.1 Hz timing; strict mode removes it.
+    assert cap_refresh(source, 60).base.detailed_timings[1].pixel_clock_khz == 71230
+    capped = cap_refresh(source, 60, strict=True)
     assert capped.raw == baseline(60).raw
     assert standard_clocks(capped) == [(83500, 71000)]
-    assert cap_refresh(capped, 60).raw == capped.raw
+    assert cap_refresh(capped, 60, strict=True).raw == capped.raw
     if with_range:
-        _confirmed(source, capped, 60)
+        _confirmed(source, capped, 60, nominal=False)
     else:
         # The newly exposed 71 MHz signal fits the file's existing bounds,
         # but activation requires range evidence for this distinct timing.

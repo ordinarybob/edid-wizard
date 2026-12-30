@@ -5,13 +5,20 @@ from unittest.mock import Mock
 
 import pytest
 
-from edid_wizard import system
+from edid_wizard import system, validation
 from edid_wizard.cli import main
-from edid_wizard.diagnostics import observations
+from edid_wizard.diagnostics import (
+    _vblank_microseconds,
+    assess_signal_stress,
+    classified_observations,
+    drm_mode_issues,
+    observations,
+)
 from edid_wizard.editor import edit_document, review_document
 from edid_wizard.layout import checksum_block
 from edid_wizard.modifier import set_vrr_goal
 from edid_wizard.parser import parse_edid
+from edid_wizard.signals import Signal, inventory
 from tests.test_cru_legacy import _source
 from tests.test_delivery import _display
 from tests.test_video_references import _cta, _doc, _nested
@@ -64,7 +71,13 @@ def test_a_moved_record_accounts_for_only_one_occurrence(embedded):
 ])
 def test_changed_legacy_bits_at_the_same_location_are_new_even_if_the_text_matches(before, after, warning):
     initial, edited = _source(False, before), _source(False, after)
-    assert observations(parse_edid(initial)) == observations(parse_edid(edited))
+    if warning == "deprecated speaker":
+        # D3.35: speaker warnings now decode individual deprecated speaker names.
+        obs_before = "\n".join(observations(parse_edid(initial)))
+        obs_after = "\n".join(observations(parse_edid(edited)))
+        assert "LFE2" in obs_before and "LS/RS" in obs_after
+    else:
+        assert observations(parse_edid(initial)) == observations(parse_edid(edited))
     _, new = _check(initial, edited)
     assert any(warning in message for message in new)
 
@@ -318,3 +331,120 @@ def test_removing_lfe_leaves_seven_positions_for_eight_pcm_channels():
     assert "allocation 12h with 7 speaker positions" in note
     assert note in _check(after, after)[0]
     assert not any("ELD selects" in w for w in _check(after, before)[1])
+
+
+def test_vblank_microseconds_uses_per_field_blanking_for_interlaced():
+    # 160 us full-frame blanking (40 lines * 2000 px / 500000 kHz) -> 80 us per field when interlaced.
+    interlaced = Signal(1920, 1080, 60.0, True, 500_000, 2000, 1120)
+    progressive = Signal(1920, 1080, 60.0, False, 500_000, 2000, 1120)
+    assert _vblank_microseconds(interlaced) == pytest.approx(80.0)
+    assert _vblank_microseconds(progressive) == pytest.approx(160.0)
+
+
+def test_signal_stress_frl_advice_and_interlaced_floor_and_reduction_non_trigger():
+    # Build an interlaced timing with 80 us/field blanking above 600 MHz (h_total=2000, v_blank=56 -> 28/field,
+    # clock=700000 kHz -> 28 * 2000 * 1000 / 700000 = 80.0 us/field, 160 us full-frame).
+    def _dtd(clock_khz: int, h_active: int, h_blank: int, v_active_field: int, v_blank_field: int, interlace: bool):
+        b = bytearray(18)
+        clock_10k = clock_khz // 10
+        b[0:2] = clock_10k.to_bytes(2, "little")
+        b[2] = h_active & 0xFF
+        b[3] = h_blank & 0xFF
+        b[4] = ((h_active >> 8) << 4) | (h_blank >> 8)
+        b[5] = v_active_field & 0xFF
+        b[6] = v_blank_field & 0xFF
+        b[7] = ((v_active_field >> 8) << 4) | (v_blank_field >> 8)
+        b[8] = 8
+        b[9] = 32
+        b[10] = 0x34
+        b[17] = 0x9E if interlace else 0x1E
+        return bytes(b)
+
+    base = bytearray(_display(limit=120))
+    # Replace first DTD with safe progressive 1920x1080 (v_blank=45, h_total=2200, clock=148500 -> 666.7 us).
+    before = parse_edid(checksum_block(base))
+    after_buf = bytearray(base)
+    # 1920x1080i (540 field active, 26 field blank -> 52 frame blank; 26*2000*1000/650000 = 80.0 us/field).
+    after_buf[90:108] = _dtd(650_000, 1920, 80, 540, 26, True)
+    after = parse_edid(checksum_block(after_buf))
+    findings = assess_signal_stress(before, after)
+    floor, = [f for f in findings if f.code == "vblank_below_physical_floor"]
+    assert "80.0 us" in floor.message
+    assert "CVT-RB v1" in floor.message and ">= 96 px" in floor.message
+
+
+def test_multi_axis_link_timing_jump_ignores_pure_reductions_and_survives_link_error(monkeypatch):
+    # Higher clock DTD with FRL reduced (10->6) and DSC flag cleared should NOT trigger multi_axis_link_timing_jump.
+    base = bytearray(_display(limit=120))
+    before = parse_edid(checksum_block(base))
+    faster = bytearray(base)
+    faster[54:56] = (16_000).to_bytes(2, "little")  # 160 MHz > 148.5 MHz
+    after = parse_edid(checksum_block(faster))
+
+    old_link = validation.LinkLimits(frl=6, dsc_frl=6, forum_mhz=600, tmds_mhz=340, dsc_flags=0x81)
+    reduced_link = validation.LinkLimits(frl=3, dsc_frl=3, forum_mhz=340, tmds_mhz=300, dsc_flags=0x00)
+    expanded_link = validation.LinkLimits(frl=6, dsc_frl=6, forum_mhz=600, tmds_mhz=340, dsc_flags=0x83)
+
+    calls = iter([old_link, reduced_link])
+    monkeypatch.setattr(validation, "link_limits", lambda _doc: next(calls))
+    assert not any(f.code == "multi_axis_link_timing_jump" for f in assess_signal_stress(before, after))
+
+    calls = iter([old_link, expanded_link])
+    monkeypatch.setattr(validation, "link_limits", lambda _doc: next(calls))
+    assert any(f.code == "multi_axis_link_timing_jump" for f in assess_signal_stress(before, after))
+
+    def _boom(_doc):
+        raise ValueError("Conflicting HDMI capability blocks")
+
+    monkeypatch.setattr(validation, "link_limits", _boom)
+    assert not any(f.code == "multi_axis_link_timing_jump" for f in assess_signal_stress(before, after))
+
+
+def test_ranges_use_actual_rates_and_list_affected_timings():
+    # Base EDID with DMT 05h (640x480 @ 72.809 Hz nominal 72) and max_v=72 must flag vertical rate!
+    raw = bytearray(_display(limit=30))
+    raw[35] = 0x08  # Established timing 640x480@72 (DMT 05h, actual 72.809 Hz)
+    raw[77:79] = bytes((50, 72))
+    doc = parse_edid(checksum_block(raw))
+    notes = observations(doc)
+    vert, = [n for n in notes if "Advertised vertical rates span" in n]
+    assert "72.809" in vert and "Affected:" in vert and "640×480p 72.809 Hz" in vert
+
+    # 144.002 Hz against integer max_v=144 passes within the ±0.5 Hz rounding tolerance.
+    buf = bytearray(_display(limit=40))
+    # 1920x1080@144 CVT-RB2: h_total=2000, v_total=1160 -> 334080 kHz -> 144.000 Hz; bump to 334090 -> 144.004 Hz.
+    buf[54:56] = (33_409).to_bytes(2, "little")
+    buf[56], buf[57], buf[58] = 1920 & 0xFF, 80, ((1920 >> 8) << 4)
+    buf[59], buf[60], buf[61] = 1080 & 0xFF, 80, ((1080 >> 8) << 4)
+    buf[62:66] = bytes((8, 32, 0x34, 0))
+    buf[77:79] = bytes((48, 144))
+    ok_doc = parse_edid(checksum_block(buf))
+    assert not any("Advertised vertical rates span" in n for n in observations(ok_doc))
+
+
+def test_classified_observations_groups_blockers_profile_and_advisory():
+    # sRGB chromaticity with flag clear (advisory) + DisplayID Type VII extended record (hardware_safety blocker).
+    base = bytearray(_display(limit=120))
+    base[18:20] = bytes((1, 4))
+    base[23] = 120
+    base[24] &= ~4
+    base[25:35] = bytes.fromhex("ee 91 a3 54 4c 99 26 0f 50 54")
+    # Build DisplayID 2.0 extension with four 25-byte extended Type VII records (flags=0x50, 100 bytes % 20 == 0).
+    t25 = bytes.fromhex("13 44 02 00 7f 07 17 01 57 80 2b 00 37 04 2c 00 03 80 04 00 00 00 00 00 00")
+    rec = bytes([0x22, 0x50, 100]) + t25 * 4
+    body = bytes([0x20, len(rec), 0x03, 0x00]) + rec
+    did = (b"\x70" + body + bytes([-sum(body) & 255])).ljust(127, b"\0")
+    did += bytes([-sum(did) & 255])
+    base[126] = 1
+    doc = parse_edid(checksum_block(base) + did)
+    classified = classified_observations(doc)
+    assert [i.message for i in classified] == observations(doc)
+    srgb = [i for i in classified if "sRGB flag is clear" in i.message]
+    assert srgb and srgb[0].tier == "advisory" and srgb[0].scope == "export"
+    # Verify drm_mode_issues errors map to hardware_safety/activation.
+    errors, warnings = drm_mode_issues(doc, inventory(doc))
+    assert any("misreads this extended Type VII record" in err for err in errors)
+    for err in errors:
+        match = [i for i in classified if i.message == err]
+        assert match and match[0].tier == "hardware_safety" and match[0].scope == "activation"
+    assert all(isinstance(w, str) for w in warnings)

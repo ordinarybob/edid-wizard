@@ -19,8 +19,15 @@ from ..layout import (
 )
 from ..parser.displayid import displayid_version_issue
 from ..parser.models import EdidData
-from ._common import find_cta_block_index, replace_extension
+from ._common import CTA_TAG_NAMES, find_cta_block_index, format_choices, replace_extension
 from ._descriptors import boolean, integer
+
+
+def _cta_label(tag: int, prefix: bytes = b"") -> str:
+    base = CTA_TAG_NAMES.get(tag, f"tag {tag}")
+    if tag == 7 and prefix:
+        return f"{base} (code 0x{prefix[0]:02X})"
+    return base
 
 
 def _check_collection_edit(raw: bytes, child: Record) -> None:
@@ -28,7 +35,10 @@ def _check_collection_edit(raw: bytes, child: Record) -> None:
     if issue := displayid_version_issue(raw[1]):
         raise ValueError(issue)
     if child.revision:
-        raise ValueError("Unsupported DisplayID CTA collection header. Repair or remove the entire record.")
+        raise ValueError(
+            f"Unsupported DisplayID CTA collection header revision 0x{child.revision:02X}. "
+            "Repair or remove the entire record."
+        )
 
 
 def selected(edid: EdidData) -> tuple[int, bytes, tuple[Record, ...]]:
@@ -114,9 +124,17 @@ def find_record(
         for index, row in matches:
             if type(record_index) is int and index == record_index:
                 return index, row
-        raise ValueError(f"CTA record_index {record_index} does not select the requested data block")
+        available = format_choices(i for i, _ in matches) if matches else "none in this CTA collection"
+        raise ValueError(
+            f"CTA record_index {record_index} does not select a {_cta_label(tag, prefix)} data block "
+            f"(matching record_index values: {available})"
+        )
     if len(matches) > 1:
-        raise ValueError("Ambiguous CTA data block, specify record_index")
+        indices = format_choices(i for i, _ in matches)
+        raise ValueError(
+            f"Ambiguous CTA {_cta_label(tag, prefix)} data block (matching record_index values: {indices}); "
+            "specify record_index"
+        )
     return matches[0] if matches else None
 
 
@@ -130,7 +148,14 @@ def write_record(edid: EdidData, record_index: int | None, tag: int, payload: by
         records.append(encode_cta(tag, payload))
     elif (type(record_index) is not int or not 0 <= record_index < len(rows)
           or rows[record_index].tag != tag):
-        raise ValueError("CTA record_index must identify a record of the requested type")
+        actual = (
+            f"found {_cta_label(rows[record_index].tag)}"
+            if type(record_index) is int and 0 <= record_index < len(rows)
+            else f"valid range: 0–{len(rows) - 1}" if rows else "CTA collection is empty"
+        )
+        raise ValueError(
+            f"CTA record_index {record_index!r} must identify a {_cta_label(tag)} record ({actual})"
+        )
     elif payload is None:
         del records[record_index]
     else:
@@ -155,7 +180,10 @@ def list_items(
             continue
         content = row.payload[len(prefix):]
         if len(content) % stride:
-            raise ValueError(f"Audio Data Block {i} must contain complete three-byte descriptors")
+            raise ValueError(
+                f"Audio Data Block at record_index {i} has {len(content)} bytes, "
+                "which must contain complete three-byte descriptors"
+            )
         for offset in range(0, len(content), stride):
             items.append((i, offset // stride, content[offset:offset + stride]))
     return items
@@ -163,7 +191,8 @@ def list_items(
 
 def item_at(items: list[tuple[int, int, bytes]], index: int) -> tuple[int, int, bytes]:
     if type(index) is not int or not 0 <= index < len(items):
-        raise ValueError(f"Descriptor index {index} out of range ({len(items)} entries)")
+        span = f"valid: 0–{len(items) - 1}, " if items else ""
+        raise ValueError(f"Descriptor index {index} out of range ({span}{len(items)} entries)")
     return items[index]
 
 
@@ -189,13 +218,28 @@ def insert_item(
         index = record_index if record_index is not None else matches[-1] if matches else len(rows)
         slot = (len(rows[index].payload) - len(prefix)) // len(data) if index < len(rows) else 0
     payload = rows[index].payload if index < len(rows) else prefix
-    if len(payload) + len(data) > 31:
-        if record_index is not None or local != len(items):
-            raise ValueError("No room in this CTA data block (31-byte payload limit)")
-        index, slot, payload = len(rows), 0, prefix
     start = len(prefix) + slot * len(data)
-    wire = payload[:start] + data + payload[start:]
     ordinal = sum((len(rows[i].payload) - len(prefix)) // len(data) for i in matches if i < index) + slot
+    if len(payload) + len(data) > 31:
+        if record_index is not None:
+            raise ValueError(
+                f"No room in this CTA data block (record_index {index}: {len(payload)} bytes used, "
+                f"need {len(payload) + len(data)} bytes; 31-byte payload limit). "
+                "Omit record_index to overflow into a sibling block."
+            )
+        if local < len(items):
+            stride = len(data)
+            combined = payload[:start] + data + payload[start:]
+            max_front = ((31 - len(prefix)) // stride) * stride
+            first_payload = combined[:len(prefix) + max_front]
+            second_payload = prefix + combined[len(prefix) + max_front:]
+            records = [row.wire for row in rows]
+            records[index:index + 1] = [encode_cta(tag, first_payload), encode_cta(tag, second_payload)]
+            audio = requires_basic_audio(tag, first_payload) or requires_basic_audio(tag, second_payload)
+            return write_records(edid, records, audio=audio), ordinal
+        index, slot, payload = len(rows), 0, prefix
+        start = len(prefix)
+    wire = payload[:start] + data + payload[start:]
     return write_record(edid, index if index < len(rows) else None, tag, wire), ordinal
 
 

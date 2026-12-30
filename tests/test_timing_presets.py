@@ -42,6 +42,7 @@ PRESETS_1080P60 = {
     "cvt": (173000, *_CVT[1:]),
     "cvt-rb": (138500, *_RB[1:]),
     "cvt-rb2": _RB2,
+    "cvt-rb3": (133367, 2000, 1111, 8, 32, 17, 8, True, False),
     "gtf": _GTF,
 }
 
@@ -117,10 +118,10 @@ def test_all_methods_have_reference_cases():
 
 @pytest.mark.parametrize("method,expected", PRESETS_1080P60.items())
 def test_preset_signal_1080p60(method, expected):
-    t = calculate_timing(1920, 1080, 60, method=method, dtd=True)
+    t = calculate_timing(1920, 1080, 60, method=method, dtd=method != "cvt-rb3")
     assert _signal(t) == expected
     assert not t.interlaced
-    if method not in ("cvt", "cvt-rb", "cvt-rb2", "gtf"):
+    if method not in ("cvt", "cvt-rb", "cvt-rb2", "cvt-rb3", "gtf"):
         requested = 60 * t.h_total * t.v_total
         assert (t.pixel_clock_khz - 10) * 1000 < requested <= t.pixel_clock_khz * 1000
 

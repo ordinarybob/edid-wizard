@@ -700,7 +700,7 @@ def test_cta_copy_keeps_local_product_address_and_size_with_source_video(nested:
     assert edit.copy_extension(target, donor, 1, index=1).raw == expected
     assert copy_resolutions(target, donor).raw == expected
     no_name = "41 10 65 03 0c 00 10 00"
-    with pytest.raises(ValueError, match="product"):
+    with pytest.raises(ValueError, match="image size"):
         copy_resolutions(target, _edid(_nested(no_name) if nested else _cta(no_name)))
     anonymous = parse_edid(_edid(_nested(no_name) if nested else _cta(no_name)))
     stripped = no_name + " e2 08 10"
@@ -713,10 +713,10 @@ def test_legacy_display_and_localized_text_blocks_stay_with_target() -> None:
     target = parse_edid(_edid(_block(di + b"\x01"), _block(ls + b"Local\0\0"), _cta("41 04")))
     donor = _edid(_block(di + b"\x02"), _block(ls + b"Other\0\0"), _cta("41 10"))
     assert copy_resolutions(target, donor).raw == target.raw[:384] + _cta("41 10")
-    with pytest.raises(ValueError, match="localized"):
-        copy_resolutions(target, _edid())
-    with pytest.raises(ValueError, match="localized"):
+    with pytest.raises(ValueError, match="Display Information|localized"):
         copy_resolutions(parse_edid(_edid()), donor)
+    # Target-local DI-EXT and LS-EXT survive when donor omits them (D2.31).
+    assert copy_resolutions(target, _edid()).raw == _edid(_block(di + b"\x01"), _block(ls + b"Local\0\0"))
 
 
 def test_copy_a_continuation_into_a_new_or_existing_displayid_chain() -> None:

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PRESET_METHODS",
     "TIMING_METHODS",
+    "TIMING_METHOD_GROUPS",
     "MarginDtdFields",
     "MarginTiming",
     "TimingFields",
@@ -62,10 +63,56 @@ TIMING_METHODS = {
     "cvt": "VESA CVT",
     "cvt-rb": "VESA CVT-RB",
     "cvt-rb2": "VESA CVT-RB2",
+    "cvt-rb3": "VESA CVT-RB3",
     "gtf": "VESA GTF",
 }
+TIMING_METHOD_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Recommended", ("cvt-rb2", "cvt-rb3")),
+    ("Automatic", ("automatic-pc", "automatic-hdtv", "automatic-crt", "native-pc", "native-hdtv")),
+    (
+        "Standard Formulas",
+        ("cvt", "cvt-rb", "gtf", "cvt-standard", "cvt-rb-standard", "cvt-rb2-standard", "gtf-standard"),
+    ),
+    ("Exact & Manual", ("exact", "exact-reduced", "exact-crt", "manual", "manual-vtotal")),
+)
 PRESET_METHODS = tuple(k for k in TIMING_METHODS if k not in ("manual", "manual-vtotal"))
+_FIELD_LABELS = {
+    "pixel_clock_khz": "Pixel clock (kHz)",
+    "h_active": "Horizontal active pixels",
+    "v_active": "Vertical active lines",
+    "h_blanking": "Horizontal blanking",
+    "v_blanking": "Vertical blanking",
+    "h_front_porch": "Horizontal front porch",
+    "v_front_porch": "Vertical front porch",
+    "h_sync_width": "Horizontal sync width",
+    "v_sync_width": "Vertical sync width",
+    "h_back_porch": "Horizontal back porch",
+    "v_back_porch": "Vertical back porch",
+    "h_total": "Horizontal total",
+    "v_total": "Vertical total",
+    "h_border": "Horizontal border",
+    "v_border": "Vertical border",
+    "h_blank": "Horizontal blanking",
+    "min_vblank_us": "Minimum vertical blanking (µs)",
+    "early_vsync": "Early vertical sync",
+    "h_sync_positive": "Positive H sync",
+    "v_sync_positive": "Positive V sync",
+    "interlaced": "Interlaced scanning",
+    "refresh_hz": "Refresh rate (Hz)",
+    "h_rate_khz": "Horizontal rate (kHz)",
+    "video_optimized": "1000/1001 video-optimized rate",
+    "adjust_pixel_clock": "Adjust pixel clock",
+    "clock_step_khz": "Pixel clock step (kHz)",
+    "dtd": "EDID DTD target",
+    "margins": "1.8% overscan margins",
+    "timing_type": "DisplayID timing type",
+}
 _Rate = float | Decimal | Fraction
+
+
+def _label(name: str) -> str:
+    friendly = _FIELD_LABELS.get(name)
+    return f"{friendly} ({name})" if friendly else name
 
 
 class TimingFields(TypedDict):
@@ -132,11 +179,18 @@ class TimingParams:
     def h_rate_khz(self) -> float:
         return self.pixel_clock_khz / self.h_total if self.h_total else 0.0
 
-    def _fields(self, step: int, *, dtd: bool) -> TimingFields:
-        _validate(self)
+    def _check_dtd_parity(self) -> None:
+        if self.interlaced and (self.v_front_porch % 2 or self.v_sync_width % 2 or self.v_blanking % 2 == 0):
+            raise ValueError(
+                "Interlaced DTD requires even Vertical front porch "
+                f"(v_front_porch={self.v_front_porch}) and Vertical sync width "
+                f"(v_sync_width={self.v_sync_width}), and odd frame Vertical blanking "
+                f"(v_blanking={self.v_blanking}). Make front porch and sync even and frame blanking odd "
+                "to stay in EDID."
+            )
+
+    def _pack_fields(self, step: int, *, dtd: bool) -> TimingFields:
         divisor = 2 if dtd and self.interlaced else 1
-        if divisor == 2 and (self.v_front_porch % 2 or self.v_sync_width % 2 or self.v_blanking % 2 == 0):
-            raise ValueError("Interlaced DTD requires even front and sync counts and odd frame blanking")
         # E-EDID A2 §3.10.2 and p. 62. The extra frame line is implicit in a DTD.
         fields = TimingFields(
             pixel_clock_khz=(self.pixel_clock_khz + step // 2) // step * step,
@@ -152,20 +206,34 @@ class TimingParams:
             for name in ("h_active", "v_active", "h_blanking", "v_blanking"):
                 _integer(name, fields.get(name), 4095)
             for name in ("h_front_porch", "h_sync_width", "v_front_porch", "v_sync_width"):
-                _integer(name, fields.get(name), 1023 if name.startswith("h") else 63)
+                minimum = 0 if name.endswith("_front_porch") else 1
+                _integer(name, fields.get(name), 1023 if name.startswith("h") else 63, minimum)
+        else:
+            for name in ("h_front_porch", "v_front_porch"):
+                _integer(name, fields.get(name), 32768, 1)
         return fields
+
+    def _fields(self, step: int, *, dtd: bool) -> TimingFields:
+        _validate(self)
+        if dtd:
+            self._check_dtd_parity()
+        return self._pack_fields(step, dtd=dtd)
 
     def as_dtd(self) -> TimingFields:
         """Return per-field EDID units, rejecting geometry that cannot be packed."""
+        _validate(self)
+        self._check_dtd_parity()
         try:
-            return self._fields(10, dtd=True)
+            return self._pack_fields(10, dtd=True)
         except ValueError as exc:
             raise ValueError(f"{exc}. For timings beyond the EDID descriptor limits, choose DisplayID.") from exc
 
     def as_displayid(self, timing_type: int) -> TimingFields:
         """Use full frames and a 10 kHz Type I or 1 kHz Type VII clock."""
         if type(timing_type) is not int or timing_type not in (1, 7):
-            raise ValueError("DisplayID timing_type must be 1 or 7")
+            raise ValueError(
+                f"{_label('timing_type')} must be 1 (Type I, 10 kHz) or 7 (Type VII, 1 kHz), got {timing_type!r}"
+            )
         return self._fields(10 if timing_type == 1 else 1, dtd=False)
 
 
@@ -194,10 +262,15 @@ class MarginTiming(TimingParams):
     def as_dtd(self) -> MarginDtdFields:
         """Preserve the addressable image, clock and borders exactly (E-EDID A2 §3.12)."""
         if self.pixel_clock_khz % 10:
-            raise ValueError("Lossless border conversion requires a multiple of 10 kHz")
+            raise ValueError(
+                f"Lossless border conversion requires a {_label('pixel_clock_khz')} multiple of 10 kHz, "
+                f"got {self.pixel_clock_khz} kHz. Round to a 10 kHz step or calculate with dtd=True."
+            )
         fields = 2 if self.interlaced else 1
         if self.v_margin % fields:
-            raise ValueError("Interlaced timing requires an even full-frame vertical margin")
+            raise ValueError(
+                f"Interlaced timing requires an even full-frame vertical margin, got {self.v_margin} lines."
+            )
         return MarginDtdFields(
             **self._fields(10, dtd=True),
             h_border=_integer("h_border", self.h_margin, 255, 0),
@@ -205,18 +278,21 @@ class MarginTiming(TimingParams):
         )
 
     def as_displayid(self, timing_type: int) -> TimingFields:
-        raise ValueError("DisplayID Type I and VII cannot encode separate margins")
+        raise ValueError(
+            "DisplayID Type I and VII cannot encode separate overscan margins. "
+            "Use an EDID 1.4 base DTD target, or recalculate without margins."
+        )
 
 
 def _integer(name: str, value: object, maximum: int = 65536, minimum: int = 1) -> int:
     if type(value) is not int or not minimum <= value <= maximum:
-        raise ValueError(f"{name} must be an integer between {minimum} and {maximum}")
+        raise ValueError(f"{_label(name)}={value!r} must be an integer between {minimum} and {maximum}")
     return value
 
 
 def _boolean(name: str, value: object) -> bool:
     if not isinstance(value, bool):
-        raise ValueError(f"{name} must be a boolean")
+        raise ValueError(f"{_label(name)} must be a boolean (True or False), got {value!r}")
     return value
 
 
@@ -226,9 +302,9 @@ def _rate(name: str, value: object) -> Fraction:
     if isinstance(value, float) and math.isfinite(value):
         value = Decimal(str(value))
     if isinstance(value, Decimal) and (not value.is_finite() or not -12 <= value.adjusted() <= 9):
-        raise ValueError(f"Invalid {name}")
+        raise ValueError(f"Invalid {_label(name)}={value!r}: expected a finite number between 1e-12 and 1e9")
     if isinstance(value, bool) or not isinstance(value, (int, Fraction, Decimal)) or value <= 0:
-        raise ValueError(f"{name} must be a finite, positive number")
+        raise ValueError(f"{_label(name)} must be a finite, positive number, got {value!r}")
     return Fraction(value)
 
 
@@ -239,16 +315,31 @@ def _validate(t: TimingParams, clock_step_khz: int = 10) -> None:
     _integer("v_active", t.v_active)
     _integer("h_blanking", t.h_blanking)
     _integer("v_blanking", t.v_blanking)
-    _integer("h_front_porch", t.h_front_porch, 32768)
-    _integer("v_front_porch", t.v_front_porch, 32768)
+    _integer("h_front_porch", t.h_front_porch, 32768, 0)
+    _integer("v_front_porch", t.v_front_porch, 32768, 0)
     _integer("h_sync_width", t.h_sync_width)
     _integer("v_sync_width", t.v_sync_width)
     _boolean("h_sync_positive", t.h_sync_positive)
     _boolean("v_sync_positive", t.v_sync_positive)
     if _boolean("interlaced", t.interlaced) and t.v_active % 2:
-        raise ValueError("Interlaced v_active must be even")
-    if t.h_back_porch < 0 or t.v_back_porch < 0:
-        raise ValueError("Front porch plus sync width exceeds blanking")
+        raise ValueError(
+            f"Interlaced {_label('v_active')} must be even, got {t.v_active}. "
+            f"Use an even line count (for example, {t.v_active - 1} or {t.v_active + 1})."
+        )
+    if t.h_back_porch < 0:
+        used = t.h_front_porch + t.h_sync_width
+        raise ValueError(
+            f"Horizontal front porch ({t.h_front_porch}) + sync width ({t.h_sync_width}) = {used} exceeds blanking "
+            f"(horizontal blanking is {t.h_blanking}). Reduce front porch or sync width, or increase blanking by "
+            f"at least {-t.h_back_porch} pixels."
+        )
+    if t.v_back_porch < 0:
+        used = t.v_front_porch + t.v_sync_width
+        raise ValueError(
+            f"Vertical front porch ({t.v_front_porch}) + sync width ({t.v_sync_width}) = {used} exceeds blanking "
+            f"(vertical blanking is {t.v_blanking}). Reduce front porch or sync width, or increase blanking by "
+            f"at least {-t.v_back_porch} lines."
+        )
 
 
 def _v_sync_lines(width: int, height: int, *, approximate: bool = False) -> int:
@@ -278,10 +369,14 @@ def _formula(
     gtf = method == "gtf"
     rb2 = method == "cvt-rb2"
     reduced = rb2 or method == "cvt-rb"
+    orig_width = width
     if not preserve_width and not rb2:
         width = (width + (4 if gtf else 0)) // 8 * 8
         if not width:
-            raise ValueError("h_active is below the character-cell width")
+            raise ValueError(
+                f"{_label('h_active')}={orig_width} is below the character-cell width "
+                f"(minimum 8 pixels required by {method}). Use at least 8 pixels or a '-standard' method."
+            )
     vsync = 3 if gtf else 8 if rb2 else _v_sync_lines(width, height, approximate=preserve_width)
     # CVT 1.2 §5.2. Sync encodes the addressable aspect ratio. Add the borders
     # only after selecting it, rounding down to whole cells and field lines.
@@ -302,7 +397,11 @@ def _formula(
         # whole picoseconds. A sub-ps remainder can change the blank line count.
         period = Fraction(math.floor(period * 1_000_000), 1_000_000)
     if period <= 0:
-        raise ValueError("refresh_hz leaves no time for active lines")
+        raise ValueError(
+            f"{_label('refresh_hz')}={float(hz):.6g} Hz leaves no time for active lines "
+            f"(field period {float(field_us):.1f} µs <= {reserved} µs vertical blanking overhead). "
+            "Lower the refresh rate or choose a reduced-blanking method (cvt-rb or cvt-rb2)."
+        )
 
     # CVT 1.2 §§3.4.1(6), 3.4.2(7) require at least seven back lines.
     # RB2 fixes the porch at six. CRU's target-rate profiles also use six.
@@ -328,11 +427,21 @@ def _formula(
         if not gtf:
             duty = max(Fraction(20), duty)
         if duty <= 0:
-            raise ValueError("refresh_hz gives non-positive horizontal blanking")
+            raise ValueError(
+                f"{_label('refresh_hz')}={float(hz):.6g} Hz gives non-positive horizontal blanking "
+                f"(duty cycle {float(duty):.2f}% at line period {float(period):.2f} µs). "
+                "Increase the refresh rate or use 'cvt' or 'cvt-rb' instead of 'gtf'."
+            )
         cells = width * duty / ((100 - duty) * 16)
         hblank = 16 * (_nearest(cells) if gtf else math.floor(cells))
         hsync = 8 * ((width + hblank + (50 if gtf else 0)) // 100)
         hfront = hblank // 2 - hsync
+        if gtf and hfront <= 0:
+            raise ValueError(
+                f"GTF calculation for {orig_width}×{v_active} @ {float(hz):.6g} Hz produced "
+                f"non-positive horizontal front porch (h_front_porch={hfront}, horizontal blanking={hblank}, "
+                f"sync width={hsync}). Use a wider mode, lower refresh rate, or choose CVT/CVT-RB."
+            )
 
     vblank = fields * blank + int(interlaced)
     pixels = width + hblank
@@ -520,22 +629,42 @@ def _exact(
 def _manual_axis(
     data: Mapping[str, object], axis: str, active: int, *, solve_total: bool = False,
 ) -> tuple[int, int, int]:
-    front = _integer(f"{axis}_front_porch", data.get(f"{axis}_front_porch"), 32768)
+    front = _integer(f"{axis}_front_porch", data.get(f"{axis}_front_porch"), 32768, 0)
     sync = _integer(f"{axis}_sync_width", data.get(f"{axis}_sync_width"))
     keys = (f"{axis}_total", f"{axis}_blanking", f"{axis}_back_porch")
     supplied = [key for key in keys if key in data]
     if solve_total:
         if supplied:
-            raise ValueError("The vertical total calculator derives blanking, back porch and total")
+            names = ", ".join(_label(k) for k in supplied)
+            raise ValueError(f"The vertical total calculator derives blanking, back porch and total; remove {names}")
         return front, sync, 0
     if len(supplied) != 1:
-        raise ValueError(f"Specify exactly one of {', '.join(keys)}")
+        given = ", ".join(_label(k) for k in supplied) if supplied else "none"
+        expected = ", ".join(_label(k) for k in keys)
+        raise ValueError(f"Specify exactly one of {expected}; got {given}")
     key = supplied[0]
-    value = _integer(key, data[key], 131072, 0)
+    raw_value = _integer(key, data[key], 131072, 0)
+    unit = "pixels" if axis == "h" else "lines"
     if key == keys[0]:
-        value -= active
-    elif key == keys[2]:
-        value += front + sync
+        value = raw_value - active
+        if value <= 0:
+            raise ValueError(
+                f"{_label(key)}={raw_value} must exceed {_label(f'{axis}_active')}={active}. "
+                f"Increase total to at least {active + max(1, front + sync)} {unit}."
+            )
+    elif key == keys[1]:
+        value = raw_value
+        if value <= 0:
+            raise ValueError(
+                f"{_label(key)}={raw_value} must be at least 1. "
+                f"Increase blanking to at least {max(1, front + sync)} {unit}."
+            )
+    else:
+        value = raw_value + front + sync
+        if value <= 0:
+            raise ValueError(
+                f"{_label(key)}={raw_value} plus front porch ({front}) and sync width ({sync}) must exceed 0."
+            )
     return front, sync, value
 
 
@@ -552,27 +681,40 @@ def _manual(
     width: int, height: int, hz: Fraction | None, data: Mapping[str, object] | None,
     interlaced: bool, step: int, *, solve_total: bool, max_clock: int,
 ) -> TimingParams:
-    if not isinstance(data, Mapping) or data.keys() - MANUAL_FIELD_TYPES.keys():
-        raise ValueError("Expected a mapping of supported manual timing fields")
+    if not isinstance(data, Mapping):
+        raise ValueError(f"Expected a mapping of supported manual timing fields, got {type(data).__name__}")
+    unknown = sorted(str(k) for k in data.keys() - MANUAL_FIELD_TYPES.keys())
+    if unknown:
+        valid = ", ".join(sorted(MANUAL_FIELD_TYPES))
+        raise ValueError(f"Unsupported manual timing field(s): {', '.join(unknown)}. Valid fields: {valid}")
     if not solve_total and "adjust_pixel_clock" in data:
-        raise ValueError("adjust_pixel_clock requires the vertical total calculator")
+        raise ValueError(
+            f"{_label('adjust_pixel_clock')} requires the vertical total calculator (method='manual-vtotal')"
+        )
     adjust_clock = _boolean("adjust_pixel_clock", data.get("adjust_pixel_clock", False))
     hf, hs, hb = _manual_axis(data, "h", width)
     vf, vs, vb = _manual_axis(data, "v", height, solve_total=solve_total)
     hp = _boolean("h_sync_positive", data.get("h_sync_positive"))
     vp = _boolean("v_sync_positive", data.get("v_sync_positive"))
     ht = width + hb
-    if ht <= width:
-        raise ValueError("h_total must exceed h_active")
     sources = (hz is not None, "pixel_clock_khz" in data, "h_rate_khz" in data)
     if solve_total and sources != (True, True, False):
-        raise ValueError("Vertical total requires refresh_hz and pixel_clock_khz")
+        raise ValueError(
+            f"The vertical total calculator (manual-vtotal) requires {_label('refresh_hz')} and "
+            f"{_label('pixel_clock_khz')}, without {_label('h_rate_khz')}"
+        )
     if not solve_total and sum(sources) != 1:
-        raise ValueError("Provide exactly one of refresh_hz, pixel_clock_khz and h_rate_khz")
+        raise ValueError(
+            f"Provide exactly one of {_label('refresh_hz')}, {_label('pixel_clock_khz')}, "
+            f"or {_label('h_rate_khz')}"
+        )
     if "pixel_clock_khz" in data:
         clock = _integer("pixel_clock_khz", data["pixel_clock_khz"], max_clock)
         if clock % step:
-            raise ValueError(f"pixel_clock_khz must be a multiple of {step}")
+            nearest = (clock + step // 2) // step * step
+            raise ValueError(
+                f"{_label('pixel_clock_khz')}={clock} must be a multiple of {step} kHz (for example, {nearest} kHz)"
+            )
     elif "h_rate_khz" in data:
         clock = math.ceil(_rate("h_rate_khz", data["h_rate_khz"]) * ht / step) * step
     else:
@@ -595,11 +737,11 @@ def calculate_timing(
 ) -> TimingParams:
     """Calculate frame timings, with refresh_hz measured in fields per second.
 
-    Direct VESA methods apply specification rounding. Interlaced CVT-RB2
-    retains the legacy arithmetic for compatibility only. The "-standard"
-    profiles use the entered width and target refresh, like CRU. Set dtd=True
-    for a 10 kHz EDID clock and field capacity checks, or clock_step_khz=10
-    for DisplayID Type I. Results always use the actual quantized clock.
+    Direct VESA methods apply specification rounding. CVT-RB2 and CVT-RB3
+    require progressive scan (CVT 2.0 and 2.1). The "-standard" profiles use
+    the entered width and target refresh, like CRU. Set dtd=True for a 10 kHz
+    EDID clock and field capacity checks, or clock_step_khz=10 for DisplayID
+    Type I. Results always use the actual quantized clock.
 
     GTF also accepts a horizontal rate or a fixed pixel clock instead of refresh_hz.
     Only standard CVT, CVT-RB version 1 and GTF have a margins option. The
@@ -628,29 +770,53 @@ def _calculate_signal(
 ) -> TimingParams:
     """A clipboard calculation uses the source precision but needs no slot in the source list."""
     if not isinstance(method, str) or method not in TIMING_METHODS:
-        raise ValueError(f"Unknown timing method {method!r}. Valid methods include {', '.join(TIMING_METHODS)}")
+        raise ValueError(f"Unknown timing method {method!r}. Valid methods: {', '.join(TIMING_METHODS)}")
     _integer("h_active", h_active)
     _integer("v_active", v_active)
-    if _boolean("interlaced", interlaced) and v_active % 2:
-        raise ValueError("Interlaced v_active must be even")
+    if _boolean("interlaced", interlaced):
+        if v_active % 2:
+            raise ValueError(
+                f"Interlaced {_label('v_active')} must be even, got {v_active}. "
+                f"Use an even line count (for example, {v_active - 1} or {v_active + 1})."
+            )
+        if method == "cvt-rb3":
+            raise ValueError(
+                f"{TIMING_METHODS[method]} ({method}) only supports progressive scan under CVT 2.1. "
+                "Choose 'cvt' or 'automatic-hdtv' for interlaced timings, or disable interlaced scanning."
+            )
     if type(clock_step_khz) is not int or clock_step_khz not in (1, 10):
-        raise ValueError("clock_step_khz must be 1 or 10")
+        raise ValueError(
+            f"{_label('clock_step_khz')} must be 1 (DisplayID Type VII) or 10 (Type I / EDID DTD), "
+            f"got {clock_step_khz!r}"
+        )
     if _boolean("video_optimized", video_optimized) and method != "cvt-rb2":
-        raise ValueError("video_optimized requires the VESA cvt-rb2 method")
+        raise ValueError(
+            f"{_label('video_optimized')} requires VESA CVT-RB2 ('cvt-rb2'), not {method!r}"
+        )
     if manual is not None and method in PRESET_METHODS:
-        raise ValueError("Manual fields cannot be combined with a preset")
+        raise ValueError(
+            f"Manual timing fields cannot be combined with preset {method!r}. "
+            "Use 'manual' or 'manual-vtotal', or omit manual fields."
+        )
     if polarity is not None and (
         method not in ("exact", "exact-reduced") or not isinstance(polarity, tuple)
         or len(polarity) != 2 or any(type(value) is not bool for value in polarity)
     ):
-        raise ValueError("An H/V polarity pair is supported by Exact and Exact reduced")
+        raise ValueError(
+            "An H/V sync polarity pair (bool, bool) is only supported by 'exact' and 'exact-reduced'"
+        )
     step = 10 if _boolean("dtd", dtd) else clock_step_khz
     hz = _rate("refresh_hz", refresh_hz) if refresh_hz is not None else None
     alternate = h_rate_khz is not None or pixel_clock_khz is not None
     if alternate and method != "gtf":
-        raise ValueError("Only GTF takes a direct horizontal rate or pixel clock outside the manual fields")
+        raise ValueError(
+            f"Only GTF supports direct {_label('h_rate_khz')} or {_label('pixel_clock_khz')} "
+            "outside manual fields (requires method='gtf')"
+        )
     if _boolean("margins", margins) and method not in ("gtf", "cvt", "cvt-rb"):
-        raise ValueError("Margins require GTF, standard CVT or CVT-RB v1")
+        raise ValueError(
+            f"Margins (1.8% overscan) require 'gtf', 'cvt', or 'cvt-rb'; {method!r} does not support margins"
+        )
     # CRU DetailedResolutionClass::IsSupportedActualPClock uses the Type I
     # range even for a Type VII calculation, retaining the finer clock tick.
     limit_step = 10 if clipboard else step
@@ -666,9 +832,15 @@ def _calculate_signal(
             pixel_clock_khz=pixel_clock_khz, margins=margins, step=step, max_clock=max_clock,
         )
         if pixel_clock_khz is not None and pixel_clock_khz % step:
-            raise ValueError(f"An explicit GTF pixel clock must be a multiple of {step} kHz")
+            nearest = (pixel_clock_khz + step // 2) // step * step
+            raise ValueError(
+                f"An explicit GTF {_label('pixel_clock_khz')}={pixel_clock_khz} must be a multiple of {step} kHz "
+                f"(for example, {nearest} kHz)"
+            )
     elif hz is None:
-        raise ValueError("refresh_hz is required for a timing preset")
+        raise ValueError(f"{_label('refresh_hz')} is required for timing preset {method!r}")
+    elif method == "cvt-rb3":
+        timing = calculate_cvt_rb3(h_active, v_active, hz)
     elif method.startswith(("automatic-", "native-")):
         timing = _automatic(h_active, v_active, hz, method, interlaced, step, dtd=dtd)
     elif method.startswith("exact"):
@@ -711,8 +883,7 @@ def calculate_cvt_rb2(
 ) -> TimingParams:
     """CVT 1.2 reduced blanking version 2 with optional 1000/1001 clock scaling.
 
-    Interlaced input uses the legacy field equations for compatibility only.
-    CVT 2.0 and 2.1 require progressive scan for RB2.
+    CVT 2.0 and 2.1 require progressive scan for RB2; interlaced=True is rejected.
     """
     return calculate_timing(
         h_active, v_active, refresh_hz, method="cvt-rb2", interlaced=interlaced, video_optimized=video_optimized,
@@ -751,16 +922,25 @@ def _gtf_signal(
     h_rate_khz: _Rate | None, pixel_clock_khz: int | None, margins: bool, step: int, max_clock: int,
 ) -> TimingParams:
     if sum(value is not None for value in (refresh_hz, h_rate_khz, pixel_clock_khz)) != 1:
-        raise ValueError("Provide exactly one of refresh_hz, h_rate_khz and pixel_clock_khz")
+        raise ValueError(
+            f"Provide exactly one of {_label('refresh_hz')}, {_label('h_rate_khz')}, "
+            f"or {_label('pixel_clock_khz')}"
+        )
     if not margins and refresh_hz is not None:
         return _formula(h_active, v_active, refresh_hz, "gtf", interlaced, gtf_step=step)
 
     width = (_integer("h_active", h_active) + 4) // 8 * 8
     if not width:
-        raise ValueError("h_active is below the character-cell width")
+        raise ValueError(
+            f"{_label('h_active')}={h_active} is below the character-cell width "
+            "(minimum 8 pixels for GTF). Use at least 8 pixels."
+        )
     fields = 2 if _boolean("interlaced", interlaced) else 1
     if _integer("v_active", v_active) % fields:
-        raise ValueError("Interlaced v_active must be even")
+        raise ValueError(
+            f"Interlaced {_label('v_active')} must be even, got {v_active}. "
+            f"Use an even line count (for example, {v_active - 1} or {v_active + 1})."
+        )
     # Round each side independently in character cells and each vertical edge in field lines.
     hm = 8 * _nearest(Fraction(width * 18, 8000)) if margins else 0
     vm = fields * _nearest(Fraction(v_active * 18, 1000 * fields)) if margins else 0
@@ -774,14 +954,21 @@ def _gtf_signal(
             clock = _integer("pixel_clock_khz", pixel_clock_khz, max_clock)
             hb = _gtf_clock_blank(active, hm, clock)
             if hb <= 0:
-                raise ValueError("pixel_clock_khz gives non-positive horizontal blanking")
+                raise ValueError(
+                    f"{_label('pixel_clock_khz')}={clock} gives non-positive horizontal blanking ({hb} px) "
+                    f"for {width}×{v_active}. Increase the pixel clock or use 'cvt-rb'."
+                )
             line = Fraction(clock, active + hb)
         else:
             # §7.4 holds the input line rate through the vertical rounding step.
             line = _rate("h_rate_khz", h_rate_khz)
             duty = 30 - 300 / line
             if duty <= 0:
-                raise ValueError("h_rate_khz gives non-positive horizontal blanking")
+                raise ValueError(
+                    f"{_label('h_rate_khz')}={float(line):.4g} gives non-positive horizontal blanking "
+                    f"(duty cycle {float(duty):.2f}%) for {width}×{v_active}. "
+                    "Increase the horizontal rate or use 'cvt-rb'."
+                )
             hb = 16 * _nearest(active * duty / (100 - duty) / 16)
             clock = _nearest((active + hb) * line / step) * step
         vb = fields * (1 + _nearest(550 * line / 1000)) + int(interlaced)
@@ -804,10 +991,15 @@ def calculate_cvt_rb3(
     _integer("v_active", v_active)
     _integer("h_blank", h_blank, 200, 80)
     if h_blank % 8:
-        raise ValueError("RB3 horizontal blanking must be a multiple of eight pixels")
+        raise ValueError(
+            f"RB3 {_label('h_blank')}={h_blank} must be a multiple of 8 pixels (80–200 px)"
+        )
     _integer("min_vblank_us", min_vblank_us, 705, 300)
     if 440 < min_vblank_us < 460:
-        raise ValueError("Use an RB3 vertical blanking interval in 300–440 or 460–705 us")
+        raise ValueError(
+            f"RB3 {_label('min_vblank_us')}={min_vblank_us} falls in the unsupported 441–459 µs gap. "
+            "Use an interval in 300–440 µs or 460–705 µs."
+        )
     return _type_x_reduced(
         h_active, v_active, _rate("refresh_hz", refresh_hz), rb3=True, h_blank=h_blank,
         min_vblank_us=min_vblank_us, early_vsync=_boolean("early_vsync", early_vsync),
@@ -823,11 +1015,16 @@ def _type_x_reduced(
     Both RB versions round VBlank lines up, keeping exact integers. CVT 1.2
     uses floor plus one instead, so retain the older calculation separately.
     """
+    nominal_hz = hz
     if rb3:
         hz *= Fraction(1_000_350, 1_000_000)
     frame_us = 1_000_000 / hz
     if frame_us <= min_vblank_us:
-        raise ValueError("refresh_hz leaves no time for active lines")
+        raise ValueError(
+            f"{_label('refresh_hz')}={float(nominal_hz):.6g} Hz leaves no time for active lines "
+            f"(frame period {float(frame_us):.1f} µs <= {min_vblank_us} µs requested vertical blanking). "
+            "Lower the refresh rate or reduce min_vblank_us."
+        )
     # Estimate the line period from the base interval. Extended blanking
     # changes the requested line count, not the period used to convert it.
     minimum = 300 if min_vblank_us < 460 else 460

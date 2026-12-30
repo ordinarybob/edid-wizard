@@ -7,14 +7,16 @@ from fractions import Fraction
 
 import pytest
 
-from edid_wizard._invariants import validate_complete_edid
-from edid_wizard.layout import cta_records, encode_cta
+from edid_wizard._invariants import framing_errors, validate_complete_edid
+from edid_wizard.layout import ExtensionSpaceError, cta_records, encode_cta, encode_displayid, pack_cta, pack_displayid
 from edid_wizard.modifier._cta_video import check_reference
 from edid_wizard.parser import parse_edid
 from edid_wizard.signals import inventory
 from edid_wizard.video_formats import (
     calculate_ovt,
+    check_video_formats_framing,
     decode_video_formats,
+    encode_video_formats,
     resolve_video_reference,
     rid_to_vic,
     set_video_formats,
@@ -246,13 +248,11 @@ def test_mixed_sizes_expand_the_implicit_second_byte():
 
 
 @pytest.mark.parametrize("bad", [
-    b"", b"\0", b"\0\0", b"\x00\x1d", b"\x00\x3f", b"\x01\x08", b"\x02\x08\0",
-    b"\x03\x08\x83\0", b"\x04\x08", b"\x08\x08", b"\x10\x08", b"\x20\x08",
-    b"\x01\x08\0", b"\x01\x08\x80", b"\x01\x08\x3f", b"\x02\x08\x83\x80",
-    b"\x02\x08\x83\x02", b"\x03\x08\x83\0\x01", b"\0" + b"\x08" * 31,
-    b"\0\x04", b"\x01\x0b\x84",
+    b"", b"\0", b"\x01\x08", b"\x02\x08\0", b"\x03\x08\x83\0", b"\0" + b"\x08" * 31,
 ])
-def test_malformed_reserved_or_vic_mapped_format_refused(bad):
+def test_malformed_vfdb_framing_refused(bad):
+    with pytest.raises(ValueError):
+        check_video_formats_framing(bad)
     with pytest.raises(ValueError):
         decode_video_formats(bad)
     if len(bad) <= 31:
@@ -260,6 +260,57 @@ def test_malformed_reserved_or_vic_mapped_format_refused(bad):
         with pytest.raises(ValueError):
             validate_complete_edid(doc.raw)
         assert doc.cta.parse_warnings
+
+
+@pytest.mark.parametrize("quirk", [
+    b"\0\0", b"\x00\x1d", b"\x00\x3f", b"\x04\x08", b"\x08\x08", b"\x10\x08", b"\x20\x08",
+    b"\x01\x08\0", b"\x01\x08\x80", b"\x01\x08\x3f", b"\x02\x08\x83\x80",
+    b"\x02\x08\x83\x02", b"\x03\x08\x83\0\x01", b"\0\x04", b"\x01\x0b\x84",
+])
+def test_semantic_vfdb_quirks_pass_framing_but_fail_semantic_decode(quirk):
+    # D3.3: factory reserved bits / VIC overlap must not block import, backup, or unrelated edits.
+    check_video_formats_framing(quirk)
+    with pytest.raises(ValueError):
+        decode_video_formats(quirk)
+    doc = _document(_cta(encode_cta(6, quirk)))
+    validate_complete_edid(doc.raw)
+    assert doc.cta.parse_warnings
+
+
+def test_space_limit_errors_include_used_limit_overage_and_advice():
+    with pytest.raises(ValueError, match=r"need 33 bytes, limit 31 bytes \(2 bytes over\)"):
+        encode_video_formats(None, [_format(8, 30, 60)] * 16, descriptor_size=2)
+    cta_raw = _cta()
+    with pytest.raises(ExtensionSpaceError, match=r"need 124 bytes, limit 123 bytes \(1 bytes over\)"):
+        pack_cta(cta_raw, [encode_cta(2, b"\x10" * 31) for _ in range(3)] + [encode_cta(2, b"\x10" * 27)], [])
+    did_raw = _checked(b"\x70\x20\x00\x02\x00" + b"\x00" * 121 + b"\xde")
+    with pytest.raises(ExtensionSpaceError, match=r"need 124 bytes, limit 121 bytes \(3 bytes over\)"):
+        pack_displayid(did_raw, [b"\x7f\x00\x1c" + b"\x00" * 28] * 4)
+    with pytest.raises(ExtensionSpaceError, match=r"need 119 bytes, limit 118 bytes \(1 bytes over\)"):
+        encode_displayid(0x7F, 0, b"\x00" * 119)
+
+
+def test_framing_errors_use_plain_names_repair_hints_and_no_modulo_math():
+    bad_base = bytearray(_document().raw)
+    bad_base[127] ^= 1
+    errors = framing_errors(bytes(bad_base))
+    assert any("edid-wizard repair" in e and "--repair-checksums" in e and "mod 256" not in e for e in errors)
+
+    bad_map = bytearray(128)
+    bad_map[0] = 0xF0
+    bad_map[1] = 0x70  # Claims DisplayID at extension 2, but extension 2 is CTA-861.
+    map_block = bytes(bad_map[:127]) + bytes([-sum(bad_map[:127]) & 255])
+    cta_block = _cta()
+    unresolved = bytes(127) + b"\x00"
+    doc = _document(map_block, cta_block, unresolved)
+    errors = framing_errors(doc.raw)
+    assert any("extension 2 (map lists DisplayID, found CTA-861)" in e for e in errors)
+    assert any("Extension 3 (Unresolved extension)" in e and "resolve-defaults" in e for e in errors)
+
+    # Multi-error validate_complete_edid uses newlines rather than pipe-joined walls of text.
+    with pytest.raises(ValueError) as exc_info:
+        validate_complete_edid(doc.raw)
+    assert " | " not in str(exc_info.value) and "\n" in str(exc_info.value)
 
 
 @pytest.mark.parametrize("item", [

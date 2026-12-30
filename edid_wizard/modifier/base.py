@@ -27,7 +27,7 @@ from ..parser.base import (
     range_formula_issues,
     standard_aspects,
 )
-from ._common import EdidData, rebuild_base_edid
+from ._common import DESCRIPTOR_TAG_NAMES, EdidData, format_choices, rebuild_base_edid
 from ._descriptors import (
     DUMMY,
     base_slots,
@@ -44,7 +44,24 @@ from ._descriptors import (
     write_vtb,
 )
 
-_ASPECT_RATIO_TO_CODE = {ratio: code for code, ratio in enumerate(standard_aspects(4))}
+
+def _srgb_coords_text() -> str:
+    coords = [
+        ((SRGB_CHROMATICITY[2 + i] << 2) | ((SRGB_CHROMATICITY[i // 4] >> (6 - 2 * (i % 4))) & 3)) / 1024
+        for i in range(8)
+    ]
+    return (
+        f"red ({coords[0]:.4f}, {coords[1]:.4f}), green ({coords[2]:.4f}, {coords[3]:.4f}), "
+        f"blue ({coords[4]:.4f}, {coords[5]:.4f}), white ({coords[6]:.4f}, {coords[7]:.4f})"
+    )
+
+
+_TIMING_SUPPORT_NAMES: dict[int, str] = {
+    0: "default GTF",
+    1: "range limits only",
+    2: "secondary GTF",
+    4: "CVT",
+}
 
 
 def _commit(edid: EdidData, base: bytearray) -> EdidData:
@@ -59,9 +76,12 @@ def _apply_bit(byte: int, mask: int, flag: bool | None) -> int:
     return byte | mask if boolean("Feature flag", flag) else byte & ~mask
 
 
+_ASPECT_RATIO_TO_CODE = {ratio: code for code, ratio in enumerate(standard_aspects(4))}
+
+
 def _number(name: str, value: float, low: float, high: float) -> float:
     if type(value) not in (float, int) or not low <= value <= high or not math.isfinite(value):
-        raise ValueError(f"{name} must be {low}-{high}, got {value!r}")
+        raise ValueError(f"{name} must be in {low}-{high}, got {value!r}")
     return value
 
 
@@ -166,7 +186,9 @@ def set_display_color_management(
     slots = base_slots(edid.base.raw)
     row = slots[integer("slot", slot, 0, 3)]
     if not row.startswith(DCM_HEADER) and not (slot and is_padding(row)):
-        raise ValueError("Choose a version 03 color management descriptor or an unused slot after slot 0")
+        raise ValueError(
+            "Choose a version 3 color management (Display Color Management) descriptor or an unused slot after slot 1"
+        )
     data = bytearray(DCM_HEADER)
     for name, value in (
         ("red_a3", red_a3), ("red_a2", red_a2), ("green_a3", green_a3),
@@ -239,21 +261,31 @@ def _range_descriptor(
         desc = bytearray(b"\0\0\0\xfd" + bytes(6) + bytes([int(modern)]) + b"\n" + b" " * 6)
         old = None
     support = desc[10] if timing_support is None else integer("timing_support", timing_support, 0, 4)
-    if support not in ((0, 1, 2, 4) if modern else (0, 2)):
-        raise ValueError(f"Unsupported timing_support for EDID 1.{revision}")
+    allowed_support = (0, 1, 2, 4) if modern else (0, 2)
+    if support not in allowed_support:
+        allowed_text = format_choices(f"{c} ({_TIMING_SUPPORT_NAMES[c]})" for c in allowed_support)
+        raise ValueError(
+            f"Unsupported timing_support mode {support} for EDID 1.{revision} (allowed: {allowed_text})"
+        )
     changed = support != desc[10]
     if formula_data is not None:
         if not isinstance(formula_data, bytes) or len(formula_data) != 7 or support not in (2, 4):
-            raise ValueError("formula_data requires seven bytes for secondary GTF or CVT")
+            raise ValueError(
+                "Formula data must be seven bytes (7 bytes) for timing support 2 (secondary GTF) or 4 (CVT)"
+            )
         issue = next(range_formula_issues(support, formula_data), None)
         if issue:
             raise ValueError(issue)
         if support == 4 and formula_data[1] & 0xFC:
-            raise ValueError("Use max_pixel_clock_mhz to specify CVT clock precision")
+            raise ValueError("Use max_pixel_clock_mhz to specify CVT clock precision instead of formula byte 1")
         desc[11:] = formula_data
     elif changed:
         if support in (2, 4):
-            raise ValueError("Supply formula_data when changing to secondary GTF or CVT")
+            example = "secondary GTF (starts with 00)" if support == 2 else "CVT (starts with 11)"
+            raise ValueError(
+                f"Supply formula_data (7 bytes) when changing to {_TIMING_SUPPORT_NAMES[support]} "
+                f"(for example, {example})"
+            )
         desc[11:] = b"\n" + b" " * 6
     desc[10] = support
 
@@ -270,17 +302,26 @@ def _range_descriptor(
     hmin = rate("min_h_rate_khz", min_h_rate_khz, 7)
     hmax = rate("max_h_rate_khz", max_h_rate_khz, 8)
     if vmin > vmax:
-        raise ValueError(f"min_v_rate_hz ({vmin}) must be <= max_v_rate_hz ({vmax})")
+        raise ValueError(
+            f"Minimum vertical rate (min_v_rate_hz={vmin} Hz) must be <= "
+            f"maximum vertical rate (max_v_rate_hz={vmax} Hz)"
+        )
     if hmin > hmax:
-        raise ValueError(f"min_h_rate_khz ({hmin}) must be <= max_h_rate_khz ({hmax})")
+        raise ValueError(
+            f"Minimum horizontal rate (min_h_rate_khz={hmin} kHz) must be <= "
+            f"maximum horizontal rate (max_h_rate_khz={hmax} kHz)"
+        )
     if max_pixel_clock_mhz is None and old is None:
-        raise ValueError("max_pixel_clock_mhz is required for a new range descriptor")
+        raise ValueError("max_pixel_clock_mhz is required for a new display range limits descriptor")
     clock = old.max_pixel_clock_mhz if old is not None and max_pixel_clock_mhz is None else max_pixel_clock_mhz
     if clock is not None and (max_pixel_clock_mhz is not None or changed or formula_data is not None):
         _number("max_pixel_clock_mhz", clock, 0.25 if support == 4 else 10, 2550)
         step = 0.25 if support == 4 else 10
         if clock % step:
-            raise ValueError(f"max_pixel_clock_mhz must be a multiple of {step} MHz")
+            raise ValueError(
+                f"max_pixel_clock_mhz ({clock:g} MHz) must be a multiple of {step} MHz "
+                f"for {_TIMING_SUPPORT_NAMES[support]} mode"
+            )
         desc[9] = math.ceil(clock / 10)
         if support == 4:
             desc[12] = (desc[12] & 3) | (int((desc[9] * 10 - clock) * 4) << 2)
@@ -397,9 +438,15 @@ def set_established_timings(edid: EdidData, timings: list[str], *, cru_mask: boo
     wanted = {_canonicalize_established_timing_label(label) for label in timings}
     unknown = wanted.difference(label for _, _, label in ESTABLISHED_TIMINGS)
     if unknown:
-        raise ValueError(f"Unknown established timing {min(unknown)!r}")
+        raise ValueError(
+            f"Unknown established timing(s): {format_choices(repr(u) for u in sorted(unknown))}"
+        )
     if cru_mask and not wanted.issubset(CRU_ESTABLISHED_TIMINGS):
-        raise ValueError("Select only the 11 CRU established resolutions when cru_mask is enabled")
+        extras = sorted(wanted.difference(CRU_ESTABLISHED_TIMINGS))
+        raise ValueError(
+            f"Only the 11 CRU established resolutions are allowed when cru_mask is enabled "
+            f"(not supported: {format_choices(extras)})"
+        )
     base = bytearray(edid.base.raw)
     for pos, bit, label in ESTABLISHED_TIMINGS:
         base[pos] = _apply_bit(base[pos], 1 << bit, label in wanted)
@@ -415,7 +462,12 @@ def set_established_timings_iii(edid: EdidData, dmt_codes: list[int]) -> EdidDat
     if not isinstance(dmt_codes, (list, tuple)) or any(
         type(code) is not int or code not in ESTABLISHED_III for code in dmt_codes
     ):
-        raise ValueError("Expected DMT codes from the Established Timings III list")
+        invalid = [c for c in dmt_codes if type(c) is not int or c not in ESTABLISHED_III] if isinstance(
+            dmt_codes, (list, tuple),
+        ) else [dmt_codes]
+        raise ValueError(
+            f"Invalid DMT codes for Established Timings III: {format_choices(invalid)}"
+        )
     rows = base_slots(edid.base.raw)
     slots = matching_slots(rows, 0xF7)
     row = bytearray(rows[slots[0]] if slots else b"\0\0\0\xf7\0\x0a" + bytes(12))
@@ -437,11 +489,13 @@ def _standard_pair(entry: tuple[int, str, int], revision: int) -> bytes:
     integer("refresh_rate", refresh, 60, 123)
     aspects = standard_aspects(revision)
     if aspect not in aspects:
-        raise ValueError(f"aspect_ratio must be one of {aspects} for EDID 1.{revision}")
+        raise ValueError(
+            f"aspect_ratio ({aspect!r}) must be one of {format_choices(aspects)} for EDID 1.{revision}"
+        )
     code = aspects.index(aspect)
     pair = bytes([width // 8 - 31, code << 6 | (refresh - 60)])
     if pair == b"\1\1":
-        raise ValueError("This standard timing encodes to the EDID unused-slot sentinel 0x0101")
+        raise ValueError("This standard timing encodes to the EDID unused-slot sentinel (0x0101)")
     return pair
 
 
@@ -478,7 +532,8 @@ def _timing_list_offsets(edid: EdidData, tag: int | None = None) -> list[int]:
             else:
                 present = parse_standard_timing(raw[offset:offset + 2], edid.base.edid_revision) is not None
         except ValueError as exc:
-            where = f"descriptor slot {(offset - 54) // 18 + 1}, " if tag is not None else ""
+            label = DESCRIPTOR_TAG_NAMES.get(tag, f"descriptor 0x{tag:02X}") if tag is not None else ""
+            where = f"descriptor slot {(offset - 54) // 18 + 1} ({label}), " if tag is not None else ""
             raise ValueError(f"Repair {where}byte {offset} before editing this list. {exc}") from exc
         if present:
             used.append(offset)
@@ -558,8 +613,12 @@ def set_standard_timings(
         return replace_descriptors(edid, 0xFA, _standard_descriptors(pairs), multiple=True)
     if target != "base":
         raise ValueError("Expected 'base', 'additional', 'combined' or 'vtb' for standard timings")
-    if len(pairs) < 8 and any(e.tag == 0x10 and e.raw[4] for e in edid.extensions):
-        raise ValueError("Remove VTB standard timings before reducing the base standard timing count")
+    vtbs = [f"extension {e.index} ({e.raw[4]} timing(s))" for e in edid.extensions if e.tag == 0x10 and e.raw[4]]
+    if len(pairs) < 8 and vtbs:
+        raise ValueError(
+            f"Remove VTB standard timings in {format_choices(vtbs)} before reducing the base standard timing "
+            f"count below 8 (requested {len(pairs)})"
+        )
     used = _timing_list_offsets(edid)
     if len(pairs) == len(used):
         return _replace_timing_rows(edid, used, pairs)
@@ -660,8 +719,11 @@ def set_base_features(
     preferred_timing_native: bool | None = None, continuous_frequency: bool | None = None,
     default_gtf: bool | None = None, manufacture_week: int | None = None,
     manufacture_year: int | None = None, model_year: int | None = None,
+    apply_srgb_defaults: bool = False, adjust_range_support: bool = False,
 ) -> EdidData:
     """Edit the input type already present. Depth, interface, signal level and color use EDID codes."""
+    boolean("apply_srgb_defaults", apply_srgb_defaults)
+    boolean("adjust_range_support", adjust_range_support)
     base = bytearray(edid.base.raw)
     modern = base[18:20] == b"\x01\x04"
     if model_year is not None:
@@ -739,13 +801,23 @@ def set_base_features(
     base[24] = _apply_bit(base[24], 32, dpms_active_off)
     if color_type is not None:
         base[24] = (base[24] & ~24) | integer("color_type", color_type, 0, 3) << 3
+    if srgb_default is True and apply_srgb_defaults:
+        base[25:35] = SRGB_CHROMATICITY
+        base[23] = 120
     if srgb_default is True and base[25:35] != SRGB_CHROMATICITY:
-        raise ValueError("sRGB requires the standard sRGB primaries and white point")
+        raise ValueError(
+            f"sRGB requires the standard sRGB primaries and white point ({_srgb_coords_text()}). "
+            "Pass apply_srgb_defaults=True to set them along with gamma 2.2."
+        )
     # A2 Table 3.14 note 3 specifies the coordinates. Gamma 2.2 is an
     # editor convention. A1 §6.1 even illustrates an sRGB display at 2.50.
     inherited_srgb = bool(base[24] & 4) and base[23] == edid.base.raw[23]
     if srgb_default is True and base[23] != 120 and not inherited_srgb:
-        raise ValueError("The editor uses gamma 2.2 for new EDID sRGB declarations.")
+        current_gamma = "unspecified" if base[23] == 255 else f"{(100 + base[23]) / 100:.2f}"
+        raise ValueError(
+            f"The editor uses gamma 2.2 for new EDID sRGB declarations (current gamma is {current_gamma}). "
+            "Pass apply_srgb_defaults=True to set sRGB primaries and gamma 2.2."
+        )
     if base[23] != edid.base.raw[23] and base[23] != 120:
         base[24] &= ~4
     base[24] = _apply_bit(base[24], 4, srgb_default)
@@ -756,9 +828,27 @@ def set_base_features(
     if continuous_frequency is not None:
         limits = edid.base.display_range_limits
         if continuous_frequency and limits is None:
-            raise ValueError("Continuous frequency requires a display range limits descriptor")
+            raise ValueError(
+                "Continuous frequency requires a display range limits descriptor "
+                "(Display Range Limits in base slots 1–4). "
+                "Add one first with set_display_range_limits(..., create=True)."
+            )
         if not continuous_frequency and limits is not None and limits.timing_support != 1:
-            raise ValueError("Choose range limits only before clearing continuous frequency")
+            if adjust_range_support:
+                slots = base_slots(bytes(base))
+                matches = matching_slots(slots, 0xFD)
+                updated_row, _ = _range_descriptor(
+                    edid.base.edid_revision, slots[matches[0]], None, None, None, None, None, timing_support=1,
+                )
+                slots[matches[0]] = updated_row
+                base[54:126] = b"".join(slots)
+            else:
+                mode_name = _TIMING_SUPPORT_NAMES.get(limits.timing_support, f"mode {limits.timing_support}")
+                raise ValueError(
+                    f"Choose range limits only (timing support 1) before clearing continuous frequency "
+                    f"(currently {limits.timing_support}, {mode_name}). "
+                    "Pass adjust_range_support=True to switch to range limits only automatically."
+                )
     base[24] = _apply_bit(base[24], 2, preferred_timing_native)
     base[24] = _apply_bit(base[24], 1, continuous_frequency if modern else default_gtf)
     return _commit(edid, base)

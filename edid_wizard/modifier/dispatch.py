@@ -32,6 +32,7 @@ from . import (
     move_displayid_descriptor,
     move_displayid_timing,
     move_extension,
+    move_video_encoding,
     move_video_mode,
     program_timing,
     remove_audio_format,
@@ -119,9 +120,52 @@ from . import (
     set_y420_capability_map,
     set_y420_video_modes,
 )
+from ._common import EXTENSION_TAG_NAMES
 from ._parameters import Setter, parameters
 
 CliApply = Callable[[Any, EdidData], "dict[str, Any] | None"]
+
+_LABEL_TOKENS: dict[str, str] = {
+    "cta": "CTA",
+    "hdmi": "HDMI",
+    "hf": "HF",
+    "hdr": "HDR",
+    "hdr10": "HDR10",
+    "vrr": "VRR",
+    "dsc": "DSC",
+    "frl": "FRL",
+    "tmds": "TMDS",
+    "allm": "ALLM",
+    "fapa": "FAPA",
+    "vics": "VICs",
+    "vic": "VIC",
+    "dtd": "DTD",
+    "dtds": "DTDs",
+    "cvt": "CVT",
+    "displayid": "DisplayID",
+    "y420": "YCbCr 4:2:0",
+    "3d": "3D",
+    "1p2": "1.2",
+    "iii": "III",
+    "vsdb": "VSDB",
+    "freesync": "FreeSync",
+    "dolby": "Dolby",
+    "edid": "EDID",
+    "vtb": "VTB",
+    "id": "ID",
+    "type7": "Type VII",
+    "type8": "Type VIII",
+    "type10": "Type X",
+    "bt2020": "BT.2020",
+}
+
+
+def _human_op_label(name: str) -> str:
+    words = [_LABEL_TOKENS.get(part, part) for part in name.split("_") if part]
+    if not words:
+        return name
+    words[0] = words[0][0].upper() + words[0][1:]
+    return " ".join(words)
 
 
 @dataclass(frozen=True)
@@ -136,10 +180,10 @@ class ModifierSpec:
 
     @property
     def error_label(self) -> str:
-        return self.name.replace("_", " ")
+        return _human_op_label(self.name)
 
     def web_apply(self, params: dict[str, Any], _edid: EdidData) -> dict[str, Any]:
-        return parameters(self.setter_fn, params)
+        return parameters(self.setter_fn, params, label=self.error_label)
 
 
 def _bool_val(s: str) -> bool:
@@ -247,7 +291,10 @@ def _cli_vrr(args: Any, edid: EdidData) -> dict[str, Any] | None:
     if getattr(args, "vrr_min", None) is None and getattr(args, "vrr_max", None) is None:
         return None
     if edid.cta is None or edid.cta.hf_vsdb is None:
-        raise ValueError("VRR requires HF-VSDB in EDID")
+        raise ValueError(
+            "VRR requires HF-VSDB (HDMI Forum block) in this EDID. "
+            "Add one first with add_hdmi_forum (or the HDMI Forum section in the web editor)."
+        )
     hf = edid.cta.hf_vsdb
     if issue := forum_version_issue(hf.version):
         raise ValueError(issue)
@@ -424,6 +471,7 @@ _GROUPS: dict[str, tuple[Setter, ...]] = {
         set_native_video_resolution,
         set_video_mode,
         set_video_formats,
+        move_video_encoding,
         move_video_mode,
         set_speaker_locations,
         set_room_configuration,
@@ -477,26 +525,52 @@ def _select(
 ) -> EdidData:
     target = params.get("target", "base") if section == "timing" else section
     if not isinstance(target, str):
-        raise ValueError("Target must identify a timing list")
+        raise ValueError("Target must be a timing list name: base, cta, vtb, displayid, or auto")
     if section == "timing" and "extension_index" in params:
         if index is not None:
-            raise ValueError("Choose the source extension only once")
+            raise ValueError(
+                "Choose the source extension only once "
+                "(do not pass both --extension / top-level extension and extension_index)"
+            )
         index = params["extension_index"]
+    if target == "auto":
+        if index is None:
+            return edid
+        ext = edid.extension(index)
+        if ext.error or ext.tag not in _TAGS.values():
+            actual_tag = EXTENSION_TAG_NAMES.get(ext.tag, f"unknown tag 0x{ext.tag:02X}")
+            detail = f": {ext.error}" if ext.error else f" (found {actual_tag})"
+            raise ValueError(f"Extension {index} is not a readable timing extension{detail}")
+        params["extension_index"] = index
+        return edid.with_extension(index) if ext.tag in (2, 0x70) else edid
     if target not in _TAGS:
         if index is not None:
-            raise ValueError(f"{target!r} cannot select an extension")
+            raise ValueError(
+                f"Target '{target}' cannot use --extension N "
+                "(only cta, vtb, displayid, and auto select an extension block)"
+            )
         return edid
     tag = _TAGS[target]
     if index is None:
         matches = [e.index for e in edid.extensions if e.tag == tag]
         if len(matches) > 1:
-            raise ValueError(f"Choose a physical {target} extension from {matches}")
+            raise ValueError(
+                f"Multiple {target.upper()} extensions found ({matches}). "
+                f"Choose a physical {target} extension with --extension N (or set top-level 'extension' in a plan)"
+            )
         if not matches:
-            raise ValueError(f"No {target.upper()} extension in this display")
+            hint = (
+                "add_extension(edid, 'cta') or insert_cta_block"
+                if target == "cta"
+                else f"add_extension(edid, '{target}')"
+            )
+            raise ValueError(f"No {target.upper()} extension in this display. Add one first with {hint}")
         index = matches[0]
     ext = edid.extension(index)
     if ext.tag != tag or ext.error:
-        raise ValueError(f"Extension {index} is not a readable {target} section")
+        actual_tag = EXTENSION_TAG_NAMES.get(ext.tag, f"unknown tag 0x{ext.tag:02X}")
+        detail = f": {ext.error}" if ext.error else f" (found {actual_tag})"
+        raise ValueError(f"Extension {index} is not a readable {target.upper()} section{detail}")
     if section == "timing":
         params["extension_index"] = index
     return edid.with_extension(index) if tag in (2, 0x70) else edid
@@ -516,12 +590,17 @@ def apply_modifications_from_args(
         getattr(args, "remove_dtd", None) == 0 and getattr(args, "add_resolution", None) is not None
         and getattr(args, "target", "base") == "base" and len(edid.base.detailed_timings) == 1
     )
-    if getattr(args, "add_audio", None) is None and any(
-        getattr(args, name, None) is not None for name in (
-            "profile", "format_code_extension", "bit_depths", "bitrate", "format_flags", "level",
-        )
-    ):
-        raise ValueError("Audio parameters require --add-audio")
+    audio_flags = (
+        ("profile", "--profile"),
+        ("format_code_extension", "--format-code-extension"),
+        ("bit_depths", "--bit-depths"),
+        ("bitrate", "--bitrate"),
+        ("format_flags", "--format-flags"),
+        ("level", "--level"),
+    )
+    used_audio_flags = [flag for attr, flag in audio_flags if getattr(args, attr, None) is not None]
+    if getattr(args, "add_audio", None) is None and used_audio_flags:
+        raise ValueError(f"{', '.join(used_audio_flags)} require --add-audio")
     for spec in iter_modifier_specs():
         if spec.cli_apply is None or (replace_sole_base and spec.setter_fn is remove_detailed_timing):
             continue
@@ -542,31 +621,59 @@ def apply_modifications_from_args(
         else:
             edid = spec.setter_fn(source, **kwargs)
     if index is not None and not used:
-        raise ValueError("No operation used the selected extension")
+        raise ValueError(
+            f"No operation used --extension {index}. Specify a CTA, VTB, or DisplayID edit "
+            f"(for example --add-resolution with --target cta/displayid, or an audio/HDMI/VRR flag) "
+            f"or omit --extension {index}."
+        )
     return edid
 
 
 def apply_modification_from_op(edid: EdidData, mod: dict[str, Any]) -> EdidData:
     """Execute one typed operation on its explicitly selected physical section."""
-    if not isinstance(mod, dict) or set(mod) - {"type", "params", "extension", "collection"}:
-        raise ValueError("Expected an operation with type, params and optional extension or collection")
+    if not isinstance(mod, dict):
+        raise ValueError("Expected an operation object with type, params, and optional extension or collection")
+    extra_keys = sorted(set(mod) - {"type", "params", "extension", "collection"})
+    if extra_keys:
+        raise ValueError(
+            f"Unexpected operation field(s): {', '.join(extra_keys)}. "
+            "Allowed fields are: type, params, extension, collection"
+        )
     name = mod.get("type")
     if not isinstance(name, str) or name not in MODIFIER_REGISTRY:
-        raise ValueError(f"Unknown modification type: {name!r}")
+        raise ValueError(f"Unknown modification type: {name!r}. Run 'edid-wizard catalog' to list supported operations")
     params = mod.get("params", {})
     if not isinstance(params, dict) or any(not isinstance(k, str) for k in params):
-        raise ValueError("Operation params must be an object")
+        raise ValueError("Operation 'params' must be a JSON object mapping parameter names to values")
     if "extension" in mod and type(mod["extension"]) is not int:
-        raise ValueError("An extension must be a physical block number")
+        raise ValueError("Operation 'extension' must be a physical block number (integer)")
     spec = MODIFIER_REGISTRY[name]
     kwargs = spec.web_apply(params, edid)
     if "collection" in mod:
-        if spec.section != "cta" or spec.setter_fn is set_cta_header or "extension" not in mod:
-            raise ValueError("A nested CTA data block requires a DisplayID extension and collection")
+        if spec.setter_fn is set_cta_header:
+            raise ValueError(
+                "CTA header flags apply to the physical CTA extension, not a nested DisplayID CTA collection; "
+                "omit 'collection' or target the physical CTA extension with 'extension'"
+            )
+        if spec.section != "cta":
+            raise ValueError(
+                f"'{spec.error_label}' does not operate on a nested DisplayID CTA collection; omit 'collection'"
+            )
+        if "extension" not in mod:
+            raise ValueError(
+                "A nested DisplayID CTA collection edit requires 'extension' set to the DisplayID block number"
+            )
         source = edid.with_cta_collection(mod["extension"], mod["collection"])
     else:
         source = _select(edid, spec.section, kwargs, mod.get("extension"))
     try:
         return spec.setter_fn(source, **kwargs)
-    except (TypeError, OverflowError) as exc:
-        raise ValueError(f"Invalid parameters for {spec.error_label}: {exc}") from exc
+    except OverflowError as exc:
+        raise ValueError(
+            f"Invalid parameters for {spec.error_label}: a numeric value is outside the supported range"
+        ) from exc
+    except TypeError as exc:
+        raise ValueError(
+            f"Invalid parameters for {spec.error_label}: parameter types or arguments do not match "
+            "the operation schema (run 'edid-wizard catalog --json' to inspect expected types)"
+        ) from exc

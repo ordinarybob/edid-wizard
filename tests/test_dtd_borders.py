@@ -183,8 +183,10 @@ def test_refresh_cap_and_display_range_check_both_rates():
     def profile(low, high):
         return edid(timings=(_PROGRESSIVE,), span=limits(low, high))
 
+    # D3.2: 55.198 Hz matches nominal max_v=55; genuine >0.5 Hz exceedance (max_v=54) still blocks.
     reject_both(profile(50, 60), profile(53, 60), "52.083 Hz.*edited display range")
-    reject_both(profile(50, 60), profile(50, 55), "55.198 Hz.*edited display range")
+    validate_candidate(profile(50, 60), profile(50, 55))
+    reject_both(profile(50, 60), profile(50, 54), "55.198 Hz.*edited display range")
 
 
 def test_borders_are_active_time_for_displayid_blanking_limits_and_hdmi_fva():

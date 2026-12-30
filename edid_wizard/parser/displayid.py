@@ -37,6 +37,78 @@ from .models import (
 if TYPE_CHECKING:
     from ..signals import Signal
 
+DISPLAYID_RECORD_NAMES: dict[int, str] = {
+    0x00: "Product identification",
+    0x01: "Display parameters",
+    0x02: "Color characteristics",
+    0x03: "Type I detailed timings",
+    0x04: "Type II detailed timings",
+    0x05: "Type III short timings",
+    0x06: "Type IV timing codes",
+    0x07: "VESA DMT bitmap",
+    0x08: "CTA video bitmap",
+    0x09: "Timing range",
+    0x0A: "Product serial",
+    0x0B: "ASCII text",
+    0x0C: "Display device",
+    0x0D: "Power sequencing",
+    0x0E: "Transfer characteristics",
+    0x0F: "Display interface",
+    0x10: "Stereo display",
+    0x11: "Type V short timings",
+    0x12: "Tiled display",
+    0x13: "Type VI detailed timings",
+    0x20: "Product identification",
+    0x21: "Display parameters",
+    0x22: "Type VII detailed timings",
+    0x23: "Type VIII timing codes",
+    0x24: "Type IX formula timings",
+    0x25: "Dynamic timing range",
+    0x26: "Display interface features",
+    0x27: "Stereo display",
+    0x28: "Tiled display",
+    0x29: "Container ID",
+    0x2A: "Type X formula timings",
+    0x2B: "Adaptive Sync",
+    0x2C: "AR/VR head-mounted display",
+    0x2D: "AR/VR layer",
+    0x2E: "Brightness range",
+    0x7E: "Vendor data",
+    0x7F: "Vendor data",
+    0x81: "CTA data blocks",
+}
+
+_COLOR_SPACES = ("Interface default", "sRGB", "BT.601", "BT.709", "Adobe RGB", "DCI-P3", "BT.2020", "Custom")
+_EOTF_NAMES = (
+    "Interface default", "sRGB", "BT.601", "BT.1886", "Adobe RGB", "DCI-P3", "BT.2020",
+    "Native gamma", "PQ", "HLG", "Custom",
+)
+_INTERFACE_PAYLOAD_FIELDS = {
+    0: "RGB bit depths",
+    1: "YCbCr 4:4:4 bit depths",
+    2: "YCbCr 4:2:2 bit depths",
+    3: "YCbCr 4:2:0 bit depths",
+    5: "audio capabilities",
+}
+
+
+def displayid_record_label(tag: int) -> str:
+    """Return a human-readable record name that retains the DisplayID hex tag."""
+    name = DISPLAYID_RECORD_NAMES.get(tag)
+    return f"{name} (DisplayID 0x{tag:02X})" if name else f"DisplayID 0x{tag:02X}"
+
+
+def _color_space_name(code: int) -> str:
+    space_code = code >> 4
+    return _COLOR_SPACES[space_code] if space_code < len(_COLOR_SPACES) else f"reserved space {space_code}"
+
+
+def _color_combination_label(code: int) -> str:
+    eotf_code = code & 15
+    eotf = _EOTF_NAMES[eotf_code] if eotf_code < len(_EOTF_NAMES) else f"reserved EOTF {eotf_code}"
+    return f"0x{code:02X} ({_color_space_name(code)} / {eotf})"
+
+
 _TIMING_TYPES = {
     0x03: "Type I", 0x04: "Type II", 0x05: "Type III", 0x06: "Type IV",
     0x07: "DMT bitmap", 0x08: "CTA bitmap", 0x11: "Type V", 0x13: "Type VI",
@@ -159,8 +231,14 @@ def _luminance(data: bytes, offset: int, *, brightness: bool = False) -> float |
     value = float(struct.unpack_from("<e", data, offset)[0])
     if not math.isfinite(value) or value < 0 or (brightness and value == 0):
         if brightness:
+            label = {
+                0: "minimum SDR luminance",
+                2: "max suggested SDR luminance",
+                4: "max boost SDR luminance",
+            }.get(offset, f"payload byte {offset}")
             raise ValueError(
-                f"Invalid brightness luminance at payload byte {offset}. Use a positive finite value or negative zero."
+                f"Invalid brightness luminance at payload byte {offset} ({label}). "
+                "Use a positive finite cd/m² value or unspecified (0x8000)."
             )
         raise ValueError("Reserved native luminance")
     return value
@@ -204,23 +282,29 @@ def _params(data: bytes, v2: bool, flags: int) -> DisplayIdDisplayParams:
 
 def _parameter_issues(params: DisplayIdDisplayParams, panel: int, flags: int) -> Iterator[str]:
     if params.feature_bits & 32:
-        yield "Reserved DisplayID feature bit 5 must be zero"
+        yield "Reserved DisplayID display parameters feature bit 5 must be zero (got 1; expected 0)"
     if params.feature_bits & 16:
-        yield f"DisplayID parameters use a reserved luminance mode {(params.feature_bits >> 3) & 3}"
+        yield (
+            f"DisplayID display parameters use a reserved luminance mode {(params.feature_bits >> 3) & 3} "
+            "(allowed: 0 or 1)"
+        )
     if panel & 7 >= len(_NATIVE_DEPTHS):
-        yield f"DisplayID parameters use a reserved native color depth code {panel & 7}"
+        yield f"DisplayID display parameters use a reserved native color depth code {panel & 7} (allowed: 0–5)"
     if panel & 8:
-        yield "Reserved DisplayID panel bit 3 must be zero"
+        yield "Reserved DisplayID display parameters panel bit 3 must be zero (got 1; expected 0)"
     if (panel >> 4) & 7 > 2:
-        yield f"DisplayID parameters use a reserved display technology {(panel >> 4) & 7}"
+        yield (
+            f"DisplayID display parameters use a reserved display technology code {(panel >> 4) & 7} "
+            "(allowed: 0–2)"
+        )
     if panel & 128 and not flags & 7:
-        yield "DisplayID theme preference requires revision 1 of the parameters block"
+        yield "DisplayID dark theme preference requires revision 1 or newer of Display parameters (got revision 0)"
     levels = (params.max_luminance, params.peak_luminance, params.min_luminance)
     if all(level is None for level in levels):
         if params.feature_bits & 8:
-            yield "DisplayID luminance mode must be zero when native luminance is unspecified"
+            yield "DisplayID luminance mode must be zero when native luminance is unspecified (got 1)"
     elif not all(level is not None and level > 0 for level in levels):
-        yield "DisplayID requires three positive native luminance values or three negative zeros"
+        yield "DisplayID requires three positive native luminance values or three unspecified (0x8000) values"
 
 
 def displayid_color_issues(
@@ -245,21 +329,22 @@ def displayid_color_issues(
             for pos, mask in ((0, 0xC0), (1, 0xC0), (2, 0xE0), (3, 0xE0), (5, 0x1F)):
                 for bit in range(8):
                     if data[pos] & mask & (1 << bit):
-                        yield f"Reserved DisplayID interface payload byte {pos} bit {bit} must be zero"
+                        field = _INTERFACE_PAYLOAD_FIELDS[pos]
+                        yield f"Reserved DisplayID interface {field} byte {pos} bit {bit} must be zero"
             if data[6] & 128:
-                yield "Reserved DisplayID color and EOTF bit 7 must be zero"
+                yield "Reserved DisplayID color and EOTF byte 6 bit 7 must be zero"
             for bit in range(8):
                 if data[7] & (1 << bit):
-                    yield f"Reserved DisplayID second color and EOTF byte bit {bit} must be zero"
+                    yield f"Reserved DisplayID second color and EOTF byte 7 bit {bit} must be zero"
             for code in interface.color_combinations:
                 if code >> 4 > 7 or code & 15 > 10:
-                    yield f"Reserved DisplayID color space or EOTF in combination 0x{code:02X}"
+                    yield f"Reserved DisplayID color space or EOTF in combination {_color_combination_label(code)}"
                 elif code >> 4 == 7 or code & 15 == 10:
                     # Table 4-30 assigns these codes but requires a separate definition.
                     # An arbitrary vendor record cannot establish the association.
                     yield (
-                        f"Cannot verify the separate definition for custom DisplayID combination 0x{code:02X}. "
-                        "Keep new custom combinations in an offline draft."
+                        f"Cannot verify the separate definition for custom DisplayID combination "
+                        f"{_color_combination_label(code)}. Keep new custom combinations in an offline draft."
                     )
                 if code & 15 == 7:
                     native_gamma_codes.append(code)
@@ -279,12 +364,16 @@ def displayid_color_issues(
             if inherited[code]:
                 inherited[code] -= 1
                 continue
-            yield f"DisplayID EOTF 7 has conflicting native gamma values ({values}) for combination 0x{code:02X}"
+            yield (
+                f"DisplayID EOTF 7 requires a native gamma in the DisplayID 2.x parameters "
+                f"with conflicting native gamma values ({values}) "
+                f"for combination {_color_combination_label(code)}"
+            )
     elif not gammas:
         for code in native_gamma_codes:
             yield (
                 "DisplayID EOTF 7 requires a native gamma in the DisplayID 2.x parameters "
-                f"for combination 0x{code:02X}"
+                f"for combination {_color_combination_label(code)}"
             )
 
 
@@ -345,24 +434,31 @@ def _tile(data: bytes, v2: bool) -> DisplayIdTiledTopology:
     tile = tile_fields(data, v2)
     caps = data[0]
     if tile.column >= tile.columns or tile.row >= tile.rows:
-        raise ValueError("Tile location outside grid")
+        raise ValueError(
+            f"Tile location ({tile.column}, {tile.row}) outside grid ({tile.columns}×{tile.rows})"
+        )
     if bool(caps & 64) != bool(data[8]):
-        raise ValueError("Tile bezel flag and multiplier disagree")
+        raise ValueError(f"Tile bezel flag ({bool(caps & 64)}) and pixel multiplier ({data[8]}) disagree")
     if v2:
         # DisplayID 2.1a Table 4-41. A two-tile grid ignores partial-operation bits.
         if (caps & 7) > 3:
-            raise ValueError("Reserved single-tile behavior")
+            raise ValueError(f"Reserved single-tile behavior code {caps & 7} (allowed: 0–3)")
         if tile.columns * tile.rows != 2 and caps & 0x10:
-            raise ValueError("Reserved partial-tile behavior")
+            raise ValueError(
+                f"Reserved partial-tile behavior {(caps >> 3) & 3} for a {tile.columns}×{tile.rows} grid "
+                "(only defined for 2 tiles)"
+            )
         if caps & 128 and not caps & 64:
-            raise ValueError("A single enclosure requires a nonzero tile pixel multiplier")
+            raise ValueError("A single enclosure requires a nonzero tile pixel multiplier (got 0)")
         if not caps & 64 and any(data[9:13]):
-            raise ValueError("Tile bezel sizes must be zero when the bezel descriptor is absent")
+            raise ValueError(
+                f"Tile bezel sizes {tuple(data[9:13])} must be zero when the bezel descriptor is absent"
+            )
         # DisplayID 1.3 §4.14.6.3 includes zero. DisplayID 2.0 §4.7.5.3 reserves it.
         if not tile.serial_number:
-            raise ValueError("Tiled display serial number must be nonzero")
+            raise ValueError("Tiled display serial number must be nonzero (got 0)")
     if not v2 and len(tile.manufacturer) != 3:
-        raise ValueError("Expected a three-letter DisplayID 1.x manufacturer")
+        raise ValueError(f"Expected a three-letter DisplayID 1.x manufacturer (got {tile.manufacturer!r})")
     return tile
 
 
@@ -448,17 +544,24 @@ def _check_range(limits: DisplayIdRange) -> None:
     # Table 4-24 uses absolute values for both 2.x dynamic rates, including zero.
     floor = 0 if limits.min_h_khz is None else 1
     if limits.max_clock_khz < limits.min_clock_khz or not floor <= limits.min_hz <= limits.max_hz:
-        raise ValueError("Invalid DisplayID clock or vertical refresh range")
+        raise ValueError(
+            f"Invalid DisplayID clock or vertical refresh range "
+            f"(clock {limits.min_clock_khz}–{limits.max_clock_khz} kHz, "
+            f"vertical {limits.min_hz}–{limits.max_hz} Hz; minimum allowed: {floor} Hz)"
+        )
     if limits.min_h_khz is not None and not 0 < limits.min_h_khz <= (limits.max_h_khz or 0):
-        raise ValueError("Invalid DisplayID horizontal frequency range")
+        raise ValueError(
+            f"Invalid DisplayID horizontal frequency range "
+            f"({limits.min_h_khz}–{limits.max_h_khz or 0} kHz; must satisfy 0 < min <= max)"
+        )
 
 
 def _adaptive(item: bytes, row: int, slot: int, offset: int) -> DisplayIdAdaptiveSync:
     if item[0] & 8:
-        raise ValueError("Reserved adaptive sync mode")
+        raise ValueError(f"Reserved adaptive sync mode flags 0x{item[0]:02X} (bit 3 must be zero)")
     low, high = item[2], item[3] + 1 + ((item[4] & 3) << 8)
     if low > high:
-        raise ValueError("Invalid DisplayID adaptive sync refresh range")
+        raise ValueError(f"Invalid DisplayID adaptive sync refresh range ({low}–{high} Hz; min exceeds max)")
     return DisplayIdAdaptiveSync(
         low, high, bool(item[0] & 1), not bool(item[0] & 16), bool(item[0] & 4), item[1] / 4, item[5] / 4,
         bool(item[0] & 2), bool(item[0] & 32), row, slot, offset, item[6:],
@@ -499,20 +602,28 @@ _VESA_OUI = bytes.fromhex("3a0292")
 def _displayport(data: bytes) -> DisplayIdDisplayPort:
     """Decode VESA Organization revision 0. The OUI uses most significant byte first."""
     if len(data) not in (5, 7):
-        raise ValueError("Invalid VESA vendor block length")
+        raise ValueError(f"Invalid VESA vendor block length: got {len(data)} bytes (expected 5 or 7)")
     port, streams = data[3:5]
     if port & 0x7F not in (0, 1):
-        raise ValueError("Reserved VESA DisplayPort interface or flags")
+        raise ValueError(f"Reserved VESA DisplayPort interface or flags byte 0x{port:02X} (bits 6:1 must be zero)")
     mode, overlap = (streams >> 5) & 3, streams & 15
     if streams & 0x90 or mode == 3 or overlap > 8:
-        raise ValueError("Reserved VESA DisplayPort multi-stream mode, overlap or flags")
+        raise ValueError(
+            f"Reserved VESA DisplayPort multi-stream byte 0x{streams:02X} "
+            f"(mode {mode}, overlap {overlap} px; allowed mode 0–2, overlap 0–8)"
+        )
     if port & 1 and streams:
-        raise ValueError("External DisplayPort must clear multi-SST and pixel overlap")
+        raise ValueError(
+            f"External DisplayPort must clear multi-SST and pixel overlap (got 0x{streams:02X}, expected 0x00)"
+        )
     target = None
     if len(data) == 7:
         integer, fraction = data[5:]
         if fraction > 15 or not (integer == 0 or 8 <= integer <= 16):
-            raise ValueError("Invalid VESA DisplayPort DSC target bits per pixel")
+            raise ValueError(
+                f"Invalid VESA DisplayPort DSC target bits per pixel {integer} + {fraction}/16 "
+                "(integer must be 0 or 8–16, fraction 0–15)"
+            )
         # DisplayID 2.0 E9 Table B-1 lists zero separately. Keep the raw
         # fraction, but do not infer a usable target from a zero integer.
         if integer:
@@ -560,7 +671,7 @@ def validate_displayid_record(r: Record, *, content: bool = False) -> None:
     from ..signals import displayid_slots
 
     tag, data, flags = r.tag, r.payload, r.revision or 0
-    fmt = f"DisplayID 0x{tag:02X} at offset {r.offset}"
+    fmt = f"{displayid_record_label(tag)} at offset {r.offset}"
     if _opaque_metadata(tag, flags):
         if content:
             raise ValueError(f"{fmt} has unsupported flags 0x{flags:02X}")
@@ -579,7 +690,8 @@ def validate_displayid_record(r: Record, *, content: bool = False) -> None:
         try:
             tuple(displayid_slots(tag, flags, data))
         except ValueError as exc:
-            raise ValueError(f"Incomplete DisplayID timing at offset {r.offset}: {exc}") from exc
+            label = displayid_record_label(tag)
+            raise ValueError(f"Incomplete DisplayID timing ({label}) at offset {r.offset}: {exc}") from exc
     elif tag == 0x0E:
         _transfer(data, flags)
     elif tag == 0x26:
@@ -749,14 +861,14 @@ def _decode_modes(
 
 
 def decode_displayid_records(
-    records: tuple[Record, ...],
+    records: tuple[Record, ...], *, warnings: list[str] | None = None,
 ) -> tuple[list[DisplayIdTiming], list[DisplayIdEnumeratedTiming]]:
     """Decode a collection of DisplayID records, including timing records transported by CTA."""
     detailed: list[DisplayIdTiming] = []
     others: list[DisplayIdEnumeratedTiming] = []
     for row, record in enumerate(records):
         validate_displayid_record(record)
-        _decode_modes(record, row, detailed, others)
+        _decode_modes(record, row, detailed, others, warnings=warnings)
     return detailed, others
 
 
@@ -827,7 +939,7 @@ def _decode_record(block: DisplayIdBlock, r: Record, row: int) -> None:
         from .models import CtaBlock
 
         nested = CtaBlock(raw=data, revision=3)
-        decode_cta_collection(nested, tuple(cta_collection(data, 0, len(data))), origin=r.offset + 3)
+        decode_cta_collection(nested, tuple(cta_collection(data, 0, len(data))), origin=r.offset + 3, embedded=True)
         block.parse_warnings.extend(nested.parse_warnings)
         for child in nested.records:
             block.nested_cta_records.append(DisplayIdCtaRecord(
@@ -835,7 +947,7 @@ def _decode_record(block: DisplayIdBlock, r: Record, row: int) -> None:
             ))
     if block.version_major == 1 and not flags:
         for issue, _ in legacy_field_issues(block.raw[1], tag, data):
-            block.parse_warnings.append(f"DisplayID 0x{tag:02X} at offset {r.offset}: {issue}")
+            block.parse_warnings.append(f"{displayid_record_label(tag)} at offset {r.offset}: {issue}")
     _decode_modes(r, row, block.timings, block.enumerated_timings, block.parse_warnings)
 
 
@@ -851,9 +963,11 @@ def parse_displayid_block(block: bytes) -> DisplayIdBlock:
             ("section", sum(block[1:end + 1]) & 255, end), ("EDID extension", sum(block) & 255, 127),
         ):
             if checksum:
+                expected = (block[at] - checksum) & 255
                 raise ValueError(
-                    f"DisplayID block checksum invalid: computed {checksum}, expected 0 mod 256 "
-                    f"({name} checksum byte at offset {at}, stored=0x{block[at]:02X})"
+                    f"DisplayID block checksum invalid ({name} checksum byte at offset {at}): "
+                    f"stored=0x{block[at]:02X}, expected=0x{expected:02X}, "
+                    f"computed=0x{expected:02X} (sum mod 256 = {checksum}, expected 0 mod 256)"
                 )
     records = displayid_records(block)
     parsed = DisplayIdBlock(block[1] >> 4, block[1] & 15, block[2], block[3], block[4], [], [], bytes(block))
@@ -863,7 +977,7 @@ def parse_displayid_block(block: bytes) -> DisplayIdBlock:
     for row, r in enumerate(records):
         tag, flags = r.tag, r.revision or 0
         parsed.data_blocks.append(DisplayIdDataBlock(tag, flags, r.payload, r.offset))
-        where = f"DisplayID 0x{tag:02X} at offset {r.offset}"
+        where = f"{displayid_record_label(tag)} at offset {r.offset}"
         if version_issue:
             continue
         misplaced = displayid_tag_issue(block[1], tag)
@@ -883,7 +997,7 @@ def parse_displayid_block(block: bytes) -> DisplayIdBlock:
         if (tag in (0x7E, 0x81) and flags) or flags & _RESERVED_HEADER_BITS.get(tag, 0):
             parsed.parse_warnings.append(f"{where}: unsupported revision or reserved header flags")
         if issue := displayid_timing_issue(tag, flags):
-            parsed.parse_warnings.append(f"DisplayID byte {r.offset}: {issue}")
+            parsed.parse_warnings.append(f"{where}: {issue}")
             continue
         try:
             # Keep Linux-visible timings at their physical indices. A misplaced

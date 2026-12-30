@@ -585,10 +585,19 @@ def test_cru_lpcm_layout_requires_explicit_matching_channels_and_codec():
 @pytest.mark.parametrize("allocation", ["83 00 00 00", "83 00 00 18", "83 01 00 00", "83 01 00 00 83 03 00 00"])
 def test_cru_lpcm_layout_never_replaces_a_local_or_remote_allocation(allocation):
     source = parse_edid(_edid(_cta("23 09 04 01"), _nested(allocation)))
-    with pytest.raises(ValueError, match="already exists"):
-        mod.set_audio_format(source, 0, channels=8, speaker_layout="7.1")
-    with pytest.raises(ValueError, match="already exists"):
-        mod.add_audio_format(source.with_cta_collection(2, 0), 1, 8, [48], bit_depths=[16], speaker_layout="7.1")
+    if allocation == "83 00 00 00":
+        # D2.8: a sole all-zero Speaker Allocation block may be populated in place.
+        populated = mod.set_audio_format(source, 0, channels=8, speaker_layout="7.1")
+        assert populated.raw == _edid(_cta("23 0f 04 01"), _nested("83 0f 08 00"))
+        added = mod.add_audio_format(
+            source.with_cta_collection(2, 0), 1, 8, [48], bit_depths=[16], speaker_layout="7.1",
+        )
+        assert added.extension(2).raw == _nested("83 0f 08 00 23 0f 04 01")
+    else:
+        with pytest.raises(ValueError, match="already exists"):
+            mod.set_audio_format(source, 0, channels=8, speaker_layout="7.1")
+        with pytest.raises(ValueError, match="already exists"):
+            mod.add_audio_format(source.with_cta_collection(2, 0), 1, 8, [48], bit_depths=[16], speaker_layout="7.1")
     if allocation.startswith("83 00"):
         with pytest.raises(ValueError, match="Speaker Allocation Data Block"):
             mod.set_audio_format(source, 0, channels=8)
@@ -819,11 +828,13 @@ def test_cru_repeated_tv_entries_keep_map_slots_and_require_draft(embedded):
     assert change(source, "set_video_mode", index=1, vic=16, allow_repeats=True) == document(
         "42 90 10 e2 0f 01 e2 0d 10"
     )
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
     validate_draft(repeated)
-    for check in (validate_export, validate_candidate):
-        with pytest.raises(ValueError, match="Repeated CTA VIC 16"):
-            check(source, repeated)
-        check(repeated, repeated)
+    for report_fn in (validate_export_report, validate_candidate_report):
+        rep = report_fn(source, repeated)
+        assert any(i.tier == "spec_profile" and "Repeated CTA VIC 16" in i.message for i in rep.warnings)
+        assert report_fn(repeated, repeated).ok
 
 
 def test_cru_repeated_420_entries_keep_native_selection_and_conflicts():
@@ -843,10 +854,12 @@ def test_cru_repeated_420_entries_keep_native_selection_and_conflicts():
         mod.set_y420_video_modes(source, [16, 16], allow_repeats=True)
     repeated = mod.set_y420_video_modes(source, [4, 4], allow_repeats=True)
     assert repeated.raw == _edid(_cta("41 10 e3 0e 04 04"))
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
     validate_draft(mixed.raw)
-    for check in (validate_export, validate_candidate):
-        with pytest.raises(ValueError, match="Repeated CTA VIC 4"):
-            check(source.raw, mixed.raw)
+    for report_fn in (validate_export_report, validate_candidate_report):
+        rep = report_fn(source.raw, mixed.raw)
+        assert any(i.tier == "spec_profile" and "Repeated CTA VIC 4" in i.message for i in rep.warnings)
 
 
 def test_cru_repeated_hdmi_codes_keep_alias_length_and_assignment_checks():
@@ -891,10 +904,18 @@ def test_cru_tv_conversion_requires_consent_and_stays_offline(embedded, regular,
         params[permission] = True
         result = edit_document(source, [{"type": "edit_list", "params": params}])
         assert result.raw == expected
+        from edid_wizard.validation import validate_candidate_report, validate_export_report
+
         validate_draft(result.raw)
-        for check in (validate_export, validate_candidate):
-            with pytest.raises(ValueError, match=issue):
-                check(source, result.raw)
+        if permission == "allow_repeats":
+            # D3.16: repeated CTA VICs are spec_profile warnings.
+            for report_fn in (validate_export_report, validate_candidate_report):
+                rep = report_fn(source, result.raw)
+                assert any(i.tier == "spec_profile" and issue in i.message for i in rep.warnings)
+        else:
+            for check in (validate_export, validate_candidate):
+                with pytest.raises(ValueError, match=issue):
+                    check(source, result.raw)
     with pytest.raises(ValueError, match="TV resolution list conversion"):
         mod.edit_list(parse_edid(source), "standard", "clear", **{permission: True})
 
@@ -918,7 +939,6 @@ def test_cru_tv_conversion_moves_all_slots_and_relinks_siblings():
     ("42 90 10 e2 0f 02", "capability map"),
     ("42 90 10 6b 03 0c 00 10 00 00 44 20 80 01 10", "HDMI 3D"),
     ("42 5f 5f 6b 03 0c 00 10 00 00 44 20 00 20 01", "HDMI resolution"),
-    ("41 ff 00", "exactly"),
 ])
 def test_cru_tv_conversion_consent_keeps_link_and_round_trip_checks(wire, issue):
     original = _edid(_cta(wire))
@@ -926,6 +946,18 @@ def test_cru_tv_conversion_consent_keeps_link_and_round_trip_checks(wire, issue)
     with pytest.raises(ValueError, match=issue):
         mod.edit_list(source, "video", "to-y420", block=1, index=0, allow_unassigned=True, allow_repeats=True)
     assert source.raw == original
+
+
+def test_cru_tv_conversion_round_trips_padded_video_list():
+    # D2.2: trailing zero padding no longer blocks semantic round-trip conversion.
+    original = _edid(_cta("41 ff 00"))
+    source = parse_edid(original)
+    converted = mod.edit_list(source, "video", "to-y420", block=1, index=0, allow_unassigned=True)
+    assert converted.cta.records[0].tag == 7
+    from edid_wizard.layout import cta_records
+
+    restored = mod.edit_list(converted, "video", "to-video", block=1, index=0, allow_unassigned=True)
+    assert [r.wire for r in cta_records(restored.cta.raw)] == [r.wire for r in cta_records(source.cta.raw)]
 
 
 @pytest.mark.e2e

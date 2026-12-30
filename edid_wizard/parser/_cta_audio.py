@@ -20,12 +20,22 @@ Hdmi3dFormat = Literal[1, 9]
 
 def audio_extension_issue(ext: int, control: int, rates: int, info: int) -> str | None:
     """CTA-861-I Tables 72–79. Apply the same limits to typed and raw changes."""
-    if ext in (4, 5, 6, 8, 10, 15) and rates & 0x60 or ext == 12 and rates & 0x29:
-        return "Unsupported sample rate for this audio coding extension"
-    if (ext in (4, 5) and info & 1) or (ext == 11 and info & 4) or (ext == 15 and info & 7):
-        return "Reserved flag in this audio coding extension"
+    name = AUDIO_EXTENSION_NAMES.get(ext, f"extension code {ext}")
+    bad_rates = (rates & 0x60) if ext in (4, 5, 6, 8, 10, 15) else (rates & 0x29) if ext == 12 else 0
+    if bad_rates:
+        rate_list = ", ".join(f"{rate:g} kHz" for rate in _rates(bad_rates))
+        return f"Unsupported sample rate ({rate_list}) for audio coding extension {name} (code {ext})"
+    bad_flags = (
+        (info & 1) if ext in (4, 5)
+        else (info & 4) if ext == 11
+        else (info & 7) if ext == 15
+        else 0
+    )
+    if bad_flags:
+        bits = ", ".join(str(bit) for bit in range(3) if bad_flags & (1 << bit))
+        return f"Reserved flag bit(s) {bits} (mask 0x{bad_flags:X}) in audio coding extension {name} (code {ext})"
     if ext == 11 and (control & 7) > 5:
-        return "Reserved MPEG-H 3D audio level"
+        return f"Reserved MPEG-H 3D audio level {control & 7} (valid: 0–5)"
     return None
 
 
@@ -122,20 +132,24 @@ def speaker_location_issues(
     """CTA-861.7 §7.5.16. Check the entire room, which may span several SLDBs."""
     for raw, speaker in zip(speaker_location_descriptors(payload), locations, strict=True):
         sid, xyz = speaker.speaker_id, speaker.position
+        chan = speaker.channel
+        sid_name = SPEAKER_IDS.get(sid)
+        sid_label = f"speaker ID {sid} ({sid_name})" if sid_name else f"speaker ID {sid}"
         if raw[0] & 0x80 or raw[1] & 0xE0:
-            yield f"Reserved speaker location bits in descriptor {raw.hex(' ')}"
+            yield f"Reserved speaker location bits in channel {chan}, {sid_label}"
         if sid not in SPEAKER_IDS:
-            yield f"Reserved speaker ID {sid} in descriptor {raw.hex(' ')}"
+            where = f"channel {chan} at {xyz}" if xyz is not None else f"channel {chan}"
+            yield f"Reserved speaker ID {sid} in {where}"
         elif sid == 31 and xyz is None:
-            yield f"Speaker ID 31 requires coordinates in descriptor {raw.hex(' ')}"
+            yield f"Speaker ID 31 ({sid_name}) requires coordinates in channel {chan}"
         if xyz is not None and not speaker.active:
             continue
         key = sid, xyz
         if key in assigned:
             if xyz is None:
-                yield f"Speaker ID {sid} must be unique among locations without coordinates"
+                yield f"{sid_label.capitalize()} must be unique among locations without coordinates"
             else:
-                yield f"Active speakers with ID {sid} cannot share coordinates {xyz}"
+                yield f"Active speakers with {sid_label} cannot share coordinates {xyz}"
         assigned.add(key)
 
 
@@ -166,29 +180,40 @@ def parse_hdmi_audio(payload: bytes) -> HdmiAudio:
 def hdmi_audio_issue(payload: bytes, audio: HdmiAudio) -> str | None:
     """Check HDMI audio, including bits masked during inspection."""
     if payload[0] & 0xF8 or len(payload) > 1 and payload[1] & 0xF8:
-        return "Reserved HDMI audio header bits must be zero"
+        detail = f"byte 0=0x{payload[0]:02X}, byte 1=0x{payload[1]:02X}" if len(payload) > 1 else f"0x{payload[0]:02X}"
+        return f"Reserved HDMI audio header bits must be zero ({detail})"
     for index, stream in enumerate(audio.descriptors):
         start = 2 + 4 * index
         code, channels, rates, flags = payload[start:start + 4]
+        slot = index + 1
         if code not in get_args(Hdmi3dFormat):
-            return "HDMI 3D audio requires format_code 1 (LPCM) or 9 (One Bit Audio)"
+            return (
+                f"HDMI 3D audio descriptor #{slot} requires format_code 1 (LPCM) or 9 (One Bit Audio), "
+                f"got {code}"
+            )
         if channels & 0xE0 or rates & 0x80 or code == 1 and flags & 0xF8:
-            return "Reserved HDMI 3D audio descriptor bits must be zero"
+            return (
+                f"Reserved HDMI 3D audio descriptor bits must be zero in descriptor #{slot} "
+                f"(format code {code}, raw {payload[start:start + 4].hex(' ')})"
+            )
         if stream.max_channels < 9:
-            return "HDMI 3D audio requires 9–32 channels"
+            return f"HDMI 3D audio descriptor #{slot} requires 9–32 channels (got {stream.max_channels})"
     if audio.speaker_mask is not None:
         if audio.layout not in (1, 2, 3) or payload[-1] & 0x0F:
-            return "Invalid HDMI 3D speaker layout"
+            return f"Invalid HDMI 3D speaker layout {audio.layout} (valid: 1–3 with reserved low nibble 0)"
         # The legacy HDMI block has one ACAT for all descriptors. Use the
         # channel count of each recognized speaker layout as an editor
         # consistency check, independent of CTA LPCM 3D and room layout.
         limit = {1: 12, 2: 24, 3: 32}[audio.layout]
-        for descriptor in audio.descriptors:
+        for index, descriptor in enumerate(audio.descriptors):
             if descriptor.max_channels > limit:
                 return (
                     f"HDMI 3D speaker layout {audio.layout} supports up to {limit} channels, "
-                    f"but a descriptor requests {descriptor.max_channels}"
+                    f"but descriptor #{index + 1} requests {descriptor.max_channels}"
                 )
         if audio.speaker_mask & 0xE00040 or not audio.speaker_mask & 1:
-            return "HDMI 3D speaker mask requires front left/right and no reserved bits"
+            return (
+                f"HDMI 3D speaker mask 0x{audio.speaker_mask:06X} requires front left/right "
+                "(bit 0) and no reserved bits (bits 6, 21–23)"
+            )
     return None

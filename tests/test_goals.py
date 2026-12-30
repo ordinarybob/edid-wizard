@@ -42,12 +42,17 @@ def _did(*records, version=0x20):
     return checksum_block((b"\x70" + payload + bytes([-sum(payload) & 255])).ljust(128, b"\0"))
 
 
-def _confirmed(source, target, cap=None):
+def _confirmed(source, target, cap=None, *, nominal=True):
     before, after = inventory(source), inventory(target)
     assert not before.unresolved and not after.unresolved
-    assert Counter(m.signal for m in before.modes if cap is None or m.signal.ceiling_hz <= cap) == Counter(
-        m.signal for m in after.modes
-    )
+    if cap is None:
+        expected = [m.signal for m in before.modes]
+    elif nominal:
+        above = set(before.above(cap, nominal=True))
+        expected = [m.signal for m in before.modes if m not in above]
+    else:
+        expected = [m.signal for m in before.modes if m.signal.ceiling_hz <= cap]
+    assert Counter(expected) == Counter(m.signal for m in after.modes)
     validate_export(source.raw, target.raw)
     validate_candidate(source.raw, target.raw)
 
@@ -55,22 +60,30 @@ def _confirmed(source, target, cap=None):
 @pytest.mark.parametrize(("cap", "removed"), [(144, 0), (120, 3), (100, 7), (60, 16)])
 def test_refresh_removes_every_higher_mode_and_updates_ranges(lg_g4, cap, removed):
     source = lg_g4.raw
-    result = cap_refresh(lg_g4, cap)
-    _confirmed(lg_g4, result, cap)
-    assert len(inventory(result).modes) == 48 - removed
-    assert not inventory(result).above(cap)
-    assert max(m.signal.hz for m in inventory(result).modes) <= cap
+    strict_result = cap_refresh(lg_g4, cap, strict=True)
+    _confirmed(lg_g4, strict_result, cap, nominal=False)
+    assert len(inventory(strict_result).modes) == 48 - removed
+    assert not inventory(strict_result).above(cap, nominal=False)
+    assert max(m.signal.hz for m in inventory(strict_result).modes) <= cap
     if cap == 60:
         assert any(m.signal.rate == 60 and m.signal.hz > 60.3 for m in inventory(lg_g4).modes)
-        assert not any(m.signal.hz > 60 for m in inventory(result).modes)
-    assert len(result.displayid.timings) == (3 if cap >= 144 else 0)
-    assert result.base.display_range_limits.max_v_rate_hz == cap
-    assert result.cta.hf_vsdb.vrr_max_hz == (cap if cap >= 100 else 0)
-    assert result.cta.hf_vsdb.vrr_enabled
-    assert result.cta.amd_vsdb.max_refresh_rate_hz == cap
-    assert cap_refresh(result, cap).raw == result.raw
-    assert (result.raw == source) is (removed == 0)
+        assert not any(m.signal.hz > 60 for m in inventory(strict_result).modes)
+    assert len(strict_result.displayid.timings) == (3 if cap >= 144 else 0)
+    assert strict_result.base.display_range_limits.max_v_rate_hz == cap
+    assert strict_result.cta.hf_vsdb.vrr_max_hz == (cap if cap >= 100 else 0)
+    assert strict_result.cta.hf_vsdb.vrr_enabled
+    assert strict_result.cta.amd_vsdb.max_refresh_rate_hz == cap
+    assert cap_refresh(strict_result, cap, strict=True).raw == strict_result.raw
+    assert (strict_result.raw == source) is (removed == 0)
     assert lg_g4.raw == source
+
+    # Default nominal matching preserves standard 60.317/60.004/60.020 Hz DMT modes.
+    nom_result = cap_refresh(lg_g4, cap)
+    _confirmed(lg_g4, nom_result, cap, nominal=True)
+    assert not inventory(nom_result).above(cap)
+    if cap == 60:
+        assert any(m.signal.rate == 60 and m.signal.hz > 60.3 for m in inventory(nom_result).modes)
+    assert cap_refresh(nom_result, cap).raw == nom_result.raw
 
 
 def test_full_sequence_is_a_restriction_and_keeps_audio_and_hdr(lg_g4):
@@ -209,16 +222,20 @@ def test_cta_displayid_short_references_follow_surviving_slots(lg_g4, cap, first
         encode_cta(7, bytes([13, 145, 146, 147, 254])),
     )
     d = _document(lg_g4, cta)
-    result = cap_refresh(d, cap)
-    _confirmed(d, result, cap)
+    result = cap_refresh(d, cap, strict=True)
+    _confirmed(d, result, cap, nominal=False)
     assert result.cta.video_preferences == ([145] if cap == 60 else [145, 146])
     assert cta_records(result.cta.raw)[0].payload == b"\x2a\0" + items[6 * first:]
+    if cap == 60:
+        nom = cap_refresh(d, cap)
+        _confirmed(d, nom, cap, nominal=True)
+        assert nom.cta.video_preferences == [145, 146]
 
 
 @pytest.mark.parametrize("maximum", [8, 10, 12, 16])
 def test_deep_color_explicit_dolby_choice_and_dsc_component_flags(lg_g4, maximum):
     if maximum < 12:
-        with pytest.raises(ValueError, match="remove_dolby_vision"):
+        with pytest.raises(ValueError, match="Remove Dolby Vision from this EDID"):
             limit_color_depth(lg_g4, maximum)
     result = limit_color_depth(lg_g4, maximum, remove_dolby_vision=maximum < 12)
     _confirmed(lg_g4, result)
@@ -280,7 +297,7 @@ def test_vrr_does_not_remove_fixed_modes_or_conflate_continuous_frequency(lg_g4)
     assert set_vrr_goal(muted, 0, 0).raw == muted.raw
     with pytest.raises(ValueError, match="No enabled"):
         set_vrr_goal(muted, 48, 100)
-    with pytest.raises(ValueError, match="exceeds"):
+    with pytest.raises(ValueError, match="below"):
         set_vrr_goal(result, 40, 120)
     assert lg_g4.raw == source
 
@@ -305,11 +322,14 @@ def test_displayid_adaptive_goals_need_a_surviving_nominal_rb3_rate(lg_g4):
     adaptive = encode_displayid(0x2B, 0, bytes.fromhex("10 00 00 77 00 00"))
     source = _document(lg_g4, _did(rb3, adaptive), modern=True)
     for cap, remaining in ((120, 100), (110, 100), (100, 80), (80, None)):
-        capped = cap_refresh(source, cap)
-        _confirmed(source, capped, cap)
+        capped = cap_refresh(source, cap, strict=True)
+        _confirmed(source, capped, cap, nominal=False)
         intervals = [(r.min_hz, r.max_hz) for r in capped.displayid.adaptive_sync]
         assert intervals == ([(0, remaining)] if remaining else [])
-        assert cap_refresh(capped, cap).raw == capped.raw
+        assert cap_refresh(capped, cap, strict=True).raw == capped.raw
+    nom_100 = cap_refresh(source, 100)
+    _confirmed(source, nom_100, 100, nominal=True)
+    assert [(r.min_hz, r.max_hz) for r in nom_100.displayid.adaptive_sync] == [(0, 100)]
     restricted = set_vrr_goal(source, 48, 100)
     _confirmed(source, restricted)
     band, = restricted.displayid.adaptive_sync

@@ -91,8 +91,28 @@ class TestOtherVsdbs:
         assert cta.other_vsdbs[0] == bytes([0xAA, 0xBB, 0xCC, 0xDD, 0xEE])
         assert len(cta.parse_warnings) == 1
         assert "Unrecognized VSDB" in cta.parse_warnings[0]
-        assert "aabbcc" in cta.parse_warnings[0]
+        assert "CC-BB-AA" in cta.parse_warnings[0]
         assert "5 bytes" in cta.parse_warnings[0]
+
+    def test_unrecognized_vsdb_oui_uses_big_endian_order(self):
+        block = _build_cta_block_with_data_blocks((TAG_VSDB, bytes([0x01, 0x02, 0x03, 0x04])))
+        cta = parse_cta_block(block)
+        assert cta.parse_warnings == ["Unrecognized VSDB with OUI 03-02-01, 4 bytes (passthrough)"]
+
+    def test_microsoft_display_usage_vsdb_emits_no_warning(self):
+        payload = bytes.fromhex("5c 12 ca 03 44") + bytes(16)
+        cta = parse_cta_block(_build_cta_block_with_data_blocks((TAG_VSDB, payload)))
+        assert cta.other_vsdbs == [payload]
+        assert cta.parse_warnings == []
+
+    def test_oversized_amd_vsdb_warning_is_consistent(self):
+        payload = bytes.fromhex("1a 00 00 03 01 30 90 00 00 00 00 00 00 90 00") + bytes(7)
+        assert len(payload) == 22
+        cta = parse_cta_block(_build_cta_block_with_data_blocks((TAG_VSDB, payload)))
+        assert cta.amd_vsdb is not None
+        issue = cta.amd_vsdb.issues[0]
+        assert "Linux DRM ignores this 22-byte AMD VSDB (maximum 21 bytes)" in issue
+        assert "EDID Wizard displays known fields from its prefix only." in issue
 
 
 # ---------------------------------------------------------------------------
@@ -1873,3 +1893,57 @@ class TestVicTableSurvivorsKILL5A:
         """
         for vic_key in (28, 39, 54, 81, 86, 110, 126, 203, 212):
             assert vic_key in _VIC_TABLE, f"VIC {vic_key} key missing from table"
+
+
+class TestCtaDisplayIdAndDiagnostics:
+    """D2.12 and D2.35: resilient CTA DisplayID decoding and readable CTA diagnostics."""
+
+    def test_cta_type_x_keeps_valid_slot_when_sibling_slot_is_reserved(self):
+        # Slot 0: valid CVT-RB3 (1920x1080@120); slot 1: reserved formula code 4.
+        valid_rb3 = bytes.fromhex("03 7f 07 37 04 77")
+        reserved_formula = bytes.fromhex("04 7f 07 37 04 3b")
+        payload = bytes([0x2A, 0x00]) + valid_rb3 + reserved_formula
+        cta = parse_cta_block(_build_cta_block_with_data_blocks((7, payload)))
+        assert len(cta.displayid_enumerated_timings) == 1
+        timing = cta.displayid_enumerated_timings[0]
+        assert (timing.h_active, timing.v_active, timing.method) == (1920, 1080, "cvt-rb3")
+        assert any("Unsupported DisplayID timing formula" in w for w in cta.parse_warnings)
+
+    def test_cta_type_viii_ycbcr420_requires_revision_1(self):
+        rev0 = parse_cta_block(_build_cta_block_with_data_blocks((7, bytes([0x23, 0x20, 0x52]))))
+        assert len(rev0.displayid_enumerated_timings) == 1
+        assert rev0.displayid_enumerated_timings[0].ycbcr420 is False
+
+        rev1 = parse_cta_block(_build_cta_block_with_data_blocks((7, bytes([0x23, 0x21, 0x52]))))
+        assert len(rev1.displayid_enumerated_timings) == 1
+        assert rev1.displayid_enumerated_timings[0].ycbcr420 is True
+
+    def test_dynamic_hdr_hdmi_forum_latency_and_embedded_diagnostics(self):
+        from edid_wizard.parser.cta import _parse_hdr_dynamic_metadata, dynamic_hdr_issues
+
+        bad_hdr = _parse_hdr_dynamic_metadata(bytes.fromhex("03 00 01 10"))
+        issues = list(dynamic_hdr_issues(bad_hdr))
+        assert any("0x0100 (Graphics Overlay Flag)" in issue for issue in issues)
+        with pytest.raises(ValueError, match=r"0x0100 \(Graphics Overlay Flag\)"):
+            _parse_hdr_dynamic_metadata(bytes.fromhex("02 00 01"))
+
+        hf = _parse_hf_vsdb(bytes.fromhex("d8 5d c4 01 78 00 60 00 00 00 00 65 05"))
+        assert any("enable SCDC present" in issue and "48 Gbit/s" in issue for issue in hf.issues)
+        assert any("DSC chunk code 5 (6 KiB per line) requires DSC 1.2" in issue for issue in hf.issues)
+        assert any("8 slices at 400 MHz" in issue for issue in hf.issues)
+
+        hdmi = _parse_hdmi_vsdb(bytes.fromhex("03 0c 00 10 00 00 44 80 fd 00"))
+        assert any("latency code 253" in issue and "1–251 for 0–500 ms" in issue for issue in hdmi.issues)
+
+        from edid_wizard.parser.displayid import parse_displayid_block
+        from tests.test_parser_displayid import _build_displayid_block, _build_displayid_data_block
+
+        embedded = _build_displayid_block(
+            version=0x20,
+            data_blocks=[_build_displayid_data_block(0x81, 0x00, bytes.fromhex("62 03 0c"))],
+        )
+        parsed = parse_displayid_block(embedded)
+        assert any(
+            "Vendor-Specific Data Block" in w and "record #1" in w and "embedded DisplayID CTA data blocks (0x81)" in w
+            for w in parsed.parse_warnings
+        )

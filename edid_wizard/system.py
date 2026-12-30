@@ -1432,9 +1432,38 @@ class _Endpoint:
         )
         if snapshot.previous is not None:
             try:
-                validate_connector_candidate(
-                    self.connector, snapshot.baseline or snapshot.original, snapshot.previous, drm_base=self.drm_base,
-                )
+                base_ref = snapshot.baseline or snapshot.original
+                if rollback:
+                    from ._capabilities import check_cid_match
+                    from .parser import parse_edid
+                    from .validation import validate_draft
+
+                    validate_driver_capacity(self.connector, snapshot.previous, drm_base=self.drm_base)
+                    validate_complete_edid(base_ref)
+                    validate_complete_edid(snapshot.previous)
+                    if (
+                        base_ref[8:16] != snapshot.previous[8:16]
+                        or base_ref[18:20] != snapshot.previous[18:20]
+                        or (base_ref[20] ^ snapshot.previous[20]) & 128
+                    ):
+                        raise ValueError(
+                            f"Previous override identity, EDID version or interface differs from {self.connector}"
+                        )
+                    check_cid_match(parse_edid(base_ref), parse_edid(snapshot.previous))
+                    validate_draft(snapshot.previous)
+                    try:
+                        validate_connector_candidate(
+                            self.connector, base_ref, snapshot.previous, drm_base=self.drm_base,
+                        )
+                    except ValueError as exc:
+                        logger.warning(
+                            "Replaying previous working override on %s despite strict policy check failure: %s",
+                            self.connector, exc,
+                        )
+                else:
+                    validate_connector_candidate(
+                        self.connector, base_ref, snapshot.previous, drm_base=self.drm_base,
+                    )
                 actual = self.current()
                 if reviewed is not None and actual != reviewed.original:
                     raise ValueError(f"The reviewed DRM property changed for {self.connector}")

@@ -38,12 +38,36 @@ SPEAKERS = (
 # CTA-861.7 Annex V uses LS/RS (bit 11) for surrounds. The corrected edid-decode
 # CTA-861-J SADB map instead reads bits 3/6 as LS/RS and BL/BR. Its 5.1 and 7.1
 # wire masks match the legacy presets. This remapping does not apply to the RCDB.
+# Keep existing "5.1"/"7.1"/"legacy-5.1"/"legacy-7.1" wire masks intact for
+# standards/audio compatibility; expose explicit Linux/CTA-861-J and Annex V aliases.
 SPEAKER_LAYOUTS = {
     "stereo": ("fl_fr",),
     "5.1": ("fl_fr", "lfe", "fc", "ls_rs"),
     "7.1": ("fl_fr", "lfe", "fc", "ls_rs", "bl_br"),
     "legacy-5.1": ("fl_fr", "lfe", "fc", "bl_br"),
     "legacy-7.1": ("fl_fr", "lfe", "fc", "bl_br", "rlc_rrc"),
+    "linux-5.1": ("fl_fr", "lfe", "fc", "bl_br"),
+    "linux-7.1": ("fl_fr", "lfe", "fc", "bl_br", "rlc_rrc"),
+    "4.0": ("fl_fr", "bl_br"),
+    "5.0": ("fl_fr", "fc", "bl_br"),
+    "7.0": ("fl_fr", "fc", "bl_br", "rlc_rrc"),
+    "annex-v-5.1": ("fl_fr", "lfe", "fc", "ls_rs"),
+    "annex-v-7.1": ("fl_fr", "lfe", "fc", "ls_rs", "bl_br"),
+}
+
+SPEAKER_LAYOUT_LABELS: dict[str, str] = {
+    "stereo": "2.0 Stereo (FL/FR)",
+    "5.1": "5.1 Surround — CTA-861.7 Annex V (uses bit 11 LS/RS; Linux ASoC may omit surrounds)",
+    "7.1": "7.1 Surround — CTA-861.7 Annex V (uses bit 11 LS/RS; Linux ASoC downgrades to 6 channels)",
+    "legacy-5.1": "5.1 Surround — CTA-861-J / Linux ASoC compatible (0x0F)",
+    "legacy-7.1": "7.1 Surround — CTA-861-J / Linux ASoC compatible (0x4F)",
+    "linux-5.1": "5.1 Surround — CTA-861-J / Linux ASoC (0x0F)",
+    "linux-7.1": "7.1 Surround — CTA-861-J / Linux ASoC (0x4F)",
+    "4.0": "4.0 Quadraphonic (FL/FR + surround/back pair)",
+    "5.0": "5.0 Surround (FL/FR, FC + surround/back pair)",
+    "7.0": "7.0 Surround (FL/FR, FC + surround/rear pairs)",
+    "annex-v-5.1": "5.1 Surround — CTA-861.7 Annex V (bit 11 LS/RS, 0x0807)",
+    "annex-v-7.1": "7.1 Surround — CTA-861.7 Annex V (bit 11 LS/RS, 0x080F)",
 }
 
 # CTA-861.7 Table 42. Location IDs name individual speakers, independently

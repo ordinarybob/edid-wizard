@@ -392,9 +392,9 @@ def test_displayid_native_gamma_tracks_each_unresolved_combination():
     # Raw imports can repeat a code even though the typed editor requires distinct entries.
     repeated = _record(0x26, bytes(8) + b"\x02\x67\x67")
     duplicate = _declaration_source(_section(repeated, following=1), _section(params, product=0))
-    issue = prefix + " for combination 0x67"
-    assert declaration_issues(parse_edid(duplicate)).count(issue) == 2
-    _reject_new(source, duplicate, issue)
+    issue_prefix = prefix + " for combination 0x67"
+    assert sum(item.startswith(issue_prefix) for item in declaration_issues(parse_edid(duplicate))) == 2
+    _reject_new(source, duplicate, issue_prefix)
     validate_candidate(duplicate, source)
 
 

@@ -75,11 +75,16 @@ def test_infoframes_preserve_processing_vendor_bytes_and_multiplicity(lg_g4, cha
 def test_cta_audio_requires_playable_descriptors_outside_drafts(lg_g4, nested, valid, invalid, reason):
     source = _edid(lg_g4, "83 0f 00 00 23 " + valid, nested=nested)
     broken = _edid(lg_g4, "83 0f 00 00 23 " + invalid, nested=nested)
+    from edid_wizard.validation import validate_export_report
+
     validate_candidate(source.raw, source.raw)
     with pytest.raises(ValueError, match=reason):
         validated_document(broken.raw)
+    # D3.3: untouched factory audio quirk stays exportable with advisory; introducing it blocks.
+    rep = validate_export_report(broken.raw, broken.raw)
+    assert rep.ok and any(i.code == "cta_audio_link_issue" for i in rep.warnings)
     with pytest.raises(ValueError, match=reason):
-        validate_export(broken.raw, broken.raw)
+        validate_export(source.raw, broken.raw)
     with pytest.raises(ValueError, match=reason):
         validate_candidate(source.raw, broken.raw)
     review = review_document(source.raw, broken.raw)

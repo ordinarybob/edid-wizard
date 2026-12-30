@@ -320,13 +320,13 @@ def test_truncated_hdmi_3d_mask_cannot_consume_the_next_video_block(wire, data):
     assert valid.cta.cta_3d_structures[0].vic_index == 0
     malformed = panel(wire, data)
     cta = malformed.cta
-    assert "HDMI VSDB 3D_MASK truncated" in cta.parse_warnings
+    assert "HDMI VSDB 3D video mode mask is truncated (need 2 bytes)" in cta.parse_warnings
     assert cta.hdmi_vsdb.three_d_structures_all == 0x40 and cta.hdmi_vsdb.three_d_mask is None
     assert not cta.cta_3d_structures and [v.vic for v in cta.video_data_block] == [16, 31]
-    with pytest.raises(ValueError, match="3D_MASK truncated"):
+    with pytest.raises(ValueError, match="3D video mode mask is truncated"):
         validate_draft(malformed.raw)
     for check in (validate_export, validate_candidate):
-        with pytest.raises(ValueError, match="3D_MASK truncated"):
+        with pytest.raises(ValueError, match="3D video mode mask is truncated"):
             check(valid.raw, malformed.raw)
 
 
@@ -771,7 +771,7 @@ def test_multichannel_links_and_room_configuration(lg_g4):
     )
     assert edid.cta.records[-1].payload == bytes.fromhex("13 e1 01 00 00 10 10 08 b0 20 00")
     assert edid.cta.room_configuration.display_position == (-1.25, 0.5, 0)
-    with pytest.raises(ValueError, match="SLD"):
+    with pytest.raises(ValueError, match="Speaker Location Data"):
         validate_audio_links(edid)
     edid = set_speaker_locations(edid, [(0, 0, True, None), (1, 1, True, (-0.5, 1, 0.25))])
     assert edid.cta.records[-1].payload == bytes.fromhex("14 20 00 61 01 e0 40 10")
@@ -891,7 +891,7 @@ def test_cta_embedded_timing_vectors(lg_g4):
     assert set_cta_type7(result, h_active=5120).raw == result.raw
     assert set_cta_type8(result, [72]).raw == result.raw
     assert set_cta_type10(result, index=0, method="cvt-rb3").raw == result.raw
-    updated = set_cta_type7(result, ycbcr420=True, dsc_passthrough=True, pixel_clock_khz=693265)
+    updated = set_cta_type7(result, ycbcr420=True, dsc_passthrough=True, pixel_clock_khz=693265, allow_unassigned=True)
     assert _db(updated)[:7] == bytes.fromhex("f6 22 0a 10 94 0a 80")
     assert updated.cta.displayid_timings[0].dsc_passthrough
     assert updated.cta.displayid_timings[0].ycbcr420

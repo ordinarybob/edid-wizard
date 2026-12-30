@@ -273,7 +273,7 @@ def _check_displayid_clock(
         t = calculate(width, height, refresh)
         assert t.pixel_clock_khz == clock_khz
         return t
-    with pytest.raises(ValueError, match=r"^pixel_clock_khz .*16777216$"):
+    with pytest.raises(ValueError, match=r"pixel_clock_khz.*16777216$"):
         calculate(width, height, refresh)
     t = calculate_timing(width, height, refresh, method=method, clock_step_khz=10)
     assert t.pixel_clock_khz == (clock_khz + 5) // 10 * 10

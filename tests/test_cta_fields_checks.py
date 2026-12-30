@@ -112,8 +112,10 @@ def test_padded_420_map_and_native_marker_survive_repeat_edits():
         cta.set_y420_video_modes(src, [97], native_vics=[4])
     with pytest.raises(ValueError, match="Duplicate SVD position"):
         cta.set_y420_capability_map(src, [1, 1])
-    with pytest.raises(ValueError, match="no partial map"):
-        cta.set_y420_capability_map(src, [1], all_modes=True)
+    # D2.23: all_modes=True supersedes any leftover partial svd_indices list.
+    assert cta.set_y420_capability_map(src, [1], all_modes=True).raw == cta.set_y420_capability_map(
+        src, None, all_modes=True
+    ).raw
 
 
 def test_invalid_420_map_cannot_grant_a_new_mode_an_orphaned_bit():

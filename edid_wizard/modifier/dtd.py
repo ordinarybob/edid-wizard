@@ -22,7 +22,7 @@ from ..layout import (
 from ..parser.base import _parse_detailed_timing
 from ..parser.models import CtaBlock, DetailedTiming, VtbBlock
 from ..timing import calculate_timing
-from ._common import EdidData, find_cta_block_index, rebind, replace_extension
+from ._common import EdidData, find_cta_block_index, format_choices, rebind, replace_extension
 from ._cta_records import rewrite_collections
 from ._cta_video import _reference
 from ._descriptors import (
@@ -115,9 +115,15 @@ def _validated(t: DetailedTiming) -> bytes:
     if min(t.h_active, t.v_active, t.h_sync_width, t.v_sync_width) <= 0:
         raise ValueError("Active dimensions and sync widths must be positive")
     if t.h_front_porch + t.h_sync_width > t.h_blanking:
-        raise ValueError("Horizontal front porch plus sync width exceeds horizontal blanking")
+        raise ValueError(
+            f"Horizontal front porch ({t.h_front_porch}) + sync width ({t.h_sync_width}) = "
+            f"{t.h_front_porch + t.h_sync_width} exceeds horizontal blanking ({t.h_blanking})"
+        )
     if t.v_front_porch + t.v_sync_width > t.v_blanking:
-        raise ValueError("Vertical front porch plus sync width exceeds vertical blanking")
+        raise ValueError(
+            f"Vertical front porch ({t.v_front_porch}) + sync width ({t.v_sync_width}) = "
+            f"{t.v_front_porch + t.v_sync_width} exceeds vertical blanking ({t.v_blanking})"
+        )
     if bool(t.h_image_size_mm) != bool(t.v_image_size_mm):
         raise ValueError("Set both image dimensions, or use zero for both to clear them")
     return raw
@@ -185,12 +191,18 @@ def _write_list(edid: EdidData, block: int, timings: list[bytes], *, fixed: bool
         rows = [next(values) if is_timing(row) else row for row in rows]
     elif block == 0:
         if not timings and (edid.base.edid_revision >= 3 or edid.base.raw[24] & 2):
-            raise ValueError("The first base descriptor must contain a preferred timing")
+            raise ValueError(
+                "The first base descriptor must contain a preferred timing. "
+                "Replace this timing instead of removing it, or promote another timing to slot 1 first."
+            )
         # Retain display descriptors in their existing slots unless insertion
         # needs one of those slots to keep all detailed timings at the front.
         metadata = [(i, r) for i, r in enumerate(rows) if not is_timing(r) and not is_padding(r)]
         if len(timings) + len(metadata) > 4:
-            raise ValueError("No empty descriptor slot available in the base block")
+            raise ValueError(
+                "No empty descriptor slot available in the base block "
+                "(all 4 slots are occupied; remove a descriptor or add this timing in a CTA or DisplayID extension)"
+            )
         rows = timings + [DUMMY] * (4 - len(timings))
         pos = len(timings)
         for n, (i, row) in enumerate(metadata):
@@ -207,13 +219,23 @@ def _write_list(edid: EdidData, block: int, timings: list[bytes], *, fixed: bool
     raw = ext.raw
     if raw[1] == 3:
         records = [r.wire for r in cta_records(raw)]
-        if sum(map(len, records)) + 18 * len(rows) > 123:
-            raise ValueError("No room for another DTD in CTA block")
+        used = sum(map(len, records))
+        needed = used + 18 * len(rows)
+        if needed > 123:
+            raise ValueError(
+                f"No room for another DTD in CTA block (extension {block}): "
+                f"need {needed} bytes, limit 123 bytes ({needed - 123} bytes over). "
+                "Remove a record or move this timing to another extension or DisplayID."
+            )
         updated = pack_cta(raw, records, rows)
     elif raw[1] in (1, 2):
         pos = cta_start(raw)
         if pos + len(rows) * 18 > 127:
-            raise ValueError("No room for another DTD in CTA block")
+            raise ValueError(
+                f"No room for another DTD in CTA block (extension {block}): "
+                f"need {len(rows) * 18} bytes, only {max(0, 127 - pos)} bytes free. "
+                "Remove a timing or move it to another extension."
+            )
         updated = checksum_block((raw[:2] + bytes([pos]) + raw[3:pos] + b"".join(rows)).ljust(128, b"\0"))
     else:
         raise ValueError(f"Unsupported CTA revision {raw[1]}")
@@ -437,7 +459,9 @@ def move_detailed_timing(
             # the parser would choose after saving and reopening this file.
             matches = [e.index for e in edid.extensions if e.tag == 2]
             if len(matches) > 1:
-                raise ValueError(f"Choose destination_extension_index from the physical CTA blocks {matches}")
+                raise ValueError(
+                    f"Choose destination_extension_index from the physical CTA blocks: {format_choices(matches)}"
+                )
             if matches:
                 destination_extension_index = matches[0]
         dest = _location(edid, dest_target, destination_extension_index)

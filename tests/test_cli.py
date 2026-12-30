@@ -3131,12 +3131,12 @@ class TestStage2CliClarity:
         text_out = capsys.readouterr().out
         assert "unavailable" in text_out
         assert "Warning: card0-HDMI-A-1: link summary unavailable" in text_out
-        assert "Conflicting FORUM" in text_out
+        assert "Conflicting HDMI Forum" in text_out
 
         assert cmd_status(argparse.Namespace(command="status", drm_base="/mock", json=True)) == 0
         row = json.loads(capsys.readouterr().out)["connectors"][0]
         assert (row["HDMI"], row["FRL"], row["VRR"], row["DSC"]) == ("?", "?", "?", "?")
-        assert "Conflicting FORUM" in row["link_error"]
+        assert "Conflicting HDMI Forum" in row["link_error"]
 
     def test_lockdown_error_respects_steamos_and_handles_lockdown_active_error(self, monkeypatch, caplog):
         import errno

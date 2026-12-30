@@ -215,3 +215,13 @@ def test_extended_card_selector_conflict(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="card192-DP-10"):
         check_firmware_selector("card0-DP-1")
     check_firmware_selector("card192-DP-10")
+
+
+@pytest.mark.parametrize("bad", ("HDMI-A-1", "card0-HDMI-A-1\n"))
+def test_invalid_connector_errors_include_examples_and_list_hint(bad):
+    with pytest.raises(ValueError) as exc_info:
+        validate_connector(bad)
+    message = str(exc_info.value)
+    assert "card0-HDMI-A-1" in message
+    assert "card1-HDMI-A-1" in message
+    assert "edid-wizard list" in message

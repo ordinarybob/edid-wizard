@@ -15,7 +15,7 @@ from fractions import Fraction
 from typing import Any
 
 from ._invariants import validate_complete_edid
-from .diagnostics import compare_observations, observations
+from .diagnostics import assess_signal_stress, classified_observations, compare_observations, observations
 from .format import (
     _audio_codec_name,
     _vision_v1_note,
@@ -47,7 +47,7 @@ from .modifier.base import CRU_ESTABLISHED_TIMINGS, _property_payload, _timing_l
 from .modifier.blocks import EXTENSION_KINDS
 from .modifier.dispatch import _select, apply_modification_from_op, iter_modifier_specs
 from .modifier.displayid import _timing_insertion
-from .modifier.program import _check_cru_size, _program_signal, _timing_source, program_timing
+from .modifier.program import plan_timing, program_timing
 from .parser import (
     AUDIO_EXTENSION_NAMES,
     AUDIO_FORMAT_NAMES,
@@ -78,9 +78,10 @@ from .validation import (
     FRL_GBPS,
     drm_inferred_modes,
     link_limits,
-    validate_candidate,
-    validate_draft,
+    validate_candidate_report,
+    validate_draft_report,
     validate_export,
+    validate_export_report,
 )
 from .video_formats import video_format_catalog
 
@@ -159,13 +160,107 @@ def _preview_signal(t: TimingParams, kind: int) -> dict[str, Any]:
     return result
 
 
+def _resolve_displayid_preview_meta(
+    source_edid: EdidData,
+    planned_edid: EdidData,
+    extension_index: int | None,
+    *,
+    created_displayid: bool,
+    old: DisplayIdTiming | None,
+    p: Mapping[str, Any],
+    kind: int,
+    t: TimingParams,
+) -> tuple[int, bool, bool, int]:
+    """Return (revision, preferred, ycbcr420, aspect_code) for a DisplayID preview."""
+    grid = t.h_active, t.v_active
+    if old is not None:
+        raw_pref = p.get("preferred")
+        raw_y420 = p.get("ycbcr420")
+        preferred = old.preferred if raw_pref is None else raw_pref
+        y420 = old.ycbcr420 if raw_y420 is None else raw_y420
+        aspect = old.aspect_code if (old.h_active, old.v_active) == grid else displayid_aspect_code(*grid)
+        revision = old.revision
+        if kind == 7 and p.get("record_index") is None:
+            if preferred and y420:
+                raise ValueError(
+                    "Cannot enable both preferred and YCbCr 4:2:0 on the same Type VII timing revision"
+                )
+            if revision < 2 and raw_y420 is True and not preferred:
+                revision = 2
+            elif revision >= 2 and raw_pref is True and not y420:
+                revision = 0
+    else:
+        did_edid = planned_edid
+        if extension_index is not None and did_edid.displayid_index != extension_index:
+            did_edid = did_edid.with_extension(extension_index)
+        after_did = did_edid.displayid
+        before_did = (
+            source_edid.displayid
+            if extension_index is None or source_edid.displayid_index == extension_index
+            else None
+        )
+        # Support both pre-insertion and post-insertion PlannedTiming.edid contracts.
+        before_rows = before_did.timings if (before_did is not None and not created_displayid) else []
+        after_rows = after_did.timings if after_did is not None else []
+        if len(after_rows) == len(before_rows) + 1:
+            inserted = after_rows[-1]
+            for prev_row, cur_row in zip(before_rows, after_rows, strict=False):
+                if (
+                    prev_row.timing_type != cur_row.timing_type
+                    or prev_row.revision != cur_row.revision
+                    or prev_row.h_active != cur_row.h_active
+                    or prev_row.v_active != cur_row.v_active
+                    or prev_row.pixel_clock_khz != cur_row.pixel_clock_khz
+                    or prev_row.preferred != cur_row.preferred
+                    or prev_row.ycbcr420 != cur_row.ycbcr420
+                    or prev_row.stereo != cur_row.stereo
+                    or prev_row.aspect_code != cur_row.aspect_code
+                ):
+                    inserted = cur_row
+                    break
+            return inserted.revision, inserted.preferred, inserted.ycbcr420, inserted.aspect_code
+        preferred = bool(p["preferred"]) if "preferred" in p else False
+        y420 = bool(p["ycbcr420"]) if "ycbcr420" in p else False
+        _, _, _, flags = _timing_insertion(
+            _DisplayIdSection(did_edid), index=p.get("position"), record_index=p.get("record_index"),
+            create=p.get("create", False), preferred=preferred, ycbcr420=y420,
+            cru_type_i=p.get("cru_type_i", False),
+        )
+        revision = flags & 7
+        aspect = displayid_aspect_code(*grid)
+    if preferred and revision >= 2:
+        raise ValueError(
+            f"Preferred flag cannot be set on DisplayID timing revision {revision} (requires revision 0 or 1)"
+        )
+    if y420 and (kind != 7 or revision < 2):
+        kind_label = "I" if kind == 1 else "VII"
+        raise ValueError(
+            f"YCbCr 4:2:0 flag requires a DisplayID Type VII timing at revision 2 or newer "
+            f"(got Type {kind_label} revision {revision})"
+        )
+    return revision, preferred, y420, aspect
+
+
 def preview_timing(raw: bytes, operation: dict[str, Any]) -> dict[str, Any]:
     """Calculate an uncommitted signal. Never edit the document or issue an approval."""
     if operation.get("type") == "cru_starting_timing":
         p = operation.get("params")
-        if (set(operation) != {"type", "params"} or not isinstance(p, dict) or set(p) != {"target"}
-                or p["target"] not in ("base", "cta", "vtb", "displayid")):
-            raise ValueError("A CRU starting timing needs only a target timing list")
+        if set(operation) != {"type", "params"}:
+            extra = sorted(set(operation) - {"type", "params"})
+            raise ValueError(
+                "A CRU starting timing preview accepts only type and params for the target timing list "
+                f"(unexpected: {', '.join(extra)})"
+            )
+        if not isinstance(p, dict) or set(p) != {"target"}:
+            raise ValueError(
+                "A CRU starting timing preview needs params containing only 'target' "
+                "for the target timing list (base, cta, vtb, or displayid)"
+            )
+        if p["target"] not in ("base", "cta", "vtb", "displayid"):
+            raise ValueError(
+                f"Unknown target timing list {p['target']!r} for CRU starting timing preview; "
+                "choose base, cta, vtb, or displayid"
+            )
         validate_complete_edid(raw)
         base = parse_edid(raw).base
         first = base.detailed_timings[0] if base.detailed_timings else None
@@ -178,74 +273,74 @@ def preview_timing(raw: bytes, operation: dict[str, Any]) -> dict[str, Any]:
             scale = 2_000_000 if t.interlaced else 1_000_000
             result["edit_refresh_hz"] = (t.pixel_clock_khz * scale // (t.h_total * t.v_total)) / 1000
         return result
-    if (operation.get("type") != "program_timing" or not isinstance(operation.get("params"), dict)
-            or operation.keys() - {"type", "params", "extension"}):
-        raise ValueError("A preview requires one program_timing operation")
+    if operation.get("type") != "program_timing":
+        raise ValueError(
+            f"Timing preview supports only a custom resolution timing calculation, got {operation.get('type')!r}"
+        )
+    if not isinstance(operation.get("params"), dict):
+        raise ValueError("Timing preview 'params' must be a JSON object")
+    extra_op = sorted(operation.keys() - {"type", "params", "extension"})
+    if extra_op:
+        raise ValueError(
+            f"Unexpected timing preview field(s) for program_timing: {', '.join(extra_op)}. "
+            "Allowed fields are: type, params, extension"
+        )
     if "extension" in operation and type(operation["extension"]) is not int:
-        raise ValueError("An extension must be a physical block number")
+        raise ValueError("Timing preview 'extension' must be a physical block number (integer)")
     validate_complete_edid(raw)
-    p = parameters(program_timing, operation["params"])
+    p = parameters(program_timing, operation["params"], label="Timing preview")
     edid = _select(parse_edid(raw), "timing", p, operation.get("extension"))
-    target, replace, record = p.get("target", "base"), p.get("replace_index"), p.get("record_index")
-    _check_cru_size(target, p.get("cru_image_size", False), p.get("h_image_size_mm"), p.get("v_image_size_mm"))
-    if target not in ("base", "cta", "vtb", "displayid"):
-        raise ValueError("Choose a detailed timing list")
-    if p.get("cru_type_i") and not p.get("create"):
-        raise ValueError("CRU revision 1 requires a new Type I list")
-    if replace is not None and ("position" in p or p.get("create")):
-        raise ValueError("Choose insertion or replacement")
-    if p.get("create") and record is not None:
-        raise ValueError("Choose a new timing list or an existing record")
-    if target != "displayid" and (record is not None or p.get("create")):
-        raise ValueError("A timing record requires a DisplayID target")
-    edid, kind, previous = _timing_source(edid, target, p.get("extension_index"), replace, record)
-    separate = target == "base" and edid.base.raw[18:20] == b"\x01\x04"
-    t, h_border, v_border = _program_signal(
-        kind, previous, p["width"], p["height"], p.get("refresh_hz"), method=p.get("method", "cvt-rb2"),
-        interlaced=p.get("interlaced", False), video_optimized=p.get("video_optimized", False),
-        manual=p.get("manual"), polarity=p.get("polarity"), clipboard=True,
-        cru_image_size=p.get("cru_image_size", False), h_rate_khz=p.get("h_rate_khz"),
-        pixel_clock_khz=p.get("pixel_clock_khz"), margins=p.get("margins", False), separate_borders=separate,
-        h_border=p.get("h_border"), v_border=p.get("v_border"),
-    )
+    planned = plan_timing(edid, **p, clipboard=True)
+    t = planned.timing
+    kind = planned.kind
+    previous = planned.previous
     result = _preview_signal(t, kind)
+    resolved_meta: dict[str, Any] = {
+        "resolved_target": planned.target,
+        "resolved_extension_index": planned.extension_index,
+        "resolved_method": planned.method,
+        "created_displayid": planned.created_displayid,
+        "constraint_issues": list(planned.constraint_issues),
+        "auto_notes": list(planned.auto_notes),
+    }
     if not kind:
-        if p.keys() & {"preferred", "ycbcr420", "stereo", "aspect_code"}:
-            raise ValueError("DisplayID flags do not apply to an EDID timing")
-        for field, value, maximum in (("h_border", h_border, 255), ("v_border", v_border, 255),
-                                      ("stereo_mode", p.get("stereo_mode"), 7)):
+        separate = planned.target == "base" and planned.edid.base.raw[18:20] == b"\x01\x04"
+        for field, value, maximum in (
+            ("h_border", planned.h_border, 255),
+            ("v_border", planned.v_border, 255),
+            ("stereo_mode", p.get("stereo_mode"), 7),
+        ):
             result[field] = integer(field, getattr(previous, field, 0) if value is None else value, 0, maximum)
         if separate and (result["h_border"] or result["v_border"]):
             # Keep preview and encoded EDID 1.4 totals identical, including inherited borders.
             ht = t.h_active + t.h_blanking + 2 * result["h_border"]
             vt = t.v_active + t.v_blanking + (4 if t.interlaced else 2) * result["v_border"]
             frame = t.pixel_clock_khz * 1000 / (ht * vt)
-            result.update(h_total=ht, frame_v_total=vt, h_rate_khz=t.pixel_clock_khz / ht,
-                          frame_rate=frame, refresh_rate=frame * (2 if t.interlaced else 1))
+            result.update(
+                h_total=ht, frame_v_total=vt, h_rate_khz=t.pixel_clock_khz / ht,
+                frame_rate=frame, refresh_rate=frame * (2 if t.interlaced else 1),
+            )
+        result.update(resolved_meta)
         return result
-    if p.keys() & {"h_border", "v_border", "stereo_mode", "h_image_size_mm", "v_image_size_mm"}:
-        raise ValueError("EDID descriptor fields do not apply to a DisplayID timing")
     old = previous if isinstance(previous, DisplayIdTiming) else None
-    preferred = p.get("preferred", bool(old and old.preferred))
-    y420 = p.get("ycbcr420", bool(old and old.ycbcr420))
-    if old:
-        revision = old.revision
-    else:
-        _, _, _, flags = _timing_insertion(
-            _DisplayIdSection(edid), index=p.get("position"), record_index=record,
-            create=p.get("create", False), preferred=preferred, ycbcr420=y420,
-            cru_type_i=p.get("cru_type_i", False),
-        )
-        revision = flags & 7
-    if (preferred and revision >= 2) or (y420 and (kind != 7 or revision < 2)):
-        raise ValueError("The selected timing revision cannot carry those flags")
-    grid = t.h_active, t.v_active
-    aspect = old.aspect_code if old and (old.h_active, old.v_active) == grid else displayid_aspect_code(*grid)
+    revision, preferred, y420, aspect = _resolve_displayid_preview_meta(
+        edid,
+        planned.edid,
+        planned.extension_index,
+        created_displayid=planned.created_displayid,
+        old=old,
+        p=p,
+        kind=kind,
+        t=t,
+    )
+    raw_stereo = p.get("stereo")
+    raw_aspect = p.get("aspect_code")
     result.update(
         timing_type=kind, revision=revision, preferred=preferred, ycbcr420=y420,
-        stereo=integer("stereo", p.get("stereo", old.stereo if old else 0), 0, 2),
-        aspect_code=integer("aspect_code", p.get("aspect_code", aspect), 0, 8),
+        stereo=integer("stereo", (old.stereo if old else 0) if raw_stereo is None else raw_stereo, 0, 2),
+        aspect_code=integer("aspect_code", aspect if raw_aspect is None else raw_aspect, 0, 8),
         h_blank=result.pop("h_blanking"), v_blank=result.pop("v_blanking"),
+        **resolved_meta,
     )
     return result
 
@@ -298,7 +393,7 @@ def _json_value(value: Any) -> Any:
             result.update(actual_refresh_hz=value.actual_refresh_hz)
         return result
     if isinstance(value, float) and not math.isfinite(value):
-        raise ValueError("Cannot represent a nonfinite display field")
+        raise ValueError(f"Cannot represent a nonfinite display field ({value!r})")
     return value
 
 
@@ -429,7 +524,7 @@ def inspect_document(
     limits = None
     drm_range = None
     try:
-        limits = _json_value(link_limits(edid))
+        limits = _json_value(link_limits(edid, strict=True))
         if band := drm_vrr_range(edid):
             drm_range = {"min_hz": band[0], "max_hz": band[1]}
     except ValueError as exc:
@@ -484,25 +579,30 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _number(token: str) -> float:
     value = float(token)
     if not math.isfinite(value):
-        raise ValueError("Expected a finite JSON number")
+        raise ValueError(f"Expected a finite JSON number, got {token!r}")
     return value
 
 
 def strict_json(text: str) -> Any:
     """Do not normalize duplicate fields, non-finite numbers or oversized plans."""
-    if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_PLAN_BYTES:
-        raise ValueError("Expected at most 1 MiB of UTF-8 JSON")
+    if not isinstance(text, str):
+        raise ValueError("Expected JSON text")
+    byte_count = len(text.encode("utf-8"))
+    if byte_count > MAX_PLAN_BYTES:
+        raise ValueError(
+            f"Expected at most 1 MiB ({MAX_PLAN_BYTES} bytes) of UTF-8 JSON, got {byte_count} bytes"
+        )
     try:
         return json.loads(text, parse_constant=_number, parse_float=_number, object_pairs_hook=_unique_keys)
     except RecursionError as exc:
-        raise ValueError("JSON nesting is too deep") from exc
+        raise ValueError("JSON nesting is too deep (simplify nested objects or arrays)") from exc
 
 
 def _operations(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list) or not all(isinstance(op, dict) for op in value):
-        raise ValueError("Expected an ordered list of operations")
+        raise ValueError("Expected an ordered list of operations (JSON array of operation objects)")
     if len(value) > MAX_OPERATIONS:
-        raise ValueError(f"Use at most {MAX_OPERATIONS} operations in one edit")
+        raise ValueError(f"Use at most {MAX_OPERATIONS} operations in one edit (got {len(value)})")
     return value
 
 
@@ -607,7 +707,11 @@ def edit_with_origins(
                 if original is not None or local:
                     baseline = original if original is not None else source
                     if bytes.fromhex(params["source"]) != baseline:
-                        raise ValueError("Reset only from the display or file opened for editing")
+                        raise ValueError(
+                            "Reset only from the display or file opened for editing. "
+                            "To bring settings or extensions from another file, use copy_resolutions or "
+                            "copy_extension instead."
+                        )
             if original is not None and reset and params["group"] == "extensions":
                 document = EditingDocument.track(updated)
                 from_original = True
@@ -683,33 +787,104 @@ def warning_groups(warnings: list[str], existing: set[str]) -> dict[str, list[st
     }
 
 
-def review_document(original: bytes, candidate: bytes) -> dict[str, Any]:
-    """Explain separate file and hardware checks without authorizing either."""
+def review_document(
+    original: bytes,
+    candidate: bytes,
+    *,
+    allow_trial_overrides: bool = False,
+) -> dict[str, Any]:
+    """Explain separate file, hardware, and signal-stress checks without authorizing either."""
+    draft_report = validate_draft_report(candidate, edited_from=original)
+    draft_issues = [issue.to_dict() for issue in draft_report.issues]
+    draft_active = (*draft_report.blocking, *draft_report.trial_confirmable)
+    draft = list(dict.fromkeys(issue.message for issue in draft_active))
+
     errors: list[str] = []
-    draft: list[str] = []
     activation: list[str] = []
     warnings: list[str] = []
     existing: set[str] = set()
-    try:
-        validate_draft(candidate, edited_from=original)
-    except ValueError as exc:
-        draft.append(str(exc))
+    export_issues: list[dict[str, object]] = []
+    activation_issues: list[dict[str, object]] = []
+    trial_confirmable_issues: list[dict[str, object]] = []
+    ok_for_supervised_trial = False
+    signal_stress: list[dict[str, str]] = []
+    signal_stress_errors: list[str] = []
+    signal_stress_warnings: list[str] = []
+    cat_obs: list[dict[str, object]] = []
     try:
         after, before = parse_edid(candidate), parse_edid(original)
-        warnings, existing = compare_observations(before, after)
-        warnings.extend(validate_export_with_advice(before, after))
     except ValueError as exc:
-        errors.append(str(exc))
-    if not errors:
-        try:
-            validate_candidate(original, candidate)
-        except ValueError as exc:
-            activation.append(str(exc))
+        msg = str(exc)
+        errors.append(msg)
+        export_issues.append({
+            "code": "parse_error",
+            "tier": "structural_integrity",
+            "scope": "export",
+            "message": msg,
+            "location": "",
+            "remediation": "",
+            "confirmable_for_trial": False,
+        })
+    else:
+        warnings, existing = compare_observations(before, after)
+        cat_obs = [issue.to_dict() for issue in classified_observations(after)]
+        stress_findings = assess_signal_stress(before, after)
+        signal_stress = [
+            {"severity": finding.severity, "code": finding.code, "message": finding.message}
+            for finding in stress_findings
+        ]
+        signal_stress_errors = [finding.message for finding in stress_findings if finding.severity == "error"]
+        signal_stress_warnings = [finding.message for finding in stress_findings if finding.severity != "error"]
+
+        export_report = validate_export_report(original, candidate, allow_trial_overrides=allow_trial_overrides)
+        export_issues = [issue.to_dict() for issue in export_report.issues]
+        export_active = (
+            export_report.blocking
+            if allow_trial_overrides
+            else (*export_report.blocking, *export_report.trial_confirmable)
+        )
+        errors = list(dict.fromkeys(issue.message for issue in export_active))
+        if not export_report.blocking:
+            warnings.extend(change_advice(before, after))
+            candidate_report = validate_candidate_report(
+                original, candidate, allow_trial_overrides=allow_trial_overrides,
+            )
+            activation_issues = [issue.to_dict() for issue in candidate_report.issues]
+            trial_confirmable_issues = [issue.to_dict() for issue in candidate_report.trial_confirmable]
+            ok_for_supervised_trial = candidate_report.ok_for_supervised_trial
+            cand_active = (
+                candidate_report.blocking
+                if allow_trial_overrides
+                else (*candidate_report.blocking, *candidate_report.trial_confirmable)
+            )
+            activation = list(dict.fromkeys(issue.message for issue in cand_active))
+            if not allow_trial_overrides:
+                for msg in signal_stress_errors:
+                    if msg not in activation:
+                        activation.append(msg)
+        else:
+            trial_confirmable_issues = [issue.to_dict() for issue in export_report.trial_confirmable]
+            ok_for_supervised_trial = False
+
     return {
         "sha256": hashlib.sha256(candidate).hexdigest(),
-        "original_sha256": hashlib.sha256(original).hexdigest(), "changed": candidate != original,
-        "can_draft": not draft, "draft_errors": draft,
-        "valid_export": not errors, "can_activate": not errors and not activation,
-        "errors": errors, "activation_errors": errors or activation,
-        "warnings": warnings, **warning_groups(warnings, existing),
+        "original_sha256": hashlib.sha256(original).hexdigest(),
+        "changed": candidate != original,
+        "can_draft": not draft,
+        "draft_errors": draft,
+        "valid_export": not errors,
+        "can_activate": not errors and not activation,
+        "errors": errors,
+        "activation_errors": errors or activation,
+        "warnings": warnings,
+        **warning_groups(warnings, existing),
+        "draft_issues": draft_issues,
+        "export_issues": export_issues,
+        "activation_issues": activation_issues,
+        "trial_confirmable_issues": trial_confirmable_issues,
+        "ok_for_supervised_trial": ok_for_supervised_trial,
+        "signal_stress": signal_stress,
+        "signal_stress_errors": signal_stress_errors,
+        "signal_stress_warnings": signal_stress_warnings,
+        "categorized_observations": cat_obs,
     }

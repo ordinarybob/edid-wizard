@@ -120,3 +120,122 @@ def test_removing_dtd_exposes_over_budget_linux_timing(standard):
     validate_export(original.raw, changed.raw)
     with pytest.raises(ValueError, match="New Linux timing .*HDMI link budget"):
         validate_candidate(original.raw, changed.raw)
+
+
+def test_d3_6_link_limits_resilient_to_dual_amd_vsdb_selector8_and_conflicts():
+    from edid_wizard.layout import encode_cta
+    from edid_wizard.validation import link_limits
+
+    # Dual AMD FreeSync VSDB v1 + v3 must not crash link_limits (keyed by version).
+    amd_v1 = bytes.fromhex("1a 00 00 01 01 30 90 00")
+    amd_v3 = bytes.fromhex("1a 00 00 03 41 28 90 42 c0 00 00 00 00 68 f1")
+    hdmi = bytes.fromhex("03 0c 00 10 00 00 44")
+    doc = _synthetic(_cta(encode_cta(3, hdmi).hex() + " " + encode_cta(3, amd_v1).hex() + " "
+                          + encode_cta(3, amd_v3).hex()))
+    lim = link_limits(doc)
+    assert (lim.amd_min, lim.amd_max) == (40, 360) and not lim.conflicts
+
+    # DSC slice selector 8 does not crash link_limits; recorded in selector_issues.
+    hf_sel8 = bytes.fromhex("d8 5d c4 01 78 80 60 00 00 00 80 68 05")
+    sel8_doc = _synthetic(_cta(encode_cta(3, hdmi).hex() + " " + encode_cta(3, hf_sel8).hex()))
+    sel8_lim = link_limits(sel8_doc)
+    assert any("selector 8" in msg for msg in sel8_lim.selector_issues)
+    assert sel8_lim.dsc_slices == 0
+
+    # Conflicting differing HF-VSDB blocks are recorded instead of throwing.
+    hf_a = bytes.fromhex("d8 5d c4 01 78 80 60")
+    hf_b = bytes.fromhex("d8 5d c4 01 78 80 40")
+    conf_doc = _synthetic(_cta(encode_cta(3, hdmi).hex() + " " + encode_cta(3, hf_a).hex() + " "
+                               + encode_cta(3, hf_b).hex()))
+    conf_lim = link_limits(conf_doc)
+    assert any("Conflicting HDMI Forum capability blocks" in msg for msg in conf_lim.conflicts)
+    assert "FORUM" not in conf_lim.conflicts[0]
+    # Unrelated gamma edit still passes export/activation when conflict is untouched.
+    gamma_cand = _alter(conf_doc.raw, 23, b"\x7a")
+    validate_export(conf_doc.raw, gamma_cand)
+    validate_candidate(conf_doc.raw, gamma_cand)
+
+
+def test_d3_11_12_byte_hf_vsdb_keeps_dsc_kib_none_and_allows_safe_reduction():
+    from edid_wizard.layout import encode_cta
+    from edid_wizard.validation import link_limits
+
+    hdmi = bytes.fromhex("03 0c 00 10 00 00 44")
+    # 12-byte HF-VSDB (byte 12 absent): dsc_kib must be None, not 0.
+    hf_12 = bytes.fromhex("d8 5d c4 01 78 80 60 00 00 00 88 54")
+    doc_12 = _synthetic(_cta(encode_cta(3, hdmi).hex() + " " + encode_cta(3, hf_12).hex()))
+    assert link_limits(doc_12).dsc_kib is None
+
+    # Safe DSC FRL reduction (3 -> 2 on FRL3 with VIC 118, which fails uncompressed FRL3) passes
+    # when retained DSC mode still fits; reducing below minimum (2 -> 1) still fails.
+    hf_frl3 = bytes.fromhex("d8 5d c4 01 78 80 30 00 00 00 88 35 07")
+    hf_frl2 = bytes.fromhex("d8 5d c4 01 78 80 30 00 00 00 88 25 07")
+    hf_frl1 = bytes.fromhex("d8 5d c4 01 78 80 30 00 00 00 88 15 07")
+    vic118 = encode_cta(2, b"\x76")
+    orig = _synthetic(_cta(vic118.hex() + " " + encode_cta(3, hdmi).hex() + " " + encode_cta(3, hf_frl3).hex()))
+    cand = _synthetic(_cta(vic118.hex() + " " + encode_cta(3, hdmi).hex() + " " + encode_cta(3, hf_frl2).hex()))
+    too_low = _synthetic(_cta(vic118.hex() + " " + encode_cta(3, hdmi).hex() + " " + encode_cta(3, hf_frl1).hex()))
+    validate_export(orig.raw, cand.raw)
+    validate_candidate(orig.raw, cand.raw)
+    with pytest.raises(ValueError, match="DSC FRL"):
+        validate_candidate(cand.raw, too_low.raw)
+
+
+def test_d3_1_d3_9_d3_15_frl_audio_blanking_and_dsc_diagnostics():
+    from edid_wizard.layout import encode_cta
+    from edid_wizard.validation import validate_export_report
+
+    # 3840x2160@144 CVT-RB2 (h_blank = 80, ~1306 MHz) on FRL6:
+    # audio-less passes; audio-capable fails with explicit blanking shortfall message.
+    hdmi = bytes.fromhex("03 0c 00 10 00 00 44")
+    hf_frl6 = bytes.fromhex("d8 5d c4 01 78 80 60 00 00 00 88 66 07")
+    rb2_4k144 = bytes.fromhex("9e ee 13 04 ff 0e 4f 00 07 80 1f 00 6f 08 42 00 02 00 04 00")
+    no_audio_orig = _synthetic(_cta(encode_cta(3, hdmi).hex() + " " + encode_cta(3, hf_frl6).hex()))
+    no_audio_cand = _synthetic(_cta(
+        encode_cta(3, hdmi).hex() + " " + encode_cta(3, hf_frl6).hex() + " "
+        + encode_cta(7, b"\x22\x02" + rb2_4k144).hex()
+    ))
+    no_audio_rep = validate_export_report(no_audio_orig.raw, no_audio_cand.raw)
+    assert not any(i.code == "hdmi_uncompressed_link_exceeded" for i in no_audio_rep.blocking)
+
+    # With Basic Audio declared (CTA flags byte 3 = 0x40), h_blank=80 < 96 fails with blanking reason.
+    audio_cta = bytearray(_cta(encode_cta(3, hdmi).hex() + " " + encode_cta(3, hf_frl6).hex()))
+    audio_cta[3] = 0x40
+    audio_orig = _synthetic(checksum_block(audio_cta))
+    audio_cand_cta = bytearray(_cta(
+        encode_cta(3, hdmi).hex() + " " + encode_cta(3, hf_frl6).hex() + " "
+        + encode_cta(7, b"\x22\x02" + rb2_4k144).hex()
+    ))
+    audio_cand_cta[3] = 0x40
+    audio_cand = _synthetic(checksum_block(audio_cand_cta))
+    audio_rep = validate_export_report(audio_orig.raw, audio_cand.raw)
+    assert any(
+        "uncompressed HDMI link budget" in i.message and "blanking" in i.message and "96" in i.message
+        for i in audio_rep.issues
+    )
+
+
+def test_d3_7_multi_issue_collection_and_d3_17_mdelta_and_bpc0():
+    from edid_wizard.layout import encode_cta
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
+    # D3.17: clearing MDelta while VRR is enabled warns instead of blocking.
+    offset = DISPLAY.index(bytes.fromhex("d8 5d c4"))
+    with_mdelta = _alter(DISPLAY, offset + 7, bytes([DISPLAY[offset + 7] | 0x20]))
+    without_mdelta = _alter(with_mdelta, offset + 7, bytes([with_mdelta[offset + 7] & ~0x20]))
+    rep = validate_candidate_report(with_mdelta, without_mdelta)
+    assert rep.ok and any(i.code == "hdmi_vrr_mdelta_cleared" for i in rep.warnings)
+
+    # D3.17: setting base byte 20 depth to 10-bit when original byte 20 depth is undefined (0)
+    # and CTA HDMI VSDB advertises DC_30bit passes with an advisory warning.
+    hdmi_dc30 = bytes.fromhex("03 0c 00 10 00 10 44")
+    orig_u = _alter(_synthetic(_cta(encode_cta(3, hdmi_dc30).hex())).raw, 20, b"\x82")
+    cand_10 = _alter(orig_u, 20, b"\xb2")
+    bpc_rep = validate_candidate_report(orig_u, cand_10)
+    assert bpc_rep.ok and any(i.code == "digital_bpc_from_extension" for i in bpc_rep.warnings)
+
+    # D3.7: validate_export_report collects multiple distinct issues in one pass.
+    bad_vrr = _alter(DISPLAY, offset + 8, b"\x30\x30")
+    bad_both = _alter(bad_vrr, offset + 4, b"\x14")
+    multi_rep = validate_export_report(DISPLAY, bad_both)
+    assert len(multi_rep.blocking) >= 2

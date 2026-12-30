@@ -13,6 +13,12 @@ _CONNECTOR_RE = re.compile(
 )
 
 
+_CONNECTOR_HINT = (
+    "(expected format like 'card0-HDMI-A-1' or 'card1-HDMI-A-1'; "
+    "run 'edid-wizard list' to see connectors)"
+)
+
+
 def validate_connector(connector: str) -> None:
     """Raise ValueError if connector is not a valid DRM connector name."""
     if not isinstance(connector, str):
@@ -26,13 +32,13 @@ def validate_connector(connector: str) -> None:
     # into a kernel cmdline).
     if any(c.isspace() for c in connector):
         raise ValueError(
-            f"Invalid connector name: {connector!r} (contains whitespace)"
+            f"Invalid connector name: {connector!r} (contains whitespace) {_CONNECTOR_HINT}"
         )
     # drm_drv.c allocates extended minors starting at 192. drm_connector.c
     # names each connector with a positive IDA index of type signed int.
     match = _CONNECTOR_RE.match(connector)
     if not match or int(match[1]) >= 1 << 20 or int(match[3]) >= 1 << 31:
-        raise ValueError(f"Invalid connector name: {connector!r}")
+        raise ValueError(f"Invalid connector name: {connector!r} {_CONNECTOR_HINT}")
 
 
 def extract_card_number(connector: str) -> str:

@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
-from ..parser.displayid import _RGB_DEPTHS, _YCC_DEPTHS
+from ..parser.displayid import _COLOR_SPACES, _EOTF_NAMES, _RGB_DEPTHS, _YCC_DEPTHS
 from ..parser.models import EdidData
+from ._common import format_choices
 from ._displayid_section import _bool, _flag, _integer, _reject, _required, _scaled, _Section
 
 # DisplayID 1.x stores the same three signal bits at different payload offsets.
@@ -15,7 +16,7 @@ _SIGNAL_BYTE = {1: 9, 11: 8}  # LVDS, proprietary digital
 
 def _version(name: str, value: str) -> int:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,2}\.[0-9]{1,2}", value):
-        raise ValueError(f"{name} must be a version such as 1.4")
+        raise ValueError(f"{name} must be formatted as major.minor such as 1.4 (each 0–15; got {value!r})")
     major, minor = map(int, value.split("."))
     return (_integer(name, major, 0, 15) << 4) | _integer(name, minor, 0, 15)
 
@@ -29,8 +30,11 @@ def _distinct(name: str, values: list[int]) -> None:
 
 def _depth_mask(name: str, values: list[int], allowed: tuple[int, ...], original: int) -> int:
     _distinct(name, values)
-    if not set(values).issubset(allowed):
-        raise ValueError(f"{name} depths must be selected from {allowed}")
+    invalid = [v for v in values if v not in allowed]
+    if invalid:
+        raise ValueError(
+            f"{name} depths ({format_choices(invalid)}) must be selected from {format_choices(allowed)} bpc"
+        )
     reserved = original & ~((1 << len(allowed)) - 1)
     return reserved | sum(1 << allowed.index(n) for n in values)
 
@@ -71,13 +75,20 @@ def set_displayid_interface(
         if minimum_420_khz is not None:
             _integer("minimum_420_khz", minimum_420_khz, 0, 74250 * 255)
             if minimum_420_khz % 74250:
-                raise ValueError("minimum_420_khz must be a multiple of 74250")
+                nearest = round(minimum_420_khz / 74250) * 74250
+                raise ValueError(
+                    f"minimum_420_khz ({minimum_420_khz} kHz) must be a multiple of 74250 kHz "
+                    f"(74.25 MHz steps; nearest valid value: {nearest} kHz)"
+                )
             data[4] = minimum_420_khz // 74250
         if (minimum_420_khz is not None or ycbcr420 is not None) and data[4] and not data[3] & 31:
-            raise ValueError("A 4:2:0 threshold requires a YCbCr 4:2:0 depth")
+            raise ValueError("A YCbCr 4:2:0 minimum pixel rate requires at least one YCbCr 4:2:0 bit depth")
         if audio_flags is not None:
             if _integer("audio_flags", audio_flags) & 31:
-                raise ValueError("audio_flags may only select 32, 44.1 and 48 kHz in bits 7 to 5")
+                raise ValueError(
+                    f"audio_flags (0x{audio_flags:02X}) may only use bit 7 (32 kHz / 0x80), "
+                    "bit 6 (44.1 kHz / 0x40), and bit 5 (48 kHz / 0x20); lower 5 bits must be zero"
+                )
             data[5] = (data[5] & 31) | audio_flags
         if color_eotf_flags is not None:
             data[6] = (data[6] & 128) | _integer("color_eotf_flags", color_eotf_flags, 0, 127)
@@ -85,7 +96,12 @@ def set_displayid_interface(
             _distinct("color_combinations", color_combinations)
             if len(color_combinations) > 7 or any(code < 0 or code >> 4 > 7 or code & 15 > 10
                                                   for code in color_combinations):
-                raise ValueError("Provide up to seven combinations of color spaces 0-7 and EOTFs 0-10")
+                spaces = format_choices(f"{i}={name}" for i, name in enumerate(_COLOR_SPACES))
+                eotfs = format_choices(f"{i}={name}" for i, name in enumerate(_EOTF_NAMES))
+                raise ValueError(
+                    f"Provide up to 7 color/EOTF combinations (got {len(color_combinations)}). "
+                    f"High nibble color space: {spaces}. Low nibble EOTF: {eotfs}."
+                )
             data[8] = len(color_combinations)
             data[9:] = bytes(color_combinations)
         if added and not any(data):
@@ -114,17 +130,33 @@ def set_displayid_interface(
             data[1] = _version("interface_version", interface_version)
         if protection is not None:
             _integer("protection", protection, 0, 3)
-            if protection and not 1 <= data[5] & 15 <= 3 and protection_version is None:
-                raise ValueError("Supply protection_version when enabling content protection")
+            if (
+                protection
+                and not 1 <= data[5] & 15 <= 3
+                and protection_version is None
+                and not 0 < data[6] < 0xFF
+            ):
+                raise ValueError(
+                    f"Supply protection_version (formatted like '1.4') when enabling content protection "
+                    f"(stored byte 0x{data[6]:02X} is unset or invalid)"
+                )
             data[5] = (data[5] & 240) | protection
         if protection_version is not None:
             if not 1 <= data[5] & 15 <= 3:
-                raise ValueError("protection_version requires a content protection scheme")
+                raise ValueError("protection_version requires an active content protection scheme (1–3)")
             data[6] = _version("protection_version", protection_version)
         if spread is not None:
             _integer("spread", spread, 0, 2)
-            if spread and data[7] >> 6 not in (1, 2) and spread_percent is None:
-                raise ValueError("Supply spread_percent when enabling spread spectrum")
+            if (
+                spread
+                and data[7] >> 6 not in (1, 2)
+                and spread_percent is None
+                and ((data[7] & 0x30) != 0 or (data[7] & 0x0F) == 0)
+            ):
+                raise ValueError(
+                    f"Supply spread_percent (0.1–1.5 in steps of 0.1) when enabling spread spectrum "
+                    f"(stored byte 0x{data[7]:02X} is unset or has reserved bits set)"
+                )
             data[7] = (data[7] & 63) | (spread << 6)
         if spread_percent is not None:
             if data[7] >> 6 not in (1, 2):
@@ -163,7 +195,7 @@ def set_displayid_range(
         if value is not None:
             _integer(name, value, clock_step, (1 << 24) * clock_step)
             if value % clock_step:
-                raise ValueError(f"{name} must use 10 kHz steps in DisplayID 1.x")
+                raise ValueError(f"{name} ({value} kHz) must use 10 kHz steps in DisplayID 1.x")
             data[pos:pos + 3] = (value // clock_step - 1).to_bytes(3, "little")
     if min_hz is not None:
         data[6 if v2 else 10] = _integer("min_hz", min_hz, 0 if v2 else 1, 255)
@@ -211,16 +243,86 @@ def _adaptive_descriptor(original: bytes, data: bytearray, minimum: int | None, 
     return bytes(data)
 
 
+def _sync_paired_rb3_timing(
+    result: EdidData, target_max_hz: int, old_max_hz: int | None, band_row: int, band_index: int,
+) -> EdidData:
+    """Add or update a CVT-RB3 Type X timing matching target_max_hz."""
+    from ._displayid_formula import set_displayid_formula
+
+    block = result.displayid
+    if block is None:
+        return result
+    rb3_timings = [
+        t for t in block.enumerated_timings
+        if t.timing_type == "Type X" and t.method == "cvt-rb3"
+    ]
+    if any(t.nominal_hz == target_max_hz for t in rb3_timings):
+        return result
+    other_maxima = {
+        b.max_hz for b in block.adaptive_sync
+        if not (b.record_index == band_row and b.slot == band_index)
+    }
+    if old_max_hz is not None and old_max_hz not in other_maxima:
+        replaceable = [t for t in rb3_timings if t.nominal_hz == old_max_hz]
+        if len(replaceable) == 1:
+            match = replaceable[0]
+            return set_displayid_formula(
+                result, 10, match.slot, refresh_hz=target_max_hz, record_index=match.record_index,
+            )
+    ref_width: int | None = None
+    ref_height: int | None = None
+    type_x_records = [i for i, r in enumerate(block.data_blocks) if r.tag == 0x2A]
+    if rb3_timings:
+        ref_width, ref_height = rb3_timings[0].h_active, rb3_timings[0].v_active
+    elif block.enumerated_timings:
+        for t in block.enumerated_timings:
+            if t.timing_type == "Type X":
+                ref_width, ref_height = t.h_active, t.v_active
+                break
+    if ref_width is None and block.timings:
+        ref_width, ref_height = block.timings[0].h_active, block.timings[0].v_active
+    if ref_width is None and result.base.detailed_timings:
+        base_t = result.base.detailed_timings[0]
+        ref_width, ref_height = base_t.h_active, base_t.frame_v_active
+    if ref_width is None or ref_height is None:
+        raise ValueError(
+            f"Cannot create paired CVT-RB3 Type X timing for {target_max_hz} Hz: "
+            "no existing timing found to determine width and height."
+        )
+    if ref_width % 8:
+        raise ValueError(
+            f"Cannot create paired CVT-RB3 Type X timing for {target_max_hz} Hz: "
+            f"reference width {ref_width} px is not a multiple of 8 pixels."
+        )
+    if type_x_records:
+        rec_idx = type_x_records[0]
+        slot_count = sum(1 for t in block.enumerated_timings if t.record_index == rec_idx)
+        return set_displayid_formula(
+            result, 10, slot_count, h_active=ref_width, v_active=ref_height,
+            refresh_hz=target_max_hz, method="cvt-rb3", record_index=rec_idx, create=True,
+        )
+    return set_displayid_formula(
+        result, 10, 0, h_active=ref_width, v_active=ref_height,
+        refresh_hz=target_max_hz, method="cvt-rb3", create=True,
+    )
+
+
 def set_displayid_adaptive_sync(
     edid: EdidData, index: int, *, min_hz: int | None = None, max_hz: int | None = None,
     native: bool | None = None, seamless: bool | None = None, adaptive_vtotal: bool | None = None,
     increase_ms: float | None = None, decrease_ms: float | None = None,
     increase_no_jitter: bool | None = None, decrease_no_jitter: bool | None = None,
-    record_index: int | None = None, create: bool = False,
+    record_index: int | None = None, create: bool = False, sync_rb3_timing: bool = False,
 ) -> EdidData:
-    """Change one Adaptive-Sync mode, or insert one at the selected local index."""
+    """Change one Adaptive-Sync mode, or insert one at the selected local index.
+
+    With sync_rb3_timing=True, add or update a paired CVT-RB3 Type X timing
+    matching the resulting max_hz so export validation passes in one step.
+    """
+    _bool("sync_rb3_timing", sync_rb3_timing)
     section = _Section(edid)
     row, items = section.descriptors(0x2B, record_index, index, create)
+    old_max_hz: int | None = None
     if create:
         _required(min_hz=min_hz, max_hz=max_hz)
         # DisplayID 2.1a Table 4-51 reserves every longer stride. We can
@@ -231,6 +333,7 @@ def set_displayid_adaptive_sync(
         data[0] = 16  # Do not claim seamless transitions unless requested.
     else:
         data = bytearray(items[index])
+        old_max_hz = data[3] + 1 + ((data[4] & 3) << 8)
     _flag(data, 0, native, 1, "native")
     _flag(data, 0, increase_no_jitter, 2, "increase_no_jitter")
     _flag(data, 0, adaptive_vtotal, 4, "adaptive_vtotal")
@@ -241,4 +344,8 @@ def set_displayid_adaptive_sync(
         if value is not None:
             data[pos] = _scaled(name, value, 4, 0, 255)
     items[index] = _adaptive_descriptor(items[index], data, min_hz, max_hz)
-    return section.write_descriptors(row, items)
+    target_max_hz = items[index][3] + 1 + ((items[index][4] & 3) << 8)
+    result = section.write_descriptors(row, items)
+    if sync_rb3_timing:
+        return _sync_paired_rb3_timing(result, target_max_hz, old_max_hz, row, index)
+    return result

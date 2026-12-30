@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from ..layout import checksum_block, vtb_sections
-from ._common import EdidData, rebuild_base_edid, replace_extension
+from ._common import DESCRIPTOR_TAG_NAMES, EdidData, format_choices, rebuild_base_edid, replace_extension
 
 DUMMY = b"\0\0\0\x10" + bytes(14)
 
@@ -50,11 +50,19 @@ class InvalidDescriptorHeader(ValueError):
 def matching_slots(slots: Sequence[bytes], tag: int, *, multiple: bool = False) -> list[int]:
     """Reject ambiguous singleton records and malformed headers before editing."""
     matches = [i for i, row in enumerate(slots) if not is_timing(row) and row[3] == tag]
+    label = DESCRIPTOR_TAG_NAMES.get(tag, f"descriptor 0x{tag:02X}")
     if not multiple and len(matches) > 1:
-        raise ValueError(f"Ambiguous base descriptor 0x{tag:02X} in slots {[i + 1 for i in matches]}")
+        slots_text = format_choices(i + 1 for i in matches)
+        raise ValueError(
+            f"Ambiguous base descriptor ({label}) in slots {slots_text}. "
+            "Remove duplicate descriptors before editing."
+        )
     for i in matches:
         if slots[i][2] or (tag != 0xFD and slots[i][4]):
-            raise InvalidDescriptorHeader(f"Invalid header in base descriptor slot {i + 1}.")
+            raise InvalidDescriptorHeader(
+                f"Invalid header in base descriptor slot {i + 1} ({label}). "
+                "In Four descriptor slots, remove that descriptor, then re-enter the valid rows."
+            )
     return matches
 
 
@@ -88,7 +96,10 @@ def replace_descriptors(edid: EdidData, tag: int, records: list[bytes], *, multi
         matches.extend(available[:len(records) - len(matches)])
         matches.sort()
     if len(matches) < len(records):
-        raise ValueError("No room for another base descriptor")
+        raise ValueError(
+            "No room for another base descriptor (all 4 slots are occupied). "
+            "Remove or replace an existing descriptor first."
+        )
     for j, index in enumerate(matches):
         slots[index] = records[j] if j < len(records) else DUMMY
     return write_slots(edid, slots)
@@ -98,7 +109,10 @@ def vtb_index(edid: EdidData, extension_index: int | None) -> int:
     if extension_index is None:
         indices = [e.index for e in edid.extensions if e.tag == 0x10]
         if len(indices) != 1:
-            raise ValueError("Choose one VTB-EXT extension by physical extension_index")
+            detail = f"found extensions {format_choices(indices)}" if indices else "none found"
+            raise ValueError(
+                f"Choose one VTB-EXT extension by physical extension_index ({detail})"
+            )
         extension_index = indices[0]
     ext = edid.extension(extension_index)
     if ext.tag != 0x10 or ext.error:
@@ -110,14 +124,22 @@ def write_vtb(edid: EdidData, index: int, section: int, records: Sequence[bytes]
     """Preserve every record outside the selected 18-, 3- or 2-byte section."""
     raw = edid.extension(index).raw
     sections = list(vtb_sections(raw))
-    if any(len(record) != (18, 3, 2)[section] for record in records):
-        raise ValueError("Wrong VTB timing record length")
+    expected_len = (18, 3, 2)[section]
+    if any(len(record) != expected_len for record in records):
+        raise ValueError(
+            f"Wrong VTB timing record length (expected {expected_len} bytes for "
+            f"{('detailed', 'CVT', 'standard')[section]} section)"
+        )
     if sections[section] == tuple(records):
         return edid
     sections[section] = tuple(records)
     data = b"".join(record for group in sections for record in group)
     if len(data) > 122:
-        raise ValueError("No room in the VTB-EXT timing area (122 bytes)")
+        raise ValueError(
+            f"No room in the VTB-EXT timing area (extension {index}): "
+            f"need {len(data)} bytes, only 122 bytes available ({len(data) - 122} bytes over). "
+            "Remove a timing or move it to another extension."
+        )
     payload = raw[:2] + bytes(map(len, sections)) + data
     return replace_extension(edid, index, checksum_block(payload.ljust(128, b"\0")))
 
@@ -128,6 +150,9 @@ def validate_vtb_links(edid: EdidData, *, allow_partial_base: bool = False) -> N
         if ext.tag != 0x10:
             continue
         if edid.base.edid_revision < 3:
-            raise ValueError("VTB-EXT requires EDID 1.3 or newer")
+            raise ValueError(f"VTB-EXT requires EDID 1.3 or newer (extension {ext.index})")
         if ext.raw[4] and len(edid.base.standard_timings) < 8 and not allow_partial_base:
-            raise ValueError("Fill all eight base standard timings or clear the VTB list first")
+            raise ValueError(
+                f"VTB-EXT (extension {ext.index}) has {ext.raw[4]} standard timing(s), so fill all eight "
+                f"base standard timings (currently {len(edid.base.standard_timings)}/8) or clear the VTB list first"
+            )

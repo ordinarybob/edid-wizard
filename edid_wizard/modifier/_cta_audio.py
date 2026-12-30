@@ -4,9 +4,19 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
+from dataclasses import replace
 
-from ..layout import collections
-from ..parser._common import AUDIO_CODEC_FLAGS, AUDIO_EXTENSION_NAMES, BIT_DEPTHS, SAMPLE_RATES_KHZ
+from ..layout import collections, cta_collection, cta_records, displayid_records
+from ..parser._common import (
+    AUDIO_CODEC_FLAGS,
+    AUDIO_EXTENSION_NAMES,
+    AUDIO_FORMAT_NAMES,
+    BIT_DEPTHS,
+    SAMPLE_RATES_KHZ,
+    SPEAKER_IDS,
+    SPEAKER_LAYOUT_LABELS,
+    SPEAKER_LAYOUTS,
+)
 from ..parser._cta_audio import (
     Hdmi3dFormat,
     audio_extension_issue,
@@ -19,6 +29,7 @@ from ..parser._cta_audio import (
     speaker_location_issues,
 )
 from ..parser.models import EdidData, ShortAudioDescriptor
+from ._common import format_choices
 from ._cta_records import (
     find_record,
     insert_item,
@@ -29,6 +40,62 @@ from ._cta_records import (
     write_record,
 )
 from ._descriptors import boolean, integer
+
+_SINGLE_SPEAKERS = frozenset({"lfe", "fc", "bc", "tpc", "tpfc", "lfe2", "tpbc", "btfc"})
+
+
+def _sad_codec_name(sad: ShortAudioDescriptor) -> str:
+    if sad.format_code == 15:
+        ext = sad.format_code_extension
+        return AUDIO_EXTENSION_NAMES.get(ext, f"extension {ext}") if ext is not None else "Extension"
+    return AUDIO_FORMAT_NAMES.get(sad.format_code, f"format {sad.format_code}")
+
+
+def _sad_label(sad: ShortAudioDescriptor, slot: int) -> str:
+    return f"CTA audio slot {slot} ({_sad_codec_name(sad)})"
+
+
+def _extension_choices() -> str:
+    return format_choices(f"{code} ({name})" for code, name in AUDIO_EXTENSION_NAMES.items())
+
+
+def _layout_channel_count(layout: str) -> int:
+    return sum(1 if name in _SINGLE_SPEAKERS else 2 for name in SPEAKER_LAYOUTS[layout])
+
+
+def _layouts_for_channels(channels: int) -> tuple[str, ...]:
+    return tuple(name for name in SPEAKER_LAYOUTS if _layout_channel_count(name) == channels)
+
+
+def _speaker_allocation_records(edid: EdidData) -> list[tuple[int, int | None, int, bytes]]:
+    found: list[tuple[int, int | None, int, bytes]] = []
+    for ext in edid.extensions:
+        if ext.tag == 2:
+            for rec_idx, r in enumerate(cta_records(ext.raw)):
+                if r.tag == 4:
+                    found.append((ext.index, None, rec_idx, r.payload))
+        elif ext.tag == 0x70:
+            for col_idx, child in enumerate(displayid_records(ext.raw)):
+                if child.tag != 0x81:
+                    continue
+                for rec_idx, r in enumerate(cta_collection(child.payload, 0, len(child.payload))):
+                    if r.tag == 4:
+                        found.append((ext.index, col_idx, rec_idx, r.payload))
+    return found
+
+
+def _format_speaker_id(speaker_id: int) -> str:
+    name = SPEAKER_IDS.get(speaker_id)
+    return f"speaker ID {speaker_id} ({name})" if name else f"speaker ID {speaker_id} (reserved)"
+
+
+def _reserved_byte_detail(original: bytes, visible: bytes) -> str:
+    parts = []
+    for offset, (raw_byte, clean_byte) in enumerate(zip(original, visible, strict=True)):
+        mask = raw_byte ^ clean_byte
+        if mask:
+            parts.append(f"byte offset {offset}, mask 0x{mask:02X}, value 0x{raw_byte:02X}")
+    return "; ".join(parts) if parts else "reserved bits differ"
 
 
 def _has_speaker_positions(payload: bytes) -> bool:
@@ -49,16 +116,16 @@ def validate_audio_links(edid: EdidData, *, draft: bool = False) -> None:
             if r.tag == 1:
                 if not p:
                     raise ValueError("Empty Audio Data Block")
-                for sad in parse_audio_data_block(p):
+                for slot, sad in enumerate(parse_audio_data_block(p), 1):
                     code, ext = sad.format_code, sad.format_code_extension
                     if code == 0 or (code == 15 and ext not in AUDIO_EXTENSION_NAMES):
                         continue  # Unknown layouts are compared byte-for-byte at delivery.
                     pcm = code == 1 or ext == 13
                     # Use decoded masks. LPCM 3D also stores channel bits in the rate byte.
                     if not draft and not sad.sample_rates_khz:
-                        raise ValueError(f"CTA audio descriptor {sad.raw.hex(' ')} needs at least one sample rate")
+                        raise ValueError(f"{_sad_label(sad, slot)} needs at least one sample rate")
                     if not draft and pcm and not sad.bit_depths:
-                        raise ValueError(f"CTA LPCM descriptor {sad.raw.hex(' ')} needs at least one bit depth")
+                        raise ValueError(f"{_sad_label(sad, slot)} needs at least one bit depth (16, 20, or 24)")
                     if pcm and sad.max_channels is not None and sad.max_channels > 2:
                         multichannel = True
             elif r.tag == 4:
@@ -82,7 +149,10 @@ def validate_audio_links(edid: EdidData, *, draft: bool = False) -> None:
     if rooms:
         room = rooms[0]
         if room.has_locations != bool(locations):
-            raise ValueError("Speaker locations must agree with the SLD flag in Room Configuration")
+            raise ValueError(
+                "Speaker locations must agree with has_locations (SLD, Speaker Location Data flag) "
+                "in Room Configuration"
+            )
         if room.display_position is not None and not room.has_locations:
             raise ValueError("A room display position requires speaker locations")
         if locations:
@@ -99,7 +169,8 @@ def _rates(sample_rates_khz: list[float]) -> int:
     mask = 0
     for rate in sample_rates_khz:
         if type(rate) not in (float, int) or rate not in SAMPLE_RATES_KHZ:
-            raise ValueError(f"Unsupported sample rate {rate} kHz, use {SAMPLE_RATES_KHZ}")
+            supported = format_choices(f"{r:g}" for r in SAMPLE_RATES_KHZ)
+            raise ValueError(f"Unsupported sample rate {rate} kHz; choose from {supported} kHz")
         mask |= 1 << SAMPLE_RATES_KHZ.index(rate)
     return mask
 
@@ -116,28 +187,38 @@ def _sad(
     ext = format_code_extension
     if code == 15:
         if type(ext) is not int or ext not in AUDIO_EXTENSION_NAMES:
-            raise ValueError(f"format_code_extension must be a defined CTA extension: {list(AUDIO_EXTENSION_NAMES)}")
+            raise ValueError(
+                f"format_code_extension must be a defined CTA extension: {_extension_choices()} (got {ext})"
+            )
     elif ext is not None:
-        raise ValueError("format_code_extension applies only to format 15")
+        codec = AUDIO_FORMAT_NAMES.get(code, f"format {code}")
+        raise ValueError(f"format_code_extension applies only to format 15 (Extension), not {codec} (code {code})")
     if codec_flags is not None:
         if profile is not None or format_flags is not None:
-            raise ValueError("Use codec_flags separately from profile and format_flags")
+            raise ValueError("Use codec_flags (codec flags) separately from profile and format-specific flags")
         options = AUDIO_CODEC_FLAGS.get(ext or 0)
         if not options or not isinstance(codec_flags, dict) or not codec_flags:
-            raise ValueError("This format needs a valid selection of codec_flags")
+            raise ValueError("This format needs a valid selection of codec flags")
         format_flags = (previous.format_flags or 0) if previous is not None else 0
         for key, enabled in codec_flags.items():
             if key not in options:
-                raise ValueError(f"Invalid codec flag {key!r}. Choose from {list(options)}")
+                raise ValueError(f"Invalid codec flag {key!r}. Choose from {format_choices(options)}")
             mask = options[key]
             format_flags = format_flags | mask if boolean(key, enabled) else format_flags & ~mask
     first = code << 3
     mask = _rates(rates)
     if ext in (11, 12, 14):
         if channels is not None:
-            raise ValueError("This audio coding extension has no channel count, use null for channels")
+            ext_name = AUDIO_EXTENSION_NAMES[ext]
+            raise ValueError(
+                f"{ext_name} (extension {ext}) has no channel count; leave channels unset/blank (null in JSON)"
+            )
         if ext == 11:
-            first |= integer("level", 0 if level is None else level, 0, 7)
+            lvl = 0 if level is None else level
+            preserved = previous is not None and previous.level == lvl and type(lvl) is int and 0 <= lvl <= 7
+            if not preserved:
+                integer("level", lvl, 0, 5)
+            first |= lvl
     else:
         limit = 32 if ext == 13 else 8
         if type(channels) is not int or not 1 <= channels <= limit:
@@ -148,20 +229,26 @@ def _sad(
             first |= (count & 8) << 4
             mask |= (count & 16) << 3
     if level is not None and ext != 11:
-        raise ValueError("level applies only to MPEG-H 3D Audio")
+        raise ValueError("Level applies only to MPEG-H 3D Audio (extension 11, valid levels 0–5)")
     pcm = code == 1 or ext == 13
     if bit_depths is not None and not pcm:
-        raise ValueError("bit_depths applies only to LPCM and LPCM 3D")
+        raise ValueError("Bit depths (bit_depths) apply only to LPCM and LPCM 3D Audio")
     if max_bitrate_kbps is not None and not 2 <= code <= 8:
-        raise ValueError("max_bitrate_kbps applies only to formats 2-8, use format_flags for codec-specific data")
+        raise ValueError(
+            "Maximum bitrate (max_bitrate_kbps) applies only to AC-3, MPEG-1, MP3, MPEG2, AAC LC, DTS, and ATRAC "
+            "(formats 2–8); use codec-specific flags for other codecs"
+        )
     if profile is not None and (code not in (14, 15) or pcm):
-        raise ValueError("profile applies only to WMA Pro and non-LPCM extended formats")
+        raise ValueError("Use profile only for WMA Pro (format 14) and non-LPCM audio coding extensions")
     if format_flags is not None and (code not in (9, 10, 11, 12, 13, 15) or pcm):
-        raise ValueError("format_flags requires a format-dependent third byte")
+        raise ValueError(
+            "Codec-specific flags (format_flags) apply only to One Bit Audio, Enhanced AC-3, DTS-HD, "
+            "MAT (TrueHD), DST, and non-LPCM audio coding extensions"
+        )
     if format_flags is not None and profile is not None:
-        raise ValueError("Use either profile or format_flags for this coding extension")
+        raise ValueError("Use either profile or codec-specific flags for this coding extension, not both")
     if profile is not None and (type(profile) is not int or not 0 <= profile <= 7):
-        raise ValueError("profile must be 0-7")
+        raise ValueError(f"profile must be 0-7, got {profile}")
     info = (ext or 0) << 3
     if pcm:
         if bit_depths is not None:
@@ -207,20 +294,48 @@ def _with_speaker_layout(
             raise ValueError("speaker_layout requires multichannel LPCM or LPCM 3D")
         return edid
 
-    allocations = (r.payload for group in collections(edid) for r in group if r.tag == 4)
+    alloc_records = _speaker_allocation_records(edid)
     if layout is None:
-        if not any(_has_speaker_positions(p) for p in allocations):
-            raise ValueError("Add a Speaker Allocation Data Block or select a matching layout for multichannel LPCM")
+        if not any(_has_speaker_positions(p) for _, _, _, p in alloc_records):
+            raise ValueError(
+                "Add a Speaker Allocation Data Block or select a matching speaker_layout for multichannel LPCM "
+                "(presets cover 4, 5, 6, 7, and 8 channels; for 3 or 9–32 channels add or edit Speaker Allocation "
+                "separately)"
+            )
         return edid
-    if next(allocations, None) is not None:
-        raise ValueError("A Speaker Allocation Data Block already exists. Edit it separately.")
-    presets = {6: ("5.1", "legacy-5.1"), 8: ("7.1", "legacy-7.1")}
-    if not isinstance(layout, str) or layout not in presets.get(channels, ()):
-        raise ValueError("speaker_layout must match six channels (5.1) or eight channels (7.1)")
+    matching = _layouts_for_channels(channels)
+    if not isinstance(layout, str) or layout not in matching:
+        if matching:
+            options = format_choices(f"{name} ({SPEAKER_LAYOUT_LABELS.get(name, name)})" for name in matching)
+            raise ValueError(f"speaker_layout {layout!r} does not match {channels} channels; choose from {options}")
+        raise ValueError(
+            f"No speaker_layout preset matches {channels} channels (presets cover 4, 5, 6, 7, and 8 channels). "
+            "Omit speaker_layout and add or edit a Speaker Allocation Data Block separately "
+            "(for 9–32 channels also configure Room Configuration / Speaker Locations)."
+        )
 
     from .cta import set_speaker_allocation
 
-    return set_speaker_allocation(edid, layout=layout)
+    if not alloc_records:
+        return set_speaker_allocation(edid, layout=layout)
+    if len(alloc_records) == 1 and alloc_records[0][3] == b"\x00\x00\x00":
+        ext_idx, col_idx, rec_idx, _ = alloc_records[0]
+        if ext_idx == edid.cta_index and col_idx == edid.cta_collection_index:
+            return set_speaker_allocation(edid, record_index=rec_idx, layout=layout)
+        old_cta, old_did, old_col = edid.cta_index, edid.displayid_index, edid.cta_collection_index
+        target = edid.with_extension(ext_idx) if col_idx is None else edid.with_cta_collection(ext_idx, col_idx)
+        updated = set_speaker_allocation(target, record_index=rec_idx, layout=layout)
+        result = replace(
+            updated, cta=None, cta_index=None, displayid=None, displayid_index=None, cta_collection_index=None,
+        )
+        if old_cta is not None:
+            result = result.with_extension(old_cta)
+        if old_col is not None and old_did is not None:
+            result = result.with_cta_collection(old_did, old_col)
+        elif old_did is not None:
+            result = result.with_extension(old_did)
+        return result
+    raise ValueError("A Speaker Allocation Data Block already exists. Edit it separately.")
 
 
 def add_audio_format(
@@ -309,30 +424,67 @@ def set_room_configuration(
     edid: EdidData, speaker_mask: int, *, speaker_count: int | None = None, has_locations: bool = False,
     maximum_dm: tuple[int, int, int] | None = None, display_position: tuple[float, float, float] | None = None,
     record_index: int | None = None,
+    locations: list[tuple[int, int, bool, tuple[float, float, float] | None]] | None = None,
+    clear_locations: bool = False,
 ) -> EdidData:
-    """Define room speaker positions and optional axis maxima in decimeters."""
+    """Define room speaker positions, axis maxima in decimeters, and optionally speaker locations atomically."""
     match = find_record(edid, 7, b"\x13", record_index)
-    flags = 32 if boolean("has_locations", has_locations) else 0
+    clear = boolean("clear_locations", clear_locations)
+    requested_locations = boolean("has_locations", has_locations)
+    if clear and locations is not None:
+        raise ValueError("Choose either locations or clear_locations, not both")
+    if clear and requested_locations:
+        raise ValueError("Cannot enable has_locations while setting clear_locations=True")
+    if locations is not None:
+        if not isinstance(locations, (list, tuple)):
+            raise ValueError("Expected a list of speaker locations")
+        if locations:
+            active_count = 0
+            for entry in locations:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 4:
+                    raise ValueError("A speaker location requires channel, speaker ID, active flag, and coordinates")
+                if boolean("active", entry[2]):
+                    active_count += 1
+            if speaker_count is None:
+                speaker_count = active_count
+            elif integer("speaker_count", speaker_count, 1, 32) != active_count:
+                raise ValueError(
+                    f"Room speaker count ({speaker_count}) must match the {active_count} active speaker location(s)"
+                )
+            requested_locations = True
+        else:
+            if requested_locations:
+                raise ValueError("Cannot enable has_locations with an empty locations list")
+            clear = True
+    flags = 32 if requested_locations else 0
     if speaker_count is not None:
         flags |= 64 | (integer("speaker_count", speaker_count, 1, 32) - 1)
-    elif has_locations:
-        raise ValueError("Speaker locations require a speaker count")
+    elif requested_locations:
+        raise ValueError("Speaker locations require a speaker count (1–32)")
     extra = b""
     if maximum_dm is not None:
         if not isinstance(maximum_dm, (tuple, list)) or len(maximum_dm) != 3:
             raise ValueError("Provide three coordinate maxima in decimeters")
         extra = bytes(integer("maximum_dm", v, 1, 255) for v in maximum_dm)
     if display_position is not None:
-        if not extra or not has_locations:
+        if not extra or not requested_locations:
             raise ValueError("A display position requires coordinate maxima and speaker locations")
         flags |= 128
         extra += _coordinate(display_position)
     mask = integer("speaker_mask", speaker_mask, 0, 0xFFFFFF)
     prior = int.from_bytes(match[1].payload[2:5], "little") if match else 0
-    if mask & ~prior & 0xF80000:
-        raise ValueError("Cannot add reserved Room Configuration speaker mask bits")
+    if added := mask & ~prior & 0xF80000:
+        raise ValueError(
+            f"Cannot add reserved Room Configuration speaker mask bits (0x{added:06X}); "
+            "valid positions use bits 0–18 (mask 0x07FFFF)"
+        )
     data = bytes([19, flags]) + mask.to_bytes(3, "little") + extra
-    return write_record(edid, match[0] if match else None, 7, data)
+    result = write_record(edid, match[0] if match else None, 7, data)
+    if clear:
+        result = set_speaker_locations(result, [])
+    elif locations is not None:
+        result = set_speaker_locations(result, list(locations))
+    return result
 
 
 def _restore_speaker_locations(previous: bytes, rows: list[bytes]) -> bytes:
@@ -355,8 +507,17 @@ def _restore_speaker_locations(previous: bytes, rows: list[bytes]) -> bytes:
             and len({original[i] for i in sources}) > 1
             and (len(rows) != len(original) or any(i not in sources for i in targets))
         ):
-            raise ValueError("Matching speaker rows have different reserved bits. "
-                             "Use Edit raw bytes to choose which row to keep.")
+            chan = key[0] & 0x1F
+            sid_label = _format_speaker_id(key[1] & 0x1F)
+            details = []
+            for raw_row in (original[i] for i in sources):
+                clean_row = bytes([raw_row[0] & 0x7F, raw_row[1] & 0x1F]) + raw_row[2:]
+                details.append(_reserved_byte_detail(raw_row, clean_row))
+            raise ValueError(
+                f"Matching speaker rows for channel {chan}, {sid_label} have different reserved bits "
+                f"({'; '.join(dict.fromkeys(details))}). Repair the record with edit_record in CLI plans "
+                "or Edit raw bytes (Expert → Extensions → CTA) to choose which row to keep."
+            )
         # Keep stationary rows first. A new twin must not claim their reserved bits.
         moved = (original[i] for i in sources if i not in targets)
         for index in targets:
@@ -418,8 +579,10 @@ def set_hdmi_audio(
     edid: EdidData, max_streams: int, *, non_mixed: bool = False,
     descriptors: list[tuple[Hdmi3dFormat, int, list[float], int]] | None = None,
     speaker_mask: int | None = None, layout: int | None = None, record_index: int | None = None,
+    clear_reserved_bits: bool = False,
 ) -> EdidData:
     """Set stream capacity. Omit descriptors to keep legacy rows or pass [] to clear them."""
+    clear_reserved = boolean("clear_reserved_bits", clear_reserved_bits)
     match = find_record(edid, 7, b"\x12", record_index)
     flags = integer("max_streams", max_streams, 1, 4) - 1
     if boolean("non_mixed", non_mixed):
@@ -450,17 +613,22 @@ def set_hdmi_audio(
         raise ValueError("A 3D speaker mask and layout require HDMI audio descriptors")
     elif previous:
         data.extend(previous if descriptors is None else b"\x00")
+    if clear_reserved and descriptors is None and len(data) > 2:
+        data[1:] = _hdmi_audio_fields(bytes(data[1:]))
     payload = bytes(data[1:])
     if match:
         original = match[1].payload[1:]
         visible = _hdmi_audio_fields(original)
         # The browser resubmits every visible row, even for a stream-only edit.
-        if payload == visible or (descriptors is None and payload[:1] == visible[:1]):
+        if not clear_reserved and (payload == visible or (descriptors is None and payload[:1] == visible[:1])):
             return edid
-        if original != visible:
+        if original != visible and not clear_reserved:
             field = "header" if original[:2] != visible[:2] else "descriptor or layout"
+            detail = _reserved_byte_detail(original, bytes(visible))
             raise ValueError(
-                f"Reserved HDMI audio {field} bits. Use Record… → Edit raw bytes to repair the entire record."
+                f"Reserved HDMI audio {field} bits ({detail}). Pass clear_reserved_bits=True to clear them, "
+                "or repair the entire record with edit_record in CLI plans or Edit raw bytes "
+                "(Expert → Extensions → CTA)."
             )
     if issue := hdmi_audio_issue(payload, parse_hdmi_audio(payload)):
         raise ValueError(issue)

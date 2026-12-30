@@ -270,12 +270,15 @@ def test_type10_rb2_keeps_invalid_slots_distinct(method, extra, last):
 
 @pytest.mark.parametrize("kwargs", [
     {"min_vblank_us": 320}, {"min_vblank_us": 495}, {"min_vblank_us": 300.0},
-    {"h_blank": 88}, {"early_vsync": True}, {"method": "cvt", "min_vblank_us": 300},
+    {"h_blank": 88}, {"early_vsync": True},
 ])
 def test_type10_rb2_rejects_unsupported_blanking_fields(kwargs):
     doc = _did(_record(0x2A, bytes.fromhex("027f0737043b")), version=0x20)
     with pytest.raises(ValueError):
         set_displayid_formula(doc, 10, 0, **kwargs)
+    # Switching formula ignores leftover kwargs from the previous formula (D2.27).
+    switched = set_displayid_formula(doc, 10, 0, method="cvt", min_vblank_us=300)
+    assert switched.displayid.enumerated_timings[0].method == "cvt"
 
 
 @pytest.mark.parametrize("horizontal", [80, 88, 136, 144, 152, 160, 168, 200])
@@ -293,7 +296,7 @@ def test_type10_rb3_negative_horizontal_deltas_and_both_vertical_time_bases(hori
     (3, {"h_active": 1921}), (3, {"h_active": 2056}), (3, {"refresh_hz": 129}), (3, {"aspect_code": 8}),
     (3, {"stereo": 0}), (3, {"method": "cvt-rb2"}), (5, {"method": "cvt"}), (5, {"interlaced": False}),
     (9, {"preferred": True}), (9, {"refresh_hz": 257}), (9, {"stereo": 3}), (9, {"method": "cvt-rb3"}),
-    (10, {"preferred": False}), (10, {"interlaced": True}), (10, {"method": "cvt", "early_vsync": True}),
+    (10, {"preferred": False}), (10, {"interlaced": True}),
     (10, {"min_vblank_us": 450}), (10, {"h_blank": 199}), (10, {"alternate_rate": True}),
     (10, {"min_vblank_us": 740}), (10, {"refresh_hz": 1025}), (10, {"refresh_hz": 0}), (10, {"ycbcr420": 1}),
 ])

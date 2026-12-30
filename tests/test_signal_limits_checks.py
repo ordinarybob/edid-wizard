@@ -91,7 +91,12 @@ def test_frequency_limit_is_inclusive_to_one_dtd_clock_step(span, edge, step, re
     source = signal(edge - step)
     validate_export(source, signal(edge))
     validate_candidate(source, signal(edge))
-    reject_both(source, signal(edge + step), reason)
+    if "pixel clock" in reason:
+        reject_both(source, signal(edge + step), reason)
+    else:
+        # D3.2: 1 DTD clock tick (10 kHz) is within nominal ±0.5 Hz/kHz; >0.5 Hz/kHz still blocks.
+        validate_candidate(source, signal(edge + step))
+        reject_both(source, signal(edge + (1500 if step > 0 else -1500)), reason)
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -109,8 +114,10 @@ def test_vfdb_partner_binds_new_scan_floor_in_both_preference_orders(nested):
     source = parse_edid(profile(24))
     with pytest.raises(ValueError, match="fixed timing at 59.94.*lower minimum"):
         set_vrr_goal(source, 60, 144)
-    reject_both(source.raw, profile(60), "59.940 Hz.*edited display range")
-    reject_both(profile(60, include=False), profile(60), "59.940 Hz.*outside vertical range")
+    # D3.2: 59.940 Hz matches nominal min_v=60; raising to 61 Hz still rejects it.
+    validate_candidate(source.raw, profile(60))
+    reject_both(source.raw, profile(61), "59.940 Hz.*edited display range")
+    reject_both(profile(61, include=False), profile(61), "59.940 Hz.*outside vertical range")
     narrowed = set_vrr_goal(source, 59, 144)
     assert narrowed.raw == profile(59)
     for check in (validate_export, validate_candidate):
@@ -125,7 +132,9 @@ def test_legacy_vertical_limit_saturates_at_the_proven_rate():
     # 800 x 525 totals at 260 Hz cannot be written as an EDID 1.3 range maximum.
     original = signal(109200)
     validate_candidate(original, signal(108780))  # 259 Hz is already covered.
-    reject_both(original, signal(109210), "vertical range 24–260")
+    # D3.2: 109,210 kHz (260.024 Hz) matches nominal 260 Hz; >0.5 Hz (109,420 kHz = 260.524 Hz) blocks.
+    validate_candidate(original, signal(109210))
+    reject_both(original, signal(109420), "vertical range 24–260")
     assert any("cannot encode a higher limit" in note for note in observations(parse_edid(original)))
 
 
@@ -214,7 +223,9 @@ def test_linux_clock_snap_is_not_an_explicit_hdmi_vrr_timing():
     assert any(s.hz == 120 for _, s in drm_mode_aliases(source, inventory(source)))
     with pytest.raises(ValueError, match="120 Hz exceeds the achievable 119"):
         set_vrr_goal(source, 48, 120)
-    reject_both(source.raw, set_vrr_range(source, 48, 120).raw, "120 Hz.*119 Hz")
+    # D3.13: 119.991 Hz rounds nominally to 120 Hz; 121 Hz is still unreachable.
+    validate_candidate(source.raw, set_vrr_range(source, 48, 120).raw)
+    reject_both(source.raw, set_vrr_range(source, 48, 121).raw, "121 Hz.*120 Hz")
 
 
 @pytest.mark.parametrize("video", ["41 3f e1 0f", "41 3f e2 0f 01", "e2 0e 3f"])
@@ -231,26 +242,41 @@ def test_hdmi_vrr_cannot_rely_on_low_clock_420(video):
 
 
 def test_hdmi_only_rejects_a_new_unusable_420_only_restriction():
-    # This editor only applies the 590 MHz floor to new HDMI restrictions.
+    # D3.16: 4:2:0-only below 590 MHz is a spec_profile warning rather than a hard blocker.
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
     full, half = "41 3f e1 0f", "e2 0e 3f"
     validate_candidate(edid(cta(full)), edid(cta(half)))
     legacy = "67 03 0c 00 10 00 00 44 "
     proposed = edid(cta(legacy + half))
     validate_draft(proposed)
     validate_candidate(proposed, proposed)
-    reject_both(edid(cta(legacy + full)), proposed, "HDMI 4:2:0-only.*590 MHz")
+    for report_fn in (validate_export_report, validate_candidate_report):
+        rep = report_fn(edid(cta(legacy + full)), proposed)
+        assert any(
+            i.tier == "spec_profile" and i.code == "hdmi_420_only_below_590mhz" and "590 MHz" in i.message
+            for i in rep.warnings
+        )
 
 
 def test_inherited_420_only_vic95_survives_unrelated_edit():
     # DRM HDMI test update v4 12/24. Preserve the 297 MHz VIC in the
     # published CTA block while removing an unrelated deep color flag.
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
     prefix = ("41 10 6c 03 0c 00 10 00 78 28 20 00 00 01 03 "
               "6d d8 5d c4 01 00 80 07 00 00 00 00 00 00 e2 00 ca")
     plain = edid(cta(prefix, 0xb1))
     raw = edid(cta(prefix + " e2 0e 5f", 0xb1))
     assert add_video_mode(parse_edid(plain), 95, y420_only=True).raw == raw
     validate_draft(raw)
-    reject_both(plain, raw, "HDMI 4:2:0-only VIC 95.*590 MHz")
+    # D3.16: 4:2:0-only VIC 95 emits spec_profile warning (still rejected if outside rangeless display modes).
+    for report_fn in (validate_export_report, validate_candidate_report):
+        rep = report_fn(plain, raw)
+        assert any(
+            i.tier == "spec_profile" and i.code == "hdmi_420_only_below_590mhz" and "VIC 95" in i.message
+            for i in rep.warnings
+        )
 
     edited = set_hdmi_deep_color(parse_edid(raw), dc_48bit=False)
     assert edited.raw == edid(cta(prefix.replace("78 28", "38 28") + " e2 0e 5f", 0xb1))
@@ -892,7 +918,9 @@ def test_dp_range_floor_includes_the_linux_fractional_partner(vic, rate, partner
     assert [s.pixel_clock_khz for _, s in variants] == [partner]
     with pytest.raises(ValueError, match="fixed timing.*lower minimum"):
         set_vrr_goal(source, rate, 144)
-    reject_both(source.raw, document(rate), "conflicts with the edited display range")
+    # D3.2: 59.940 Hz / 23.976 Hz match nominal min_v=60 / 24; rate+1 still blocks.
+    validate_candidate(source.raw, document(rate))
+    reject_both(source.raw, document(rate + 1), "conflicts with the edited display range")
     result = set_vrr_goal(source, rate - 1, 144)
     assert result.base.display_range_limits.min_v_rate_hz == rate - 1
     validate_candidate(source.raw, result.raw)
@@ -914,7 +942,9 @@ def test_horizontal_minimum_covers_the_lower_vic_clock():
     # VIC 4 uses 45 kHz with the integer clock, 44.955 kHz with its partner.
     original = edid(cta("41 04"), span=limits(h_low=40))
     validate_candidate(original, edid(cta("41 04"), span=limits(h_low=44)))
-    reject_both(original, edid(cta("41 04"), span=limits(h_low=45)), "edited display range")
+    # D3.2: 44.955 kHz matches nominal h_low=45; h_low=46 still blocks.
+    validate_candidate(original, edid(cta("41 04"), span=limits(h_low=45)))
+    reject_both(original, edid(cta("41 04"), span=limits(h_low=46)), "edited display range")
 
 
 @pytest.mark.parametrize(("video", "low", "h_low", "reason"), [
@@ -926,7 +956,9 @@ def test_new_cta_partner_must_fit_an_unchanged_scan_floor(video, low, h_low, rea
         span = limits(low=low - delta, high=high, h_low=h_low - delta, h_high=68, mhz=150)
         return edid(cta(records), span=span, continuous=True, interface=0x85)
 
-    reject_both(document(""), document(video), reason)
+    # D3.2: 23.976 Hz / 44.955 kHz match nominal 24 / 45; delta=-1 (25 / 46) still blocks.
+    validate_candidate(document("", 0), document(video, 0))
+    reject_both(document("", -1), document(video, -1), reason)
     validate_candidate(document("", 1), document(video, 1))
     # A pre-existing partner out of range does not prohibit a separate cap.
     validate_candidate(document(video), document(video, high=143))
@@ -936,10 +968,12 @@ def test_first_cta_can_expose_a_lower_partner_on_a_retained_dtd():
     def document(*extensions, low):
         return edid(*extensions, span=limits(low=low), interface=0x85)
 
+    # D3.2: 59.940 Hz matches nominal low=60; low=61 still blocks export and activation.
+    validate_export(document(low=60), document(cta(), low=60))
     with pytest.raises(ValueError, match="outside vertical range"):
-        validate_export(document(low=60), document(cta(), low=60))
+        validate_export(document(low=61), document(cta(), low=61))
     with pytest.raises(ValueError, match="original discrete display modes"):
-        validate_candidate(document(low=60), document(cta(), low=60))
+        validate_candidate(document(low=61), document(cta(), low=61))
     # If the pair fits, adding an empty CTA does not require a new listed mode.
     validate_candidate(document(low=59), document(cta(), low=59))
 
@@ -951,11 +985,12 @@ def test_first_cta_lower_partner_must_fit_the_static_displayid_floor(with_base_r
         span = limits(low=48, high=61, h_low=67, h_high=68, mhz=150) if with_base_range else None
         return edid(*extensions, static, span=span, continuous=with_base_range)
 
-    # FULL_HD runs at 60 Hz. The first CTA adds the 148352 kHz partner at 59.94 Hz.
-    source, added = document(60), document(60, cta())
+    # D3.2: 59.940 Hz matches nominal low=60; low=61 still blocks activation.
+    source, added = document(61), document(61, cta())
     validate_export(source, added)
-    with pytest.raises(ValueError, match=r"59\.940 Hz outside DisplayID timing ranges"):
+    with pytest.raises(ValueError, match=r"59\.940 Hz.*outside DisplayID timing ranges"):
         validate_candidate(source, added)
+    validate_candidate(document(60), document(60, cta()))
     validate_candidate(document(59), document(59, cta()))
     # An unrelated gamma edit preserves a pre-existing partner below the floor.
     validate_candidate(added, block(added[:23] + b"\x77" + added[24:127]) + added[128:])

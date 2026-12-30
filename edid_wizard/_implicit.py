@@ -66,14 +66,20 @@ def _gtf(
     c, m, secondary = 30, 300, False
     if curve is not None:
         if len(curve) != 7 or not any(curve[1:]):
-            raise ValueError("Invalid secondary GTF breakpoint")
+            raise ValueError(
+                f"Invalid secondary GTF breakpoint for {width}×{height} @ {rate} Hz "
+                f"(expected 7 bytes with nonzero parameters, got {curve.hex(' ')})"
+            )
         # Linux standard_timing_level needs a nonzero breakpoint for a 1.3
         # standard pair. The 1.4 and range-inference paths use the range flag.
         if (not legacy_pair or curve[1] != 0) and (line_hz + 500) // 1000 > 2 * curve[1]:
             c2, k, j2 = curve[2], curve[5], curve[6]
             slope = int.from_bytes(curve[3:5], "little")
             if not (c2 or j2):
-                raise ValueError("Invalid secondary GTF coefficients")
+                raise ValueError(
+                    f"Invalid secondary GTF coefficients for {width}×{height} @ {rate} Hz "
+                    "(both C and J are 0; set nonzero C or J or use the default GTF curve)"
+                )
             secondary = (c2, slope, k, j2) != (80, 600, 128, 40)
             # GTF 1.1 p.11 permits K=0, giving C'=J and M'=0. For C<J
             # drm_gtf_mode_complex truncates the signed quotient toward zero.
@@ -88,15 +94,25 @@ def _gtf(
         numerator &= 0xFFFFFFFF
     duty = c * 1000 - numerator // line_hz
     if not 0 < duty < 100_000:
-        raise ValueError("GTF does not produce a usable duty cycle")
+        raise ValueError(
+            f"GTF does not produce a usable duty cycle for {width}×{height} @ {rate} Hz "
+            f"(duty={duty / 1000:.3f}%, line_hz={line_hz / 1000:.2f} kHz). "
+            "Try CVT-RB or a lower refresh rate."
+        )
     blank = (width * duty // (100_000 - duty) + 8) // 16 * 16
     total = width + blank
     sync = (total + 50) // 100 * 8
     clock_hz = total * line_hz
     if drm and total > 0xFFFF:
-        raise ValueError("GTF horizontal total exceeds the 16-bit Linux DRM field")
+        raise ValueError(
+            f"GTF horizontal total ({total} px) exceeds the 16-bit Linux DRM field (max 65535) "
+            f"for {width}×{height} @ {rate} Hz. Try CVT-RB or a lower refresh rate."
+        )
     if drm and clock_hz > 0xFFFFFFFF:
-        raise ValueError("GTF pixel clock product exceeds 32-bit Linux DRM arithmetic")
+        raise ValueError(
+            f"GTF pixel clock product ({clock_hz} Hz) exceeds 32-bit Linux DRM arithmetic (max 4294967295) "
+            f"for {width}×{height} @ {rate} Hz. Try CVT-RB or a lower refresh rate."
+        )
     return VideoMode(0, width, height, rate, "", clock_hz // 1000,
                      total, blank // 2 - sync, sync, lines, 1, 3, secondary, not secondary)
 
@@ -115,11 +131,21 @@ def _cvt(width: int, height: int, rate: int, *, reduced: bool = False) -> VideoM
                   if height % b == 0 and width * b == height * a), 10)
     if reduced:
         period = (1_000_000_000 - 460_000 * rate) // (rate * height)
+        if period <= 0:
+            raise ValueError(
+                f"CVT does not produce usable blanking for {width}×{height} @ {rate} Hz "
+                f"(line period={period} ns). Try CVT-RB or a lower refresh rate."
+            )
         total = pixels + 160
         lines = height + max(460_000 // period + 1, vsync + 9)
         return VideoMode(0, pixels, height, rate, "", total * 1_000_000 // period, total,
                          48, 32, lines, 3, vsync, True, False, reduced_blanking=True)
     period = (1_000_000_000 - 550_000 * rate) // (rate * (height + 3))
+    if period <= 0:
+        raise ValueError(
+            f"CVT does not produce usable blanking for {width}×{height} @ {rate} Hz "
+            f"(line period={period} ns). Try CVT-RB or a lower refresh rate."
+        )
     duty = max(20_000, 30_000 - 300 * period // 1000)
     blank = pixels * duty // (100_000 - duty) // 16 * 16
     total = pixels + blank
@@ -127,7 +153,10 @@ def _cvt(width: int, height: int, rate: int, *, reduced: bool = False) -> VideoM
     lines = height + 3 + max(550_000 // period + 1, vsync + 3)
     front = blank // 2 - hsync
     if not hsync or front < 0:
-        raise ValueError("CVT does not produce usable blanking")
+        raise ValueError(
+            f"CVT does not produce usable blanking for {width}×{height} @ {rate} Hz "
+            f"(hsync={hsync} px, front={front} px, total={total} px). Try CVT-RB or a lower refresh rate."
+        )
     return VideoMode(0, pixels, height, rate, "", total * 1_000_000 // period, total,
                      front, hsync, lines, 3, vsync, False, True)
 
@@ -166,7 +195,11 @@ def standard(
     curve = data if revision >= 3 and formula == 2 else None
     mode = _gtf(width, height, rate, curve, drm=drm, legacy_pair=revision == 3)
     if not _usable_gtf_blanking(mode):
-        raise ValueError("GTF does not produce usable blanking")
+        raise ValueError(
+            f"GTF does not produce usable blanking for {width}×{height} @ {rate} Hz "
+            f"(hsync={mode.h_sync_width} px, front={mode.h_front_porch} px, vblank={mode.v_blanking} lines). "
+            "Try CVT-RB or a lower refresh rate."
+        )
     return mode
 
 

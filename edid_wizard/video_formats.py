@@ -227,18 +227,24 @@ def _descriptor(raw: bytes, prefer_fractional: bool) -> VideoFormatDescriptor:
     return VideoFormatDescriptor(rid, width, height, aspect, rates, fractional, preferred)
 
 
+def check_video_formats_framing(payload: bytes) -> None:
+    """Validate CTA Video Format Data Block byte lengths without semantic rate or reserved-bit checks."""
+    if not 2 <= len(payload) <= 31:
+        raise ValueError("CTA Video Format Data Block requires a header and at least one descriptor (2–31 bytes)")
+    size = (payload[0] & 3) + 1
+    if (len(payload) - 1) % size:
+        raise ValueError(f"Incomplete {size}-byte CTA Video Format Descriptor")
+
+
 def _video_format_descriptors(
     payload: bytes, warnings: list[str] | None = None, location: str = "",
 ) -> Iterator[tuple[int, VideoFormatDescriptor]]:
     """Validate the shared header before visiting each independently framed descriptor."""
-    if not 2 <= len(payload) <= 31:
-        raise ValueError("CTA Video Format Data Block requires a header and at least one descriptor (2–31 bytes)")
+    check_video_formats_framing(payload)
     flags = payload[0]
     if flags & 0x3C:
         raise ValueError("Reserved bits in CTA Video Format Data Block header")
     size = (flags & 3) + 1
-    if (len(payload) - 1) % size:
-        raise ValueError(f"Incomplete {size}-byte CTA Video Format Descriptor")
     ntsc = bool(flags & 64)
     for slot, i in enumerate(range(1, len(payload), size)):
         try:
@@ -354,8 +360,13 @@ def encode_video_formats(
         size = descriptor_size or max(minimum, original.descriptor_size if original else 1)
         if size < minimum:
             raise ValueError(f"Selected rates require descriptor_size >= {minimum}")
-        if len(items) * size > 30:
-            raise ValueError("Video Format Data Block exceeds the 31-byte CTA payload limit")
+        used = 1 + len(items) * size
+        if used > 31:
+            raise ValueError(
+                f"Video Format Data Block exceeds the 31-byte CTA payload limit: "
+                f"need {used} bytes, limit 31 bytes ({used - 31} bytes over). "
+                "Remove descriptors or use a smaller descriptor_size."
+            )
         if ycbcr420 is None:
             ycbcr420 = original.ycbcr420 if original else False
         if prefer_fractional is None:

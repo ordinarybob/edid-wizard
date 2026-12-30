@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
 from . import _implicit
+from ._validation_contract import NOMINAL_RATE_TOLERANCE_HZ, rate_within_integer_bounds
 from .layout import Record, cta_collection, cta_descriptors, cta_start, displayid_records, range_records, vtb_sections
 from .modes import CTA_MODES, DMT_MODES, ESTABLISHED_III, VideoMode, dmt_id_from_standard
 from .parser import ESTABLISHED_TIMINGS, BaseBlock, EdidData, parse_dpvl_block
@@ -173,7 +174,15 @@ class Inventory:
         """Return only timings that can establish support for a new claim."""
         return (mode for mode in self.modes if mode not in self.reserved_stereo and mode not in self.misplaced)
 
-    def above(self, hz: float) -> list[Mode]:
+    def above(self, hz: float, *, nominal: bool = True) -> list[Mode]:
+        if nominal and hz > 0 and float(hz).is_integer():
+            return [
+                m
+                for m in self.modes
+                if not rate_within_integer_bounds(
+                    0.0, m.signal.ceiling_hz, 0.0, hz, tolerance_hz=NOMINAL_RATE_TOLERANCE_HZ,
+                )
+            ]
         return [m for m in self.modes if m.signal.ceiling_hz > hz]
 
     def require_complete(self) -> None:

@@ -957,3 +957,72 @@ class TestFeaturesSynthetic:
             assert f.video_input.interface == iface, (
                 f"interface_code={code}: expected {iface}, got {f.video_input.interface}"
             )
+
+
+class TestBaseDiagnosticsReadable:
+    """D2.39: base-block warnings use human-readable names, slots, and decoded values."""
+
+    def test_zero_standard_timing_reports_slot_number(self):
+        from edid_wizard.parser.base import base_declaration_issues
+
+        block = bytearray(_make_base_block(**{"20": 0x80, "23": 120}))
+        for i in range(8):
+            block[38 + i * 2:40 + i * 2] = b"\x01\x01"
+        block[42:44] = b"\x00\x00"  # slot 3 (1-based)
+        block[127] = compute_checksum(bytes(block))
+        doc = parse_edid(bytes(block))
+        issues = list(base_declaration_issues(doc))
+        assert any("slot 3" in issue and "0x0000" in issue for issue in issues)
+
+    def test_zeroed_edid14_range_field_names_field(self):
+        from edid_wizard.parser.base import base_declaration_issues
+
+        range_desc = bytes.fromhex("00 00 00 fd 00 00 3c 1e 50 11 01 0a 20 20 20 20 20 20")
+        block = bytearray(_make_base_block(**{"20": 0x80, "23": 120}))
+        for i in range(8):
+            block[38 + i * 2:40 + i * 2] = b"\x01\x01"
+        block[54:72] = range_desc
+        block[127] = compute_checksum(bytes(block))
+        doc = parse_edid(bytes(block))
+        issues = list(base_declaration_issues(doc))
+        assert any("minimum vertical rate (byte 5) cannot be zero" in issue for issue in issues)
+
+    def test_srgb_gamma_and_white_point_and_hf_eeodb_are_readable(self):
+        from edid_wizard.parser._common import SRGB_CHROMATICITY
+        from edid_wizard.parser.base import base_declaration_issues
+
+        block = bytearray(_make_base_block(**{"20": 0x80, "23": 0x8C, "24": 0x04}))
+        block[25:35] = SRGB_CHROMATICITY
+        for i in range(8):
+            block[38 + i * 2:40 + i * 2] = b"\x01\x01"
+        wp = bytes.fromhex("00 00 00 fb 00 02 01 50 54 ff 00 00 00 00 00 0a 20 00")
+        block[54:72] = wp
+        block[126] = 1
+        block[127] = compute_checksum(bytes(block))
+        cta = bytearray(BLOCK_SIZE)
+        cta[0:7] = bytes.fromhex("02 03 07 00 e2 78 01")
+        cta[127] = compute_checksum(bytes(cta))
+        doc = parse_edid(bytes(block) + bytes(cta))
+        issues = list(base_declaration_issues(doc))
+        assert any("gamma 2.40 (code 0x8C)" in issue for issue in issues)
+        assert any(
+            "white point 2 gamma 0xFF requires transfer" in issue and "x=0." in issue and "y=0." in issue
+            for issue in issues
+        )
+        assert any("LF (newline, 0x0A)" in issue and "White point descriptor (0xFB)" in issue for issue in issues)
+        assert any("HDMI Forum EDID Extension Override Data Block" in issue for issue in issues)
+
+    def test_range_formula_and_cvt_descriptor_labels(self):
+        from edid_wizard.parser.base import base_declaration_issues, range_formula_issues
+
+        issues = list(range_formula_issues(0, b"\x00      "))
+        assert any("newline (0x0A)" in issue for issue in issues)
+        cvt_desc = bytes.fromhex("00 00 00 f8 00 01 00 00 01 00 00 00 00 00 00 00 00 00")
+        block = bytearray(_make_base_block(**{"20": 0x80, "23": 120}))
+        for i in range(8):
+            block[38 + i * 2:40 + i * 2] = b"\x01\x01"
+        block[54:72] = cvt_desc
+        block[127] = compute_checksum(bytes(block))
+        doc = parse_edid(bytes(block))
+        issues = list(base_declaration_issues(doc))
+        assert any("slot 1" in issue and "CVT 3-byte timing codes descriptor (0xF8)" in issue for issue in issues)

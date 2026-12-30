@@ -8,6 +8,9 @@ from dataclasses import fields, is_dataclass
 from typing import Any
 
 from .format import _audio_codec_name, format_all_fields
+from .layout import cta_descriptors
+from .modes import ESTABLISHED_III
+from .parser.base import parse_cvt_timing, parse_standard_timing
 from .parser.displayid import _VESA_OUI
 from .parser.models import (
     BaseBlock,
@@ -110,7 +113,58 @@ def _displayid_payload_indices(value: DisplayIdBlock) -> set[int]:
     }
 
 
-def _leaves(path: str, value: Any, *, index_eotfs: bool = False) -> Iterator[tuple[str, Any]]:
+def _cta_descriptor_leaves(prefix: str, desc: bytes, revision: int) -> Iterator[tuple[str, Any]]:
+    """Emit structured leaves for non-DTD descriptors stored in a CTA-861 extension."""
+    if len(desc) != 18:
+        yield f"{prefix}.payload", desc.hex()
+        return
+    tag = desc[3]
+    yield f"{prefix}.tag", tag
+    if desc[2] or desc[4]:
+        yield f"{prefix}.header", desc[:5].hex()
+    if tag == 0xFA:
+        for slot, pos in enumerate(range(5, 17, 2)):
+            pair = desc[pos : pos + 2]
+            try:
+                timing = parse_standard_timing(pair, revision)
+            except ValueError:
+                yield f"{prefix}.standard_timings[{slot}].raw", pair.hex()
+                continue
+            if timing is not None:
+                yield f"{prefix}.standard_timings[{slot}].h_active", timing.h_active
+                yield f"{prefix}.standard_timings[{slot}].aspect_ratio", timing.aspect_ratio
+                yield f"{prefix}.standard_timings[{slot}].refresh_rate", timing.refresh_rate
+        if desc[17] != 10:
+            yield f"{prefix}.trailer", desc[17]
+    elif tag == 0xF7:
+        if desc[5] != 10:
+            yield f"{prefix}.revision", desc[5]
+        for bit, dmt_id in enumerate(ESTABLISHED_III):
+            if desc[6 + bit // 8] & (128 >> (bit % 8)):
+                yield f"{prefix}.established_timings_iii[{bit}]", dmt_id
+        if (desc[11] & 0x0F) or any(desc[12:18]):
+            yield f"{prefix}.reserved", bytes([desc[11] & 0x0F, *desc[12:18]]).hex()
+    elif tag == 0xF8:
+        if desc[5] != 1:
+            yield f"{prefix}.version", desc[5]
+        for slot, pos in enumerate(range(6, 18, 3)):
+            cvt_code = desc[pos : pos + 3]
+            try:
+                cvt = parse_cvt_timing(cvt_code)
+            except ValueError:
+                yield f"{prefix}.cvt_timings[{slot}].raw", cvt_code.hex()
+                continue
+            if cvt is not None:
+                yield f"{prefix}.cvt_timings[{slot}].v_active", cvt.v_active
+                yield f"{prefix}.cvt_timings[{slot}].aspect_ratio", cvt.aspect_ratio
+                yield f"{prefix}.cvt_timings[{slot}].preferred_rate", cvt.preferred_rate
+                yield from _leaves(f"{prefix}.cvt_timings[{slot}].rates", cvt.rates)
+                yield f"{prefix}.cvt_timings[{slot}].reduced_blanking", cvt.reduced_blanking
+    else:
+        yield f"{prefix}.payload", desc[5:].hex()
+
+
+def _leaves(path: str, value: Any, *, index_eotfs: bool = False, revision: int = 4) -> Iterator[tuple[str, Any]]:
     """Emit native, JSON-safe scalar values even when adding or removing a whole section."""
     if value is None:
         return
@@ -176,6 +230,14 @@ def _leaves(path: str, value: Any, *, index_eotfs: bool = False) -> Iterator[tup
                     continue
             key = name + "_code" if isinstance(value, HdrStaticMetadata) and name.endswith("luminance") else name
             yield from _leaves(f"{path}.{key}", getattr(value, name))
+        if isinstance(value, CtaBlock):
+            try:
+                descriptors = cta_descriptors(value.raw)
+            except ValueError:
+                descriptors = ()
+            for desc_index, desc in enumerate(descriptors):
+                if desc[:2] == b"\x00\x00":
+                    yield from _cta_descriptor_leaves(f"{path}.descriptors[{desc_index}]", desc, revision)
         if isinstance(value, DisplayIdEotf) and value.raw_payload:
             # White, individual and parametric selectors can change with identical samples.
             yield f"{path}.control", value.raw_payload[0]
@@ -220,7 +282,12 @@ def _document_fields(edid: EdidData, indexed_eotfs: set[int]) -> Iterator[tuple[
             name = {
                 0x02: "cta", 0x10: "vtb", 0x40: "display_info", 0x50: "localized", 0x60: "dpvl", 0x70: "displayid",
             }.get(ext.tag, "data")
-            yield from _leaves(f"{prefix}.{name}", ext.decoded, index_eotfs=ext.index in indexed_eotfs)
+            yield from _leaves(
+                f"{prefix}.{name}",
+                ext.decoded,
+                index_eotfs=ext.index in indexed_eotfs,
+                revision=edid.base.edid_revision,
+            )
         elif ext.tag == 0xF0 and not ext.error:
             for offset, tag in enumerate(ext.raw[1:127], 1):
                 if tag:

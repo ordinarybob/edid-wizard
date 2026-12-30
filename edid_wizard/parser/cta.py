@@ -96,6 +96,69 @@ def _is_microsoft_display_vsdb(payload: bytes) -> bool:
     return len(payload) == 21 and payload[:3] == b"\x5c\x12\xca" and payload[3] in (1, 2, 3)
 
 
+_DYNAMIC_HDR_TYPES = {
+    0x0001: "SMPTE ST 2094-10 (Annex R)",
+    0x0002: "ETSI TS 103 433 (SL-HDR)",
+    0x0003: "ITU-T H.265 Colour Remapping Information",
+    0x0004: "SMPTE ST 2094-40 (Annex S / HDR10+)",
+    0x0100: "Graphics Overlay Flag",
+}
+
+_CTA_TAG_NAMES = {
+    TAG_AUDIO: "Audio Data Block",
+    TAG_VIDEO: "Video Data Block",
+    TAG_VSDB: "Vendor-Specific Data Block",
+    TAG_SPEAKER: "Speaker Allocation Data Block",
+    5: "VESA Display Transfer Characteristics",
+    6: "Video Format Data Block",
+    TAG_EXTENDED: "Extended CTA Data Block",
+}
+
+_CTA_EXTENDED_NAMES = {
+    EXT_TAG_VIDEO_CAPABILITY: "Video Capability",
+    EXT_TAG_VSVDB: "Vendor-Specific Video",
+    2: "VESA Display Device",
+    EXT_TAG_COLORIMETRY: "Colorimetry",
+    EXT_TAG_HDR_STATIC: "HDR Static Metadata",
+    EXT_TAG_HDR_DYNAMIC: "HDR Dynamic Metadata",
+    8: "Native Video Resolution",
+    13: "Video Format Preference",
+    14: "YCbCr 4:2:0 Video",
+    EXT_TAG_Y420_CAP_MAP: "YCbCr 4:2:0 Capability Map",
+    17: "Vendor-Specific Audio",
+    18: "HDMI Audio",
+    19: "Room Configuration",
+    20: "Speaker Location",
+    0x20: "InfoFrame Data",
+    0x21: "Product Information",
+    0x22: "DisplayID Type VII Timing",
+    0x23: "DisplayID Type VIII Timing",
+    0x2A: "DisplayID Type X Timing",
+    0x78: "HDMI Forum Extension Override",
+    0x79: "HDMI Forum SCDB",
+    0x7A: "HDMI Forum SBTM",
+}
+
+
+def _dynamic_hdr_label(code: int) -> str:
+    name = _DYNAMIC_HDR_TYPES.get(code)
+    return f"{code:#06x} ({name})" if name else f"{code:#06x}"
+
+
+def _cta_record_name(tag: int, payload: bytes) -> str:
+    if tag == TAG_EXTENDED and payload:
+        code = payload[0]
+        name = _CTA_EXTENDED_NAMES.get(code)
+        return f"{name} (extended tag 0x{code:02X})" if name else f"Extended CTA tag 0x{code:02X}"
+    return _CTA_TAG_NAMES.get(tag, f"CTA tag {tag}")
+
+
+def _frl_rate_text(selector: int) -> str:
+    if 0 <= selector < len(FRL_GBPS):
+        return f"{FRL_GBPS[selector]} Gbit/s"
+    return "reserved FRL rate"
+
+
 def _parse_hdr_dynamic_metadata(payload: bytes) -> HdrDynamicMetadata:
     """Each CTA-861-I Table 99 length covers the 16-bit type and its optional data."""
     entries: list[tuple[int, bytes]] = []
@@ -103,11 +166,11 @@ def _parse_hdr_dynamic_metadata(payload: bytes) -> HdrDynamicMetadata:
     while pos < len(payload):
         stop = pos + 1 + payload[pos]
         if payload[pos] < 2 or stop > len(payload):
-            raise ValueError(f"Truncated HDR Dynamic Metadata type at byte {pos}")
+            raise ValueError(f"Truncated HDR Dynamic Metadata type at payload byte {pos}")
         code = int.from_bytes(payload[pos + 1:pos + 3], "little")
         options = payload[pos + 3:stop]
         if (code in (1, 2, 4, 256) and not options) or (code == 3 and options):
-            raise ValueError(f"Invalid HDR Dynamic Metadata flags for type {code}")
+            raise ValueError(f"Invalid HDR Dynamic Metadata flags for type {_dynamic_hdr_label(code)}")
         entries.append((code, options))
         pos = stop
     return HdrDynamicMetadata([code for code, _ in entries], bytes(payload), entries)
@@ -126,7 +189,7 @@ def dynamic_hdr_issues(metadata: HdrDynamicMetadata) -> Iterator[str]:
             reason = "reserved support flag bits"
         else:
             continue
-        yield f"CTA dynamic HDR type {code:#06x} ({options.hex() or 'no flags'}): {reason}"
+        yield f"CTA dynamic HDR type {_dynamic_hdr_label(code)} ({options.hex() or 'no flags'}): {reason}"
 
 
 # Aggregate Gbit/s before coding overhead. Both FRL fields use the same
@@ -191,20 +254,20 @@ def _parse_3d_from_hdmi_vsdb(
         return []
     multi = (payload[offset] >> 5) & 3
     if multi == 3:
-        warnings.append("HDMI VSDB 3D_Multi_present is reserved")
+        warnings.append("HDMI VSDB multi-present 3D mode code 3 is reserved (valid codes: 0–2)")
         return []
 
     structures: list[Cta3dStructure] = []
     if multi:
         if pos + 2 > end:
-            warnings.append("HDMI VSDB 3D_Structure_ALL truncated")
+            warnings.append("HDMI VSDB shared 3D structures field is truncated (need 2 bytes)")
             return []
         common = int.from_bytes(payload[pos:pos + 2], "big")
         pos += 2
         indices = [-1]
         if multi == 2:
             if pos + 2 > end:
-                warnings.append("HDMI VSDB 3D_MASK truncated")
+                warnings.append("HDMI VSDB 3D video mode mask is truncated (need 2 bytes)")
                 return []
             mask = int.from_bytes(payload[pos:pos + 2], "big")
             indices = [index for index in range(16) if mask & (1 << index)]
@@ -236,21 +299,32 @@ def forum_selector_issues(hf: HfVsdb) -> list[str]:
     """Distinguish reserved FRL rates from slices outside the generic DRM table."""
     issues = []
     if hf.max_frl_rate >= len(FRL_GBPS):
-        issues.append(f"Reserved FRL selector {hf.max_frl_rate}")
+        issues.append(
+            f"Reserved FRL selector {hf.max_frl_rate} (valid: 0–{len(FRL_GBPS) - 1}, up to {FRL_GBPS[-1]} Gbit/s)"
+        )
     if hf.dsc_frl_rate >= len(FRL_GBPS):
-        issues.append(f"Reserved DSC FRL selector {hf.dsc_frl_rate}")
+        issues.append(
+            f"Reserved DSC FRL selector {hf.dsc_frl_rate} (valid: 0–{len(FRL_GBPS) - 1}, up to {FRL_GBPS[-1]} Gbit/s)"
+        )
     if (hf.dsc_max_slices_code or 0) >= len(DSC_SLICES):
-        issues.append(f"Unsupported DSC slice selector {hf.dsc_max_slices_code}")
+        max_slices, max_clock = DSC_SLICES[-1]
+        issues.append(
+            f"Unsupported DSC slice selector {hf.dsc_max_slices_code} "
+            f"(valid: 0–{len(DSC_SLICES) - 1}, up to {max_slices} slices at {max_clock} MHz)"
+        )
     return issues
 
 
 def _parse_hf_vsdb(payload: bytes, *, require_v1: bool = False) -> HfVsdb:
     """Inspect either Forum layout. Require known field positions for edits and link limits."""
     if len(payload) < 3:
-        raise ValueError("HF-VSDB payload too short for OUI")
+        raise ValueError(f"HF-VSDB payload too short: got {len(payload)} bytes (need at least 3 for OUI)")
     scdb = payload[0] == 0x79
     if not scdb and payload[:3] != OUI_HF_VSDB:
-        raise ValueError(f"OUI mismatch: expected {OUI_HF_VSDB.hex()}, got {payload[:3].hex()}")
+        raise ValueError(
+            f"OUI mismatch: expected {OUI_HF_VSDB[::-1].hex('-').upper()}, "
+            f"got {payload[:3][::-1].hex('-').upper()}"
+        )
     if len(payload) < 7:
         raise ValueError(f"HF-VSDB payload too short: {len(payload)} bytes (need 7)")
 
@@ -286,19 +360,29 @@ def _parse_hf_vsdb(payload: bytes, *, require_v1: bool = False) -> HfVsdb:
         result.issues.append(f"HDMI Forum TMDS character rate {rate} MHz outside 345–600 MHz")
     if not result.scdc_present:
         if rate > 340:
-            result.issues.append(f"HDMI Forum TMDS rate {rate} MHz requires SCDC for scrambling above 340 MHz")
+            result.issues.append(
+                f"HDMI Forum TMDS rate {rate} MHz requires SCDC for scrambling above 340 MHz (enable SCDC present)"
+            )
         if result.rr_capable:
-            result.issues.append("HDMI Forum read requests require SCDC")
+            result.issues.append("HDMI Forum read requests require SCDC (enable SCDC present)")
         if result.scramble_low_rates:
-            result.issues.append("HDMI Forum low-rate scrambling requires SCDC")
+            result.issues.append("HDMI Forum low-rate scrambling requires SCDC (enable SCDC present)")
         if frl:
-            result.issues.append(f"FRL selector {frl} requires SCDC for link training")
+            result.issues.append(
+                f"FRL selector {frl} ({_frl_rate_text(frl)}) requires SCDC for link training (enable SCDC present)"
+            )
     result.issues.extend(forum_selector_issues(result))
-    minimum = 600 if frl >= 2 else 300
+    minimum = 600 if frl >= 2 else 345
     if frl and rate < minimum:
-        result.issues.append(f"FRL selector {frl} requires at least {minimum} MHz TMDS, got {rate} MHz")
+        result.issues.append(
+            f"FRL selector {frl} ({_frl_rate_text(frl)}) requires at least {minimum} MHz "
+            f"Forum TMDS character rate, got {rate} MHz"
+        )
     if result.dsc_frl_rate > frl:
-        result.issues.append("DSC FRL rate exceeds the HDMI Forum FRL rate")
+        result.issues.append(
+            f"DSC FRL rate exceeds the HDMI Forum FRL rate "
+            f"({_frl_rate_text(result.dsc_frl_rate)} > {_frl_rate_text(frl)})"
+        )
     # In the Forum record, the two QMS flags in byte 11 are independent.
     # Keep these as declaration issues so an inherited defect can be inspected or repaired.
     if result.dsc_1p2:
@@ -312,11 +396,18 @@ def _parse_hf_vsdb(payload: bytes, *, require_v1: bool = False) -> HfVsdb:
         if len(payload) >= 11 and payload[10] & 0x4F:
             result.issues.append("DSC format flags require DSC 1.2")
         if result.dsc_frl_rate:
-            result.issues.append(f"DSC FRL rate {result.dsc_frl_rate} requires DSC 1.2")
+            result.issues.append(
+                f"DSC FRL rate {result.dsc_frl_rate} ({_frl_rate_text(result.dsc_frl_rate)}) requires DSC 1.2"
+            )
         if selector:
-            result.issues.append(f"DSC 1.2 is disabled but the slice selector is {selector}")
+            slice_text = (
+                f"{slices} slices at {clock} MHz"
+                if selector < len(DSC_SLICES)
+                else "unsupported slice configuration"
+            )
+            result.issues.append(f"DSC 1.2 is disabled but the slice selector is {selector} ({slice_text})")
         if chunk:
-            result.issues.append(f"DSC chunk code {chunk} requires DSC 1.2")
+            result.issues.append(f"DSC chunk code {chunk} ({chunk + 1} KiB per line) requires DSC 1.2")
     if (lo or hi) and not result.vrr_enabled:
         result.issues.append("Linux HDMI VRR requires a minimum of 1–48 Hz and a maximum of zero or at least 100 Hz")
     if len(payload) == 9 and payload[8] & 192:
@@ -329,7 +420,10 @@ def _parse_hdmi_vsdb(payload: bytes) -> HdmiVsdb:
     if len(payload) < 3:
         raise ValueError("HDMI VSDB payload too short for OUI")
     if payload[:3] != OUI_HDMI:
-        raise ValueError(f"OUI mismatch: expected {OUI_HDMI.hex()}, got {payload[:3].hex()}")
+        raise ValueError(
+            f"OUI mismatch: expected {OUI_HDMI[::-1].hex('-').upper()}, "
+            f"got {payload[:3][::-1].hex('-').upper()}"
+        )
     if len(payload) < 5:
         raise ValueError("HDMI VSDB payload too short for source physical address")
     caps = payload[5] if len(payload) >= 6 else 0
@@ -361,7 +455,10 @@ def _parse_hdmi_vsdb(payload: bytes) -> HdmiVsdb:
                 setattr(result, name + "_supported", True)
                 setattr(result, name + "_latency_ms", (value - 1) * 2)
             elif value:
-                result.issues.append(f"Reserved HDMI {name} latency code {value}")
+                result.issues.append(
+                    f"Reserved HDMI {name} latency code {value} "
+                    "(valid: 0 unspecified, 1–251 for 0–500 ms, or 255 unsupported)"
+                )
 
     try:
         video = _hdmi_video(payload)
@@ -371,8 +468,10 @@ def _parse_hdmi_vsdb(payload: bytes) -> HdmiVsdb:
     if video:
         start, pos, end = video
         result.hdmi_vics = list(payload[start + 2:pos])
-        if any(not 1 <= vic <= 4 for vic in result.hdmi_vics):
-            result.issues.append("Unknown HDMI VIC")
+        bad_vics = [vic for vic in result.hdmi_vics if not 1 <= vic <= 4]
+        if bad_vics:
+            bad_text = ", ".join(str(vic) for vic in bad_vics)
+            result.issues.append(f"Unknown HDMI VIC ({bad_text}; valid: 1–4)")
         result.image_size_code = (payload[start] >> 3) & 3
         result.three_d_present = bool(payload[start] & 128)
         result.three_d_multi = (payload[start] >> 5) & 3
@@ -392,7 +491,11 @@ def _parse_video_data_block(
         native = 129 <= value <= 192
         vic = value & 127 if native else value
         if vic not in VIC_TABLE and warnings is not None:
-            warnings.append(f"SVD byte 0x{value:02X} at position {index} is reserved or unknown")
+            native_text = ", native flag set" if native else ""
+            warnings.append(
+                f"Video Data Block entry {index + 1} has reserved or unknown VIC {vic} "
+                f"(SVD byte 0x{value:02X}{native_text})"
+            )
         result.append(ShortVideoDescriptor(vic, native, index=index))
     return result
 
@@ -477,7 +580,10 @@ def _parse_amd_vsdb(payload: bytes) -> AmdVsdb:
         luminance_codes=list(payload[9:13]) if version >= 2 else [],
     )
     if len(payload) > AMD_DRM_MAX_LENGTH:
-        result.issues.append(f"Linux DRM ignores this {len(payload)}-byte AMD VSDB. Only its prefix is interpreted.")
+        result.issues.append(
+            f"Linux DRM ignores this {len(payload)}-byte AMD VSDB (maximum {AMD_DRM_MAX_LENGTH} bytes); "
+            "EDID Wizard displays known fields from its prefix only."
+        )
     elif version > 3:
         result.issues.append(f"AMD FreeSync version {version} interpreted as version 3 by Linux")
     if result.freesync_supported and not 0 < result.min_refresh_rate_hz <= maximum:
@@ -507,7 +613,14 @@ def _parse_dolby_vision_vsvdb(payload: bytes) -> DolbyVisionVsdb:
     result = DolbyVisionVsdb(raw_payload=bytes(payload), version=version)
     if not ((version == 0 and len(raw) == 17) or (version == 1 and len(raw) in (7, 10))
             or (version == 2 and len(raw) >= 7)):
-        result.issues.append(f"Unrecognized Dolby Vision v{version} layout ({len(payload)} bytes), kept raw")
+        if version == 0 and len(raw) == 21:
+            result.issues.append(
+                "Dolby Vision v0 24-byte vendor payload (CTA length 0x19) is kept raw: "
+                "only the 20-byte v0 payload (17 bytes after OUI, CTA length 0x15) is decoded and editable "
+                "because trailing bytes 17–20 are unverified"
+            )
+        else:
+            result.issues.append(f"Unrecognized Dolby Vision v{version} layout ({len(payload)} bytes), kept raw")
         return result
 
     profile = DolbyVisionProfile(
@@ -567,7 +680,7 @@ def _parse_dolby_vision_vsvdb(payload: bytes) -> DolbyVisionVsdb:
     return result
 
 
-def _decode_record(cta: CtaBlock, record: CtaRecord, index: int) -> object | None:
+def _decode_record(cta: CtaBlock, record: CtaRecord, index: int, *, embedded: bool = False) -> object | None:
     """Decode one bounded payload. Convenience lists preserve physical wire order."""
     tag, payload = record.tag, record.payload
     warnings = cta.parse_warnings
@@ -581,7 +694,7 @@ def _decode_record(cta: CtaBlock, record: CtaRecord, index: int) -> object | Non
         restricted = tag == TAG_EXTENDED
         svds = _parse_video_data_block(payload[1:] if restricted else payload, warnings)
         if not svds:
-            raise ValueError("Empty Video Data Block")
+            raise ValueError("Video Data Block is empty (need at least 1 byte)")
         for svd in svds:
             svd.record_index = index
             svd.y420_capable = restricted
@@ -590,20 +703,22 @@ def _decode_record(cta: CtaBlock, record: CtaRecord, index: int) -> object | Non
     if tag == TAG_AUDIO:
         sads = _parse_audio_data_block(payload)
         if not sads:
-            raise ValueError("Empty Audio Data Block")
+            raise ValueError("Empty Audio Data Block (need at least 3 bytes)")
         for slot, sad in enumerate(sads):
             sad.record_index, sad.index = index, slot
         cta.audio_data_block.extend(sads)
         return sads
     if tag == TAG_SPEAKER:
         if len(payload) != 3:
-            raise ValueError("Speaker Allocation requires three bytes")
+            raise ValueError(f"Speaker Allocation requires 3 bytes (got {len(payload)})")
         speakers = _parse_speaker_allocation(payload)
         cta.speaker_allocation = cta.speaker_allocation or speakers
         return speakers
     if tag == TAG_VSDB or tag == TAG_EXTENDED and payload[0] == 0x79:
         if len(payload) < 3:
-            raise ValueError("Vendor-specific payload too short")
+            raise ValueError(
+                f"Vendor-specific payload too short: got {len(payload)} bytes (need at least 3 for IEEE OUI)"
+            )
         oui = payload[:3]
         if tag == TAG_EXTENDED or oui == OUI_HF_VSDB:
             forum = _parse_hf_vsdb(payload)
@@ -619,15 +734,18 @@ def _decode_record(cta: CtaBlock, record: CtaRecord, index: int) -> object | Non
             cta.amd_vsdb = cta.amd_vsdb or amd
             return amd
         cta.other_vsdbs.append(payload)
-        if _is_microsoft_display_vsdb(payload):
-            warnings.append("Microsoft display usage is read-only. The vendor block is preserved.")
-        else:
-            warnings.append(f"Unrecognized VSDB with OUI {oui.hex()}, {len(payload)} bytes (passthrough)")
+        if not _is_microsoft_display_vsdb(payload):
+            oui_text = oui[::-1].hex("-").upper()
+            warnings.append(f"Unrecognized VSDB with OUI {oui_text}, {len(payload)} bytes (passthrough)")
     if tag != TAG_EXTENDED:
         return None
     code, data = payload[0], payload[1:]
     if code in (EXT_TAG_VSVDB, 0x11) and len(data) < 3:
-        raise ValueError("Vendor-specific video or audio block requires a three-byte IEEE identifier")
+        kind = "video" if code == EXT_TAG_VSVDB else "audio"
+        raise ValueError(
+            f"Vendor-specific {kind} block requires a three-byte IEEE identifier "
+            f"(got {len(data)} bytes after extended tag)"
+        )
     if payload.startswith(HDR10_PREFIX):
         return parse_hdr10_plus(payload[len(HDR10_PREFIX):])
     if payload.startswith(DOLBY_AUDIO_PREFIX):
@@ -675,7 +793,7 @@ def _decode_record(cta: CtaBlock, record: CtaRecord, index: int) -> object | Non
                 cta.native_video_resolution = native
             return native
         if not data:
-            raise ValueError("No short video references")
+            raise ValueError("Video Format Preference block has no short video references (need at least 1 byte)")
         if first:
             cta.video_preferences.extend(data)
         return list(data)
@@ -687,8 +805,9 @@ def _decode_record(cta: CtaBlock, record: CtaRecord, index: int) -> object | Non
         audio = parse_hdmi_audio(data)
         if audio.non_mixed and audio.max_streams == 1:
             # The stream flag does not shift or truncate the legacy descriptor rows.
+            location = "embedded DisplayID CTA data blocks (0x81)" if embedded else "CTA extension"
             record.error = "HDMI non-mixed audio needs multiple streams"
-            warnings.append(f"CTA audio block at offset {record.offset}: {record.error}")
+            warnings.append(f"CTA HDMI Audio block #{index + 1} in {location} at byte {record.offset}: {record.error}")
         cta.hdmi_audio = cta.hdmi_audio or audio
         return audio
     if code == 19:
@@ -700,20 +819,26 @@ def _decode_record(cta: CtaBlock, record: CtaRecord, index: int) -> object | Non
         cta.speaker_locations.extend(locations)
         return locations
     if code in (0x22, 0x23, 0x2A):
-        from .displayid import decode_displayid_records
+        from .displayid import decode_displayid_records, timing_attributes
 
         if not data:
-            raise ValueError("Missing DisplayID flags byte")
+            raise ValueError(
+                f"Missing DisplayID flags byte for {_cta_record_name(tag, payload)} (need at least 2 bytes)"
+            )
         child = Record(record.offset, code, data[1:], data[0])
-        detailed, others = decode_displayid_records((child,))
+        slot_warnings: list[str] = []
+        detailed, others = decode_displayid_records((child,), warnings=slot_warnings)
         for timing in detailed:
             timing.record_index = index
         for other in others:
             other.record_index = index
             if code == 0x23:
-                other.ycbcr420 = bool(data[0] & 32)
+                _, other.ycbcr420, _ = timing_attributes(code, data[0], b"")
         cta.displayid_timings.extend(detailed)
         cta.displayid_enumerated_timings.extend(others)
+        if slot_warnings:
+            record.error = "; ".join(slot_warnings)
+            warnings.extend(slot_warnings)
         return [*detailed, *others]
     return None
 
@@ -745,19 +870,25 @@ def link_cta_records(extensions: Sequence[Extension]) -> None:
             svd.y420_capable = n in capable
 
 
-def decode_cta_collection(cta: CtaBlock, rows: Sequence[Record], *, origin: int = 0) -> None:
+def decode_cta_collection(
+    cta: CtaBlock, rows: Sequence[Record], *, origin: int = 0, embedded: bool = False,
+) -> None:
     """Decode CTA records from a full extension or a DisplayID container."""
     for index, row in enumerate(rows):
         record = CtaRecord(origin + row.offset, row.tag, row.payload)
         cta.records.append(record)
         try:
-            decoded = _decode_record(cta, record, index)
+            decoded = _decode_record(cta, record, index, embedded=embedded)
             record.decoded = decoded
             if isinstance(decoded, (HfVsdb, HdmiVsdb, AmdVsdb, DolbyVisionVsdb)):
                 cta.parse_warnings.extend(decoded.issues)
         except ValueError as exc:
             record.error = str(exc)
-            cta.parse_warnings.append(f"Failed to parse CTA data block at offset {record.offset}: {exc}")
+            where = "embedded DisplayID CTA data blocks (0x81)" if embedded else "CTA extension"
+            name = _cta_record_name(record.tag, record.payload)
+            cta.parse_warnings.append(
+                f"Failed to parse {name} (record #{index + 1} in {where} at byte {record.offset}): {exc}"
+            )
 
 
 def link_conflicts(low: int, high: int, legacy_mhz: int, forum_mhz: int) -> list[str]:

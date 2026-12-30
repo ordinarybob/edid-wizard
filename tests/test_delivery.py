@@ -3,7 +3,7 @@ import pytest
 
 from edid_wizard import modifier as mod
 from edid_wizard._invariants import validate_complete_edid
-from edid_wizard.layout import checksum_block, encode_cta, encode_displayid
+from edid_wizard.layout import checksum_block, cta_records, encode_cta, encode_displayid, pack_cta
 from edid_wizard.parser import parse_edid
 from edid_wizard.signals import inventory
 from edid_wizard.validation import (
@@ -343,14 +343,17 @@ def test_exact_floor_handles_the_cinema_vrr_exception():
 
 @pytest.mark.parametrize("cinema_only", [False, True])
 def test_mdelta_is_a_rate_change_preference_for_activation(cinema_only):
+    from edid_wizard.validation import validate_candidate_report
+
     source = _vrr_by_mode(4)
     if cinema_only:
         source = mod.set_hdmi_forum_features(mod.set_vrr_range(source, 0, 0), cinema_vrr=True)
     limited = mod.set_hdmi_forum_features(source, m_delta=True)
     validate_candidate(source.raw, limited.raw)
     validate_export(limited.raw, source.raw)
-    with pytest.raises(ValueError, match="MDelta"):
-        validate_candidate(limited.raw, source.raw)
+    # D3.17: clearing advisory MDelta emits a warning instead of blocking activation.
+    rep = validate_candidate_report(limited.raw, source.raw)
+    assert rep.ok and any(i.code == "hdmi_vrr_mdelta_cleared" and "MDelta" in i.message for i in rep.warnings)
     validate_candidate(limited.raw, mod.set_vrr_range(source, 0, 0).raw)
 
 
@@ -400,10 +403,15 @@ def test_hdmi_fva_vrr_rechecks_the_edited_link(scdb):
 
 @pytest.mark.parametrize("scdb", [False, True])
 def test_hdmi_fva_dependencies_and_vrr_disable(scdb):
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
     source = _fva_sink(115, scdb=scdb)
     disabled = mod.set_vrr_range(source, 0, 0)
     assert disabled.cta.hf_vsdb.raw_payload == source.cta.hf_vsdb.raw_payload[:7] + bytes([4, 0, 0])
-    for check in (validate_export, validate_candidate):
+    for check, report_fn in (
+        (validate_export, validate_export_report),
+        (validate_candidate, validate_candidate_report),
+    ):
         check(source.raw, disabled.raw)
         for doc, reason in (
             (mod.set_hdmi_forum_features(source, fva=False), "requires Fast Vactive"),
@@ -411,8 +419,9 @@ def test_hdmi_fva_dependencies_and_vrr_disable(scdb):
             (mod.set_hdmi_tmds_clock(source, 300), "340 MHz legacy TMDS clock"),
             (mod.set_hdmi_tmds_clock(mod.set_max_tmds_character_rate(source, 0), 0), "nonzero TMDS clock"),
         ):
-            with pytest.raises(ValueError, match=reason):
-                check(source.raw, doc.raw)
+            # D3.16: editor-only FVA profile rules emit spec_profile warnings.
+            rep = report_fn(source.raw, doc.raw)
+            assert any(i.tier == "spec_profile" and reason in i.message for i in rep.warnings)
 
 
 @pytest.mark.parametrize("revision", [3, 4])
@@ -450,7 +459,9 @@ def test_inferred_modes_still_constrain_linux_vrr():
 
 
 def test_forum_record_must_remain_paired_with_hdmi(lg_g4):
-    invalid = mod.edit_record(lg_g4, 2, "move", position=4, destination=5)
+    rows = [r.wire for r in cta_records(lg_g4.cta.raw)]
+    rows.insert(5, rows.pop(4))
+    invalid = parse_edid(lg_g4.raw[:256] + pack_cta(lg_g4.cta.raw, rows) + lg_g4.raw[384:])
     with pytest.raises(ValueError, match="immediately follow"):
         validate_export(lg_g4.raw, invalid.raw)
     # The existing fault must not make an isolated correction impossible.
@@ -554,15 +565,17 @@ def test_new_fractional_rate_must_fit_original_vertical_limits(tag):
     after = _with_displayid(encode_displayid(tag, 0, bytes.fromhex("12 7f07 3704 3b")))
     validate_candidate(before, after)
 
-    def limited(raw):
+    def limited(raw, min_v=60):
         base = bytearray(raw[:128])
-        base[77] = 60
+        base[77] = min_v
         return checksum_block(base) + raw[128:]
 
+    # D3.2: 59.940 Hz is within nominal tolerance of min_v=60, still rejected against min_v=61.
     for verify in (validate_export, validate_candidate):
+        verify(limited(before, 60), limited(after, 60))
         with pytest.raises(ValueError, match=r"59\.940 Hz outside vertical range"):
-            verify(limited(before), limited(after))
-        verify(limited(after), limited(after))
+            verify(limited(before, 61), limited(after, 61))
+        verify(limited(after, 61), limited(after, 61))
 
 
 @pytest.mark.parametrize("nested", [False, True])

@@ -5,7 +5,7 @@ import pytest
 from edid_wizard.editor import review_document
 from edid_wizard.layout import encode_cta
 from edid_wizard.modifier import cap_refresh, edit_list, program_timing
-from edid_wizard.parser import EdidData
+from edid_wizard.parser import EdidData, parse_edid
 from edid_wizard.validation import validate_candidate, validate_draft, validate_export
 from tests.test_goals import _cta
 from tests.test_range_limits import _DUMMY, _change, _document
@@ -72,7 +72,13 @@ def test_legacy_vic_alone_allows_export_but_not_linux_activation(flags: int) -> 
 def test_mandatory_descriptors_depend_on_revision_and_continuous_flag(offset: int, reason: str) -> None:
     source = _source(3, 2)
     changed = _change(source, offset, _DUMMY)
-    _draft_only(source, changed, reason)
+    if reason == "monitor name":
+        # D3.16: EDID 1.3 monitor name descriptor presence is a spec_profile warning.
+        review = review_document(source.raw, changed.raw)
+        assert review["valid_export"] and review["can_activate"]
+        assert any(reason in w for w in review["warnings"])
+    else:
+        _draft_only(source, changed, reason)
     validate_candidate(changed.raw, _change(changed, 23, b"\x77").raw)
     current = _source(4, 0)
     validate_candidate(current.raw, _change(current, offset, _DUMMY).raw)
@@ -85,8 +91,14 @@ def test_mandatory_descriptors_depend_on_revision_and_continuous_flag(offset: in
 
 def test_invalid_name_header_or_empty_name_cannot_substitute_for_a_monitor_name() -> None:
     source = _source(3, 2)
-    _draft_only(source, _change(source, 94, b"\x01"), "monitor name")
-    _draft_only(source, _change(source, 95, b"\n" + b" " * 12), "monitor name")
+    # Corrupted descriptor header byte 4 remains a structural error.
+    bad_header = review_document(source.raw, _change(source, 94, b"\x01").raw)
+    assert not bad_header["valid_export"] and not bad_header["can_activate"]
+    assert any("monitor name" in m for m in (*bad_header["errors"], *bad_header["warnings"]))
+    # D3.16: empty EDID 1.3 monitor name string is a spec_profile warning.
+    empty_name = review_document(source.raw, _change(source, 95, b"\n" + b" " * 12).raw)
+    assert empty_name["valid_export"] and empty_name["can_activate"]
+    assert any("monitor name" in w for w in empty_name["warnings"])
 
 
 def test_existing_out_of_order_timing_keeps_its_physical_slot_on_replacement() -> None:
@@ -116,5 +128,11 @@ def test_preferred_insertion_and_list_reset_keep_timings_before_metadata() -> No
 def test_refresh_cap_cannot_leave_only_a_vic_in_place_of_a_required_dtd() -> None:
     source = _change(_source(4, 0), 54, (29700).to_bytes(2, "little"))
     validate_candidate(source.raw, source.raw)
+    # D1.7: synthesize a borderless base slot-0 DTD from the surviving CTA VIC.
+    synthesized = cap_refresh(source, 60)
+    assert synthesized.base.detailed_timings
+    validate_candidate(source.raw, synthesized.raw)
+    # When only a 4:2:0-only timing survives (excluded from RGB DTD synthesis), cap_refresh still refuses.
+    no_vic = parse_edid(source.raw[:128] + _cta(encode_cta(7, b"\x0e\x61")))
     with pytest.raises(ValueError, match="preferred timing"):
-        cap_refresh(source, 60)
+        cap_refresh(no_vic, 60)

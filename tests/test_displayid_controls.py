@@ -89,12 +89,19 @@ def test_v1_enabling_requires_explicit_details_on_creation_and_after_disabling(r
     disabled = dict.fromkeys(request_fields, 0)
     off = set_displayid_interface(original, **disabled)
     assert set_displayid_interface(off, **disabled) is off
-    with pytest.raises(ValueError, match=missing):
-        set_displayid_interface(off, **request_fields)
+    # Valid nonzero stored protection_version/spread_percent bytes are reused on enable (D2.26).
+    reused = set_displayid_interface(off, **request_fields)
+    assert reused.raw == original.raw
     with pytest.raises(ValueError, match=missing):
         set_displayid_interface(off, **{missing: value})
     restored = set_displayid_interface(off, **request_fields, **{missing: value})
     assert restored.raw == original.raw
+    zeroed = bytearray(_IF1)
+    zeroed[5] = 0
+    zeroed[6] = 0
+    zeroed[7] = 0
+    with pytest.raises(ValueError, match=missing):
+        set_displayid_interface(_did(_record(15, bytes(zeroed)), version=0x13), **request_fields)
 
 
 def test_v1_api_never_activates_hidden_version_or_percentage():

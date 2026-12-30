@@ -9,6 +9,7 @@ from ..parser._common import SPEAKER_LAYOUTS, SPEAKERS
 from ..parser._cta_aux import DOLBY_AUDIO_PREFIX, HDR10_PREFIX, parse_infoframes
 from ..parser.cta import _parse_hdr_dynamic_metadata, dynamic_hdr_issues
 from ..parser.models import EdidData
+from ._common import CTA_TAG_NAMES, format_choices
 from ._cta_audio import (
     add_audio_format,
     move_audio_format,
@@ -25,6 +26,7 @@ from ._cta_vesa import set_display_device, set_display_transfer
 from ._cta_video import (
     add_video_mode,
     check_reference,
+    move_video_encoding,
     move_video_mode,
     remap_vfd_references,
     remap_video_references,
@@ -43,7 +45,8 @@ from .base import _apply_bit, _number
 __all__ = [
     "add_audio_format", "move_audio_format", "remove_audio_format", "set_audio_format", "set_hdmi_audio",
     "set_room_configuration", "set_speaker_allocation", "set_speaker_locations", "validate_audio_links",
-    "add_video_mode", "move_video_mode", "remove_video_mode", "set_video_mode", "set_native_video_resolution",
+    "add_video_mode", "move_video_encoding", "move_video_mode", "remove_video_mode", "set_video_mode",
+    "set_native_video_resolution",
     "set_video_capability", "set_video_preferences", "set_y420_capability_map", "set_y420_video_modes",
     "check_reference", "remap_video_references", "remap_vtdb_references", "remap_vfd_references", "vtdb_count",
     "set_hdr_static", "set_hdr_dynamic", "set_colorimetry", "set_hdr10_plus", "set_dolby_audio", "set_infoframes",
@@ -60,7 +63,11 @@ def _record(
         return None, bytearray(prefix.ljust(size, b"\0"))
     index, row = found
     if len(row.payload) < size:
-        raise ValueError(f"CTA data block {index} is too short for this field")
+        name = CTA_TAG_NAMES.get(tag, f"tag {tag}")
+        raise ValueError(
+            f"CTA {name} data block at record_index {index} is too short "
+            f"({len(row.payload)} payload bytes, need at least {size})"
+        )
     return index, bytearray(row.payload)
 
 
@@ -90,24 +97,55 @@ def set_hdr_static(
     eotf_pq: bool | None = None, eotf_hlg: bool | None = None, metadata_type1: bool | None = None,
     max_luminance_cd_m2: float | None = None, max_frame_avg_luminance_cd_m2: float | None = None,
     min_luminance_cd_m2: float | None = None, luminance_codes: list[int] | None = None,
+    clear_max_luminance: bool = False, clear_max_frame_avg_luminance: bool = False,
+    clear_min_luminance: bool = False, clear_ictcp: bool = False,
     record_index: int | None = None,
 ) -> EdidData:
-    """Set static HDR support and brightness in cd/m² or replace the zero-to-three raw codes."""
+    """Set static HDR support and brightness in cd/m², clear individual fields, or replace raw codes."""
+    clear_max = boolean("clear_max_luminance", clear_max_luminance)
+    clear_avg = boolean("clear_max_frame_avg_luminance", clear_max_frame_avg_luminance)
+    clear_min = boolean("clear_min_luminance", clear_min_luminance)
+    drop_ictcp = boolean("clear_ictcp", clear_ictcp)
     index, data = _record(edid, b"\x06", 3, record_index)
     values = (eotf_sdr, eotf_hdr, eotf_pq, eotf_hlg)
     _flags(data, 1, values)
     data[2] = _apply_bit(data[2], 1, metadata_type1)
     peak, average, low = max_luminance_cd_m2, max_frame_avg_luminance_cd_m2, min_luminance_cd_m2
+    if clear_max and peak is not None:
+        raise ValueError("Cannot set and clear max_luminance_cd_m2 in the same call")
+    if clear_avg and average is not None:
+        raise ValueError("Cannot set and clear max_frame_avg_luminance_cd_m2 in the same call")
+    if clear_min and low is not None:
+        raise ValueError("Cannot set and clear min_luminance_cd_m2 in the same call")
     if luminance_codes is not None:
-        if any(v is not None for v in (peak, average, low)):
-            raise ValueError("Use either luminance codes or physical HDR luminance values")
+        if any(v is not None for v in (peak, average, low)) or clear_max or clear_avg or clear_min:
+            raise ValueError("Use either luminance codes or physical HDR luminance values/clear options")
         if not isinstance(luminance_codes, (list, tuple)) or len(luminance_codes) > 3:
-            raise ValueError("Use at most three HDR luminance codes")
+            got = len(luminance_codes) if isinstance(luminance_codes, (list, tuple)) else type(luminance_codes).__name__
+            raise ValueError(f"Use at most three HDR luminance codes (got {got})")
         if len(data) > 6:
-            raise ValueError("Cannot replace the optional fields of an extended HDR static block")
+            raise ValueError(
+                f"Cannot replace the optional fields of an extended HDR static block "
+                f"({len(data)} payload bytes; standard block is at most 6 bytes)"
+            )
         data[3:] = bytes(integer("luminance code", value, 0, 255) for value in luminance_codes)
+    if clear_max and len(data) >= 4:
+        data[3] = 0
+    if clear_avg and len(data) >= 5:
+        data[4] = 0
+    if clear_min and len(data) >= 6:
+        data[5] = 0
+    if (clear_max or clear_avg or clear_min) and len(data) <= 6:
+        while len(data) > 3 and data[-1] == 0:
+            data.pop()
     if peak is not None:
-        _number("max_luminance_cd_m2", peak, 50, _decode_max_lum(255))
+        hi_lum = _decode_max_lum(255)
+        try:
+            _number("max_luminance_cd_m2", peak, 50, hi_lum)
+        except ValueError as exc:
+            raise ValueError(
+                f"max_luminance_cd_m2 must be 50–{hi_lum:.2f} cd/m² (exact ceiling {hi_lum}), got {peak}"
+            ) from exc
         data[3:4] = bytes([_encode_max_lum(peak)])
     if average is not None:
         _number("max_frame_avg_luminance_cd_m2", average, 50, _decode_max_lum(255))
@@ -123,15 +161,28 @@ def set_hdr_static(
         reference = _decode_max_lum(data[3])
         if type(low) not in (int, float) or not 0 < low <= reference / 100:
             raise ValueError(
-                f"min_luminance_cd_m2 must be positive and at most {reference / 100} cd/m² "
+                f"min_luminance_cd_m2 must be positive and at most {reference / 100:.4g} cd/m² "
                 f"for the encoded peak of {reference:g} cd/m² (code {data[3]})"
             )
         if len(data) == 4:
             data.append(0)
         data[5:6] = bytes([_encode_min_lum(low, reference)])
-    if index is None and all(v is None for v in (*values, metadata_type1, peak, average, low, luminance_codes)):
-        return edid
-    return write_record(edid, index, 7, bytes(data))
+    if (
+        index is None
+        and all(v is None for v in (*values, metadata_type1, peak, average, low, luminance_codes))
+        and not (clear_max or clear_avg or clear_min)
+    ):
+        result = edid
+    else:
+        result = write_record(edid, index, 7, bytes(data))
+    if drop_ictcp:
+        from ._cta_records import selected
+
+        _, _, rows = selected(result)
+        for col_index, row in enumerate(rows):
+            if row.tag == 7 and row.payload.startswith(b"\x05") and len(row.payload) >= 3 and row.payload[2] & 0x40:
+                result = set_colorimetry(result, ictcp=False, record_index=col_index)
+    return result
 
 
 def set_hdr_dynamic(
@@ -173,7 +224,11 @@ def set_colorimetry(
     index, data = _record(edid, b"\x05", 3, record_index)
     reserved = (md1, md2, md3)
     if not boolean("allow_unassigned", allow_unassigned) and any(reserved):
-        raise ValueError("MD1–3 are reserved. Set allow_unassigned for an offline draft or use false to clear.")
+        raise ValueError(
+            "Metadata profile bits MD1–MD3 (colorimetry byte 2, bits 1–3) are reserved and cannot be enabled "
+            "in a standard export. Enable 'Allow unassigned codes in offline draft' (allow_unassigned=True) "
+            "for an offline draft, or set them to false to clear."
+        )
     # Clearing a reserved bit should never create a new block.
     if index is None and all(v is None or v is False for v in reserved):
         md1 = md2 = md3 = None
@@ -206,7 +261,7 @@ def set_speaker_allocation(
     )
     if layout is not None:
         if not isinstance(layout, str) or layout not in SPEAKER_LAYOUTS:
-            raise ValueError(f"Choose a speaker layout from {list(SPEAKER_LAYOUTS)}")
+            raise ValueError(f"Choose a speaker layout from {format_choices(SPEAKER_LAYOUTS)}")
         if any(v is not None for v in values):
             raise ValueError("Choose a speaker layout or individual speaker positions, not both")
         values = tuple(name in SPEAKER_LAYOUTS[layout] for name in SPEAKERS)
@@ -233,7 +288,10 @@ def set_video_capability(
     ):
         if value is not None:
             if type(value) is not int or value not in (0, 1, 2, 3):
-                raise ValueError(f"{name} must be 0-3, got {value}")
+                raise ValueError(
+                    f"{name} must be 0-3 (0=no data, 1=always overscanned, 2=always underscanned, "
+                    f"3=supports both), got {value}"
+                )
             data[1] = (data[1] & ~(3 << shift)) | (value << shift)
     data[1] = _apply_bit(_apply_bit(data[1], 64, qs), 128, qy)
     return write_record(edid, index, 7, bytes(data))
@@ -265,7 +323,7 @@ def set_dolby_audio(
     if all(v is None for v in values):
         return edid
     if data[4] & 7:
-        raise ValueError("Only Dolby audio version 1 can be edited")
+        raise ValueError(f"Only Dolby audio version 1 (code 0) can be edited (found version code {data[4] & 7})")
     _flags(data, 4, (None, None, None, None, *values))
     return write_record(edid, index, 7, bytes(data))
 
@@ -293,5 +351,8 @@ def set_infoframes(
             data.extend(integer("Vendor InfoFrame IEEE OUI", oui, 0, 0xFFFFFF).to_bytes(3, "little"))
             data.extend(extra)
         elif oui is not None or extra:
-            raise ValueError("Only vendor InfoFrames can specify an OUI or payload")
+            raise ValueError(
+                f"InfoFrame type {code} cannot specify an OUI or payload; only Vendor-Specific InfoFrame "
+                "(type 1) accepts an IEEE OUI and payload (up to 7 bytes)"
+            )
     return write_record(edid, index, 7, bytes(data))

@@ -70,18 +70,34 @@ def _declared_count(raw: bytes, original: bytes) -> int:
 def _installer(data: bytes, original: bytes, *, sparse: bool) -> bytes:
     """Read only the declared blocks. Unused slot bytes can contain other data."""
     start = data.find(_CRU_MARKER)
-    if not data.startswith(b"MZ") or start < 2 or data.count(_CRU_MARKER) != 1:
-        raise ValueError("Expected a single CRU installer EDID marker")
+    marker_count = data.count(_CRU_MARKER)
+    if not data.startswith(b"MZ") or start < 2 or marker_count != 1:
+        raise ValueError(
+            f"Expected a single CRU installer EDID marker "
+            f"(found {marker_count} marker(s), MZ header={data.startswith(b'MZ')}, offset={start}). "
+            "Use a standard CRU .exe export or export as .bin, .dat, or .inf."
+        )
     return _installer_slot(data, start + len(_CRU_MARKER), original, sparse=sparse)
 
 
 def _installer_slot(data: bytes, start: int, original: bytes, *, sparse: bool = False) -> bytes:
     slot = data[start:start + _CRU_SLOT]
-    if len(slot) != _CRU_SLOT or not slot.startswith(EDID_HEADER):
-        raise ValueError("Missing or truncated CRU installer EDID slot")
+    if len(slot) != _CRU_SLOT:
+        raise ValueError(
+            f"Missing or truncated CRU installer EDID slot: got {len(slot)} of {_CRU_SLOT} bytes at offset {start}. "
+            "Use .bin, .dat, or .inf instead."
+        )
+    if not slot.startswith(EDID_HEADER):
+        raise ValueError(
+            f"Missing or truncated CRU installer EDID slot: invalid header {slot[:8].hex(' ')} "
+            f"(expected {EDID_HEADER.hex(' ')}). Use .bin, .dat, or .inf instead."
+        )
     length = 128 * (_declared_count(slot, original) + 1)
     if length > len(slot):
-        raise ValueError("Declared EDID exceeds the CRU installer slot")
+        raise ValueError(
+            f"Declared EDID ({length // 128} blocks, {length} bytes) exceeds the CRU installer .exe limit "
+            f"of 8 blocks ({_CRU_SLOT} bytes). Export as .bin, .dat, or .inf instead."
+        )
     # A sparse donor can omit this exact template tail without supplying
     # an original. Only resolution may borrow a count from the original.
     if sparse and start == 40_920 and len(data) == 54_272:
@@ -92,67 +108,111 @@ def _installer_slot(data: bytes, start: int, original: bytes, *, sparse: bool = 
     return slot[:length]
 
 
-def _dat_rows(lines: list[str], *, indexed: bool = False) -> Iterator[tuple[int, bytes]]:
+def _dat_rows(
+    lines: list[str], *, indexed: bool = False, line_numbers: list[int] | None = None,
+) -> Iterator[tuple[int, bytes]]:
+    def lineno(idx: int) -> int:
+        return line_numbers[idx] if line_numbers is not None else idx + 1
+
     # Phoenix and EEdit use a 16-byte table. CRU also reads ten-column tables.
-    if (len(lines) < 4 or not _DAT_TITLE.fullmatch(lines[0])
-            or not re.fullmatch(r"-{16,}", lines[2])):
-        raise ValueError("Invalid DAT header or byte columns")
+    if len(lines) < 4:
+        raise ValueError(f"Invalid DAT header or byte columns: expected at least 4 lines, got {len(lines)}")
+    if not _DAT_TITLE.fullmatch(lines[0]):
+        raise ValueError(
+            f"Invalid DAT header or byte columns at line {lineno(0)}: expected 'EDID BYTES:', got {lines[0]!r}"
+        )
+    if not re.fullmatch(r"-{16,}", lines[2]):
+        raise ValueError(
+            f"Invalid DAT header or byte columns at line {lineno(2)}: expected dashed separator, got {lines[2]!r}"
+        )
     header = lines[1].upper().split(None, 17)
     width = len(header) - 1
     if width not in (10, 16) or header != ["0X", *_COLUMNS.split()[:width]]:
-        raise ValueError("Invalid DAT header or byte columns")
+        raise ValueError(
+            f"Invalid DAT header or byte columns at line {lineno(1)}: got {lines[1]!r}, "
+            "expected '0x 00 .. 0F' (16 columns) or '0x 00 .. 09' (10 columns)"
+        )
     if indexed and width != 16:
-        raise ValueError("Indexed DAT requires 16 columns")
+        raise ValueError(
+            f"Indexed DAT requires 16 columns, got {width} columns at line {lineno(1)}. "
+            "Re-export the DAT using 16 columns."
+        )
     for i, line in enumerate(lines[3:], 3):
+        ln = lineno(i)
         address, sep, row = line.partition("|")
         if not sep or not re.fullmatch(r"(?:[0-9A-Fa-f]{2}){1,2}", address.strip()):
-            raise ValueError("Expected a two- or four-digit hexadecimal DAT offset")
+            raise ValueError(
+                f"Line {ln}: expected a two- or four-digit hexadecimal DAT offset before '|', got {address.strip()!r}"
+            )
         values = row.split(None, width)
         last = width == 10 and i == len(lines) - 1 and 0 < len(values) < width
-        if (len(values) != width and not last) or any(len(v) != 2 for v in values):
-            raise ValueError(f"Expected {width} bytes per DAT row")
+        if len(values) != width and not last:
+            raise ValueError(
+                f"Line {ln} (offset {address.strip()}): expected {width} bytes per DAT row, got {len(values)}"
+            )
+        bad = [v for v in values if len(v) != 2]
+        if bad:
+            raise ValueError(
+                f"Line {ln} (offset {address.strip()}): expected 2-digit hex bytes, "
+                f"got {', '.join(repr(v) for v in bad)}"
+            )
         yield int(address, 16), bytes.fromhex("".join(values))
 
 
-def _dat(lines: list[str], *, sparse: bool) -> bytes:
+def _dat(lines: list[str], *, sparse: bool, line_numbers: list[int] | None = None) -> bytes:
     result = bytearray()
-    for address, row in _dat_rows(lines):
+    for row_idx, (address, row) in enumerate(_dat_rows(lines, line_numbers=line_numbers)):
         # CRU can skip whole blocks in addressed 16-column tables. Only
         # Resolve defaults has an original from which to fill those slots.
         if (sparse and len(row) == 16 and 128 <= len(result) < address <= MAX_EDID - 128
                 and len(result) % 128 == address % 128 == 0):
             result.extend(bytes(address - len(result)))
         if address != len(result):
-            raise ValueError(f"Expected DAT offset 0x{len(result):04X}")
+            ln = line_numbers[row_idx + 3] if line_numbers is not None else row_idx + 4
+            hint = ""
+            if not sparse and address > len(result) and address % 128 == 0 and len(result) % 128 == 0:
+                hint = " Use Resolve defaults (with an original .bin) or Replace indexed extensions for sparse DAT."
+            raise ValueError(
+                f"Line {ln}: expected DAT offset 0x{len(result):04X}, got 0x{address:04X}.{hint}"
+            )
         result.extend(row)
     return bytes(result)
 
 
-def _indexed_dat(lines: list[str]) -> dict[int, bytes]:
+def _indexed_dat(lines: list[str], *, line_numbers: list[int] | None = None) -> dict[int, bytes]:
     """CRU's addressed DAT can omit whole blocks, never rows within a block."""
     blocks: dict[int, bytes] = {}
     pending = bytearray()
     index = 0
-    for address, row in _dat_rows(lines, indexed=True):
+    for row_idx, (address, row) in enumerate(_dat_rows(lines, indexed=True, line_numbers=line_numbers)):
+        ln = line_numbers[row_idx + 3] if line_numbers is not None else row_idx + 4
         if not pending:
             if address % 128 or not index < address // 128 <= 255:
-                raise ValueError("Expected an ascending DAT extension offset from 0x0080 to 0x7F80")
+                raise ValueError(
+                    f"Line {ln}: expected an ascending DAT extension offset from 0x0080 to 0x7F80 "
+                    f"(multiple of 0x0080), got 0x{address:04X}"
+                )
             index = address // 128
-        if address != index * 128 + len(pending):
-            raise ValueError(f"Nonconsecutive DAT rows in extension {index}")
+        expected = index * 128 + len(pending)
+        if address != expected:
+            raise ValueError(
+                f"Line {ln}: nonconsecutive DAT rows in extension {index} "
+                f"(got offset 0x{address:04X}, expected 0x{expected:04X})"
+            )
         pending.extend(row)
         if len(pending) == 128:
             blocks[index] = bytes(pending)
             pending.clear()
     if pending:
-        raise ValueError(f"Incomplete DAT extension {index}")
+        raise ValueError(f"Incomplete DAT extension {index}: got {len(pending)} of 128 bytes")
     return blocks
 
 
-def _inf_lines(text: str) -> Iterator[str]:
+def _inf_lines_numbered(text: str) -> Iterator[tuple[int, str]]:
     """Strip comments on physical lines before joining continued INF values."""
     parts: list[str] = []
-    for line in StringIO(text, newline=None):
+    start_line = 0
+    for lineno, line in enumerate(StringIO(text, newline=None), 1):
         if ";" in line:
             for token in re.finditer(r'^[ \t]*\[[^\]]+\]|"[^"]*"|%[^%]*%|;', line):
                 if token[0] == ";":
@@ -162,14 +222,24 @@ def _inf_lines(text: str) -> Iterator[str]:
         if not line:
             continue
         if line.endswith("\\"):
+            if not parts:
+                start_line = lineno
             parts.append(line[:-1])
             continue
         if parts:
             line = "".join(parts) + line
             parts.clear()
-        yield line
+            yield start_line, line
+        else:
+            yield lineno, line
     if parts:
-        raise ValueError("Unfinished line continuation in INF file")
+        raise ValueError(f"Line {start_line}: unfinished trailing backslash line continuation in INF file")
+
+
+def _inf_lines(text: str) -> Iterator[str]:
+    """Strip comments on physical lines before joining continued INF values."""
+    for _, line in _inf_lines_numbered(text):
+        yield line
 
 
 def _is_inf(text: str, form: str) -> bool:
@@ -179,15 +249,16 @@ def _is_inf(text: str, form: str) -> bool:
     return any(_INF_KEY.match(line) for line in _inf_lines(text))
 
 
-def _inf_targets(value: str) -> Iterator[str]:
+def _inf_targets(value: str, lineno: int = 0) -> Iterator[str]:
     """AddReg and DelReg each reference a list of possibly quoted section names."""
+    prefix = f"Line {lineno}: " if lineno else ""
     if not value or value.endswith(","):
-        raise ValueError("Missing INF registry section name")
+        raise ValueError(f"{prefix}missing INF registry section name in {value!r}")
     pos = 0
     while pos < len(value):
         match = _INF_TARGET.match(value, pos)
         if not match:
-            raise ValueError("Invalid INF registry section name")
+            raise ValueError(f"{prefix}invalid INF registry section name near {value[pos:]!r}")
         yield (match[1] or match[2].rstrip()).casefold()
         pos = match.end()
 
@@ -200,7 +271,7 @@ def _inf_blocks(text: str) -> dict[int, bytes]:
     additions: set[str] = set()
     deletions: set[str] = set()
     clears: set[str] = set()
-    for line in _inf_lines(text):
+    for lineno, line in _inf_lines_numbered(text):
         if re.fullmatch(r"\[[^\[\]]+\]", line):
             section = line[1:-1].casefold()
             continue
@@ -208,57 +279,102 @@ def _inf_blocks(text: str) -> dict[int, bytes]:
             directive = re.match(r"(?i)(addreg|delreg)[ \t]*=(.*)", line)
             if directive and section.partition(".")[0] != "strings":
                 targets = additions if directive[1].casefold() == "addreg" else deletions
-                targets.update(_inf_targets(directive[2]))
+                targets.update(_inf_targets(directive[2], lineno))
                 continue
             if "=" in line or re.match(r"(?i)^HK(?:R|LM|CU|CR|U)\s*,", line):
                 continue
-            raise ValueError("Unexpected data in INF file")
+            raise ValueError(f"Line {lineno}: unexpected data in INF file: {line!r}")
         fields = [f.strip() for f in line.split(",", 132)]
         if (not re.fullmatch(r'(?i)(?:HKR|"HKR")', fields[0])
                 or not re.fullmatch(r'(?i)(?:EDID_OVERRIDE|"EDID_OVERRIDE")', fields[1])):
-            raise ValueError("Invalid INF override key")
+            raise ValueError(
+                f"Line {lineno}: invalid INF override key {','.join(fields[:2])!r}; expected HKR,EDID_OVERRIDE"
+            )
         if len(fields) == 2:
             clears.add(section)
             continue
-        if (len(fields) != 132 or not re.fullmatch(r'(?:[0-9]{1,3}|"[0-9]{1,3}")', fields[2])
-                or not re.fullmatch(r"(?i)(?:0x)?0{0,7}1", fields[3])):
-            raise ValueError("Expected an INF binary override with a block index and 128 hexadecimal bytes")
+        if len(fields) != 132:
+            raise ValueError(
+                f"Line {lineno}: expected an INF binary override with a block index, flag, and 128 bytes "
+                f"(132 comma-separated fields), got {len(fields)} field(s) ({max(0, len(fields) - 4)} data byte(s))"
+            )
+        if not re.fullmatch(r'(?:[0-9]{1,3}|"[0-9]{1,3}")', fields[2]):
+            raise ValueError(f"Line {lineno}: invalid INF override block index {fields[2]!r} (expected 0–255)")
+        if not re.fullmatch(r"(?i)(?:0x)?0{0,7}1", fields[3]):
+            raise ValueError(
+                f"Line {lineno}: invalid INF override flag {fields[3]!r} "
+                "(expected 0x01 / FLG_ADDREG_BINVALUETYPE)"
+            )
         index = int(fields[2].strip('"'))
-        if index > 255 or index in blocks or (origin is not None and section != origin):
-            raise ValueError("Duplicate, mixed or invalid INF override blocks")
+        if index > 255:
+            raise ValueError(f"Line {lineno}: INF override block index {index} exceeds maximum 255")
+        if index in blocks:
+            raise ValueError(f"Line {lineno}: duplicate INF override block {index}")
+        if origin is not None and section != origin:
+            raise ValueError(
+                f"Line {lineno}: INF override block {index} in section [{section}] mixes with earlier "
+                f"overrides in [{origin}]"
+            )
         origin = section
-        if any(not re.fullmatch(r"(?i)(?:0x)?[0-9a-f]{1,2}", field) for field in fields[4:]):
-            raise ValueError(f"Invalid INF data byte in block {index}")
+        for byte_idx, field in enumerate(fields[4:]):
+            if not re.fullmatch(r"(?i)(?:0x)?[0-9a-f]{1,2}", field):
+                raise ValueError(
+                    f"Line {lineno}: invalid INF data byte {field!r} at byte {byte_idx} in block {index}"
+                )
         blocks[index] = bytes(int(field, 16) for field in fields[4:])
 
     # References may follow the rows. CRU fragments without directives use
     # [Monitor.DelReg] for a key deletion and may omit the AddReg header.
     if additions or deletions:
         if origin is not None and (origin not in additions or origin in deletions):
-            raise ValueError("INF binary overrides require an unambiguous AddReg section")
+            raise ValueError(
+                f"INF binary overrides in [{origin}] require an unambiguous AddReg section "
+                f"(AddReg={sorted(additions)}, DelReg={sorted(deletions)})"
+            )
         if not clears <= deletions or not clears.isdisjoint(additions):
-            raise ValueError("INF key deletion requires an unambiguous DelReg section")
+            raise ValueError(
+                f"INF key deletion in {sorted(clears)} requires an unambiguous DelReg section "
+                f"(AddReg={sorted(additions)}, DelReg={sorted(deletions)})"
+            )
     elif ((origin is not None and origin.rsplit(".", 1)[-1] == "delreg")
           or any(name.rsplit(".", 1)[-1] != "delreg" for name in clears)):
-        raise ValueError("Expected only a key deletion in an INF DelReg section")
+        raise ValueError(
+            f"Expected only a key deletion in an INF DelReg section "
+            f"(override section={origin!r}, deletion sections={sorted(clears)})"
+        )
     return blocks
 
 
 def _inf(text: str, *, sparse: bool) -> bytes:
     blocks = _inf_blocks(text)
     if 0 not in blocks:
-        raise ValueError("An INF override must include base block 0")
+        present = ", ".join(str(i) for i in sorted(blocks)) or "none"
+        raise ValueError(
+            f"An INF override must include base block 0 (found block(s): {present}). "
+            "For extension-only INF files, use Replace indexed extensions."
+        )
     if not sparse and len(blocks) != max(blocks) + 1:
-        raise ValueError("A complete INF override must include consecutive blocks starting at zero")
+        missing = ", ".join(str(i) for i in range(max(blocks) + 1) if i not in blocks)
+        raise ValueError(
+            f"A complete INF override must include consecutive blocks starting at zero "
+            f"(missing block(s): {missing}). Use Resolve defaults (with an original .bin) or "
+            "Replace indexed extensions."
+        )
     # CRU omits an AddReg row for a default. Explicit rows are overrides,
     # so a zero-valued row cannot stand in for a missing record.
     if sparse and _DEFAULT_EXTENSION in blocks.values():
-        raise ValueError("An INF override cannot supply an all-zero EDID block")
+        zeros = ", ".join(str(i) for i, b in sorted(blocks.items()) if b == _DEFAULT_EXTENSION)
+        raise ValueError(
+            f"An INF override cannot supply an all-zero EDID block (block(s): {zeros}). "
+            "Omit default rows instead of writing zeroes."
+        )
     return b"".join(blocks.get(i, _DEFAULT_EXTENSION) for i in range(max(blocks) + 1))
 
 
-def _hex(lines: list[str], form: str) -> bytes:
+def _hex(lines: list[str], form: str, *, line_numbers: list[int] | None = None) -> bytes:
+    start = 0
     if lines and re.fullmatch(r"(?i)EDID(?: BYTES| \(HEX\)| \(IN HEX\))?:", lines[0]):
+        start = 1
         lines = lines[1:]
     elif lines:
         # CRU skips one heading. Recognize only an exact numbered column row
@@ -267,15 +383,25 @@ def _hex(lines: list[str], form: str) -> bytes:
         columns = ([v.strip() for v in heading.split(",", 16)] if form == "csv"
                    else heading.split(None, 16))
         if columns == _COLUMNS.split():
+            start = 1
             lines = lines[1:]
     if not lines:
         raise ValueError("No EDID bytes found")
+    nums = line_numbers[start:] if line_numbers is not None else list(range(start + 1, start + 1 + len(lines)))
     if form == "csv":
-        if sum(line.count(",") + 1 for line in lines) > MAX_EDID:
-            raise ValueError("Too many EDID bytes")
-        fields = [value.strip() for line in lines for value in line.split(",")]
+        count = sum(line.count(",") + 1 for line in lines)
+        if count > MAX_EDID:
+            raise ValueError(f"Too many EDID bytes: got {count} comma-separated entries (maximum {MAX_EDID})")
+        fields: list[str] = []
+        field_lines: list[int] = []
+        for ln, line in zip(nums, lines, strict=True):
+            parts = [value.strip() for value in line.split(",")]
+            if len(parts) <= 1 and len(lines) == 1:
+                raise ValueError(f"Line {ln}: expected comma-separated EDID bytes, got {line!r}")
+            fields.extend(parts)
+            field_lines.extend([ln] * len(parts))
         if len(fields) <= len(lines):
-            raise ValueError("Expected comma-separated EDID bytes")
+            raise ValueError(f"Line {nums[0]}: expected comma-separated EDID bytes")
     else:
         text = " ".join(lines)
         if not lines[0].lower().startswith("0x"):
@@ -284,50 +410,100 @@ def _hex(lines: list[str], form: str) -> bytes:
             except ValueError:
                 # An unpadded single hex digit is also valid as a separate byte.
                 pass
-        fields = text.split(None, MAX_EDID)
+        fields = []
+        field_lines = []
+        for ln, line in zip(nums, lines, strict=True):
+            parts = line.split(None, MAX_EDID + 1 - len(fields))
+            fields.extend(parts)
+            field_lines.extend([ln] * len(parts))
+            if len(fields) > MAX_EDID:
+                break
+    if len(fields) > MAX_EDID:
+        raise ValueError(f"Too many EDID bytes: got more than {MAX_EDID} byte tokens")
     prefix = "0x" if fields[0].lower().startswith("0x") else ""
     pattern = re.compile(prefix + r"[0-9A-F]{1,2}", re.I)
-    if len(fields) > MAX_EDID or any(not pattern.fullmatch(field) for field in fields):
-        raise ValueError("Expected consistently formatted hexadecimal bytes")
+    for idx, (ln, field) in enumerate(zip(field_lines, fields, strict=True)):
+        if not pattern.fullmatch(field):
+            has_prefix = field.lower().startswith("0x")
+            if has_prefix != bool(prefix):
+                raise ValueError(
+                    f"Line {ln}: expected consistently formatted hexadecimal bytes "
+                    f"(mixed '0x' prefix at token {field!r}, byte index {idx})"
+                )
+            raise ValueError(
+                f"Line {ln}: expected consistently formatted hexadecimal bytes "
+                f"(invalid token {field!r} at byte index {idx})"
+            )
     return bytes(int(field, 16) for field in fields)
 
 
+def _looks_binary_edid(data: bytes) -> bool:
+    """Detect raw binary EDID buffers even when the 8-byte header is damaged."""
+    if len(data) < 128 or len(data) % 128 or data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return False
+    return b"\x00" in data or any(b < 32 and b not in (9, 10, 13) for b in data[:128])
+
+
 def _decode_text(data: bytes) -> str:
-    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
-    try:
-        text = data.decode(encoding)
-    except UnicodeDecodeError as exc:
-        raise ValueError("Invalid EDID text encoding or binary header") from exc
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            text = data.decode("utf-16")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "Invalid UTF-16 EDID text encoding or binary header. "
+                "If this is a raw binary capture, select binary format (bin) or use Review file recovery."
+            ) from exc
+    else:
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            try:
+                text = data.decode("cp1252")
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    "Invalid EDID text encoding or binary header. "
+                    "If this is a raw binary capture, select binary format (bin) or use Review file recovery."
+                ) from exc
     if "\0" in text:
-        raise ValueError("Unexpected NUL in EDID text")
+        raise ValueError(
+            "Unexpected NUL in EDID text. "
+            "If this is a raw binary capture, select binary format (bin) or use Review file recovery."
+        )
     return text
 
 
-def _text_rows(text: str) -> list[str]:
-    lines = []
-    for line in StringIO(text, newline=None):
-        if line.strip():
-            lines.append(line.strip())
+def _numbered_rows(text: str) -> tuple[list[str], list[int]]:
+    lines: list[str] = []
+    line_numbers: list[int] = []
+    for lineno, line in enumerate(StringIO(text, newline=None), 1):
+        stripped = line.strip()
+        if stripped:
+            lines.append(stripped)
+            line_numbers.append(lineno)
             if len(lines) > MAX_EDID + 1:
-                raise ValueError("Too many EDID rows")
+                raise ValueError(f"Too many EDID rows: exceeded maximum of {MAX_EDID + 1} non-empty rows")
     if not lines:
         raise ValueError("Empty EDID text")
-    return lines
+    return lines, line_numbers
+
+
+def _text_rows(text: str) -> list[str]:
+    return _numbered_rows(text)[0]
 
 
 def _text(data: bytes, form: str, *, sparse: bool) -> bytes:
     text = _decode_text(data)
     if _is_inf(text, form):
         return _inf(text, sparse=sparse)
-    lines = _text_rows(text)
+    lines, line_numbers = _numbered_rows(text)
     if form == "auto":
         if _DAT_TITLE.fullmatch(lines[0]) and any("|" in line for line in lines):
             form = "dat"
         else:
             form = "csv" if "," in text else "hex"
     if form == "dat":
-        return _dat(lines, sparse=sparse)
-    return _hex(lines, form)
+        return _dat(lines, sparse=sparse, line_numbers=line_numbers)
+    return _hex(lines, form, line_numbers=line_numbers)
 
 
 def _check_input(data: bytes) -> None:
@@ -344,6 +520,11 @@ def _decode(data: bytes, format: str, original: bytes = b"", *, sparse: bool = F
     sparse = sparse or bool(original)
     if format == "exe" or (format == "auto" and data.startswith(b"MZ")):
         return _installer(data, original, sparse=sparse)
+    if format == "auto" and _looks_binary_edid(data):
+        raise ValueError(
+            f"Invalid binary EDID header (got {data[:8].hex(' ')}, expected {EDID_HEADER.hex(' ')}). "
+            "Select binary format (bin) or check the capture source."
+        )
     return _text(data, format, sparse=sparse)
 
 
@@ -375,7 +556,7 @@ def model_selector(raw: bytes) -> str:
 
 
 def checked_model_data(
-    original: bytes, candidate: bytes, slots: list[int],
+    original: bytes, candidate: bytes, slots: list[int], *, check_activation: bool = True,
 ) -> tuple[str, bytes, bytes, tuple[int, ...]]:
     """Apply the same checks to a profile and to two separately imported EDIDs."""
     from .validation import validate_candidate
@@ -383,12 +564,22 @@ def checked_model_data(
     model = model_selector(original)
     if candidate == original:
         raise UnchangedModel("Supply a separate candidate with changes from the unedited original")
-    validate_candidate(original, candidate)
+    if check_activation:
+        validate_candidate(original, candidate)
+    else:
+        validate_complete_edid(original)
+        validate_complete_edid(candidate)
+        if original[8:16] != candidate[8:16]:
+            raise ValueError("Display manufacturer, product or serial differs from the target")
+        if original[18:20] != candidate[18:20] or (original[20] ^ candidate[20]) & 128:
+            raise ValueError("EDID version or analog/digital interface differs from the target")
     defaults = checked_default_extensions(original, candidate, slots) if slots else ()
     return model, original, candidate, defaults
 
 
-def decode_model_profile(raw: bytes) -> tuple[str, bytes, bytes, tuple[int, ...]]:
+def decode_model_profile(
+    raw: bytes, *, check_activation: bool = True,
+) -> tuple[str, bytes, bytes, tuple[int, ...]]:
     """Read only monitor data. A profile cannot specify commands, locations or approvals."""
     from .editor import strict_json
 
@@ -408,7 +599,10 @@ def decode_model_profile(raw: bytes) -> tuple[str, bytes, bytes, tuple[int, ...]
             raise ValueError("Expected complete hexadecimal EDID blocks in the model profile")
         return import_edid(bytes.fromhex(value), "bin")
 
-    return checked_model_data(decode(data["original_hex"]), decode(data["candidate_hex"]), slots)
+    return checked_model_data(
+        decode(data["original_hex"]), decode(data["candidate_hex"]), slots,
+        check_activation=check_activation,
+    )
 
 
 def open_document(data: bytes, format: str = "auto") -> tuple[bytes, dict[str, Any] | None]:
@@ -419,7 +613,7 @@ def open_document(data: bytes, format: str = "auto") -> tuple[bytes, dict[str, A
     """
     _check_input(data)
     if format == "auto" and data.lstrip().startswith(b"{"):
-        model, original, candidate, defaults = decode_model_profile(data)
+        model, original, candidate, defaults = decode_model_profile(data, check_activation=False)
         return candidate, {
             "model": model, "original_sha256": sha256(original).hexdigest(),
             "candidate_sha256": sha256(candidate).hexdigest(), "default_extensions": list(defaults),
@@ -485,20 +679,33 @@ def review_recovery(data: bytes, format: str = "auto") -> tuple[dict[str, Any], 
     candidate = None
     speaker_repairs: list[dict[str, Any]] = []
     if not trailing:
-        # A syntactically valid carrier is insufficient. Reject broken nested
-        # checksums, maps, record lengths, unsupported geometry and stale links.
         corrected = b"".join(checksum_block(block) for block in blocks)
         try:
             # Never combine a lossy speaker repair with damage to the input checksums.
             if issues and not corrections:
                 corrected, speaker_repairs = _recover_speakers(raw)
-            validate_draft(corrected)
         except ValueError as exc:
             if str(exc) not in issues:
                 issues.append(str(exc))
         else:
-            if corrections or speaker_repairs:
-                candidate = corrected
+            remaining_framing = framing_errors(corrected)
+            if remaining_framing:
+                for err in remaining_framing:
+                    if err not in issues:
+                        issues.append(err)
+            else:
+                # Separate binary framing/checksum repair from non-framing spec warnings
+                # so lossless checksum repairs remain downloadable, while lossy speaker
+                # repair must still produce a valid draft.
+                draft_ok = True
+                try:
+                    validate_draft(corrected)
+                except ValueError as exc:
+                    draft_ok = False
+                    if str(exc) not in issues:
+                        issues.append(str(exc))
+                if (corrections and not speaker_repairs) or (speaker_repairs and draft_ok):
+                    candidate = corrected
     report = {
         "input_sha256": sha256(data).hexdigest(), "decoded_sha256": sha256(raw).hexdigest(),
         "size_bytes": len(raw), "complete_blocks": count, "trailing_bytes": trailing,
@@ -585,6 +792,8 @@ def review_file_recovery(data: bytes, format: str = "auto") -> tuple[dict[str, A
     try:
         return review_copy_recovery(data, format)
     except ValueError:
+        if format == "exe" or data.startswith(b"MZ"):
+            raise
         return review_recovery(data, format)
 
 
@@ -596,9 +805,14 @@ def _indexed_blocks(data: bytes, format: str) -> dict[int, bytes]:
     if _is_inf(text, format):
         blocks = _inf_blocks(text)
         if _DEFAULT_EXTENSION in blocks.values():
-            raise ValueError("An INF override cannot supply an all-zero EDID block")
+            zeros = ", ".join(str(i) for i, b in sorted(blocks.items()) if b == _DEFAULT_EXTENSION)
+            raise ValueError(
+                f"An INF override cannot supply an all-zero EDID block (block(s): {zeros}). "
+                "Omit default rows instead of writing zeroes."
+            )
         return blocks
-    return _indexed_dat(_text_rows(text))
+    lines, line_numbers = _numbered_rows(text)
+    return _indexed_dat(lines, line_numbers=line_numbers)
 
 
 def _check_indexed_data_block(block: bytes, index: int) -> None:
@@ -625,7 +839,10 @@ def _indexed_layout(
     override = cta_extension_override(first) if first is not None else None
     count = last if override is None else override
     if count < last:
-        raise ValueError("The first CTA extension count excludes an indexed block")
+        raise ValueError(
+            f"The first CTA extension count (HF-EEODB={override}) excludes indexed block {last} "
+            f"(maximum allowed index: {count})"
+        )
     if (override is None and base[18:20] == b"\x01\x03" and count > 1
             and first is not None and first[:1] != b"\xf0"):
         raise ValueError("Supply the EDID 1.3 block map at position 1 before the indexed data extensions")
@@ -771,6 +988,25 @@ def _missing_first_map(raw: bytes) -> bool:
     return raw[18:20] == b"\x01\x03" and raw[126] > 1 and raw[128] != 0xF0
 
 
+def _identity_date_diffs(original: bytes, other: bytes) -> list[str]:
+    diffs: list[str] = []
+    if original[8:10] != other[8:10]:
+        diffs.append(f"manufacturer {decode_pnp_id(other[8:10])} != {decode_pnp_id(original[8:10])}")
+    if original[10:12] != other[10:12]:
+        orig_prod = int.from_bytes(original[10:12], "little")
+        other_prod = int.from_bytes(other[10:12], "little")
+        diffs.append(f"product 0x{other_prod:04X} != 0x{orig_prod:04X}")
+    if original[12:16] != other[12:16]:
+        orig_ser = int.from_bytes(original[12:16], "little")
+        other_ser = int.from_bytes(other[12:16], "little")
+        diffs.append(f"serial 0x{other_ser:08X} != 0x{orig_ser:08X}")
+    if original[16] != other[16]:
+        diffs.append(f"manufacture week {other[16]} != {original[16]}")
+    if original[17] != other[17]:
+        diffs.append(f"manufacture year {other[17] + 1990} != {original[17] + 1990}")
+    return diffs
+
+
 def resolve_defaults(original: bytes, data: bytes, format: str = "auto") -> tuple[bytes, tuple[int, ...]]:
     """Resolve a CRU override against one complete binary EDID.
 
@@ -785,10 +1021,16 @@ def resolve_defaults(original: bytes, data: bytes, format: str = "auto") -> tupl
     raw = _decode(data, format, original)
     blocks = physical_blocks(raw)
     if raw[8:18] != original[8:18]:
-        raise ValueError("The override identity and manufacture date must match the original display")
+        diffs = "; ".join(_identity_date_diffs(original, raw))
+        raise ValueError(
+            f"The override identity and manufacture date must match the original display ({diffs})"
+        )
     count = _declared_count(raw, original)
     if len(blocks) > count + 1:
-        raise ValueError("The override supplies blocks beyond its declared extension count")
+        raise ValueError(
+            f"The override supplies {len(blocks) - 1} extension(s) ({len(blocks)} blocks) "
+            f"beyond its declared extension count ({count})"
+        )
 
     # DisplayClass::ExportFile stops at the last non-default block. Inside
     # that span only a whole zero block can represent a default extension.
@@ -801,7 +1043,10 @@ def resolve_defaults(original: bytes, data: bytes, format: str = "auto") -> tupl
     # conflicting counts, a bad checksum or an invalid explicit first CTA.
     if 1 in restored and raw[126] > 1 and cta_extension_override(original[128:256]) is not None:
         if raw[126] != count:
-            raise ValueError("The override count disagrees with the original HDMI extension count")
+            raise ValueError(
+                f"The override base count (byte 126={raw[126]}) disagrees with the original "
+                f"HDMI extension count (HF-EEODB={count})"
+            )
         if sum(blocks[0]) & 255:
             raise ValueError("EDID checksum invalid for block 0")
         result[:128] = checksum_block(raw[:126] + b"\x01\0")
@@ -821,7 +1066,7 @@ def resolve_defaults(original: bytes, data: bytes, format: str = "auto") -> tupl
         except ValueError as exc:
             raise ValueError(
                 "Default extensions have ambiguous references, would redirect a timing or would promote "
-                "a DisplayID continuation. Supply the affected blocks explicitly."
+                f"a DisplayID continuation. Supply the affected blocks explicitly. Details: {exc}"
             ) from exc
     else:
         after = parse_edid(complete)
@@ -829,6 +1074,40 @@ def resolve_defaults(original: bytes, data: bytes, format: str = "auto") -> tupl
     # records as well, including links supplied in third-party files.
     _check_draft_document(after)
     return complete, restored
+
+
+def _default_extension_reason(original: bytes, candidate: bytes, index: int) -> str:
+    """Explain the specific reason one slot is ineligible as a CRU default."""
+    if not isinstance(original, bytes) or not isinstance(candidate, bytes):
+        return "original and candidate must be raw EDID bytes"
+    if not 128 < len(candidate) <= 128 * (1 + _CRU_MAX_EXTENSIONS):
+        count = max(0, len(candidate) // 128 - 1)
+        return f"document has {count} extension(s), outside the CRU limit of one to seven (1–{_CRU_MAX_EXTENSIONS})"
+    if original[8:18] != candidate[8:18]:
+        return f"display identity/date differs ({'; '.join(_identity_date_diffs(original, candidate))})"
+    try:
+        validate_complete_edid(candidate)
+        if original != candidate:
+            validate_complete_edid(original)
+    except ValueError as exc:
+        return str(exc)
+    blocks = physical_blocks(candidate)
+    if index >= len(blocks):
+        return f"slot {index} does not exist (document has {len(blocks) - 1} extension(s))"
+    first = 1 if candidate[126] == len(blocks) - 1 and not _missing_first_map(candidate) else 2
+    if index < first:
+        if candidate[126] != len(blocks) - 1:
+            return f"byte 126 ({candidate[126]}) differs from physical count ({len(blocks) - 1}; HF-EEODB active)"
+        return "EDID 1.3 requires the block map at slot 1"
+    if blocks[index] != original[index * 128:(index + 1) * 128]:
+        return "block bytes differ from the original display"
+    try:
+        context = _default_link_context(original, candidate)
+        if context is not None:
+            _check_default_links(context[0], context[1], (index,))
+    except ValueError as exc:
+        return str(exc)
+    return "ineligible as a CRU default"
 
 
 def default_extension_indices(original: bytes, candidate: bytes) -> list[int]:
@@ -881,10 +1160,8 @@ def checked_default_extensions(original: bytes, candidate: bytes, indices: list[
     eligible = default_extension_indices(original, candidate)
     for index in selected:
         if index not in eligible:
-            raise ValueError(
-                f"Extension {index} cannot be a CRU default. Use the same display and up to seven extensions. "
-                "Keep changed blocks, redirected references and the HDMI extension count explicit."
-            )
+            reason = _default_extension_reason(original, candidate, index)
+            raise ValueError(f"Extension {index} cannot be a CRU default: {reason}.")
     return selected
 
 
@@ -934,11 +1211,30 @@ def _check_sparse_copy(blocks: list[bytes], defaults: tuple[int, ...]) -> None:
         check_extension(block, index)
         if block[0] != 0xF0:
             continue
-        if index != 1 or any(block[count:127]) or any(
-            not block[i - 1] or block[i - 1] == 0xF0 or (i not in defaults and block[i - 1] != blocks[i][0])
-            for i in range(2, count + 1)
-        ):
-            raise ValueError("Block map does not match the declared positions or supplied extensions")
+        if index != 1:
+            raise ValueError(
+                f"Block map does not match the declared positions or supplied extensions "
+                f"(block map at extension {index}, expected slot 1)"
+            )
+        trailing = [j for j in range(count, 127) if block[j]]
+        if trailing:
+            slot = trailing[0]
+            raise ValueError(
+                f"Block map does not match the declared positions or supplied extensions "
+                f"(unexpected tag 0x{block[slot]:02X} at unused slot {slot + 1} for {count} extension(s))"
+            )
+        for i in range(2, count + 1):
+            tag = block[i - 1]
+            if not tag or tag == 0xF0:
+                raise ValueError(
+                    f"Block map does not match the declared positions or supplied extensions "
+                    f"(invalid tag 0x{tag:02X} at slot {i})"
+                )
+            if i not in defaults and tag != blocks[i][0]:
+                raise ValueError(
+                    f"Block map does not match the declared positions or supplied extensions "
+                    f"(slot {i}: map has 0x{tag:02X}, extension has 0x{blocks[i][0]:02X})"
+                )
     _template_links(blocks, defaults, indexed=True)
 
 
@@ -980,7 +1276,10 @@ def cru_file_transfer(
     blocks = list(physical_blocks(raw))
     count = extension_count(raw)
     if count > _CRU_MAX_EXTENSIONS or len(blocks) > count + 1:
-        raise ValueError("The donor exceeds seven extensions or supplies blocks beyond its declared count")
+        raise ValueError(
+            f"The donor exceeds seven extensions or supplies blocks beyond its declared count "
+            f"(declared={count}, supplied={len(blocks) - 1}, limit={_CRU_MAX_EXTENSIONS})"
+        )
     blocks.extend([_DEFAULT_EXTENSION] * (count + 1 - len(blocks)))
     defaults = tuple(i for i, block in enumerate(blocks[1:], 1) if block == _DEFAULT_EXTENSION)
     if not defaults:
@@ -1046,9 +1345,15 @@ def encode_default_template(
     existing = len(blocks) - 1
     count = max(existing, selected[-1])
     if count > _CRU_MAX_EXTENSIONS:
-        raise ValueError("A CRU template can have at most seven extensions, including the block map")
-    if any(i not in selected for i in range(existing + 1, count + 1)):
-        raise ValueError("Select each new default extension in order after the last existing block")
+        raise ValueError(
+            f"A CRU template can have at most seven extensions, including the block map (got {count})"
+        )
+    missing = [i for i in range(existing + 1, count + 1) if i not in selected]
+    if missing:
+        raise ValueError(
+            f"Select each new default extension in order after the last existing block ({existing}); "
+            f"missing extension(s): {', '.join(str(i) for i in missing)}"
+        )
     blocks.extend([_DEFAULT_EXTENSION] * (count - existing))
 
     # CRU ExtensionBlockListClass::Write changes only the effective count.
@@ -1078,8 +1383,23 @@ def encode_default_export(original: bytes, candidate: bytes, indices: list[int],
     validate_export(original, candidate)
     encoded = _pack_defaults(list(physical_blocks(candidate)), selected, format)
     decoding = "bin" if format == "cru-bin" else format
-    if resolve_defaults(original, encoded, decoding) != (candidate, selected):
-        raise ValueError("The CRU file cannot reproduce the reviewed EDID and default positions")
+    resolved, resolved_slots = resolve_defaults(original, encoded, decoding)
+    if (resolved, resolved_slots) != (candidate, selected):
+        if resolved_slots != selected:
+            raise ValueError(
+                f"The CRU file cannot reproduce the reviewed EDID and default positions "
+                f"(resolved defaults {list(resolved_slots)} != selected {list(selected)})"
+            )
+        if len(resolved) != len(candidate):
+            raise ValueError(
+                f"The CRU file cannot reproduce the reviewed EDID and default positions "
+                f"(resolved size {len(resolved)} bytes != expected {len(candidate)} bytes)"
+            )
+        off = next(i for i, (a, b) in enumerate(zip(resolved, candidate, strict=True)) if a != b)
+        raise ValueError(
+            f"The CRU file cannot reproduce the reviewed EDID and default positions "
+            f"(first difference at 0x{off:04X}: got 0x{resolved[off]:02X}, expected 0x{candidate[off]:02X})"
+        )
     return encoded
 
 

@@ -15,12 +15,14 @@ from .models import DisplayDevice, DisplayTransfer
 def parse_display_transfer(data: bytes) -> DisplayTransfer:
     """The first sample is six bits. The rest are unsigned increments except the implied endpoint."""
     if len(data) not in (7, 15, 31):
-        raise ValueError("Display transfer characteristics require 7, 15 or 31 payload bytes")
+        raise ValueError(
+            f"Display transfer characteristics require 7, 15 or 31 payload bytes (got {len(data)})"
+        )
     points = [data[0] & 63]
     for step in data[1:]:
         points.append(points[-1] + step)
     if points[-1] > 1023:
-        raise ValueError("Display transfer exceeds the 10-bit endpoint")
+        raise ValueError(f"Display transfer exceeds the 10-bit endpoint 1023 (reached {points[-1]})")
     points.append(1023)
     return DisplayTransfer(data[0] >> 6, points)
 
@@ -45,23 +47,36 @@ def display_device_issues(data: bytes, device: DisplayDevice | None = None) -> I
     if device is None:
         device = parse_display_device(data)
     if device.interface_type >= len(_CHANNELS) or device.interface_value not in _CHANNELS[device.interface_type]:
-        yield f"VESA DDDB has an unsupported interface and lane count or analog subtype (0x{data[0]:02X})."
+        allowed = (
+            ", ".join(str(v) for v in _CHANNELS[device.interface_type])
+            if device.interface_type < len(_CHANNELS)
+            else "none (valid interface types: 0–12)"
+        )
+        yield (
+            f"VESA DDDB has an unsupported interface type {device.interface_type} and lane count or analog subtype "
+            f"{device.interface_value} (allowed values for type {device.interface_type}: {allowed})."
+        )
     if device.content_protection > 3:
-        yield f"VESA DDDB uses reserved content protection 0x{device.content_protection:02X}."
+        yield f"VESA DDDB uses reserved content protection code {device.content_protection} (valid: 0–3)."
     if device.min_clock_mhz > device.max_clock_mhz:
         yield f"VESA DDDB has an inverted interface clock range {device.min_clock_mhz}–{device.max_clock_mhz} MHz."
     if device.scan_direction == 3:
-        yield "VESA DDDB uses reserved scan direction 3."
+        yield "VESA DDDB uses reserved scan direction code 3 (valid: 0–2)."
     layout = device.subpixel_layout
     count = len(device.additional_primaries)
     if layout > 12:
-        yield f"VESA DDDB uses reserved subpixel layout 0x{layout:02X}."
+        yield f"VESA DDDB uses reserved subpixel layout code {layout} (valid: 0–12)."
     elif layout in (9, 10, 11) and count != layout - 8:
         yield f"VESA DDDB subpixel layout {layout} requires {layout - 8} additional primaries, found {count}."
     # Tables 2-9, 2-10 and 2-14. The decoder sees data after both CTA header bytes.
-    for offset, mask in ((0x10, 7), (0x11, 31), (0x17, 12)):
+    reserved_fields = (
+        (0x10, 7, "display features (bits 0–2)"),
+        (0x11, 31, "audio flags (bits 0–4)"),
+        (0x17, 12, "additional primary count (bits 2–3)"),
+    )
+    for offset, mask, field_name in reserved_fields:
         if bits := data[offset - 2] & mask:
-            yield f"VESA DDDB byte 0x{offset:02X} sets reserved bits 0x{bits:02X}."
+            yield f"VESA DDDB {field_name} sets reserved bits 0x{bits:02X} (mask 0x{mask:02X})."
     for i in range(count, 3):
         x, y = _primary(data, i)
         if x or y:

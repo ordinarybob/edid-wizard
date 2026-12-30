@@ -3328,10 +3328,11 @@ class TestApplyModificationExact:
             }),
             content_type="application/json",
         )
-        # Missing manufacturer_id => KeyError => caught => 400.
+        # Missing manufacturer_id => caught => 400 (plain-English parameter error).
         assert resp.status_code == 400
-        # Mod index + type appear in the error.
-        assert "set_manufacturer_id" in resp.get_json()["error"]
+        error_msg = resp.get_json()["error"]
+        assert "Missing required parameter" in error_msg
+        assert "manufacturer_id" in error_msg
 
     def test_add_video_mode_native_defaults_false(self, client):
         from tests.browser_workspace import display_with_cta_timing
@@ -4235,7 +4236,7 @@ class TestWizardFramework:
 
     def test_restricted_choices_do_not_silently_drop_other_features(self, client, lg_g4_hex):
         for step, message in [
-            ({"type": "limit_color_depth", "params": {"max_bpc": 8}}, "remove_dolby_vision"),
+            ({"type": "limit_color_depth", "params": {"max_bpc": 8}}, "Remove Dolby Vision from this EDID"),
             ({"type": "set_vrr_goal", "params": {"min_hz": 49, "max_hz": 120}}, "48"),
             ({"type": "cap_refresh", "params": {"max_hz": "120"}}, "must be int"),
         ]:

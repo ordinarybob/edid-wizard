@@ -14,6 +14,7 @@ from ..layout import Record, cta_collection, cta_records, displayid_records
 from ..parser import OUI_HDMI, EdidData, Extension
 from ..parser.cta import _parse_3d_from_hdmi_vsdb
 from ..signals import video_code
+from ._common import format_choices, format_vic
 from ._cta_video import _remap_references, _type8_code, _vtdb_targets, check_video_links
 
 # List resets know the original block. Explicit edits can also identify
@@ -152,7 +153,9 @@ class ResetOrigin:
                     else:
                         result.video.add(mode.vic_index)
                 if issues:
-                    raise ValueError("Cannot reset ambiguous HDMI 3D references")
+                    raise ValueError(
+                        f"Cannot reset ambiguous HDMI 3D references in extension {saved}: {format_choices(issues)}"
+                    )
         return result
 
 
@@ -185,7 +188,11 @@ def restored_positions(
             if i < len(old) and positions[i] is None:
                 target = old[i][1]
                 if remaining[target] and (missing[target] > 1 or len(remaining[target]) > 1):
-                    raise ValueError("Ambiguous duplicate reference after a move. Reset all extensions instead.")
+                    target_text = format_vic(target) if isinstance(target, int) else f"{len(target)}-byte timing"
+                    raise ValueError(
+                        f"Ambiguous duplicate reference for {target_text} (position {i + 1}) after a move. "
+                        "Reset all extensions instead."
+                    )
     for index, (_, target) in enumerate(old):
         if positions[index] is None and remaining[target]:
             positions[index] = remaining[target].popleft()
@@ -208,10 +215,33 @@ def relink(
     # for byte-identical copies. Explicit removal can still retire links.
     if origins is not None and old.first_links and len(origins) >= sum(e.tag != 0xF0 for e in before.extensions):
         for key in old.first_links:
+            label = (
+                "Type VIII DMT timing reference (254)" if key == 254
+                else "Video Format descriptor reference (161)" if key == 161
+                else f"reference {key}"
+            )
             if key not in old.first_owners or key not in new.first_owners:
-                raise ValueError("Resolve missing video preferences and native timing references before reordering")
+                owner = old.first_owners.get(key)
+                where = (
+                    f" (previously in extension {owner[0]}, record {owner[1]})"
+                    if isinstance(owner, tuple) and owner[0] > 0 else ""
+                )
+                raise ValueError(
+                    f"Resolve missing video preferences and native timing references for {label}{where} "
+                    "before reordering"
+                )
             if old.first_owners[key] != new.first_owners[key]:
-                raise ValueError("Reordering would redirect a video preference or native timing. Edit that link first.")
+                prev = old.first_owners[key]
+                curr = new.first_owners[key]
+                detail = (
+                    f" ({label}: extension {prev[0]} record {prev[1]} would move to "
+                    f"extension {curr[0]} record {curr[1]})"
+                    if isinstance(prev, tuple) and isinstance(curr, tuple) and prev[0] > 0 and curr[0] > 0
+                    else f" ({label})"
+                )
+                raise ValueError(
+                    f"Reordering would redirect a video preference or native timing{detail}. Edit that link first."
+                )
     same_blocks = not restored or edited is not None
     video = timings = None
     if old.video != new.video or old.codes != new.codes or (origin and origin.video):

@@ -11,7 +11,7 @@ from .diagnostics import observations
 from .layout import EXTENSIONS
 from .modes import cta_avi_pr_codes, cta_timing_variants
 from .parser import EdidData
-from .parser._common import AUDIO_EXTENSION_NAMES, AUDIO_FORMAT_NAMES, SPEAKERS
+from .parser._common import AUDIO_EXTENSION_NAMES, AUDIO_FORMAT_NAMES, SPEAKER_IDS, SPEAKERS
 from .parser._cta_aux import HDR10_PREFIX, OUI_UWA, parse_hdr10_plus
 from .parser.cta import (
     DSC_SLICES,
@@ -40,6 +40,7 @@ from .parser.models import (
     LocalizedBlock,
     ShortAudioDescriptor,
     ShortVideoDescriptor,
+    SpeakerLocation,
     VtbBlock,
 )
 from .signals import Inventory, inventory
@@ -485,12 +486,17 @@ def format_speaker_allocation(edid: EdidData) -> dict[str, str]:
     allocation = edid.cta.speaker_allocation
     names = [key.replace("_", "/").upper() for key in SPEAKERS if getattr(allocation, key)]
     summary = ", ".join(names)
+    mask = int.from_bytes(allocation.raw_payload, "little")
     if allocation.bl_br or allocation.rlc_rrc or allocation.ls_rs:
         summary += (
             " (CTA-861.7 uses bit 3 for BL/BR, bit 6 as its legacy alias and bit 11 for LS/RS. "
             "The corrected edid-decode CTA-861-J map reads bit 3 as LS/RS and bit 6 as BL/BR.)"
         )
-    mask = int.from_bytes(allocation.raw_payload, "little")
+    if mask in (0x0807, 0x080F):
+        summary += (
+            " Linux ASoC reads only byte 0, so this Annex V mask can leave surround/rear channels missing; "
+            "prefer linux-5.1 (0x0F) or linux-7.1 (0x4F) for Linux HDMI audio."
+        )
     return {"Speakers": f"{summary or 'No named positions'} (mask 0x{mask:06X})"}
 
 
@@ -903,6 +909,16 @@ def format_warnings(edid: EdidData) -> list[str]:
     return observations(edid)
 
 
+def _format_speaker_location(location: SpeakerLocation) -> str:
+    name = SPEAKER_IDS.get(location.speaker_id)
+    speaker = f"speaker ID {location.speaker_id} ({name})" if name else f"speaker ID {location.speaker_id} (reserved)"
+    state = "active" if location.active else "inactive"
+    text = f"channel {location.channel}, {speaker}, {state}"
+    if location.position is not None:
+        text += f", position {_detail(location.position)}"
+    return text
+
+
 def _cta_details(cta: CtaBlock) -> dict[str, str]:
     result = {}
     if cta.amd_vsdb is not None:
@@ -950,7 +966,8 @@ def _cta_details(cta: CtaBlock) -> dict[str, str]:
         if record is not None:
             result[key] = _detail(record)
     _additional(result, "Video Preference", cta.video_preferences)
-    _additional(result, "Speaker Location", cta.speaker_locations)
+    for index, location in enumerate(cta.speaker_locations, 1):
+        result[f"Speaker Location {index}"] = _format_speaker_location(location)
     _additional(result, "HDMI 3D Structure", cta.cta_3d_structures)
     _displayid_timings(result, cta.displayid_timings, "CTA DisplayID")
     _additional(result, "CTA Enumerated Timing", cta.displayid_enumerated_timings)

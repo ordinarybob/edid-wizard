@@ -265,7 +265,7 @@ def test_inspection_explains_display_usage_and_independent_sl_hdr_modes(lg_g4, e
         usage, modes = (row["summary"] for row in rows)
         assert usage == "Microsoft v3 · Desktop productivity (0x04) · Desktop · Requests Windows compositor only"
         assert identifier not in usage and modes == f"SL-HDR version 1 · {parts}"
-        assert any("Microsoft display usage is read-only" in warning for warning in doc.parse_warnings)
+        assert not any("Microsoft display usage is read-only" in warning for warning in doc.parse_warnings)
         assert not any("Unrecognized VSDB" in warning for warning in doc.parse_warnings)
         fields = dict(format_all_fields(doc))
         assert usage in fields.values() and modes in fields.values()
@@ -282,7 +282,7 @@ def test_inspection_explains_display_usage_and_independent_sl_hdr_modes(lg_g4, e
 
     for record in (f"75 5c12ca 04 44 {identifier}", "65 5c12ca 03 44"):
         unknown = _sink(lg_g4, record, embedded=embedded)
-        assert any("Unrecognized VSDB with OUI 5c12ca" in warning for warning in unknown.parse_warnings)
+        assert any("CA-12-5C" in warning and "Unrecognized VSDB" in warning for warning in unknown.parse_warnings)
         assert not any("Microsoft display usage is read-only" in warning for warning in unknown.parse_warnings)
 
 

@@ -10,7 +10,7 @@ from ..layout import checksum_block
 from ..parser import EdidData, LocalizedBlock
 from ..parser.localized import ENCODINGS, string_codec, string_fields, validate_localized
 from ._common import replace_extension
-from .blocks import paste_block
+from .blocks import _content, _ordered, _origins, _slot, paste_block, remove_extension
 
 
 def _tables(edid: EdidData, index: int) -> list[bytes]:
@@ -20,9 +20,11 @@ def _tables(edid: EdidData, index: int) -> list[bytes]:
     return [section.raw[t.offset:t.offset + t.size] for t in section.decoded.tables]
 
 
-def _check_index(table: int, limit: int) -> None:
-    if type(table) is not int or not 0 <= table < limit:
-        raise ValueError(f"LS-EXT table index {table} is out of range")
+def _check_index(table: int, limit: int, *, append: bool = False) -> None:
+    high = limit + int(append) - 1
+    if type(table) is not int or not 0 <= table <= high:
+        bounds = f"valid: 0–{high}" if high >= 0 else "list is empty"
+        raise ValueError(f"LS-EXT table index {table} is out of range ({bounds})")
 
 
 def _pack_table(header: bytes, values: tuple[str | None, ...], original: bytes | None = None) -> bytes:
@@ -78,17 +80,22 @@ def set_localized_strings(
     return _commit(edid, extension_index, tables)
 
 
+def _insert_block_before(edid: EdidData, block: bytes, before_index: int) -> EdidData:
+    validate_complete_edid(edid.raw)
+    data = _content(edid)
+    at = _slot(edid, before_index)
+    data.insert(at, block)
+    origins = _origins(edid)
+    origins.insert(at, None)
+    return _ordered(edid, data, origins)
+
+
 def add_localized_table(
     edid: EdidData, *, extension_index: int | None = None, before: int | None = None,
     language: str = "", country: int = 0, encoding: Literal["UTF-8", "UTF-16BE", "UTF-32BE"] = "UTF-8",
     manufacturer: str = "", model: str = "", serial: str = "",
 ) -> EdidData:
-    """Insert a locale. Omitting the extension creates a new block at the end."""
-    tables = [] if extension_index is None else _tables(edid, extension_index)
-    if before is None:
-        before = len(tables)
-    else:
-        _check_index(before, len(tables))
+    """Insert a locale. A neutral table defaults to first in the first LS-EXT block."""
     if not isinstance(language, str) or language and not (
         len(language) == 3 and language.isascii() and language.isalpha()
     ):
@@ -102,15 +109,42 @@ def add_localized_table(
     letters = int.from_bytes(encode_pnp_id(language.upper()), "big") if language else 0
     locale = (country << 15 | letters).to_bytes(4, "big")
     header = bytes([ENCODINGS.index(encoding)]) + locale
-    tables.insert(before, _pack_table(header, (manufacturer, model, serial)))
+    entry = _pack_table(header, (manufacturer, model, serial))
+
+    insert_before_block: int | None = None
+    if extension_index is None and before is None and not language and country == 0:
+        first_ls = next((e.index for e in edid.extensions if e.tag == 0x50 and not e.error), None)
+        if first_ls is not None:
+            existing = _tables(edid, first_ls)
+            if sum(len(t) for t in existing) + len(entry) <= 122:
+                extension_index = first_ls
+                before = 0
+            else:
+                insert_before_block = first_ls
+
+    tables = [] if extension_index is None else _tables(edid, extension_index)
+    if before is None:
+        before = len(tables)
+    else:
+        _check_index(before, len(tables), append=True)
+    tables.insert(before, entry)
+    if insert_before_block is not None:
+        raw = checksum_block((b"\x50\x01\x00\xf1\x00" + b"".join(tables)).ljust(128, b"\0"))
+        return _insert_block_before(edid, raw, insert_before_block)
     return _commit(edid, extension_index, tables)
 
 
-def remove_localized_table(edid: EdidData, extension_index: int, table: int) -> EdidData:
-    """Remove one locale. Use remove_extension to remove a complete LS-EXT block."""
+def remove_localized_table(
+    edid: EdidData, extension_index: int, table: int, *, remove_empty_block: bool = False,
+) -> EdidData:
+    """Remove one locale. Pass remove_empty_block=True to drop the block when removing its last table."""
+    if type(remove_empty_block) is not bool:
+        raise ValueError("remove_empty_block must be a boolean")
     tables = _tables(edid, extension_index)
     _check_index(table, len(tables))
     if len(tables) == 1:
-        raise ValueError("Use remove_extension to remove the last LS-EXT table")
+        if remove_empty_block:
+            return remove_extension(edid, extension_index)
+        raise ValueError("Use remove_extension (or remove_empty_block=True) to remove the last LS-EXT table")
     del tables[table]
     return _commit(edid, extension_index, tables)

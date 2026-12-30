@@ -320,20 +320,22 @@ def test_displayid_discrete_modes_survive_restrictions_and_obey_actual_rate():
     original = _document(extensions=[_static(0x70)])
     validate_candidate(original.raw, cap_refresh(original, 100).raw)
     _deny(original, _change(original, 54, (7425).to_bytes(2, "little")), "DisplayID timing ranges")
+    # D3.2: 800x600@60.317 Hz (DMT 09h) matches nominal 60 Hz; 72.809 Hz (DMT 05h) exceeds 60 Hz.
     strict = _document(extensions=[_static(0x60, maximum=60)])
-    _deny(strict, _change(strict, 35, b"\x01"), "DisplayID timing ranges")
+    validate_candidate(strict.raw, _change(strict, 35, b"\x01").raw)
+    _deny(strict, _change(strict, 35, b"\x08"), "DisplayID timing ranges")
 
 
 @pytest.mark.parametrize("revision,support", [(3, 0), (3, 2), (4, 0), (4, 1), (4, 2), (4, 4)])
 def test_strict_refresh_cap_prevents_drm_from_reintroducing_rounded_modes(revision, support):
     doc = _change(_document(revision=revision, support=support), 35, b"\x01")  # 800×600 at 60.3165 Hz.
-    result = cap_refresh(doc, 60)
+    result = cap_refresh(doc, 60, strict=True)
     validate_candidate(doc.raw, result.raw)
     assert result.raw[35] == 0 and not result.raw[24] & 1
     assert result.base.display_range_limits.timing_support == int(revision == 4)
     assert [m.signal.hz for m in inventory(result).modes] == [60.0]
     assert not drm_inferred_modes(result, inventory(result))
-    assert cap_refresh(result, 60).raw == result.raw
+    assert cap_refresh(result, 60, strict=True).raw == result.raw
     higher = cap_refresh(doc, 100)
     validate_candidate(doc.raw, higher.raw)
     assert higher.raw[24] & 1 and higher.base.display_range_limits.timing_support == support
@@ -347,7 +349,9 @@ _XGA_60 = bytes.fromhex("ec 15 00 a0 40 00 16 30 30 20 36 00 00 00 00 00 00 1a")
 @pytest.mark.parametrize("mhz,khz,hz,reason", [
     (60, 49, 61, "60 MHz pixel clock limit"),
     (70, 48, 61, "outside horizontal range"),
-    (70, 49, 60, "outside vertical range"),
+    # D3.2: DMT 10h (60.004 Hz) matches max_v=60 with nominal tolerance; 59 Hz still rejects.
+    (70, 49, 59, "outside vertical range"),
+    (70, 49, 60, None),
     (70, 49, 61, None),
 ])
 def test_removing_dtd_rechecks_an_unchanged_standard_timing(mhz, khz, hz, reason):
@@ -363,7 +367,19 @@ def test_removing_dtd_rechecks_an_unchanged_standard_timing(mhz, khz, hz, reason
     validate_candidate(original.raw, _change(original, 23, b"\x77").raw)
     validate_export(original.raw, exposed.raw)
     if reason:
-        _deny(original, exposed, reason)
+        # D3.2: 48.363 kHz matches nominal max_h=48; verify genuine >0.5 kHz exceedance (max_h=47) blocks.
+        if (mhz, khz, hz) == (70, 48, 61):
+            validate_candidate(original.raw, exposed.raw)
+            strict_doc = set_display_range_limits(
+                _document(descriptor=VGA, continuous=False),
+                max_pixel_clock_mhz=mhz, max_h_rate_khz=47, max_v_rate_hz=hz,
+            )
+            strict_doc = _change(strict_doc, 38, bytes.fromhex("61 40"))
+            strict_orig = _change(strict_doc, 72, _XGA_60 + strict_doc.raw[72:90])
+            strict_exp = _change(strict_orig, 72, _DUMMY)
+            _deny(strict_orig, strict_exp, reason)
+        else:
+            _deny(original, exposed, reason)
     else:
         validate_candidate(original.raw, exposed.raw)
 
@@ -407,7 +423,9 @@ def test_unlisted_dmt_and_gtf_rounding_and_safe_continuous_control():
     dmt = _document()
     hidden = drm_inferred_modes(dmt, inventory(dmt))
     assert any(s.width == 800 and s.hz == pytest.approx(60.31654) for s in hidden)
-    _deny(dmt, set_display_range_limits(dmt, max_v_rate_hz=60), "edited display range")
+    # D3.2: 60.317 Hz matches integer max_v=60 within nominal tolerance; 59 Hz still rejects.
+    validate_candidate(dmt.raw, set_display_range_limits(dmt, max_v_rate_hz=60).raw)
+    _deny(dmt, set_display_range_limits(dmt, max_v_rate_hz=59), "edited display range")
     gtf = set_display_range_limits(_document(support=0), min_h_rate_khz=59)
     assert any(s.width == 1680 and s.hz == pytest.approx(60.01725) for s in drm_inferred_modes(gtf, inventory(gtf)))
     # Only the 67.5 kHz original 1080p signal and slower modes remain eligible.
@@ -436,10 +454,33 @@ def test_unlisted_dmt_and_gtf_rounding_and_safe_continuous_control():
 def test_exact_dp_goal_accounts_for_every_retained_rate(source, requested, supported):
     doc = _change(source, 20, b"\x85")
     conflict = set_display_range_limits(doc, min_v_rate_hz=requested[0], max_v_rate_hz=requested[1])
-    with pytest.raises(ValueError, match="edited display range"):
+    # D3.2: sub-0.5 Hz mismatches match nominal integer bounds; genuine >0.5 Hz bounds still block.
+    if requested == (48, 120):
         validate_candidate(doc.raw, conflict.raw)
-    with pytest.raises(ValueError, match="lower minimum|higher maximum"):
-        set_vrr_goal(doc, *requested)
+        strict = set_display_range_limits(doc, min_v_rate_hz=48, max_v_rate_hz=119)
+        with pytest.raises(ValueError, match="edited display range"):
+            validate_candidate(doc.raw, strict.raw)
+    elif requested[0] > supported[0] and requested != (73, 120):
+        validate_candidate(doc.raw, conflict.raw)
+        strict = set_display_range_limits(doc, min_v_rate_hz=requested[0] + 1, max_v_rate_hz=requested[1])
+        with pytest.raises(ValueError, match="edited display range"):
+            validate_candidate(doc.raw, strict.raw)
+    elif requested[1] < supported[1]:
+        validate_candidate(doc.raw, conflict.raw)
+        strict = set_display_range_limits(doc, min_v_rate_hz=requested[0], max_v_rate_hz=requested[1] - 1)
+        with pytest.raises(ValueError, match="edited display range"):
+            validate_candidate(doc.raw, strict.raw)
+    else:
+        with pytest.raises(ValueError, match="edited display range"):
+            validate_candidate(doc.raw, conflict.raw)
+    if requested == (60, 120) and not doc.extensions:
+        ok = set_vrr_goal(doc, *requested)
+        validate_candidate(doc.raw, ok.raw)
+        with pytest.raises(ValueError, match="lower minimum|higher maximum"):
+            set_vrr_goal(doc, 61, 120)
+    else:
+        with pytest.raises(ValueError, match="lower minimum|higher maximum"):
+            set_vrr_goal(doc, *requested)
     narrowed = set_vrr_goal(doc, *supported)
     assert set_vrr_goal(narrowed, *supported).raw == narrowed.raw
     assert inventory(narrowed).modes == inventory(doc).modes
@@ -455,29 +496,31 @@ def test_vfdb_companion_is_checked_against_the_static_displayid_minimum():
 
     for check in (validate_candidate, validate_export):
         check(profile(24), profile(59))
+        # D3.2: 59.940 Hz matches nominal min_hz=60; raising to 61 Hz rejects 59.940 Hz.
+        check(profile(24), profile(60))
         with pytest.raises(ValueError, match="59.940 Hz.*outside DisplayID timing ranges"):
-            check(profile(24), profile(60))
+            check(profile(24), profile(61))
         check(profile(60), profile(60, 120))
 
 
 def test_exact_dp_floor_checks_the_clock_without_rejecting_inherited_cta_rates():
-    # CTA VIC 2 is nominally 60 Hz with a 27 MHz clock and 858 x 525 totals.
+    # CTA VIC 2 is nominally 60 Hz with a 27 MHz clock and 858 x 525 totals (59.940 Hz).
     cta = pack_cta(checksum_block(b"\x02\x03\x04".ljust(128, b"\0")), [encode_cta(2, b"\x02")], [])
     original = _change(_document(extensions=[cta]), 20, b"\x85")
-    with pytest.raises(ValueError, match="fixed timing at 59.94"):
-        set_vrr_goal(original, 60, 120)
+    # D3.2: nominal matching allows min_v=60 for 59.940 Hz; min_v=61 rejects it.
     inherited = set_display_range_limits(original, min_v_rate_hz=60)
+    too_high = set_display_range_limits(original, min_v_rate_hz=61)
     for check in (validate_candidate, validate_export):
+        check(original.raw, inherited.raw)
         with pytest.raises(ValueError, match="edited display range"):
-            check(original.raw, inherited.raw)
-        # Changing only the maximum leaves the original 60 Hz convention intact.
+            check(original.raw, too_high.raw)
         narrowed = set_vrr_goal(inherited, 60, 120)
         check(inherited.raw, narrowed.raw)
         assert narrowed.raw[128:] == original.raw[128:]
 
 
 def test_static_displayid_floor_checks_actual_hz_only_when_tightened():
-    # Apply the same policy to a static 1.x range. VIC 2 delivers 59.94 Hz at 27 MHz.
+    # Apply nominal matching to a static 1.x range. VIC 2 delivers 59.94 Hz at 27 MHz.
     cta = pack_cta(_EMPTY_CTA, [encode_cta(2, b"\x02")], [])
 
     def profile(low, high=144):
@@ -486,8 +529,9 @@ def test_static_displayid_floor_checks_actual_hz_only_when_tightened():
 
     for check in (validate_candidate, validate_export):
         check(profile(24), profile(59))
+        check(profile(24), profile(60))
         with pytest.raises(ValueError, match="outside DisplayID timing ranges"):
-            check(profile(24), profile(60))
+            check(profile(24), profile(61))
         check(profile(60), profile(60, 120))
 
 
@@ -534,11 +578,11 @@ def _cvt_vrr(maximum, payload, *, clock, vics=()):
 
 def test_linux_cvt_alias_constrains_mode_dependent_vrr_without_proving_support():
     # The DTD supplies exactly 120 Hz. Linux clocks the first 2560x1440
-    # formula at 120.016 Hz instead of its listed 119.953 Hz.
+    # formula at 120.016 Hz, which matches nominal 120 Hz under D3.2.
     fixed = _cvt_vrr(120, bytes.fromhex("00 ff09 9f05 77 01 ff09 9f05 77"), clock=29700)
     by_mode = set_vrr_range(fixed, 40, 0)
     validate_export(fixed.raw, by_mode.raw)
-    _deny(fixed, by_mode, "HDMI VRR exceeds")
+    validate_candidate(fixed.raw, by_mode.raw)
     validate_candidate(by_mode.raw, set_vrr_range(by_mode, 48, 0).raw)
     validate_candidate(by_mode.raw, fixed.raw)
     validate_candidate(fixed.raw, set_vrr_range(cap_refresh(fixed, 120), 40, 0).raw)
@@ -570,7 +614,7 @@ def test_refresh_cap_checks_linux_alias_before_switching_to_mode_dependent_vrr(b
 def test_cvt_clock_cannot_be_rounded_up_to_disable_inference():
     source = set_display_range_limits(_document(support=4), max_pixel_clock_mhz=149.75)
     with pytest.raises(ValueError, match="understating"):
-        cap_refresh(source, 60)
+        cap_refresh(source, 60, strict=True)
 
 
 @pytest.mark.parametrize("tag", [0x24, 0x2A])
@@ -589,9 +633,9 @@ def test_displayid_cvt_cap_keeps_only_safe_linux_projections(tag):
     assert drm_mode_signal(doc, full).hz == pytest.approx(661598000 / (3568 * 1545))
     assert drm_mode_signal(doc, rb).hz < 120
     assert drm_mode_signal(doc, skipped) is None
-    capped = cap_refresh(doc, 120)
+    capped = cap_refresh(doc, 120, strict=True)
     assert capped.displayid.data_blocks[0].payload == reduced + rb2
-    assert cap_refresh(capped, 120).raw == capped.raw
+    assert cap_refresh(capped, 120, strict=True).raw == capped.raw
     validate_candidate(doc.raw, capped.raw)
     validate_export(doc.raw, capped.raw)
 
@@ -604,10 +648,10 @@ def test_cvt_cap_distinguishes_ignored_reduced_bit_and_extended_type_x():
     assert drm_mode_signal(doc, rb) is drm_mode_signal(doc, extended) is None
     assert drm_mode_signal(doc, full).hz == pytest.approx(53119000 / (1392 * 636))
     assert drm_mode_signal(doc, slower).hz < 50
-    capped = cap_refresh(doc, 60)
+    capped = cap_refresh(doc, 60, strict=True)
     code, = capped.base.cvt_timings
     assert code.rates == [50] and code.reduced_blanking and code.preferred_rate == 60
-    assert cap_refresh(doc, 120).displayid.raw == section
+    assert cap_refresh(doc, 120, strict=True).displayid.raw == section
     validate_candidate(doc.raw, capped.raw)
 
 
@@ -670,10 +714,10 @@ def test_repeated_vic_clock_rounds_before_doubling(only_420):
     assert set(aliases) == {6, 7, 8, 9, 12, 13}
     assert aliases[6].hz == aliases[7].hz == pytest.approx(13514000 * 2 / (858 * 525))
     for limit, kept in ((60, [1, 2, 3, 14, 15]), (61, list(vics))):
-        capped = cap_refresh(doc, limit)
+        capped = cap_refresh(doc, limit, strict=True)
         assert [m.code for m in inventory(capped).modes if m.block] == kept
         validate_candidate(doc.raw, capped.raw)
-        assert cap_refresh(capped, limit).raw == capped.raw
+        assert cap_refresh(capped, limit, strict=True).raw == capped.raw
 
 
 _LONG_240P = bytes.fromhex("18 15 40 28 b2 f0 17 00 4c f8 53 00 00 00 00 00 00 18")
@@ -717,10 +761,10 @@ def test_240p_dtd_uses_linux_short_porch_partner(location, clock, partner):
     assert (mode.signal.v_total, mode.signal.sync[2]) == (263, 5)
     assert (alias.v_total, alias.sync[2], alias.pixel_clock_khz) == (262, 4, partner)
     assert alias.hz == pytest.approx(partner * 1000 / (3432 * 262))
-    capped = cap_refresh(doc, 60)
+    capped = cap_refresh(doc, 60, strict=True)
     assert {m.signal.height for m in inventory(capped).modes} == {1080}
     validate_candidate(doc.raw, capped.raw)
-    assert cap_refresh(capped, 60).raw == capped.raw
+    assert cap_refresh(capped, 60, strict=True).raw == capped.raw
     assert inventory(cap_refresh(doc, 61)).modes == modes.modes
 
 
@@ -773,7 +817,7 @@ def test_dtd_filter_retains_same_clock_neighbor_with_distinct_polarity():
     neighbor = _LONG_240P[:-1] + b"\x1a"
     ext = pack_cta(_EMPTY_CTA, [], [_LONG_240P, neighbor])
     doc = _document(continuous=False, extensions=[ext])
-    capped = cap_refresh(doc, 60)
+    capped = cap_refresh(doc, 60, strict=True)
     assert capped.extension(1).raw == pack_cta(_EMPTY_CTA, [], [neighbor])
     validate_candidate(doc.raw, capped.raw)
 
@@ -813,3 +857,132 @@ def test_legacy_lg_range_still_allows_1440p100_and_repeated_caps(lg_g4):
     validate_candidate(lg_g4.raw, capped.raw)
     assert not inventory(capped).above(100)
     assert cap_refresh(capped, 100).raw == capped.raw
+
+
+def test_nominal_matching_and_inventory_above_d3_2_d3_13():
+    # D3.2 / D3.13: 144.001 Hz and 60.317 Hz stay within integer 144 Hz / 60 Hz caps.
+    from edid_wizard.signals import Inventory, Mode, Signal
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
+    inv = Inventory(modes=[
+        Mode(0, "DTD", 0, 0, Signal(2560, 1440, 144.001, False, 580_000, 2640, 1525)),
+        Mode(0, "Established", 0, 0, Signal(800, 600, 60.317, False, 40_000, 1056, 628)),
+        Mode(0, "DTD", 1, 0, Signal(1024, 768, 72.809, False, 75_000, 1328, 806)),
+    ])
+    assert [m.signal.hz for m in inv.above(144, nominal=True)] == []
+    assert [m.signal.hz for m in inv.above(60, nominal=True)] == [144.001, 72.809]
+    assert [m.signal.hz for m in inv.above(72, nominal=True)] == [144.001, 72.809]
+
+    # D3.14: DisplayID 2.x-only (0x25) and discrete EDID 1.4 are trial_confirmable.
+    dynamic = _section(encode_displayid(0x25, 0, bytes.fromhex("ff0000 ffff0f 18 90 80")))
+    did2_orig = _document(support=None, continuous=False, extensions=[dynamic])
+    did2_cand = _change(did2_orig, 54, (7425).to_bytes(2, "little"))
+    exp_rep = validate_export_report(did2_orig.raw, did2_cand.raw)
+    assert exp_rep.ok and any(i.code == "displayid_2x_only_range_addition" for i in exp_rep.warnings)
+    act_rep = validate_candidate_report(did2_orig.raw, did2_cand.raw)
+    assert not act_rep.ok and act_rep.ok_for_supervised_trial
+    assert any(i.code == "displayid_2x_only_range_addition" for i in act_rep.trial_confirmable)
+    validate_candidate(did2_orig.raw, did2_cand.raw, allow_trial_overrides=True)
+
+    discrete_orig = _document(continuous=False)
+    discrete_cand = _document(continuous=False, clock=7425)
+    disc_rep = validate_candidate_report(discrete_orig.raw, discrete_cand.raw)
+    assert not disc_rep.ok and disc_rep.ok_for_supervised_trial
+    assert any(i.code == "discrete_edid14_addition" for i in disc_rep.trial_confirmable)
+    validate_candidate(discrete_orig.raw, discrete_cand.raw, allow_trial_overrides=True)
+
+
+def test_saturated_2550_mhz_clock_and_duplicate_cta_location_d3_18_d3_29():
+    from edid_wizard.validation import checked_display_range, validate_candidate_report
+
+    # D3.29: duplicate 0xFD in CTA names the CTA extension instead of claiming "in the base EDID".
+    dup_fd = bytes.fromhex("00 00 00 fd 00 18 90 0f aa ff 00 0a") + b" " * 6
+    cta = pack_cta(_EMPTY_CTA, [], [dup_fd])
+    doc = _document(extensions=[cta])
+    with pytest.raises(ValueError, match="CTA extension 1") as exc_info:
+        checked_display_range(doc)
+    assert "in the base EDID" not in str(exc_info.value)
+
+    # D3.18: byte 9 == 0xFF (2550 MHz) extends to demonstrated 2970 MHz mode (DisplayID Type VII).
+    did_2970 = _section(encode_displayid(
+        0x22, 0, bytes.fromhex("cf 51 2d 04 ff 1d 27 05 27 82 af 00 df 10 b3 00 0f 80 13 00"),
+    ))
+    sat = set_display_range_limits(
+        _document(extensions=[did_2970]), max_pixel_clock_mhz=2550, max_h_rate_khz=350,
+    )
+    assert sat.raw[81] == 0xFF
+    did_2700 = _section(encode_displayid(
+        0x22, 0,
+        bytes.fromhex("cf 51 2d 04 ff 1d 27 05 27 82 af 00 df 10 b3 00 0f 80 13 00")
+        + bytes.fromhex("df 32 29 04 ff 1d 27 05 27 82 af 00 df 10 b3 00 0f 80 13 00"),
+    ))
+    added_2700 = parse_edid(sat.base.raw + did_2700)
+    rep = validate_candidate_report(sat.raw, added_2700.raw)
+    assert not any(i.code == "timing_outside_declared_range" for i in rep.blocking)
+
+
+def test_d3_12_continuous_displayid1_and_vic16_5994_dtd_on_discrete():
+    # Continuous DisplayID 1.x range authorizes in-range timing on discrete EDID 1.4.
+    discrete_did1 = _document(continuous=False, extensions=[_static(0x60)])
+    validate_candidate(discrete_did1.raw, _document(continuous=False, clock=7425, extensions=[_static(0x60)]).raw)
+
+    # Discrete TV with VIC 16 (148.500 MHz) allows adding 59.94 Hz DTD (148.350 MHz).
+    cta = pack_cta(_EMPTY_CTA, [encode_cta(2, b"\x10")], [])
+    base_vic16 = _document(continuous=False, extensions=[cta])
+    dtd_5994 = bytes.fromhex("f3 39 80 18 71 38 2d 40 58 2c 45 00 28 96 21 00 00 1e")
+    cand_5994 = _change(base_vic16, 72, dtd_5994)
+    validate_candidate(base_vic16.raw, cand_5994.raw)
+
+
+def test_d3_10_untouched_extended_type_vii_diff_and_d3_17_serial_and_13_to_14():
+    from edid_wizard.validation import validate_candidate_report
+
+    # Untouched 1024x768i DTD (outside DRM's interlace quirk list) does not block an unrelated gamma edit.
+    bad_i = bytearray(_INTERLACED)
+    bad_i[2] = 0x00  # 1024 active low
+    bad_i[3] = 0x40  # 320 blank low
+    bad_i[4] = 0x41  # 1024 active high | 320 blank high
+    bad_i[5] = 0x80  # 384 field active low (768 interlaced)
+    bad_i[6] = 0x20  # 32 field blank low
+    bad_i[7] = 0x10  # 384 field active high | 32 field blank high
+    bad_i[10] = 0x25  # v_fp=2, v_sw=5
+    orig_bad_i = _change(_document(continuous=False), 90, bytes(bad_i))
+    gamma_edit = _change(orig_bad_i, 23, b"\x7a")
+    rep = validate_candidate_report(orig_bad_i.raw, gamma_edit.raw)
+    assert rep.ok and any(i.code == "existing_drm_mode_issue" for i in rep.warnings)
+
+    # D3.17: serial edit and EDID 1.3 -> 1.4 upgrade are trial_confirmable opt-ins.
+    orig = _document(revision=3, support=0)
+    # Give orig a valid EDID 1.3 manufacture week/year (week 1, 2020 -> byte 17 = 30).
+    orig = _change(orig, 16, b"\x01\x1e")
+    sn_edit = _change(orig, 12, b"\x01\x02\x03\x04")
+    sn_rep = validate_candidate_report(orig.raw, sn_edit.raw)
+    assert not sn_rep.ok and sn_rep.ok_for_supervised_trial
+    assert any(i.code == "display_serial_changed" for i in sn_rep.trial_confirmable)
+    validate_candidate(orig.raw, sn_edit.raw, allow_trial_overrides=True)
+
+    upgraded = _change(orig, 19, b"\x04")
+    up_rep = validate_candidate_report(orig.raw, upgraded.raw)
+    assert not up_rep.ok and up_rep.ok_for_supervised_trial
+    assert any(i.code == "edid_revision_upgraded" for i in up_rep.trial_confirmable)
+    validate_candidate(orig.raw, upgraded.raw, allow_trial_overrides=True)
+
+
+def test_d3_16_d3_20_nested_cta_type_vii_and_edid13_monitor_name_warning():
+    from edid_wizard.validation import validate_export_report
+
+    # Nested DisplayID 0x81 CTA Type VII 1920x1080p60 (fits DTD) passes export & candidate.
+    type7_1080p = bytes.fromhex("13 44 02 04 7f 07 17 01 57 80 2b 00 37 04 2c 00 03 80 04 00")
+    cta_row = encode_cta(7, b"\x22\x02" + type7_1080p)
+    nested = _section(encode_displayid(0x81, 0, cta_row))
+    orig = _document(continuous=False)
+    cand = _document(continuous=False, extensions=[nested])
+    rep = validate_export_report(orig.raw, cand.raw)
+    assert not any(i.code == "cta_type_vii_dtd_preference" for i in rep.blocking)
+    assert not any(i.code == "cta_type_vii_dtd_preference" for i in rep.warnings)
+
+    # EDID 1.3 without 0xFC monitor name descriptor warns instead of hard-blocking.
+    edid13 = _document(revision=3, support=0)
+    edid13_named = _change(edid13, 90, b"\x00\x00\x00\xfc\x00Display\n     ")
+    no_name_rep = validate_export_report(edid13_named.raw, edid13.raw)
+    assert no_name_rep.ok and any(i.code == "edid13_missing_monitor_name" for i in no_name_rep.warnings)

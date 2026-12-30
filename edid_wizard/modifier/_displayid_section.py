@@ -11,13 +11,14 @@ from ..parser.displayid import (
     _BITMAP_BYTES,
     _opaque_metadata,
     decode_displayid_timing,
+    displayid_record_label,
     displayid_timing_issue,
     displayid_version_issue,
     validate_displayid_record,
 )
 from ..parser.models import EdidData
 from ..signals import displayid_signals, displayid_slots
-from ._common import replace_extension
+from ._common import format_choices, replace_extension
 
 
 def _integer(name: str, value: int | None, low: int = 0, high: int = 255) -> int:
@@ -34,21 +35,24 @@ def _bool(name: str, value: bool) -> bool:
 
 def _scaled(name: str, value: float, multiplier: int, low: int, high: int) -> int:
     if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
-        raise ValueError(f"{name} must be a finite number")
+        raise ValueError(f"{name} must be a finite number (got {value!r})")
+    lo_val, hi_val = low / multiplier, high / multiplier
     if type(value) is int and not low <= value * multiplier <= high:
-        raise ValueError(f"{name} is outside its representable range")
+        raise ValueError(f"{name}={value} is outside its representable range ({lo_val:g}–{hi_val:g})")
     result = Decimal(str(value)) * multiplier
     if result != int(result):
-        raise ValueError(f"{name} must use exact steps of 1/{multiplier}")
+        raise ValueError(
+            f"{name}={value} must use exact steps of 1/{multiplier} (range {lo_val:g}–{hi_val:g})"
+        )
     return _integer(name, int(result), low, high)
 
 
 def _find_displayid_block_index(edid: EdidData) -> int:
     if edid.displayid is None or edid.displayid_index is None:
-        raise ValueError("No DisplayID extension block found")
+        raise ValueError("No DisplayID extension block found (add one with add_extension('displayid-2'))")
     ext = edid.extension(edid.displayid_index)
     if ext.error or ext.raw != edid.displayid.raw or ext.tag != 0x70:
-        raise ValueError("DisplayID selection no longer matches its source")
+        raise ValueError("DisplayID selection no longer matches its source document")
     return ext.index
 
 
@@ -79,8 +83,7 @@ class _Section:
                 raise ValueError("The reviewed tile does not match this record")
             # CRU reads the first 22 bytes and always writes the revision 0 layout.
             self.records[row] = replace(tile, revision=0, payload=tile.payload[:22])
-        for record in self.records:
-            validate_displayid_record(record)
+        # Validate only targeted records on edit (preserving framing via displayid_records).
 
     def commit(self) -> EdidData:
         updated = pack_displayid(self.raw, (r.wire for r in self.records))
@@ -93,20 +96,34 @@ class _Section:
         expected = tags[int(self.v2)]
         matches = [i for i, entry in enumerate(self.records) if entry.tag in tags]
         if len(matches) > 1:
-            raise ValueError(f"Ambiguous duplicate {name} records")
+            indices = format_choices(matches)
+            raise ValueError(
+                f"Ambiguous duplicate {name} records in DisplayID extension {self.index} "
+                f"(record indices {indices}); remove duplicates first."
+            )
         if not matches:
             if not create:
-                raise ValueError(f"No {name} data block in DisplayID")
+                raise ValueError(
+                    f"No {name} data block in DisplayID extension {self.index} (pass create=True to add one)"
+                )
             row = 0 if expected in (0, 0x20) else len(self.records)
             self.records.insert(row, Record(0, expected, bytes(size), 0))
             return row, bytearray(size), True
         row = matches[0]
         record = self.records[row]
         if record.tag != expected:
-            raise ValueError(f"{name} record belongs to another DisplayID version")
+            ver = f"{self.raw[1] >> 4}.{self.raw[1] & 15}"
+            raise ValueError(
+                f"{name} record {row} ({displayid_record_label(record.tag)}) belongs to another DisplayID version "
+                f"(extension {self.index} is DisplayID {ver})"
+            )
         flags = record.revision or 0
         if _opaque_metadata(record.tag, flags):
-            raise ValueError(f"Unsupported {name} revision or flags")
+            raise ValueError(
+                f"Unsupported {name} revision or flags 0x{flags:02X} in DisplayID record {row} "
+                f"(extension {self.index})"
+            )
+        validate_displayid_record(record)
         return row, bytearray(record.payload), False
 
     def update(self, row: int, data: bytearray) -> EdidData:
@@ -119,27 +136,43 @@ class _Section:
     def select(self, tag: int, row: int | None, create: bool, size: int = 0) -> tuple[int, bool]:
         """Address a physical row. A missing index is unambiguous only for a single match."""
         _bool("create", create)
+        label = displayid_record_label(tag)
         if self.v2 != (tag >= 0x20):
-            raise ValueError(f"DisplayID record 0x{tag:02X} belongs to another section version")
+            ver = f"{self.raw[1] >> 4}.{self.raw[1] & 15}"
+            raise ValueError(
+                f"DisplayID record {label} belongs to another section version "
+                f"(extension {self.index} is DisplayID {ver})"
+            )
         if row is None:
             matches = [i for i, r in enumerate(self.records) if r.tag == tag]
             if len(matches) > 1:
-                raise ValueError(f"Ambiguous DisplayID record 0x{tag:02X}, select a physical record_index")
+                indices = format_choices(matches)
+                raise ValueError(
+                    f"Ambiguous {label} records in extension {self.index} "
+                    f"(matching record indices: {indices}); select a physical record_index"
+                )
             if not matches:
                 if not create:
-                    raise ValueError(f"No DisplayID record 0x{tag:02X} in this section")
+                    raise ValueError(
+                        f"No DisplayID record for {label} in extension {self.index}. Pass create=True to add one."
+                    )
                 self.records.append(Record(0, tag, bytes(size), 0))
                 return len(self.records) - 1, True
             row = matches[0]
         _integer("record_index", row, 0, len(self.records) - 1)
         record = self.records[row]
         if record.tag != tag:
-            raise ValueError(f"DisplayID record {row} is not tag 0x{tag:02X}")
+            actual = displayid_record_label(record.tag)
+            raise ValueError(
+                f"DisplayID record {row} is not tag 0x{tag:02X} ({label}); found {actual}"
+            )
         flags = record.revision or 0
         if issue := displayid_timing_issue(tag, flags):
             raise ValueError(issue)
         if _opaque_metadata(tag, flags):
-            raise ValueError(f"Unsupported revision or flags 0x{flags:02X} in DisplayID record {row}")
+            raise ValueError(
+                f"Unsupported revision or flags 0x{flags:02X} in DisplayID record {row} ({label})"
+            )
         validate_displayid_record(record, content=True)
         return row, False
 
@@ -183,6 +216,7 @@ class _Section:
             flags = record.revision or 0
             if issue := displayid_timing_issue(record.tag, flags):
                 raise ValueError(issue)
+            validate_displayid_record(record)
             for slot, raw in enumerate(displayid_slots(record.tag, flags, record.payload)):
                 decode_displayid_timing(raw, type7=record.tag == 0x22, flags=flags)
                 result.append((i, slot * len(raw), len(raw)))
@@ -197,10 +231,10 @@ def _flag(data: bytearray, pos: int, value: bool | None, mask: int, name: str) -
 def _reject(version: str, **params: object) -> None:
     names = [name for name, value in params.items() if value is not None]
     if names:
-        raise ValueError(f"{', '.join(names)} cannot be set in {version}")
+        raise ValueError(f"{format_choices(names)} cannot be set in {version}")
 
 
 def _required(**params: object) -> None:
     names = [name for name, value in params.items() if value is None]
     if names:
-        raise ValueError(f"Missing required fields: {', '.join(names)}")
+        raise ValueError(f"Missing required fields: {format_choices(names)}")

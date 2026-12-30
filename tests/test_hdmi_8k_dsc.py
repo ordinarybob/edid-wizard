@@ -38,12 +38,15 @@ def _sink(*vics, scdb=False, mapping=None, frl_dc=0x51, dsc=0x81):
 def test_8k_a_formats_require_four_dsc_slices(vic, mode, scdb, mapping, frl_dc, dsc, selector):
     original = _sink(vic, scdb=scdb, mapping=mapping, frl_dc=frl_dc, dsc=dsc)
     edited = mod.set_dsc_max_slices(original, selector)
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
     validate_draft(edited.raw)
     assert not any(mode in issue for issue in observations(original))
     assert any(f"{mode} (VIC {vic}) requires at least four slices" in issue for issue in observations(edited))
-    for validate in (validate_export, validate_candidate):
-        with pytest.raises(ValueError, match=mode):
-            validate(original.raw, edited.raw)
+    # D3.16: 8K50A/8K60A four-slice policy is a spec_profile warning.
+    for report_fn in (validate_export_report, validate_candidate_report):
+        rep = report_fn(original.raw, edited.raw)
+        assert any(i.tier == "spec_profile" and mode in i.message for i in rep.warnings)
 
 
 @pytest.mark.parametrize(("vic", "frl_dc", "mapping"), [
@@ -65,11 +68,21 @@ def test_inherited_8k_dsc_issue_can_be_preserved_or_removed_but_not_worsened_or_
     repaired = mod.set_dsc_1p2(inherited, False)
     worsened = mod.set_dsc_max_slices(inherited, 1)
     extended = mod.set_dsc_max_slices(_sink(198, 199), 2)
+    from edid_wizard.validation import validate_candidate_report, validate_export_report
+
     assert not any("8K60A" in issue for issue in observations(repaired))
-    for validate in (validate_export, validate_candidate):
+    for validate, report_fn in (
+        (validate_export, validate_export_report),
+        (validate_candidate, validate_candidate_report),
+    ):
         validate(inherited.raw, unrelated.raw)
         validate(inherited.raw, repaired.raw)
-        with pytest.raises(ValueError, match="8K60A"):
-            validate(inherited.raw, worsened.raw)
-        with pytest.raises(ValueError, match="8K50A"):
-            validate(inherited.raw, extended.raw)
+        # D3.16: 8K four-slice policy is a spec_profile warning.
+        assert any(
+            i.tier == "spec_profile" and "8K60A" in i.message
+            for i in report_fn(inherited.raw, worsened.raw).warnings
+        )
+        assert any(
+            i.tier == "spec_profile" and "8K50A" in i.message
+            for i in report_fn(inherited.raw, extended.raw).warnings
+        )
