@@ -581,11 +581,11 @@ class TestSetHdrStaticLuminance:
         assert high.cta.hdr_static.max_luminance == 245
 
     def test_set_hdr_max_luminance_validation_too_low(self, lg_g4):
-        with pytest.raises(ValueError, match="max_luminance_cd_m2 must be 50"):
+        with pytest.raises(ValueError, match="Peak luminance must be 50"):
             set_hdr_static(lg_g4, max_luminance_cd_m2=10.0)
 
     def test_set_hdr_max_luminance_validation_too_high(self, lg_g4):
-        with pytest.raises(ValueError, match="max_luminance_cd_m2 must be 50"):
+        with pytest.raises(ValueError, match="Peak luminance must be 50"):
             set_hdr_static(lg_g4, max_luminance_cd_m2=20000.0)
 
     def test_set_hdr_avg_leaves_missing_peak_unspecified(self, lg_g4):
@@ -599,7 +599,7 @@ class TestSetHdrStaticLuminance:
 
     def test_set_hdr_min_requires_only_peak(self, lg_g4):
         """The relative minimum needs a numeric peak. A zero average is permitted."""
-        with pytest.raises(ValueError, match="requires max_luminance_cd_m2"):
+        with pytest.raises(ValueError, match="requires Peak luminance"):
             set_hdr_static(lg_g4, min_luminance_cd_m2=0.5)
         edid = _free_cta_for_hdr_growth(lg_g4)
         result = set_hdr_static(edid, max_luminance_cd_m2=800.0, min_luminance_cd_m2=0.32)
@@ -637,7 +637,7 @@ class TestSetHdrStaticLuminance:
         assert _hdr_block_bytes(joint)[1][3:] == bytes([138, 0, 255])
 
     def test_set_hdr_min_luminance_validation_zero(self, lg_g4):
-        with pytest.raises(ValueError, match="min_luminance_cd_m2 must"):
+        with pytest.raises(ValueError, match="Minimum luminance must"):
             set_hdr_static(
                 lg_g4,
                 max_luminance_cd_m2=1000.0,
@@ -648,7 +648,7 @@ class TestSetHdrStaticLuminance:
     def test_set_hdr_min_luminance_validation_too_high(self, lg_g4):
         """min above max/100 cd/m² (CTA-861-H §7.5.13 receiver-side ceiling)."""
         edid = _free_cta_for_hdr_growth(lg_g4)
-        with pytest.raises(ValueError, match="min_luminance_cd_m2 must"):
+        with pytest.raises(ValueError, match="Minimum luminance must"):
             set_hdr_static(
                 edid,
                 max_luminance_cd_m2=1000.0,
@@ -658,7 +658,7 @@ class TestSetHdrStaticLuminance:
             )
 
     def test_set_hdr_avg_validation_range(self, lg_g4):
-        with pytest.raises(ValueError, match="max_frame_avg_luminance_cd_m2 must"):
+        with pytest.raises(ValueError, match="Frame-average peak luminance must"):
             set_hdr_static(
                 lg_g4,
                 max_luminance_cd_m2=1000.0,

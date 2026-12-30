@@ -40,6 +40,8 @@ from .firmware import _check_search_order, check_firmware_selector, get_firmware
 from .grace import _verify_marker
 from .oneshot import confirmed_oneshot, witnessed
 
+_UNSET: Any = object()
+
 
 def _compute_state_label(
     persisted_hex: str | None,
@@ -239,6 +241,7 @@ def get_persistence_status(
     connector: str, *, firmware_dir: str = FIRMWARE_DIR, edid_dir: str = OVERRIDE_DIR,
     service_dir: str = SERVICE_DIR, rules_dir: str = RULES_DIR, loaded_hex: str | None = None,
     state_dir: str = GRACE_STATE_DIR, include_pre_install: bool = False,
+    host_environment: Any = _UNSET, secure_boot: Any = _UNSET, desktop_environment: Any = _UNSET,
 ) -> dict[str, Any]:
     """An active label requires both an owned configuration and matching observed bytes."""
     from . import (
@@ -831,15 +834,22 @@ def get_persistence_status(
 
         grace_deadline["grace_deadline_seconds"] = _deadline_seconds()
     host_env_dict: dict[str, Any] | None
-    try:
-        host_env_dict = detect_host_environment().to_dict()
-    except (OSError, ValueError):
-        host_env_dict = None
+    if host_environment is _UNSET:
+        try:
+            host_env_dict = detect_host_environment().to_dict()
+        except (OSError, ValueError):
+            host_env_dict = None
+    else:
+        host_env_dict = dict(host_environment) if isinstance(host_environment, dict) else host_environment
     secure_boot_dict: dict[str, Any] | None
-    try:
-        secure_boot_dict = assess_uki_safety().to_dict()
-    except (OSError, ValueError):
-        secure_boot_dict = None
+    if secure_boot is _UNSET:
+        try:
+            secure_boot_dict = assess_uki_safety().to_dict()
+        except (OSError, ValueError):
+            secure_boot_dict = None
+    else:
+        secure_boot_dict = dict(secure_boot) if isinstance(secure_boot, dict) else secure_boot
+    desktop_env: str | None = detect_desktop_environment() if desktop_environment is _UNSET else desktop_environment
     quarantined_trials, reboot_witnesses = _scan_recovery_artifacts(state_dir, connector)
     apply_verified = active and valid
     display_state_label = format_display_state_label(
@@ -902,7 +912,7 @@ def get_persistence_status(
         "udev_rule_path": str(one_rule if one else rule) if plain or one else None,
         "udev_oneshot": one,
         "edid_override_path": str(local) if has_local else None,
-        "desktop_environment": detect_desktop_environment(),
+        "desktop_environment": desktop_env,
         "host_environment": host_env_dict,
         "secure_boot": secure_boot_dict,
         "persisted_hex": persisted,

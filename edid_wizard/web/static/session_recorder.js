@@ -4,7 +4,10 @@
     const limit = 500;
     const events = [];
     const safePaths = new Set(["catalog", "connectors", "read", "parse", "import", "modify", "diff", "export",
-        "write", "trials", "trial", "persist", "persist-status", "confirm", "unpersist", "status"]);
+        "write", "trials", "trial", "persist", "persist-status", "confirm", "unpersist", "status",
+        "capabilities", "shutdown", "signal", "override-status", "installation-original", "installations",
+        "persist-group", "unpersist-group", "retry-service-reload", "reset-all", "timing-preview",
+        "write-group", "hw-limits", "vic-table", "csrf-token"]);
     let active = false;
     let start = 0;
     let dropped = 0;
@@ -20,7 +23,7 @@
 
     function control(target) {
         const id = target.id;
-        if (id && /^(?:mod-|mode-toggle-|history-|trial-|record-|read-|file-|settings-|refresh-|wizards-|connector-)[a-z0-9-]{1,44}$/.test(id)) {
+        if (id && /^(?:(?:mod-|mode-toggle-|history-|trial-|record-|read-|file-|settings-|refresh-|wizards-|connector-|guided-|status-|signal-|drafts-|header-|top-alert-)[a-z0-9-]{1,44}|(?:stop-server|display-sources|save-original|review-file|multi-display|cancel-all|recover-file)(?:-[a-z0-9-]{1,44})?)$/.test(id)) {
             return id;
         }
         return target.localName;
@@ -36,11 +39,11 @@
                 dropped = 0;
                 active = true;
                 record("start");
-                notify("Recording actions and checkbox states in this tab. Typed values and EDID bytes stay out of the log.");
+                notify("Recording actions and checkbox states in this tab. Typed values and EDID bytes stay out of the log.", "info", {preserveAlert: true});
             } else {
                 record("stop");
                 active = false;
-                notify("Recording stopped. Save the local log before closing this tab.");
+                notify("Recording stopped. Save the local log before closing this tab.", "info", {preserveAlert: true});
             }
             toggle.textContent = active ? "Stop recording" : "Record";
             toggle.setAttribute("aria-pressed", String(active));

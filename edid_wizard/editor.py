@@ -14,8 +14,16 @@ from dataclasses import fields, is_dataclass
 from fractions import Fraction
 from typing import Any
 
+from ._capabilities import _rows
 from ._invariants import validate_complete_edid
-from .diagnostics import assess_signal_stress, classified_observations, compare_observations, observations
+from ._validation_contract import nominal_hz_rounded
+from .diagnostics import (
+    assess_signal_stress,
+    classified_observations,
+    compare_observations,
+    drm_mode_aliases,
+    observations,
+)
 from .format import (
     _audio_codec_name,
     _vision_v1_note,
@@ -63,6 +71,7 @@ from .parser import (
     DpvlBlock,
     EdidData,
     Extension,
+    HfVsdb,
     LocalizedBlock,
     ShortAudioDescriptor,
     StandardTiming,
@@ -76,7 +85,12 @@ from .timing import TIMING_METHODS, TimingParams, _cru_starting_signal, _recover
 from .validation import (
     DSC_SLICES,
     FRL_GBPS,
+    LinkLimits,
+    displayid_rb3_rates,
     drm_inferred_modes,
+    hdmi_vrr_ceiling,
+    hdmi_vrr_signals,
+    hdmi_vrr_unmodeled,
     link_limits,
     validate_candidate_report,
     validate_draft_report,
@@ -511,6 +525,64 @@ def _timing_list_issues(edid: EdidData) -> dict[str, dict[str, str | bool]]:
     return issues
 
 
+def _vrr_bounds(
+    edid: EdidData,
+    modes: Inventory,
+    link: LinkLimits,
+    drm_band: tuple[int, int] | None,
+) -> dict[str, Any]:
+    """Compute read-only VRR ceiling, rate, and feature bounds mirroring goals.py."""
+    hdmi_base_hz: float | None = None
+    hdmi_ceiling_hz: float | None = None
+    hdmi_listed_ceiling_hz: float | None = None
+    hdmi_rates: list[int] = []
+    if link.vrr_min > 0:
+        listed = hdmi_vrr_signals(edid, modes, link)
+        possible = hdmi_vrr_unmodeled(edid, modes, link)
+        by_mode = hdmi_vrr_ceiling(link, (*listed, *possible), by_mode=True)
+        achievable = hdmi_vrr_ceiling(link, listed)
+        listed_ceiling = max((s.hz for s in listed if not s.interlaced and s.hz >= 50), default=0.0)
+        hdmi_base_hz = float(by_mode) if by_mode > 0 else None
+        hdmi_ceiling_hz = float(achievable) if achievable > 0 else None
+        hdmi_listed_ceiling_hz = float(listed_ceiling) if listed_ceiling > 0 else None
+        hdmi_rates = sorted({nominal_hz_rounded(s.hz) for s in listed if not s.interlaced and s.hz >= 50})
+
+    dp_fixed_min_hz: float | None = None
+    dp_fixed_max_hz: float | None = None
+    if drm_band is not None:
+        aliases: list[Signal]
+        try:
+            aliases = [s for _, s in drm_mode_aliases(edid, modes)]
+        except ValueError:
+            aliases = []
+        fixed_signals = [s for mode in modes.modes for s in mode.signals()] + aliases
+        if fixed_signals:
+            dp_fixed_min_hz = float(min(s.floor_hz for s in fixed_signals))
+            dp_fixed_max_hz = float(max(s.ceiling_hz for s in fixed_signals))
+
+    rb3_rates = (
+        sorted(displayid_rb3_rates(modes))
+        if any(isinstance(ext.decoded, DisplayIdBlock) and ext.decoded.adaptive_sync for ext in edid.extensions)
+        else []
+    )
+
+    hf_rows = [row.decoded for row in _rows(edid) if isinstance(row.decoded, HfVsdb)]
+    has_cinema_vrr = any(hf.cinema_vrr for hf in hf_rows)
+    has_qms = any(hf.qms for hf in hf_rows)
+
+    return {
+        "hdmi_base_hz": hdmi_base_hz,
+        "hdmi_ceiling_hz": hdmi_ceiling_hz,
+        "hdmi_listed_ceiling_hz": hdmi_listed_ceiling_hz,
+        "hdmi_rates": hdmi_rates,
+        "dp_fixed_min_hz": dp_fixed_min_hz,
+        "dp_fixed_max_hz": dp_fixed_max_hz,
+        "displayid_rb3_rates": rb3_rates,
+        "has_cinema_vrr": has_cinema_vrr,
+        "has_qms": has_qms,
+    }
+
+
 def inspect_document(
     edid: EdidData, *, modes: Inventory | None = None,
     calculated_rates: Mapping[tuple[int, int], str] | None = None,
@@ -523,10 +595,18 @@ def inspect_document(
     warnings = observations(edid, modes)
     limits = None
     drm_range = None
+    vrr_bounds = None
     try:
-        limits = _json_value(link_limits(edid, strict=True))
-        if band := drm_vrr_range(edid):
+        link = link_limits(edid, strict=True)
+        limits = _json_value(link)
+        band: tuple[int, int] | None = None
+        try:
+            band = drm_vrr_range(edid)
+        except ValueError as exc:
+            warnings.append(str(exc))
+        if band:
             drm_range = {"min_hz": band[0], "max_hz": band[1]}
+        vrr_bounds = _vrr_bounds(edid, modes, link, band)
     except ValueError as exc:
         warnings.append(str(exc))
     return {
@@ -538,6 +618,7 @@ def inspect_document(
         "extension_override": extension_override(edid.raw),
         "effective_extension_count": edid.effective_extension_count,
         "modes": _json_value(modes.modes), "limits": limits, "drm_vrr_range": drm_range,
+        "vrr_bounds": vrr_bounds,
         "six_bpc_restriction": six_bpc_restriction(edid),
         "warnings": list(dict.fromkeys(warnings)), "unresolved": modes.unresolved,
     }

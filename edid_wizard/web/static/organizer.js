@@ -18,7 +18,7 @@
         document.dispatchEvent(new Event("edid-copy-change"));
         draw();
     }
-    let catalog, doc, active = null, renderId = 0;
+    let catalog, doc, active = null, renderId = 0, previousKey = null;
     const inline = (...children) => node("div", {class:"ew-inline"}, ...children);
     const badge = text => node("span",{class:"ew-badge"},text);
     const summarize = (text, ...details) => node("details", {class:"ew-details"},node("summary", {},text),...details);
@@ -457,7 +457,8 @@
         },"ew-button ew-primary");
         function fail(e) {
             if (!dialog.open) return;
-            error.textContent=e.message;
+            const prior=ws.formatAppliedBeforeError?.(e) || "";
+            error.textContent=[e.message,prior].filter(Boolean).join(" ");
             error.hidden=false;
         }
         function check(ticket) {
@@ -1265,13 +1266,18 @@
         }
         const restrictions=limitRestrictions(doc);
         const limits=Object.keys(restrictions).filter(name=>!restrictions[name]);
+        const limitWizards={cap_refresh:"cap_refresh",set_vrr_goal:"fix-vrr-range",limit_color_depth:"limit-color-depth"};
         root.append(tools(selector,rows.length?lists:null,actionButton("Copy from file","copy_resolutions"), ...controls,
             button("Copy extensions",()=>open("copy_extensions",{heading:"Copy extensions from a file",subtitle:displayName()})),
             button("Replace overrides",()=>open("replace_extensions",{
                 heading:"Replace extension overrides",subtitle:displayName()})),
             ws.snapshot()?.origin.model_profile ? null :
                 button("Resolve defaults",()=>open("resolve_defaults",{heading:"Resolve CRU defaults",subtitle:displayName()})),
-            limits.length ? operationMenu("Limit…",limits) : null,
+            limits.length ? chooseAction("Limit…",limits.map(name=>[title(name),()=>{
+                const wizardId=limitWizards[name];
+                if (wizardId && typeof window.launchWizard==="function") window.launchWizard(wizardId);
+                else open(name);
+            }])) : null,
             button("Open plan",()=>open("plan",{plan:true,heading:"Review an edit plan"}))));
         if (restrictions.cap_refresh) root.append(hint(restrictions.cap_refresh));
         if (clip) root.append(hint("Copied all timings, ranges and extensions from " + clip.label +
@@ -2204,8 +2210,25 @@
         const summary=tools(node("strong",{},displayName()),badge("EDID "+doc.base.edid_version+"."+doc.base.edid_revision),
             badge(doc.size+" bytes"));
         root.replaceChildren(summary,nav);
-        if (doc.warnings.length) root.append(summarize(doc.warnings.length+" document notices",
-            ...doc.warnings.map(information)));
+        if (doc.warnings.length) {
+            const label = doc.warnings.length + " document notice" + (doc.warnings.length === 1 ? "" : "s") +
+                " · Inspect in left panel";
+            const noticeBtn = button(label, () => {
+                const panel = document.getElementById("document-fields");
+                if (!panel) return;
+                for (const details of panel.querySelectorAll("details")) {
+                    const heading = details.querySelector("summary")?.textContent || "";
+                    if (/warnings/i.test(heading)) {
+                        details.open = true;
+                        details.scrollIntoView({behavior: "smooth", block: "nearest"});
+                        details.querySelector("summary")?.focus({preventScroll: true});
+                        return;
+                    }
+                }
+                panel.scrollIntoView({behavior: "smooth", block: "start"});
+            }, "ew-button ew-notice-btn");
+            root.append(noticeBtn);
+        }
         if (state.area==="timings") resolutions();
         if (state.area==="extensions") extensions();
         if (state.area==="modes") modes();
@@ -2215,6 +2238,12 @@
         const token=++renderId;
         const snapshot=ws.snapshot();
         const previous=doc;
+        const nextKey=snapshot?.key ?? null;
+        if (nextKey!==previousKey) {
+            previousKey=nextKey;
+            if (state.clipboard) state.clipboard.source=null;
+            Object.assign(state,{area:"timings",selected:0,query:"",section:null,page:0,timingRecord:null});
+        }
         doc=snapshot?.data.document;
         // DisplayID tag 5 is a timing. Only CTA tag 5 carries a transfer curve.
         hasTransferCurve=false;
@@ -2229,9 +2258,6 @@
         }
         if (!doc) {
             root.hidden=true; root.replaceChildren(); delete center.dataset.area;
-            // Keep copied geometry in this tab, but never reuse a slot from an earlier load.
-            if (state.clipboard) state.clipboard.source=null;
-            Object.assign(state,{area:"timings",selected:0,query:"",section:null,page:0});
             return;
         }
         if (previous!==doc) {

@@ -58,11 +58,11 @@ class TestHeadingSemanticsR5:
             "(MAJOR a11y)"
         )
         assert (
-            '<h2 id="mod-title">Display editor</h2>'
+            '<h2 id="mod-title" tabindex="-1">Display editor</h2>'
             in body
         ), (
-            "rendered index must contain `<h2 id=\"mod-title\">"
-            "Display editor</h2>` so heading-navigation "
+            "rendered index must contain `<h2 id=\"mod-title\" "
+            "tabindex=\"-1\">Display editor</h2>` so heading-navigation "
             "can discover the Display editor panel"
         )
 
@@ -1083,7 +1083,7 @@ class TestModifyEndpoint:
         # would never construct the float values.
         assert resp2.status_code == 400
         err = resp2.get_json()
-        assert "max_luminance_cd_m2" in (err.get("error") or "")
+        assert "Peak luminance" in (err.get("error") or "")
 
     def test_api_modify_hdr_metadata_type1_in_schema(self, client, lg_g4_hex):
         """W7.C: set_hdr_static accepts metadata_type1 bool via /api/modify."""
@@ -7179,25 +7179,35 @@ class TestModeToggleButtonPattern:
 
     def test_expert_panel_includes_back_to_quick_fix_button(self, client):
         html = client.get("/").get_data(as_text=True)
+        header = html.split('<header id="header">', 1)[1].split("</header>", 1)[0]
         center = html.split('<section id="center-panel"', 1)[1].split("</section>", 1)[0]
-        assert 'id="expert-back-quick-btn"' in center
-        assert "Back to Quick fix" in center
+        assert 'id="mode-toggle-quick"' in header
+        assert 'id="expert-back-quick-btn"' not in center
 
 
 class TestGuidedStepTitleHeading:
-    def test_five_native_button_guided_step_headers(self, client):
-        import re
-
+    def test_inline_quick_fix_landmarks_and_dialog_structure(self, client):
         body = client.get("/").get_data(as_text=True)
-        headings = re.findall(r'<h3 class="guided-step-title">\s*<button ([^>]+)>.*?</button>\s*</h3>', body, re.S)
-        assert len(headings) == 5
-        for index, header in enumerate(headings, 1):
-            assert f'id="guided-heading-{index}"' in header
-            assert f'aria-controls="guided-body-{index}"' in header
-            assert f'aria-expanded="{str(index == 1).lower()}"' in header
-            assert 'type="button"' in header and 'role=' not in header
-            assert ('disabled' in header) == (index in (2, 3, 4))
-            assert body.count(f'id="guided-body-{index}"') == 1
+        for section_id, heading_id in (
+            ("guided-source-section", "guided-source-heading"),
+            ("guided-tasks-section", "guided-tasks-heading"),
+            ("guided-inline-panel", "guided-inline-title"),
+            ("guided-delivery-bar", "guided-delivery-heading"),
+        ):
+            assert body.count(f'id="{section_id}"') == 1
+            tag = body.split(f'id="{section_id}"', 1)[1].split(">", 1)[0]
+            assert f'aria-labelledby="{heading_id}"' in tag
+            assert body.count(f'id="{heading_id}"') == 1
+        assert '<dialog id="installations-dialog"' in body
+        dialog_tag = body.split('id="installations-dialog"', 1)[1].split(">", 1)[0]
+        assert 'aria-labelledby="installations-dialog-title"' in dialog_tag
+        assert body.count('id="installations-dialog-title"') == 1
+        top_block = body.split('<div class="guided-top">', 1)[1].split("</div>", 1)[0]
+        assert 'id="guided-feedback"' in top_block
+        for reason_id in ("guided-trial-reason", "guided-delivery-reason"):
+            reason_tag = body.split(f'id="{reason_id}"', 1)[1].split(">", 1)[0]
+            assert 'role="status"' in reason_tag
+            assert 'aria-live="polite"' in reason_tag
         assert '<div role="button" class="guided-step-header"' not in body
         assert '<span class="guided-step-title">' not in body
 
@@ -9044,8 +9054,14 @@ class TestTraceEndpoint:
 
 
 class TestDeliveredContracts:
-    @pytest.mark.parametrize("field", ["max_luminance_cd_m2", "max_frame_avg_luminance_cd_m2"])
-    def test_published_luminance_floor_is_enforced(self, client, field):
+    @pytest.mark.parametrize(
+        ("field", "expected_label"),
+        [
+            ("max_luminance_cd_m2", "Peak luminance"),
+            ("max_frame_avg_luminance_cd_m2", "Frame-average peak luminance"),
+        ],
+    )
+    def test_published_luminance_floor_is_enforced(self, client, field, expected_label):
         from edid_wizard.modifier import set_hdr_static
 
         floor = client.get("/api/hw-limits").json["hdr_" + field]["min"]
@@ -9053,7 +9069,7 @@ class TestDeliveredContracts:
 
         source = parse_edid(display_with_cta_timing())
         values = {"eotf_pq": True, "max_luminance_cd_m2": 800.0, field: floor}
-        with pytest.raises(ValueError, match=field):
+        with pytest.raises(ValueError, match=expected_label):
             set_hdr_static(source, **{**values, field: floor - 0.001})
         result = set_hdr_static(source, **values)
         encoded = getattr(result.cta.hdr_static, field.removesuffix("_cd_m2"))

@@ -25,6 +25,296 @@
         return String(value);
     }
 
+    const SECTION_LABELS = {
+        base: "Base block",
+        cta: "CTA",
+        displayid: "DisplayID",
+    };
+
+    const TOKEN_LABELS = {
+        dtd: "DTD",
+        dtds: "DTDs",
+        hdr: "HDR",
+        sdr: "SDR",
+        vrr: "VRR",
+        dsc: "DSC",
+        frl: "FRL",
+        tmds: "TMDS",
+        hdmi: "HDMI",
+        hf: "HDMI Forum",
+        vsdb: "VSDB",
+        dpms: "DPMS",
+        eotf: "EOTF",
+        bt2020: "BT.2020",
+        dci: "DCI",
+        p3: "P3",
+        rgb: "RGB",
+        ycc: "YCbCr",
+        ycbcr: "YCbCr",
+        allm: "ALLM",
+        qms: "QMS",
+        fva: "FVA",
+        fapa: "FAPA",
+        scdc: "SCDC",
+        vic: "VIC",
+        vics: "VICs",
+        lpcm: "LPCM",
+        edid: "EDID",
+        id: "ID",
+        oui: "OUI",
+        ce: "CE",
+        it: "IT",
+        pt: "PT",
+        qs: "QS",
+        qy: "QY",
+    };
+
+    const UNIT_SUFFIXES = [
+        ["_cd_m2", " (cd/m²)"],
+        ["_khz", " (kHz)"],
+        ["_mhz", " (MHz)"],
+        ["_hz", " (Hz)"],
+        ["_kbps", " (kbit/s)"],
+        ["_kib", " (KiB)"],
+        ["_ms", " (ms)"],
+        ["_mm", " (mm)"],
+        ["_cm", " (cm)"],
+        ["_us", " (µs)"],
+    ];
+
+    const AMBIGUOUS_TOOLTIP_LEAVES = new Set([
+        "name", "model_year", "version", "revision", "index",
+        "type", "width", "height", "rate",
+        "product_code", "serial_number", "manufacturer",
+    ]);
+
+    const OPERATION_LABELS = {
+        set_monitor_name: "Renamed monitor",
+        set_monitor_serial: "Updated text serial",
+        set_display_text: "Updated display text",
+        set_base_features: "Updated base features",
+        set_manufacturer: "Updated manufacturer ID",
+        set_model_code: "Updated model code",
+        set_serial_number: "Updated serial number",
+        set_range_limits: "Updated range limits",
+        set_display_range_limits: "Updated range limits",
+        set_chromaticity: "Updated color primaries",
+        set_gamma: "Updated gamma",
+        set_screen_size: "Updated screen size",
+        add_resolution: "Added resolution",
+        remove_resolution: "Removed resolution",
+        add_dtd: "Added detailed timing",
+        edit_dtd: "Updated detailed timing",
+        remove_dtd: "Removed detailed timing",
+        add_video_mode: "Added video format",
+        remove_video_mode: "Removed video format",
+        add_audio_mode: "Added audio format",
+        remove_audio_mode: "Removed audio format",
+        set_hdr: "Updated HDR metadata",
+        set_hdr_metadata: "Updated HDR metadata",
+        set_hdr_static_metadata: "Updated HDR metadata",
+        set_colorimetry: "Updated colorimetry",
+        set_speakers: "Updated speakers",
+        set_video_capability: "Updated video capability",
+        set_hdmi_vsdb: "Updated HDMI settings",
+        set_hf_vsdb: "Updated HDMI Forum settings",
+        set_vrr_goal: "Updated VRR range",
+        cap_refresh: "Capped refresh rate",
+        limit_color_depth: "Limited color depth",
+        restore_history: "Restored previous copy",
+        resolve_defaults: "Resolved default blocks",
+        copy_extensions: "Copied extensions",
+        replace_extensions: "Replaced extensions",
+    };
+
+    function formatSegment(rawSegment, isFirst = false) {
+        const indices = [];
+        let base = rawSegment.replace(/\[(\d+)\]/g, (_, idx) => {
+            indices.push(`#${Number(idx) + 1}`);
+            return "";
+        });
+        let unit = "";
+        for (const [suffix, display] of UNIT_SUFFIXES) {
+            if (base.endsWith(suffix)) {
+                base = base.slice(0, -suffix.length);
+                unit = display;
+                break;
+            }
+        }
+        if (isFirst && Object.hasOwn(SECTION_LABELS, base)) {
+            return SECTION_LABELS[base] + (indices.length ? " " + indices.join(" ") : "") + unit;
+        }
+        if (base === "dci_p3") {
+            return "DCI-P3" + (indices.length ? " " + indices.join(" ") : "") + unit;
+        }
+        if (base === "hf_vsdb") {
+            return "HDMI Forum VSDB" + (indices.length ? " " + indices.join(" ") : "") + unit;
+        }
+        const words = base.split("_").filter(Boolean).map((word, idx) => {
+            const lower = word.toLowerCase();
+            if (Object.hasOwn(TOKEN_LABELS, lower)) return TOKEN_LABELS[lower];
+            if (idx === 0) return lower.charAt(0).toUpperCase() + lower.slice(1);
+            return lower;
+        });
+        const text = words.join(" ") || base;
+        return text + (indices.length ? " " + indices.join(" ") : "") + unit;
+    }
+
+    function formatFieldLabel(fieldPath) {
+        if (fieldPath == null || fieldPath === "") return "";
+        const parts = String(fieldPath).split(".").filter(Boolean);
+        return parts.map((part, i) => formatSegment(part, i === 0)).join(" · ");
+    }
+
+    function formatDiffValue(value, depth = 0, seen = null) {
+        if (value == null) return "—";
+        if (typeof value === "boolean") return value ? "Yes" : "No";
+        if (typeof value !== "object") return String(value);
+        if (depth >= 3) return "…";
+        const visited = seen || new WeakSet();
+        if (visited.has(value)) return "…";
+        visited.add(value);
+        if (Array.isArray(value)) {
+            if (!value.length) return "None";
+            const hasObjects = value.some(item => item && typeof item === "object");
+            if (!hasObjects) return value.map(item => formatDiffValue(item, depth + 1, visited)).join(", ");
+            return value.map((item, idx) => {
+                const formatted = formatDiffValue(item, depth + 1, visited);
+                return item && typeof item === "object" ? `#${idx + 1}: ${formatted}` : formatted;
+            }).join(" · ");
+        }
+        const entries = Object.entries(value).filter(([, v]) => v !== undefined);
+        if (!entries.length) return "None";
+        const text = entries.map(([k, v]) => `${formatSegment(k)}: ${formatDiffValue(v, depth + 1, visited)}`).join(" · ");
+        return depth > 0 ? `(${text})` : text;
+    }
+
+    function resolveDiffTooltipKey(fieldPath) {
+        if (typeof fieldPath !== "string" || !fieldPath) return null;
+        const dict = window.TOOLTIPS;
+        if (!dict) return null;
+        if (Object.hasOwn(dict, fieldPath) && dict[fieldPath]?.description) return fieldPath;
+        const normalized = fieldPath.replace(/\[\d+\]/g, "");
+        if (normalized !== fieldPath && Object.hasOwn(dict, normalized) && dict[normalized]?.description) {
+            return normalized;
+        }
+        const parts = normalized.split(".").filter(Boolean);
+        const leaf = parts.at(-1);
+        if (!leaf) return null;
+        if (parts.length > 1 && ["base", "cta", "displayid"].includes(parts[0])) {
+            const qualified = `${parts[0]}.${leaf}`;
+            if (Object.hasOwn(dict, qualified) && dict[qualified]?.description) return qualified;
+        }
+        if (AMBIGUOUS_TOOLTIP_LEAVES.has(leaf)) return null;
+        if (Object.hasOwn(dict, leaf) && dict[leaf]?.description) return leaf;
+        return null;
+    }
+
+    function fallbackCopy(text) {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        area.style.pointerEvents = "none";
+        const active = document.activeElement;
+        document.body.append(area);
+        let ok = false;
+        try {
+            area.select();
+            ok = Boolean(document.execCommand?.("copy"));
+        } catch (_) {
+            ok = false;
+        } finally {
+            area.remove();
+            if (active && typeof active.focus === "function") {
+                try { active.focus({preventScroll: true}); } catch (_) { /* ignore */ }
+            }
+        }
+        return ok;
+    }
+
+    function copyButton(text, label = "Copy") {
+        const content = String(text ?? "");
+        const btn = node("button", label, "copy-btn");
+        btn.type = "button";
+        btn.setAttribute("aria-label", label);
+        let revertTimer = null;
+        const reset = () => {
+            btn.textContent = label;
+            btn.classList.remove("copied");
+            btn.setAttribute("aria-label", label);
+        };
+        btn.addEventListener("click", async () => {
+            clearTimeout(revertTimer);
+            let ok = false;
+            try {
+                if (navigator.clipboard?.writeText) {
+                    await navigator.clipboard.writeText(content);
+                    ok = true;
+                } else {
+                    ok = fallbackCopy(content);
+                }
+            } catch (_) {
+                ok = fallbackCopy(content);
+            }
+            if (ok) {
+                btn.textContent = "Copied";
+                btn.classList.add("copied");
+                btn.setAttribute("aria-label", "Copied");
+            } else {
+                btn.textContent = "Copy failed";
+                btn.setAttribute("aria-label", "Copy failed");
+            }
+            revertTimer = window.setTimeout(reset, 1600);
+        });
+        return btn;
+    }
+
+    function renderTechnicalDetails(entries, {open = false, summary = "Technical details & checksums"} = {}) {
+        const rows = (Array.isArray(entries) ? entries : []).filter(entry =>
+            Array.isArray(entry) && entry[1] != null && String(entry[1]) !== "");
+        if (!rows.length) return document.createDocumentFragment();
+        const details = node("details", null, "technical-details");
+        details.open = Boolean(open);
+        details.append(node("summary", summary));
+        const list = node("dl", null, "technical-details-list");
+        for (const [rowLabel, value, copyable = false] of rows) {
+            const valText = String(value);
+            const term = node("dt", String(rowLabel || ""));
+            const def = node("dd");
+            const code = node("code", valText, "workspace-digest");
+            def.append(code);
+            if (copyable) def.append(" ", copyButton(valText, `Copy ${rowLabel || "value"}`));
+            list.append(term, def);
+        }
+        details.append(list);
+        return details;
+    }
+
+    function issueParts(item) {
+        if (typeof item === "string") {
+            const trimmed = item.trim();
+            return {core: trimmed, display: trimmed};
+        }
+        if (item && typeof item === "object") {
+            const msg = typeof item.message === "string" ? item.message.trim() : "";
+            const rem = typeof item.remediation === "string" ? item.remediation.trim() : "";
+            const core = msg || rem || readable(item);
+            const display = msg && rem && !msg.includes(rem) ? `${msg} (${rem})` : core;
+            return {core, display};
+        }
+        const text = String(item ?? "").trim();
+        return {core: text, display: text};
+    }
+
+    function formatOperationLabel(opType) {
+        if (typeof opType !== "string" || !opType) return "";
+        if (Object.hasOwn(OPERATION_LABELS, opType)) return OPERATION_LABELS[opType];
+        const stripped = opType.replace(/^(set|mod)_/, "");
+        return formatSegment(stripped);
+    }
+
     function label(key) {
         if (key === "fractional_signal") return "Alternate rate (1000/1001)";
         if (key === "requested_vblank_us" || key === "min_vblank_us") return "Requested vertical blanking (µs)";
@@ -103,8 +393,10 @@
 
     // Whole-document limits visit physical and embedded CTA records. A row edit targets just one.
     api.limitRestrictions = function (doc) {
+        const nextStep = " Open Expert → Extensions to inspect or repair this record.";
+        const withNext = text => text ? (text.endsWith(".") ? text : text + ".") + nextStep : "";
         const reasons = (refresh, depth = refresh) => ({
-            cap_refresh: refresh, set_vrr_goal: refresh, limit_color_depth: depth,
+            cap_refresh: withNext(refresh), set_vrr_goal: withNext(refresh), limit_color_depth: withNext(depth),
         });
         let refresh = "", depth = "";
         for (const {index, decoded} of doc.extensions) {
@@ -142,8 +434,68 @@
         let highlighted = [];
         let markedRow = null;
         let modalBusy = false;
+        let alertHomeParent = null;
+        let alertHomeNext = null;
         let preferences = {collapse: false, highlight: true};
         const prefKey = "edid-wizard-display-prefs";
+
+        function placeTopAlert(banner) {
+            if (!banner) return;
+            if (!alertHomeParent && banner.parentNode) {
+                alertHomeParent = banner.parentNode;
+                alertHomeNext = banner.nextSibling;
+            }
+            const openDialogs = document.querySelectorAll("dialog[open]");
+            const activeDialog = openDialogs.length ? openDialogs[openDialogs.length - 1] : null;
+            if (activeDialog && !banner.hidden) {
+                if (banner.parentNode !== activeDialog || activeDialog.firstElementChild !== banner) {
+                    activeDialog.prepend(banner);
+                }
+                return;
+            }
+            const siteHeader = document.querySelector("header");
+            if (siteHeader?.parentNode) {
+                if (banner.parentNode !== siteHeader.parentNode || banner.previousElementSibling !== siteHeader) {
+                    siteHeader.after(banner);
+                }
+            } else if (alertHomeParent && banner.parentNode !== alertHomeParent) {
+                alertHomeParent.insertBefore(banner, alertHomeNext);
+            }
+        }
+
+        function showTopAlert(message, level = "error") {
+            const banner = byId("top-alert-banner");
+            if (!banner || !message) return;
+            if (!alertHomeParent && banner.parentNode) {
+                alertHomeParent = banner.parentNode;
+                alertHomeNext = banner.nextSibling;
+            }
+            const textEl = byId("top-alert-text");
+            if (textEl) textEl.textContent = String(message);
+            else banner.textContent = String(message);
+            banner.dataset.level = level;
+            banner.setAttribute("role", level === "info" ? "status" : "alert");
+            banner.classList.remove("top-alert-error", "top-alert-warning", "top-alert-info");
+            if (["error", "warning", "info"].includes(level)) banner.classList.add(`top-alert-${level}`);
+            banner.hidden = false;
+            placeTopAlert(banner);
+        }
+
+        function clearTopAlert() {
+            const banner = byId("top-alert-banner");
+            if (!banner) return;
+            banner.hidden = true;
+            const textEl = byId("top-alert-text");
+            if (textEl) textEl.textContent = "";
+            delete banner.dataset.level;
+            banner.classList.remove("top-alert-error", "top-alert-warning", "top-alert-info");
+            placeTopAlert(banner);
+        }
+
+        function syncTopAlertLocation() {
+            const banner = byId("top-alert-banner");
+            if (banner && !banner.hidden) placeTopAlert(banner);
+        }
 
         try {
             const stored = JSON.parse(localStorage.getItem(prefKey) || "{}");
@@ -165,7 +517,8 @@
             const target = event.target.closest?.("[data-tooltip-key]");
             if (!target || target === tipTarget) return;
             hideTip();
-            const info = window.TOOLTIPS?.[target.dataset.tooltipKey];
+            const key = target.dataset.tooltipKey;
+            const info = key && Object.hasOwn(window.TOOLTIPS || {}, key) ? window.TOOLTIPS[key] : null;
             if (!info?.description) return;
             const ids = (target.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
             target.setAttribute("aria-describedby", [...new Set([...ids, tip.id])].join(" "));
@@ -182,15 +535,17 @@
             tip.style.top = (below + tip.offsetHeight < innerHeight ? below : Math.max(8, box.top - tip.offsetHeight - 8)) + "px";
         }
 
-        function dialog({title, message, content, actions, wide = false, error = false, signal}) {
+        function dialog({title, message, content, actions, wide = false, error = false, signal, protectBackdrop}) {
             if (signal?.aborted) return Promise.resolve(null);
             if (modalBusy) return Promise.reject(new Error("Finish the open dialog before starting another action."));
             hideTip();
             const body = byId("modal-body");
             const footer = byId("modal-footer");
+            const guardBackdrop = protectBackdrop ?? Boolean(actions && actions.length > 1);
             byId("modal-title").textContent = title;
             modal.classList.toggle("modal-dialog--diff", wide);
             modal.setAttribute("role", error ? "alertdialog" : "dialog");
+            modal.dataset.protectBackdrop = guardBackdrop ? "true" : "false";
             body.replaceChildren();
             footer.replaceChildren();
             if (message) body.append(node("p", message, "workspace-message"));
@@ -201,9 +556,11 @@
                 const finished = () => {
                     signal?.removeEventListener("abort", dismiss);
                     modalBusy = false;
+                    delete modal.dataset.protectBackdrop;
                     hideTip();
                     body.replaceChildren();
                     footer.replaceChildren();
+                    syncTopAlertLocation();
                     resolve(signal?.aborted ? null : choice);
                 };
                 for (const action of actions?.length ? actions : [{label: "Close", value: null}]) {
@@ -221,11 +578,13 @@
                 try {
                     modal.showModal();
                     modalBusy = true;
+                    syncTopAlertLocation();
                     body.scrollTop = 0;
                     byId("modal-close").focus({preventScroll: true});
                 } catch (reason) {
                     modal.removeEventListener("close", finished);
                     signal?.removeEventListener("abort", dismiss);
+                    delete modal.dataset.protectBackdrop;
                     reject(reason);
                 }
             });
@@ -234,21 +593,94 @@
         function renderReview(data, digestPrefix = "") {
             const block = node("div", null, "workspace-review");
             const review = data.review;
-            block.append(node("p",
-                `${digestPrefix}${data.size_bytes} bytes · SHA-256 ${review.sha256}`, "workspace-digest"));
-            const notices = new Set([...review.errors, ...review.draft_errors, ...review.activation_errors]);
-            if (notices.size) {
-                block.append(node("strong", review.replacement_id ?
-                    "Use Review installation to replace the current override. Direct testing is blocked." :
-                    "Device use is blocked", "workspace-warning"));
-                for (const issue of notices) block.append(node("p", issue, "workspace-warning"));
+            const polkitAvailable = Boolean(api.workspace?.getCapabilities?.()?.polkit_available);
+            const techEntries = [
+                [`${digestPrefix}Size`, data.size_bytes != null ? `${data.size_bytes} bytes` : "", false],
+                [`${digestPrefix}SHA-256`, review.sha256, true],
+            ];
+            if (review.original_sha256 && review.original_sha256 !== review.sha256) {
+                techEntries.push(["Original SHA-256", review.original_sha256, true]);
             }
-            // A blocking reason may also appear among the warnings. Keep it visible above.
+            block.append(renderTechnicalDetails(techEntries, {
+                open: !polkitAvailable,
+                summary: "Technical details & checksums",
+            }));
+
+            const shown = new Set();
+            const collect = items => {
+                const kept = [];
+                for (const item of Array.isArray(items) ? items : []) {
+                    const parts = issueParts(item);
+                    if (!parts.core || shown.has(parts.core) || shown.has(parts.display)) continue;
+                    shown.add(parts.core);
+                    shown.add(parts.display);
+                    kept.push(parts.display);
+                }
+                return kept;
+            };
+            const addTier = (heading, items, sectionClass, {note: noteText = "", badgeText = "", badgeClass = ""} = {}) => {
+                if (!items.length) return;
+                const sectionEl = node("section", null, `review-section ${sectionClass}`);
+                const titleEl = node("h4", heading);
+                if (badgeText) {
+                    titleEl.append(" ", node("span", badgeText, `status-badge ${badgeClass}`));
+                }
+                sectionEl.append(titleEl);
+                if (noteText) sectionEl.append(node("p", noteText, "review-section-note"));
+                const list = node("ul");
+                for (const text of items) list.append(node("li", text));
+                sectionEl.append(list);
+                block.append(sectionEl);
+            };
+
+            addTier(
+                "Cannot keep as draft",
+                collect(review.draft_errors),
+                "review-section-draft workspace-warning",
+                {note: "Saving a draft is blocked until these issues are resolved."},
+            );
+            addTier(
+                "File export blocked (offline draft still available)",
+                collect(review.errors),
+                "review-section-export workspace-warning",
+            );
+            addTier(
+                review.replacement_id
+                    ? "Use Review installation to replace the active override (direct live test blocked)"
+                    : "Display use blocked (file export still available)",
+                collect(review.activation_errors),
+                "review-section-activation workspace-warning",
+            );
+            const trialItems = collect(review.trial_confirmable_issues);
+            addTier(
+                "Requires supervised live trial check",
+                trialItems,
+                "review-section-trial",
+                {
+                    note: review.ok_for_supervised_trial ? "Eligible for a supervised live trial once confirmed." : "",
+                    badgeText: "Supervised trial",
+                    badgeClass: "badge-warn",
+                },
+            );
+            addTier(
+                "Signal stress errors",
+                collect(review.signal_stress_errors),
+                "review-section-activation workspace-warning",
+                {badgeText: "Error", badgeClass: "badge-error"},
+            );
+            addTier(
+                "Signal stress warnings",
+                collect(review.signal_stress_warnings),
+                "review-section-trial",
+                {badgeText: "Warning", badgeClass: "badge-warn"},
+            );
+
+            // Warnings are deduplicated against all blocking, trial-confirmable, and stress tiers above.
             for (const [title, warnings, expanded] of [
                 ["New warnings", review.new_warnings, true],
                 ["Warnings from the original", review.existing_warnings, false],
             ]) {
-                const messages = warnings.filter(item => !notices.has(item));
+                const messages = collect(warnings);
                 if (!messages.length) continue;
                 const details = node("details");
                 details.open = expanded;
@@ -279,10 +711,11 @@
                 for (const field of visible) {
                     const row = body.insertRow();
                     row.className = "diff-row-changed";
-                    const name = node("th", field.field, "diff-field");
+                    const name = node("th", formatFieldLabel(field.field), "diff-field");
                     name.scope = "row";
-                    const key = field.field.split(".").at(-1);
-                    if (window.TOOLTIPS?.[key]) {
+                    name.title = field.field;
+                    const key = resolveDiffTooltipKey(field.field);
+                    if (key) {
                         const help = node("span", " ⓘ", "diff-field-info");
                         help.dataset.tooltipKey = key;
                         help.tabIndex = 0;
@@ -290,8 +723,8 @@
                         help.setAttribute("aria-label", "Field information");
                         name.append(help);
                     }
-                    row.append(name, node("td", readable(field.original), "diff-before"),
-                        node("td", readable(field.modified), "diff-after"));
+                    row.append(name, node("td", formatDiffValue(field.original), "diff-before"),
+                        node("td", formatDiffValue(field.modified), "diff-after"));
                 }
                 wrapper.append(table);
             }
@@ -766,11 +1199,23 @@
             renderHex(snapshot);
         }
 
-        function remember(snapshot, operations) {
-            const title = operations.map(op => label(op.type)).join(", ");
+        function remember(snapshot, operations, diff = null) {
+            const opTitles = [...new Set((Array.isArray(operations) ? operations : [])
+                .map(op => formatOperationLabel(op?.type)).filter(Boolean))];
+            const fieldDiffs = (diff || snapshot?.data?.diff)?.field_diffs;
+            const visibleFields = Array.isArray(fieldDiffs)
+                ? fieldDiffs.filter(field => field?.field && !/(^|\.)(raw|raw_payload)$/.test(field.field))
+                : [];
+            const fieldLabels = visibleFields.slice(0, 3).map(field => formatFieldLabel(field.field)).filter(Boolean);
+            const overflow = visibleFields.length > 3 ? ` +${visibleFields.length - 3} more` : "";
+            const fieldText = fieldLabels.length ? fieldLabels.join(", ") + overflow : "";
+            let title = "";
+            if (opTitles.length && fieldText) title = `${opTitles.join(", ")} — ${fieldText}`;
+            else title = opTitles.join(", ") || fieldText || "Reviewed copy";
             const history = histories.get(snapshot.key) || [];
             history.unshift({
-                title: title || "Reviewed copy",
+                title,
+                rawFields: visibleFields.slice(0, 3).map(field => field.field),
                 time: new Date().toLocaleTimeString(),
                 edid_hex: snapshot.data.edid_hex,
                 blockOrigins: snapshot.data.blockOrigins,
@@ -781,26 +1226,62 @@
             historyChanged();
         }
 
+        async function undoLast(snapshot) {
+            const target = snapshot || api.workspace?.snapshot?.();
+            if (!target) return false;
+            const entries = histories.get(target.key) || [];
+            if (!entries.length) return false;
+            if (api.workspace?.hasPending?.()) {
+                notify("Apply or reset pending edits before undoing the last edit.", "warning");
+                return false;
+            }
+            return recall(target, entries[0]);
+        }
+
         function showHistory(snapshot) {
             if (!snapshot) throw new Error("Load an EDID first.");
             const entries = histories.get(snapshot.key) || [];
+            const pending = Boolean(api.workspace?.hasPending?.());
             byId("history-drawer-connector").textContent = snapshot.origin.connector || "this file";
             const list = byId("history-drawer-list");
             list.replaceChildren();
-            if (!entries.length) list.append(node("p", "No applied edits for this source yet.", "mod-empty"));
+            if (pending) {
+                const warning = node("p",
+                    "Apply or reset pending edits before restoring a previous copy.",
+                    "workspace-warning history-pending-note");
+                warning.setAttribute("role", "status");
+                list.append(warning);
+            }
+            if (!entries.length) {
+                list.append(node("p", "No applied edits for this source yet.", "mod-empty"));
+            } else {
+                const undoBtn = button("Undo last edit", () => {
+                    if (pending) return;
+                    drawer.close();
+                    run(() => undoLast(snapshot));
+                }, "mod-btn mod-btn-primary history-undo-last");
+                undoBtn.id = "history-undo-last-btn";
+                undoBtn.disabled = pending;
+                list.append(undoBtn);
+            }
             for (const entry of entries) {
                 const card = node("article", null, "history-entry");
-                card.append(node("h3", entry.title, "history-entry-summary"), node("p", entry.time, "history-entry-ts"));
+                const heading = node("h3", entry.title, "history-entry-summary");
+                if (entry.rawFields?.length) heading.title = entry.rawFields.join(", ");
+                card.append(heading, node("p", entry.time, "history-entry-ts"));
                 const note = savedPropertyNote(entry);
                 if (note) card.append(note);
                 const view = node("details");
                 view.append(node("summary", "View bytes"),
                     node("pre", entry.edid_hex.match(/.{1,32}/g).join("\n"), "history-hex-dump"));
                 const actions = node("div", null, "history-entry-actions");
-                actions.append(button("Review and restore", () => {
+                const restoreBtn = button("Review and restore", () => {
+                    if (pending) return;
                     drawer.close();
                     run(() => recall(snapshot, entry));
-                }), button("Remove", () => {
+                });
+                restoreBtn.disabled = pending;
+                actions.append(restoreBtn, button("Remove", () => {
                     entries.splice(entries.indexOf(entry), 1);
                     if (!entries.length) histories.delete(snapshot.key);
                     historyChanged();
@@ -810,7 +1291,10 @@
                 card.append(view, actions);
                 list.append(card);
             }
-            if (!drawer.open) drawer.showModal();
+            if (!drawer.open) {
+                drawer.showModal();
+                syncTopAlertLocation();
+            }
         }
 
         async function settings() {
@@ -844,12 +1328,21 @@
         }
 
         function init() {
+            const dismiss = byId("top-alert-dismiss");
+            if (dismiss) dismiss.addEventListener("click", clearTopAlert);
             byId("modal-close").addEventListener("click", () => modal.close());
             byId("history-drawer-close").addEventListener("click", () => drawer.close());
-            drawer.addEventListener("close", () => drawer.classList.remove("open"));
+            drawer.addEventListener("close", () => {
+                drawer.classList.remove("open");
+                syncTopAlertLocation();
+            });
+            document.addEventListener("close", event => {
+                if (event.target?.tagName === "DIALOG") syncTopAlertLocation();
+            }, true);
             for (const panel of [modal, drawer]) {
                 panel.addEventListener("click", event => {
                     if (event.target !== panel) return;
+                    if (panel === modal && modal.dataset.protectBackdrop === "true") return;
                     const box = panel.getBoundingClientRect();
                     if (event.clientX < box.left || event.clientX > box.right ||
                         event.clientY < box.top || event.clientY > box.bottom) panel.close();
@@ -882,6 +1375,8 @@
         return {
             node, button, dialog, display, renderReview, comparison, remember, showHistory, settings,
             showPreview, chooseExport, download, init,
+            formatFieldLabel, formatDiffValue, formatOperationLabel, copyButton, renderTechnicalDetails, resolveDiffTooltipKey,
+            showTopAlert, clearTopAlert, undoLast,
             hasHistory: () => histories.size > 0,
             forgetHistory: key => histories.delete(key),
             clearHistory() {

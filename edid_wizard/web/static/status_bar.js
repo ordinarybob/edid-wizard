@@ -18,14 +18,39 @@
     let unavailableStatus = 0;
     let generation = 0;
     let fetching = false;
+    let serverStopped = false;
+    let activeRefreshPromise = null;
+    let visibilityDebounceTimer = null;
+    let deferredVisibilityRefresh = false;
+    let lastRefreshAt = 0;
     let trialBusy = false;
     let trialUnknown = false;
     let trialActive = false;
     let trialActiveConnectors = [];
     let trialKeptConnectors = [];
     let trialSyncError = "";
+    let lastTrialKey = "";
     let lastMarksNotice = "";
-    let lastSignalConnector = null;
+
+    const isStopped = () => serverStopped || Boolean(document.body?.classList?.contains("server-stopped"));
+
+    const methodLabels = {
+        systemd: "Systemd startup service",
+        udev: "Udev device rule",
+        firmware: "Firmware at boot",
+    };
+
+    const fallbackHeadlines = {
+        marked_for_removal: "Marked for removal",
+        different_connector_selected: "Different display selected",
+        invalidated: "Display binding expired",
+    };
+
+    const fallbackBodies = {
+        marked_for_removal: "This display's saved installation is marked for removal in Drafts. Undo the mark in Drafts before testing or changing it.",
+        different_connector_selected: "Another connector is selected in the header. Read that display or switch back to the open connector before testing or installing.",
+        invalidated: "Read the intended connector again before testing or installing.",
+    };
 
     const isAccessLimited = status =>
         Boolean(status && (status.state_label === "access_limited" || status.verification_access_limited === true));
@@ -37,28 +62,69 @@
         "oneshot_consumed", "active", "disconnected", "inactive", "reload_pending", "access_limited", "error",
     ]);
 
-    function notifySignal(connector, force = false) {
-        const target = connector || null;
-        if (!target && trialBusy && lastSignalConnector &&
-            workspace().snapshot()?.origin?.connector === lastSignalConnector) {
-            return;
+    function normalizeTrialState(detail) {
+        const src = detail || {};
+        const busy = Boolean(src.busy);
+        if (src.unknown === undefined && src.active === undefined) {
+            return {
+                busy,
+                unknown: false,
+                active: busy,
+                activeConnectors: [],
+                keptConnectors: [],
+                syncError: "",
+            };
         }
-        if (!force && target === lastSignalConnector) return;
-        if (force && !target && lastSignalConnector === null) return;
-        lastSignalConnector = target;
-        try {
-            const pending = window.EDIDWIZ?.signal?.refresh?.(target);
-            if (pending && typeof pending.catch === "function") pending.catch(() => {});
-        } catch (_) { /* Best-effort signal strip refresh. */ }
+        return {
+            busy,
+            unknown: Boolean(src.unknown),
+            active: Boolean(src.active),
+            activeConnectors: Array.isArray(src.active_connectors) ? src.active_connectors.slice().sort() : [],
+            keptConnectors: Array.isArray(src.kept_connectors) ? src.kept_connectors.slice().sort() : [],
+            syncError: typeof src.sync_error === "string" ? src.sync_error : "",
+        };
+    }
+
+    function trialStateKey(state) {
+        return JSON.stringify([
+            state.busy,
+            state.unknown,
+            state.active,
+            state.activeConnectors,
+            state.keptConnectors,
+            state.syncError,
+        ]);
+    }
+
+    function applyTrialState(state) {
+        trialBusy = state.busy;
+        trialUnknown = state.unknown;
+        trialActive = state.active;
+        trialActiveConnectors = state.activeConnectors;
+        trialKeptConnectors = state.keptConnectors;
+        trialSyncError = state.syncError;
+        lastTrialKey = trialStateKey(state);
+    }
+
+    function readyReason() {
+        return typeof workspace().readyReason === "function" ? workspace().readyReason() : "";
     }
 
     function bound(snapshot) {
         if (!snapshot || !snapshot.origin?.connector) return null;
-        if (workspace().readyForDevice()) return snapshot.origin.connector;
-        const why = typeof workspace().readyReason === "function" ? workspace().readyReason() : "";
-        if (why === "trial_unknown") return snapshot.origin.connector;
-        if (why === "trial_active" && !trialActiveConnectors.includes(snapshot.origin.connector)) {
-            return snapshot.origin.connector;
+        const connector = snapshot.origin.connector;
+        const ws = workspace();
+        const isBound = typeof ws.isBound === "function" ? ws.isBound() : ws.readyForDevice();
+        if (isBound) return connector;
+        const why = readyReason();
+        if (why === "marked_for_removal" || why === "marked" ||
+            why === "trial_unknown" || why === "trial_active" || why === "trial_action") {
+            return connector;
+        }
+        if ((trialActive || trialBusy) &&
+            (!trialActiveConnectors.length || trialActiveConnectors.includes(connector)) &&
+            why !== "different_connector_selected" && why !== "invalidated") {
+            return connector;
         }
         return null;
     }
@@ -95,13 +161,19 @@
         const active = status?.effective_hex;
         const saved = status?.persisted_hex;
         const activeForTarget = trialActive && (!target || !trialActiveConnectors.length || trialActiveConnectors.includes(target));
+        const why = readyReason();
         const displayLabel = typeof status?.display_state_label === "string" && knownDisplayLabels.has(status.display_state_label)
             ? status.display_state_label : "";
         let label = "none";
         if (activeForTarget) label = "display_trial";
         else if (snapshot && !snapshot.origin.connector) label = "file";
         else if (trialUnknown) label = "trials_unknown";
-        else if (snapshot && !target) label = "unbound";
+        else if (why === "marked_for_removal" || why === "marked" || (target && marks.has(target))) label = "marked_for_removal";
+        else if (snapshot && !target) {
+            if (why === "different_connector_selected") label = "different_connector_selected";
+            else if (why === "invalidated") label = "invalidated";
+            else label = "unbound";
+        }
         else if (target && !status) label = fetching ? "checking" : "status_fetch_failed";
         else if (status?.error) label = "status_fetch_failed";
         else if (isAccessLimited(status)) label = "access_limited";
@@ -117,7 +189,10 @@
         else if (target) label = "loaded_only";
         let installation = target ? "Checking…" : "No bound display";
         if (status?.error || (status?.state_label === "access_limited" && !status?.installed_method)) installation = "Unavailable";
-        else if (status?.installed_method) installation = status.installed_method + (status.pending_confirmation ? " · trial" : "");
+        else if (status?.installed_method) {
+            const methodLabel = methodLabels[status.installed_method] || status.installed_method;
+            installation = methodLabel + (status.pending_confirmation ? " · trial" : "");
+        }
         else if (saved) installation = "Unverified file";
         else if (status) installation = status.issues?.length ? "Unverified" : (hasKeptTempOverride(target) ? "Temporary override" : "None found");
         const isPendingReboot = displayLabel === "pending_reboot" ||
@@ -156,8 +231,9 @@
                 parts.push("SHA-256 " + status.temporary_override_sha256.slice(0, 12) + "…");
             }
         } else {
-            parts.push(strings?.[label]?.body || (strings ? "Checking display and installation status…" :
-                "Installation descriptions are unavailable."));
+            parts.push(strings?.[label]?.body || fallbackBodies[label] ||
+                (strings ? "Checking display and installation status…" :
+                    "Installation descriptions are unavailable."));
         }
         if (status?.edid_read_error && !active) {
             parts.push(String(status.edid_read_error));
@@ -182,16 +258,23 @@
     function render() {
         const current = workspace().snapshot();
         const connector = bound(current);
-        const status = connector && !fetching ? records.get(connector) : null;
+        const status = connector ? records.get(connector) : null;
+        const revalidating = Boolean(fetching && connector && status);
         const summary = summarize(current, connector, status);
         const root = byId("persist-status-bar");
-        const loaded = current ? (current.data.size_bytes + " bytes" + (current.data.review.changed ? " · edited" : "")) : "";
+        const pending = Boolean(current && typeof workspace().hasPending === "function" && workspace().hasPending());
+        const loaded = current
+            ? (current.data.size_bytes + " bytes" +
+                (current.data.review.changed ? " · edited" : "") +
+                (pending ? " · pending edits" : ""))
+            : "";
         byId("status-loaded").textContent = current
             ? (current.origin.connector || "File") + " · " + loaded : "No EDID open";
         byId("status-persisted").textContent = summary.installation;
         byId("status-active").textContent = summary.live;
         root.dataset.stateLabel = summary.label;
-        byId("status-summary-headline").textContent = strings?.[summary.label]?.headline || "Display status";
+        const headline = strings?.[summary.label]?.headline || fallbackHeadlines[summary.label] || "Display status";
+        byId("status-summary-headline").textContent = revalidating ? headline + " · Refreshing…" : headline;
         byId("status-summary-body").textContent = summary.body;
         const waiting = owners.filter(name => {
             const record = records.get(name);
@@ -200,7 +283,6 @@
         }).length;
         byId("status-manage-btn").textContent = waiting ? waiting + " pending · Manage" :
             (owners.length ? "Installations (" + owners.length + ")" : "Installations");
-        notifySignal(connector);
         document.dispatchEvent(new CustomEvent("edid-installations-change"));
     }
 
@@ -227,13 +309,28 @@
         }
     }
 
-    async function verifyWithPolkit(connector = null) {
+    function validateStatusEntry(raw, connector) {
+        if (!raw || typeof raw !== "object") {
+            return {connector, error: "The display status is unavailable."};
+        }
+        if (typeof raw.error === "string" && raw.error) {
+            return {connector, error: raw.error};
+        }
+        try {
+            return validateStatusPayload(raw, connector);
+        } catch (error) {
+            return {connector, error: error.message || "The display status is unavailable."};
+        }
+    }
+
+    function verifyWithPolkit(connector = null) {
+        if (isStopped()) return Promise.resolve(null);
         const epoch = ++generation;
         const verifyList = Boolean(unavailable && unavailableStatus === 403);
         const target = connector && validConnector(connector) ? connector : null;
         fetching = true;
         render();
-        try {
+        const promise = (async () => {
             let discovered = null;
             if (verifyList) {
                 const result = await workspace().request("/api/installations/verify", {
@@ -244,7 +341,7 @@
                     throw new Error("Invalid installation list.");
                 }
                 discovered = result.connectors;
-                if (epoch === generation) {
+                if (epoch === generation && !isStopped()) {
                     owners = Array.from(new Set(discovered)).sort();
                     unavailable = "";
                     unavailableStatus = 0;
@@ -261,7 +358,7 @@
                     body: JSON.stringify(input),
                 });
                 verifiedStatus = validateStatusPayload(status, target);
-                if (epoch === generation) {
+                if (epoch === generation && !isStopped()) {
                     records.set(target, verifiedStatus);
                     if ((verifiedStatus.transaction_pending || verifiedStatus.service_reload_id ||
                         verifiedStatus.installation_id) && !owners.includes(target)) {
@@ -269,22 +366,25 @@
                     }
                 }
             }
-            if (discovered && epoch === generation) {
+            if (discovered && epoch === generation && !isStopped()) {
                 for (const name of discovered) {
-                    if (name !== target && !records.has(name)) {
+                    if (name !== target && (!records.has(name) || records.get(name)?.error)) {
                         const item = await statusFor(name);
-                        if (epoch !== generation) break;
+                        if (epoch !== generation || isStopped()) break;
                         records.set(name, item);
                     }
                 }
             }
             return verifiedStatus;
-        } finally {
-            if (epoch === generation) {
+        })().finally(() => {
+            if (activeRefreshPromise === promise) activeRefreshPromise = null;
+            if (epoch === generation && !isStopped()) {
                 fetching = false;
                 render();
             }
-        }
+        });
+        activeRefreshPromise = promise;
+        return promise;
     }
 
     // The installation ID, not a connector name alone, defines a removal in this tab.
@@ -310,6 +410,7 @@
     }
 
     function mark(connector, installationId, selected) {
+        if (app.recovery?.busy?.()) return false;
         const record = records.get(connector);
         if (selected) {
             if (!canMark(record) || record.installation_id !== installationId) return false;
@@ -328,66 +429,119 @@
         marksChanged();
     }
 
-    async function refresh() {
+    function refresh() {
+        if (isStopped()) return Promise.resolve(false);
+        deferredVisibilityRefresh = false;
         const epoch = ++generation;
         const current = workspace().snapshot();
         const connector = bound(current);
-        const latest = new Map();
-        const connectorChanged = connector !== lastSignalConnector;
+        lastRefreshAt = Date.now();
         fetching = true;
         render();
-        // A directory error must not suppress live status for a readable display.
-        const display = connector ? statusFor(connector, current.data.edid_hex) : null;
-        let names;
-        let problem = "";
-        let problemCode = 0;
-        try {
-            const result = await workspace().request("/api/installations");
-            if (!Array.isArray(result.connectors) || !result.connectors.every(validConnector)) {
-                throw new Error("Invalid installation list.");
+
+        const promise = (async () => {
+            const latest = new Map();
+            let names;
+            let problem = "";
+            let problemCode = 0;
+            try {
+                const payload = connector
+                    ? (current?.data?.edid_hex ? {connector, loaded_hex: current.data.edid_hex} : {connector})
+                    : {};
+                const result = await workspace().request("/api/installations/status", {
+                    method: "POST",
+                    body: JSON.stringify(payload),
+                });
+                if (epoch !== generation || isStopped()) return false;
+                if (result?.list_error) {
+                    problem = typeof result.list_error === "string"
+                        ? result.list_error
+                        : "Could not check saved installations.";
+                    problemCode = Number.isInteger(result.list_status) ? result.list_status : 0;
+                    names = Array.isArray(result.connectors) && result.connectors.length && result.connectors.every(validConnector)
+                        ? result.connectors
+                        : owners;
+                } else {
+                    if (!Array.isArray(result?.connectors) || !result.connectors.every(validConnector)) {
+                        throw new Error("Invalid installation list.");
+                    }
+                    names = result.connectors;
+                }
+                const statusMap = result?.statuses && typeof result.statuses === "object" ? result.statuses : {};
+                for (const name of names) {
+                    latest.set(name, validateStatusEntry(statusMap[name], name));
+                }
+                if (connector && !latest.has(connector)) {
+                    latest.set(connector, validateStatusEntry(statusMap[connector], connector));
+                }
+            } catch (error) {
+                if (epoch !== generation || isStopped()) return false;
+                names = owners;
+                problem = error?.message || "Could not check saved installations.";
+                problemCode = error?.status || 0;
+                if (connector) latest.set(connector, {connector, error: problem});
             }
-            names = result.connectors;
-        } catch (error) {
-            names = owners;
-            problem = error.message || "Could not check saved installations.";
-            problemCode = error?.status || 0;
-        }
-        if (connector) latest.set(connector, await display);
-        if (epoch !== generation) return false;
-        // Keep expensive backend probes sequential, and abandon obsolete requests.
-        for (const name of names) {
-            if (name !== connector) latest.set(name, await statusFor(name));
-            if (epoch !== generation) return false;
-        }
-        const selected = latest.get(connector);
-        if (connector && (selected.transaction_pending || selected.service_reload_id || selected.installation_id)
-            && !names.includes(connector)) {
-            names = [...names, connector];
-        }
-        owners = Array.from(new Set(names)).sort();
-        records = latest;
-        unavailable = problem;
-        unavailableStatus = problemCode;
-        fetching = false;
-        // A partial set would silently change what a batch action means. Drop the whole selection on drift.
-        if ([...marks].some(([name, id]) => {
-            const record = latest.get(name);
-            return !canMark(record) || record.installation_id !== id ||
-                (marks.size > 1 && (record.installed_method !== "systemd" || record.group_recovery_path));
-        })) {
-            const notice = "The installations changed or could not be verified. Removal marks were cleared.";
-            lastMarksNotice = notice;
-            marks.clear();
-            marksChanged(false);
-            const groupNotice = byId("guided-remove-group-notice");
-            if (groupNotice) groupNotice.textContent = notice;
-            workspace().notify(notice, "warning");
-        } else render();
-        const activeConnector = bound(workspace().snapshot());
-        if (activeConnector && (!connectorChanged || activeConnector !== connector)) {
-            notifySignal(activeConnector, true);
-        }
-        return true;
+            if (epoch !== generation || isStopped()) return false;
+            const selected = connector ? latest.get(connector) : null;
+            if (connector && selected && (selected.transaction_pending || selected.service_reload_id || selected.installation_id)
+                && !names.includes(connector)) {
+                names = [...names, connector];
+            }
+            owners = Array.from(new Set(names)).sort();
+            records = latest;
+            unavailable = problem;
+            unavailableStatus = problemCode;
+            fetching = false;
+            // A partial set would silently change what a batch action means. Drop the whole selection on drift.
+            if ([...marks].some(([name, id]) => {
+                const record = latest.get(name);
+                return !canMark(record) || record.installation_id !== id ||
+                    (marks.size > 1 && (record.installed_method !== "systemd" || record.group_recovery_path));
+            })) {
+                const notice = "The installations changed or could not be verified. Removal marks were cleared.";
+                lastMarksNotice = notice;
+                marks.clear();
+                marksChanged(false);
+                const groupNotice = byId("guided-remove-group-notice");
+                if (groupNotice) groupNotice.textContent = notice;
+                workspace().notify(notice, "warning");
+            } else render();
+            return true;
+        })().finally(() => {
+            lastRefreshAt = Date.now();
+            if (activeRefreshPromise === promise) activeRefreshPromise = null;
+        });
+
+        activeRefreshPromise = promise;
+        return promise;
+    }
+
+    function waitForRefresh(timeoutMs = 2500) {
+        const pending = activeRefreshPromise;
+        if (!pending) return Promise.resolve(true);
+        const ms = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 0 ? Number(timeoutMs) : 2500;
+        return new Promise(resolve => {
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                resolve(false);
+            }, ms);
+            Promise.resolve(pending).then(
+                result => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(result);
+                },
+                () => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(false);
+                }
+            );
+        });
     }
 
     function removalInventory() {
@@ -406,6 +560,7 @@
         validConnector,
         statusFor,
         refresh,
+        waitForRefresh,
         verifyWithPolkit,
         verified,
         temporaryOverrides,
@@ -418,44 +573,85 @@
         loading: () => fetching,
     });
 
+    function isVisibilityRefreshDeferred() {
+        return Boolean(app.recovery?.busy?.() || document.querySelector("dialog[open]"));
+    }
+
+    function flushDeferredVisibilityRefresh() {
+        if (!deferredVisibilityRefresh || isStopped() || fetching) return;
+        if (isVisibilityRefreshDeferred()) return;
+        deferredVisibilityRefresh = false;
+        refresh();
+    }
+
+    function onDialogClose(event) {
+        if (event.target?.tagName === "DIALOG") flushDeferredVisibilityRefresh();
+    }
+
+    function onVisibilityChange() {
+        if (isStopped() || document.visibilityState !== "visible" || fetching) return;
+        if (isVisibilityRefreshDeferred()) {
+            deferredVisibilityRefresh = true;
+            return;
+        }
+        const elapsed = Date.now() - lastRefreshAt;
+        if (elapsed >= 1500) {
+            refresh();
+            return;
+        }
+        if (visibilityDebounceTimer !== null) return;
+        visibilityDebounceTimer = setTimeout(() => {
+            visibilityDebounceTimer = null;
+            if (isStopped() || document.visibilityState !== "visible" || fetching) return;
+            if (isVisibilityRefreshDeferred()) {
+                deferredVisibilityRefresh = true;
+                return;
+            }
+            if (Date.now() - lastRefreshAt >= 1500) refresh();
+        }, 1500 - elapsed);
+    }
+
+    function onServerStopped() {
+        serverStopped = true;
+        deferredVisibilityRefresh = false;
+        if (visibilityDebounceTimer !== null) {
+            clearTimeout(visibilityDebounceTimer);
+            visibilityDebounceTimer = null;
+        }
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+        document.removeEventListener("close", onDialogClose, true);
+        document.removeEventListener("edid-guided-change", flushDeferredVisibilityRefresh);
+        generation++;
+        fetching = false;
+        activeRefreshPromise = null;
+    }
+
     function setup() {
         fetch("/static/strings.json", {credentials: "same-origin"})
-            .then(response => response.json()).then(data => { strings = data; render(); })
+            .then(response => response.json()).then(data => { strings = data; if (!isStopped()) render(); })
             .catch(() => {
                 strings = null;
-                render();
+                if (!isStopped()) render();
             });
-        document.addEventListener("edid-workspace-change", refresh);
+        document.addEventListener("edid-server-stopped", onServerStopped);
+        document.addEventListener("edid-workspace-change", () => {
+            if (!isStopped()) refresh();
+        });
+        document.addEventListener("edid-workspace-input", () => {
+            if (!isStopped()) render();
+        });
         document.addEventListener("edid-trial-change", event => {
-            const detail = event?.detail || {};
-            trialBusy = Boolean(detail.busy);
-            if (detail.unknown === undefined && detail.active === undefined) {
-                trialUnknown = false;
-                trialActive = trialBusy;
-                trialActiveConnectors = [];
-                trialKeptConnectors = [];
-                trialSyncError = "";
-            } else {
-                trialUnknown = Boolean(detail.unknown);
-                trialActive = Boolean(detail.active);
-                trialActiveConnectors = Array.isArray(detail.active_connectors) ? detail.active_connectors.slice() : [];
-                trialKeptConnectors = Array.isArray(detail.kept_connectors) ? detail.kept_connectors.slice() : [];
-                trialSyncError = typeof detail.sync_error === "string" ? detail.sync_error : "";
-            }
+            if (isStopped()) return;
+            const next = normalizeTrialState(event?.detail);
+            if (trialStateKey(next) === lastTrialKey) return;
+            applyTrialState(next);
             refresh();
         });
-        document.addEventListener("visibilitychange", () => {
-            if (document.visibilityState === "visible" && !fetching) refresh();
-        });
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        document.addEventListener("close", onDialogClose, true);
+        document.addEventListener("edid-guided-change", flushDeferredVisibilityRefresh);
         const initialTrial = typeof workspace().trialStatus === "function" ? workspace().trialStatus() : null;
-        if (initialTrial) {
-            trialBusy = Boolean(initialTrial.busy);
-            trialUnknown = Boolean(initialTrial.unknown);
-            trialActive = Boolean(initialTrial.active);
-            trialActiveConnectors = Array.isArray(initialTrial.active_connectors) ? initialTrial.active_connectors.slice() : [];
-            trialKeptConnectors = Array.isArray(initialTrial.kept_connectors) ? initialTrial.kept_connectors.slice() : [];
-            trialSyncError = typeof initialTrial.sync_error === "string" ? initialTrial.sync_error : "";
-        }
+        applyTrialState(normalizeTrialState(initialTrial));
         refresh();
     }
     document.addEventListener("DOMContentLoaded", setup, {once: true});

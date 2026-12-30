@@ -12,8 +12,26 @@
     let stopping = false;
     let stopped = false;
     let trialBusy = false;
+    let trialActive = false;
+    let appliedDuringTrial = false;
+    let lastTrialConnector = null;
     let initialized = false;
     const polkitCancelledMessage = "Authentication was cancelled. No changes were made.";
+
+    const detailTooltips = {
+        "Mode": "Active resolution, refresh rate, and display power state (DPMS) reported for this output.",
+        "Bit depth & format": "Negotiated wire color depth per channel (bits per component) and pixel encoding sent to the display.",
+        "Link": "Physical connection status and negotiated link bandwidth between the GPU and display.",
+        "HDR": "High Dynamic Range output state and active HDR signaling format.",
+        "VRR": "Variable Refresh Rate (adaptive sync) support and current active state.",
+        "DSC": "Display Stream Compression, used to carry high resolutions or refresh rates over the cable.",
+        "Scale": "Desktop scaling factor applied by your compositor.",
+        "Driver & sources": "Graphics driver, desktop compositor, and data sources used for this reading.",
+        "Requested max depth": "Upper limit requested from the driver; not proof of the negotiated wire bit depth.",
+        "DRM colorspace": "Colorimetry metadata sent over the link; separate from chroma subsampling or RGB/YCbCr format.",
+        "Framebuffer format": "Pixel layout of the GPU scanout buffer; may differ from the cable signal format.",
+        "Advertised preferred mode": "The display's EDID preferred timing, which may differ from the mode currently active.",
+    };
 
     function node(tag, text, className) {
         const el = document.createElement(tag);
@@ -116,16 +134,20 @@
         if (reading.driver) parts.push(String(reading.driver));
         if (reading.compositor) parts.push(String(reading.compositor));
         const sources = Array.isArray(reading.sources)
-            ? reading.sources.filter(item => item != null && String(item).trim() !== "").map(String)
+            ? reading.sources.filter(item => item != null && String(item).trim() !== "").map(s => String(s).trim())
             : [];
-        if (sources.length) parts.push(sources.join(", "));
-        if (reading.debugfs_enriched === true && !sources.some(s => s.toLowerCase().includes("debugfs"))) {
-            parts.push("debugfs");
-        }
-        if (reading.debugfs_access_limited === true && !reading.debugfs_enriched) {
+        const hasDebugfsSource = sources.some(s => s.toLowerCase().includes("debugfs"));
+        const visibleSources = sources.filter(s => !s.toLowerCase().includes("debugfs"));
+        if (visibleSources.length) parts.push(visibleSources.join(", "));
+        if (reading.debugfs_enriched === true || (hasDebugfsSource && !reading.debugfs_access_limited)) {
+            parts.push("hardware link details active");
+        } else if (reading.debugfs_access_limited === true) {
             parts.push("hardware link details restricted");
         }
-        return parts.length ? parts.join(" \u00b7 ") : "Not reported";
+        return {
+            text: parts.length ? parts.join(" \u00b7 ") : "Not reported",
+            title: sources.length ? "Sources: " + sources.join(", ") : "",
+        };
     }
 
     function formatChangeValue(value) {
@@ -135,35 +157,38 @@
     }
 
     function buildDetails(reading) {
+        const driverInfo = formatDriverAndSources(reading);
         const entries = [
-            ["Mode", formatMode(reading)],
-            ["Bit depth & format", formatBitDepthAndFormat(reading)],
-            ["Link", formatLink(reading)],
-            ["HDR", formatHdr(reading)],
-            ["VRR", formatVrr(reading)],
-            ["DSC", formatDsc(reading)],
-            ["Scale", formatScale(reading)],
-            ["Driver & sources", formatDriverAndSources(reading)],
+            ["Mode", formatMode(reading), ""],
+            ["Bit depth & format", formatBitDepthAndFormat(reading), ""],
+            ["Link", formatLink(reading), ""],
+            ["HDR", formatHdr(reading), ""],
+            ["VRR", formatVrr(reading), ""],
+            ["DSC", formatDsc(reading), ""],
+            ["Scale", formatScale(reading), ""],
+            ["Driver & sources", driverInfo.text, driverInfo.title],
         ];
         // Keep requested caps, colorimetry, buffer formats, and EDID preferred modes
         // distinctly labeled apart from negotiated wire bit depth / pixel format.
         if (reading.max_bpc != null) {
-            entries.push(["Requested max depth", reading.max_bpc + "-bit cap (not confirmed wire depth)"]);
+            entries.push(["Requested max depth", reading.max_bpc + "-bit cap (not confirmed wire depth)", ""]);
         }
         if (reading.colorspace) {
-            entries.push(["DRM colorspace", String(reading.colorspace) + " (colorimetry, not chroma)"]);
+            entries.push(["DRM colorspace", String(reading.colorspace) + " (colorimetry, not chroma)", ""]);
         }
         if (reading.framebuffer_format) {
-            entries.push(["Framebuffer format", String(reading.framebuffer_format) + " (buffer, not wire format)"]);
+            entries.push(["Framebuffer format", String(reading.framebuffer_format) + " (buffer, not wire format)", ""]);
         }
         if (reading.preferred_mode) {
-            entries.push(["Advertised preferred mode", String(reading.preferred_mode) + " (EDID preferred, not active)"]);
+            entries.push(["Advertised preferred mode", String(reading.preferred_mode) + " (EDID preferred, not active)", ""]);
         }
         const list = node("dl", null, "signal-details-grid");
-        for (const [label, value] of entries) {
+        for (const [label, value, valueTitle] of entries) {
             const item = node("div", null, "signal-detail-item");
             const dt = node("dt", label, "signal-detail-label");
+            if (detailTooltips[label]) dt.title = detailTooltips[label];
             const dd = node("dd", value, "signal-detail-value" + (value === "Not reported" ? " is-unreported" : ""));
+            if (valueTitle) dd.title = valueTitle;
             item.append(dt, dd);
             list.append(item);
         }
@@ -198,11 +223,12 @@
 
     function boundConnector() {
         const ws = api.workspace;
-        if (!ws || typeof ws.snapshot !== "function" || typeof ws.readyForDevice !== "function") {
-            return null;
-        }
+        if (!ws || typeof ws.snapshot !== "function") return null;
+        const bound = typeof ws.isBound === "function"
+            ? ws.isBound()
+            : (typeof ws.readyForDevice === "function" ? ws.readyForDevice() : false);
         const snap = ws.snapshot();
-        return snap && ws.readyForDevice() ? snap.origin?.connector || null : null;
+        return snap && bound ? snap.origin?.connector || null : null;
     }
 
     async function fetchJson(path, options = {}) {
@@ -241,11 +267,21 @@
         return data;
     }
 
+    function shortUnavailableReason(message) {
+        let clean = typeof message === "string" ? message.replace(/\s+/g, " ").trim() : "";
+        clean = clean.replace(/^Active signal unavailable:\s*/i, "");
+        if (!clean) return "could not be read.";
+        const firstSentence = clean.split(/(?<=[.!?])\s+/)[0] || clean;
+        return firstSentence.length > 96 ? firstSentence.slice(0, 95).trimEnd() + "\u2026" : firstSentence;
+    }
+
     function renderReading(reading) {
         const strip = byId("signal-strip");
         const summary = byId("signal-summary-text");
         const panel = byId("signal-details-panel");
-        if (summary) summary.textContent = reading.summary || "Not reported";
+        const baseSummary = reading.summary || "Not reported";
+        const prefix = trialActive && !appliedDuringTrial ? "Pre-trial signal \u00b7 " : "";
+        if (summary) summary.textContent = prefix + baseSummary;
         if (panel) panel.replaceChildren(buildDetails(reading));
         setHardwareButton(reading);
         if (strip) strip.hidden = false;
@@ -255,10 +291,34 @@
         const strip = byId("signal-strip");
         const summary = byId("signal-summary-text");
         const panel = byId("signal-details-panel");
-        if (summary) summary.textContent = "Active signal unavailable";
-        if (panel) panel.replaceChildren(node("p", message || "Active display signal could not be read.", "signal-unavailable"));
+        const full = typeof message === "string" && message.trim()
+            ? message.trim()
+            : "Active display signal could not be read.";
+        if (summary) summary.textContent = "Active signal unavailable: " + shortUnavailableReason(full);
+        if (panel) panel.replaceChildren(node("p", full, "signal-unavailable"));
         setHardwareButton(null);
         if (strip) strip.hidden = false;
+    }
+
+    function applyReading(connector, reading, options = {}) {
+        if (stopped || !connector || typeof connector !== "string" || !reading || typeof reading !== "object") {
+            return null;
+        }
+        const isTrial = Boolean(options?.trialActive);
+        if (isTrial) {
+            trialActive = true;
+            appliedDuringTrial = true;
+        } else if (options && "trialActive" in options) {
+            appliedDuringTrial = false;
+        }
+        activeConnector = connector;
+        requestSeq++;
+        inFlight = null;
+        const refreshBtn = byId("signal-refresh-btn");
+        if (refreshBtn && !stopped) refreshBtn.disabled = false;
+        lastReadings.set(connector, reading);
+        renderReading(reading);
+        return reading;
     }
 
     async function readHardwareDetails(connector) {
@@ -314,9 +374,11 @@
         }
     }
 
-    function refresh(connector, options = {}) {
+    function refresh(connector) {
+        if (stopped) return Promise.resolve(null);
         if (!connector || typeof connector !== "string") {
             activeConnector = null;
+            appliedDuringTrial = false;
             requestSeq++;
             inFlight = null;
             hideStrip();
@@ -325,18 +387,27 @@
         if (inFlight && inFlight.connector === connector) {
             return inFlight.promise;
         }
-        activeConnector = connector;
-        const seq = ++requestSeq;
         const refreshBtn = byId("signal-refresh-btn");
         const strip = byId("signal-strip");
-        const wasVisible = Boolean(strip && !strip.hidden);
-        const explicit = Boolean(options?.explicit);
+        const summary = byId("signal-summary-text");
+        const panel = byId("signal-details-panel");
+        const switching = connector !== activeConnector || Boolean(strip && strip.hidden);
+        activeConnector = connector;
+        if (switching) {
+            appliedDuringTrial = false;
+            if (summary) summary.textContent = "Checking active signal for " + connector + "\u2026";
+            if (panel) panel.replaceChildren();
+            setDetailsExpanded(false);
+            setHardwareButton(null);
+            if (strip) strip.hidden = false;
+        }
+        const seq = ++requestSeq;
         if (refreshBtn && !stopped) refreshBtn.disabled = true;
 
         const promise = (async () => {
             try {
                 const reading = await fetchJson("/api/signal/" + encodeURIComponent(connector));
-                if (seq !== requestSeq) return null;
+                if (seq !== requestSeq || stopped) return null;
                 if (!reading || typeof reading !== "object") {
                     renderUnavailable("The server returned an unexpected signal reading.");
                     return null;
@@ -345,12 +416,8 @@
                 renderReading(reading);
                 return reading;
             } catch (error) {
-                if (seq !== requestSeq) return null;
-                if (error?.status === 404 && !wasVisible && !explicit) {
-                    hideStrip();
-                } else {
-                    renderUnavailable(error?.message);
-                }
+                if (seq !== requestSeq || stopped) return null;
+                renderUnavailable(error?.message);
                 return null;
             } finally {
                 if (inFlight && inFlight.seq === seq) inFlight = null;
@@ -528,8 +595,33 @@
         return fallbackDialog(options);
     }
 
+    function applyCapabilities(caps) {
+        const stopBtn = byId("stop-server-btn");
+        if (!stopBtn) return;
+        const disabledTitle = "Stopping the server from the browser is disabled for this session.";
+        if (caps && caps.can_shutdown === false) {
+            stopBtn.hidden = true;
+            stopBtn.disabled = true;
+            stopBtn.title = disabledTitle;
+        } else {
+            stopBtn.hidden = false;
+            stopBtn.disabled = stopped || stopping;
+            if (!stopBtn.title || stopBtn.title === disabledTitle) {
+                stopBtn.title = "Stop the local EDID Wizard server";
+            }
+        }
+    }
+
     function enterStoppedState() {
+        if (stopped) return;
         stopped = true;
+        requestSeq++;
+        inFlight = null;
+        document.removeEventListener("edid-workspace-change", onWorkspaceChange);
+        document.removeEventListener("edid-trial-change", onTrialChange);
+        document.removeEventListener("edid-capabilities-change", onCapabilitiesChange);
+        document.removeEventListener("keydown", onDocumentKeydown);
+        document.removeEventListener("click", onDocumentClick);
         document.body.classList.add("server-stopped");
 
         for (const dialog of document.querySelectorAll("dialog[open]")) {
@@ -558,10 +650,15 @@
 
         const statusText = byId("status-text");
         if (statusText) statusText.textContent = "EDID Wizard server stopped. You may close this tab.";
+        document.dispatchEvent(new CustomEvent("edid-server-stopped"));
     }
 
     async function handleStopServer() {
         if (stopping || stopped) return;
+        if (api.workspace?.getCapabilities?.()?.can_shutdown === false) return;
+        const stopBtn = byId("stop-server-btn");
+        const moreMenu = byId("header-more-menu");
+        if (moreMenu && stopBtn && moreMenu.contains(stopBtn)) moreMenu.open = false;
         let choice = null;
         try {
             choice = await openDialog({
@@ -578,14 +675,13 @@
         }
         if (choice !== "stop") return;
 
-        const stopBtn = byId("stop-server-btn");
         stopping = true;
         if (stopBtn) stopBtn.disabled = true;
 
         try {
             const result = await fetchJson("/api/shutdown", {method: "POST", body: "{}"});
-            if (result && result.shutting_down === false) {
-                throw new Error(result.error || "The server refused to stop.");
+            if (result?.shutting_down !== true) {
+                throw new Error(result?.error || "The server did not confirm shutdown.");
             }
             enterStoppedState();
         } catch (error) {
@@ -593,7 +689,7 @@
             if (stopBtn && !stopped) stopBtn.disabled = false;
             const message = error?.data?.error || error?.message || "Could not stop the local EDID Wizard server.";
             const title = error?.status === 409
-                ? "Cannot stop server while a display trial is active"
+                ? "Cannot stop server while an operation is active"
                 : "Could not stop server";
             try {
                 await openDialog({title, message, error: true});
@@ -605,12 +701,16 @@
 
     function onWorkspaceChange() {
         if (stopped) return;
+        const snapConnector = api.workspace?.snapshot?.()?.origin?.connector || null;
+        if (snapConnector !== lastTrialConnector) lastTrialConnector = null;
         const connector = boundConnector();
         if (!connector) {
-            if (trialBusy && activeConnector && api.workspace?.snapshot?.()?.origin?.connector === activeConnector) {
+            if (snapConnector && snapConnector === activeConnector &&
+                (trialBusy || trialActive || lastTrialConnector === snapConnector)) {
                 return;
             }
             activeConnector = null;
+            appliedDuringTrial = false;
             requestSeq++;
             inFlight = null;
             hideStrip();
@@ -622,12 +722,65 @@
     }
 
     function onTrialChange(event) {
-        trialBusy = Boolean(event?.detail?.busy);
-        if (stopped || trialBusy) return;
+        if (stopped) return;
+        const detail = event?.detail || {};
+        const prevActive = trialActive;
+        trialBusy = Boolean(detail.busy);
+        const hasExplicitActive = detail.active !== undefined || detail.unknown !== undefined;
+        trialActive = hasExplicitActive ? Boolean(detail.active) : trialBusy;
+        const snapConnector = api.workspace?.snapshot?.()?.origin?.connector || null;
+        const activeList = Array.isArray(detail.active_connectors) ? detail.active_connectors : [];
+        const keptList = Array.isArray(detail.kept_connectors) ? detail.kept_connectors : [];
+        if (snapConnector && (activeList.includes(snapConnector) || keptList.includes(snapConnector))) {
+            lastTrialConnector = snapConnector;
+        } else if (snapConnector !== lastTrialConnector) {
+            lastTrialConnector = null;
+        }
+        if (!trialActive) appliedDuringTrial = false;
+        const target = boundConnector() || snapConnector;
+        const pendingSignals = detail.pending_signals && typeof detail.pending_signals === "object"
+            ? detail.pending_signals
+            : null;
+        if (trialActive && pendingSignals && target &&
+            pendingSignals[target] && typeof pendingSignals[target] === "object") {
+            if (snapConnector === target) lastTrialConnector = target;
+            applyReading(target, pendingSignals[target], {trialActive: true});
+            return;
+        }
+        if (prevActive !== trialActive && activeConnector) {
+            const cached = lastReadings.get(activeConnector);
+            if (cached) renderReading(cached);
+        }
+        if (trialBusy) return;
         const connector = boundConnector();
         if (connector && connector !== activeConnector) {
             refresh(connector);
         }
+    }
+
+    function onCapabilitiesChange() {
+        if (stopped) return;
+        applyCapabilities(api.workspace?.getCapabilities?.() || null);
+    }
+
+    function onDocumentKeydown(event) {
+        if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+        const panel = byId("signal-details-panel");
+        if (panel && !panel.hidden) {
+            setDetailsExpanded(false);
+            byId("signal-details-toggle")?.focus?.({preventScroll: true});
+        }
+    }
+
+    function onDocumentClick(event) {
+        const panel = byId("signal-details-panel");
+        if (!panel || panel.hidden) return;
+        const target = event.target;
+        if (!target || typeof target.closest !== "function") return;
+        if (panel.contains(target)) return;
+        const toggle = byId("signal-details-toggle");
+        if (toggle && toggle.contains(target)) return;
+        setDetailsExpanded(false);
     }
 
     function init() {
@@ -656,7 +809,7 @@
             refreshBtn.addEventListener("click", () => {
                 if (stopped) return;
                 const connector = activeConnector || boundConnector();
-                if (connector) refresh(connector, {explicit: true});
+                if (connector) refresh(connector);
                 else hideStrip();
             });
         }
@@ -668,8 +821,21 @@
             });
         }
 
+        const ws = api.workspace;
+        if (ws && typeof ws.getCapabilities === "function") {
+            const initialCaps = ws.getCapabilities();
+            if (initialCaps) applyCapabilities(initialCaps);
+        } else {
+            fetchJson("/api/capabilities").then(caps => {
+                if (!stopped && caps && typeof caps === "object") applyCapabilities(caps);
+            }).catch(() => {});
+        }
+
         document.addEventListener("edid-workspace-change", onWorkspaceChange);
         document.addEventListener("edid-trial-change", onTrialChange);
+        document.addEventListener("edid-capabilities-change", onCapabilitiesChange);
+        document.addEventListener("keydown", onDocumentKeydown);
+        document.addEventListener("click", onDocumentClick);
     }
 
     api.signal = Object.freeze({
@@ -677,6 +843,8 @@
         readHardwareDetails,
         getLast,
         renderTrialDiff,
+        applyReading,
+        isStopped: () => stopped,
     });
 
     if (document.readyState === "loading") {

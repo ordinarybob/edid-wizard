@@ -4,6 +4,7 @@
 <body class="quick-fix-mode">
 
 {% include 'partials/header.html' %}
+<div id="top-alert-banner" class="top-alert-banner" role="alert" hidden><span id="top-alert-text"></span><button type="button" id="top-alert-dismiss" class="mod-btn mod-btn-secondary" aria-label="Dismiss alert">Dismiss</button></div>
 
 <!-- Main Content -->
 <main id="main">
@@ -16,13 +17,11 @@
     <!-- Center Panel: Modification Controls -->
     <section id="center-panel" aria-labelledby="mod-title">
         <div class="expert-panel-bar">
-            <h2 id="mod-title">Display editor</h2>
-            <button type="button" id="expert-back-quick-btn" class="mod-btn mod-btn-secondary"
-                    title="Return to the guided Quick fix view">&larr; Back to Quick fix</button>
+            <h2 id="mod-title" tabindex="-1">Display editor</h2>
         </div>
         <section id="organizer" aria-label="Resolution and extension editor" hidden></section>
         <div id="mod-panels">
-            <div class="placeholder" id="mod-placeholder">Read a display or open a file above to edit its EDID, or choose Back to Quick fix for step-by-step guidance.</div>
+            <div class="placeholder" id="mod-placeholder">Read a display or open a file above to edit its EDID, or choose Quick fix in the top bar for step-by-step guidance.</div>
 
             {% include 'partials/mod_sections/base.html' %}
             {% include 'partials/mod_sections/dtd.html' %}
@@ -38,6 +37,8 @@
 </main>
 
 {% include 'partials/wizards/_chrome.html' %}
+
+{% include 'partials/installations_dialog.html' %}
 
 {% include 'partials/footer.html' %}
 

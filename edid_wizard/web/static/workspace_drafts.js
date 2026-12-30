@@ -12,9 +12,60 @@
             return connector ? connector + "@" + original_sha256 : "file-" + ++files;
         }
 
+        function makeCopyButton(text, label = "Copy") {
+            if (typeof ui.copyButton === "function") return ui.copyButton(text, label);
+            return ui.button(label, () => {
+                navigator.clipboard?.writeText(String(text)).catch(() => {});
+            }, "mod-btn mod-btn-secondary mod-btn-compact");
+        }
+
+        function renderTechnical(entries, summary = "Technical details & checksums") {
+            const clean = entries.filter(item => item && item.value != null && String(item.value).trim() !== "");
+            if (!clean.length) return null;
+            const open = api.workspace?.getCapabilities?.()?.polkit_available !== true;
+            if (typeof ui.renderTechnicalDetails === "function") {
+                return ui.renderTechnicalDetails(clean.map(item => [String(item.label), String(item.value), true]), {open, summary});
+            }
+            const details = ui.node("details", null, "technical-details");
+            details.open = Boolean(open);
+            details.append(ui.node("summary", summary));
+            for (const item of clean) {
+                const row = ui.node("div", null, "technical-detail-row");
+                const text = String(item.value);
+                row.append(ui.node("strong", String(item.label) + " "), ui.node("code", text, "workspace-digest"));
+                row.append(makeCopyButton(text, item.copyLabel || "Copy"));
+                details.append(row);
+            }
+            return details;
+        }
+
+        function describeDraft(data) {
+            const model = data.document?.display_name || data.parsed?.base?.monitor_name ||
+                [data.parsed?.base?.manufacturer_id, data.parsed?.base?.model_code].filter(Boolean).join(" ") || "EDID";
+            const fields = data.diff?.total_field_changes;
+            const bytes = data.diff?.total_byte_changes;
+            let state;
+            if (data.review?.changed) {
+                state = Number.isInteger(fields) && fields > 0
+                    ? `Edited copy (${fields} field${fields === 1 ? "" : "s"} changed)`
+                    : Number.isInteger(bytes) && bytes > 0
+                        ? `Edited copy (${bytes} byte${bytes === 1 ? "" : "s"} changed)`
+                        : "Edited copy";
+            } else if (Object.keys(data.excludedProperties || {}).length) {
+                state = "Tab-only property choices";
+            } else {
+                state = "Reset tracking changed";
+            }
+            return {model, summary: `${model} · ${state}`};
+        }
+
         function capture(key, name, original, data) {
             if (sameCopy(data, original)) saved.delete(key);
-            else saved.set(key, Object.freeze({key, name, original, data}));
+            else {
+                const updatedAt = new Date().toLocaleTimeString();
+                const {summary} = describeDraft(data);
+                saved.set(key, Object.freeze({key, name, original, data, updatedAt, summary}));
+            }
         }
 
         function packet({key, original, data}, revision) {
@@ -47,7 +98,7 @@
                 /^[a-f0-9]{32}$/.test(review.replacement_id)));
         }
 
-        async function prepareBatch(selection, revision, check, removals = []) {
+        async function prepareBatch(selection, revision, check, removals = [], onOriginMismatch = null) {
             const connectors = selection.map(d => d.original.origin.connector);
             if (connectors.some(name => api.statusBar.isMarked(name)) ||
                 removals.some(item => connectors.includes(item.connector))) {
@@ -65,6 +116,9 @@
                 check();
                 const original = checked(await post("/api/read/" + encodeURIComponent(connector), {}), connector);
                 check();
+                if (draft.original.edid_hex !== original.edid_hex) {
+                    onOriginMismatch?.(connector);
+                }
                 const data = await restore(draft, original);
                 check();
                 if (data.review.replacement_id !== draft.data.review.replacement_id) {
@@ -121,12 +175,17 @@
             return action === "review" ? selected() : null;
         }
 
-        async function choose(active, connectors, trialBusy) {
+        async function choose(active, connectors, trialBusy, pendingEdits = false) {
             const content = ui.node("div");
             const status = ui.node("p", null, "workspace-warning");
             status.setAttribute("role", "status");
-            if (trialBusy) status.textContent = "Check the current trial before reviewing more displays. Offline drafts are still available.";
-            else if (typeof api.batch?.review !== "function") status.textContent = "Group trials are unavailable.";
+            if (pendingEdits) {
+                status.textContent = "Pending field edits are active. Undo removal marks or review marked removals now; apply or reset pending edits before resuming, opening offline, or reviewing displays.";
+            } else if (trialBusy) {
+                status.textContent = "Check the current trial before reviewing more displays. Offline copies are still available.";
+            } else if (typeof api.batch?.review !== "function") {
+                status.textContent = "Group trials are unavailable.";
+            }
             content.append(status);
             const selected = new Set();
             let choice = null;
@@ -139,40 +198,52 @@
             for (const record of marked) {
                 const row = ui.node("article", null, "workspace-draft");
                 row.append(ui.node("h3", record.connector + " · marked for removal"),
-                    ui.node("p", record.installed_method + " · " + record.installation_id, "workspace-digest"),
-                    ui.button("Undo removal mark", () => pick("unmark", record), "mod-btn mod-btn-secondary"));
+                    ui.node("p", record.installed_method + " installation"));
+                const tech = renderTechnical([
+                    {label: "Installation ID", value: record.installation_id, copyLabel: "Copy"},
+                ], "Technical details");
+                if (tech) row.append(tech);
+                row.append(ui.button("Undo removal mark", () => pick("unmark", record), "mod-btn mod-btn-secondary"));
                 content.append(row);
             }
             for (const draft of saved.values()) {
-                const {key, name, original, data} = draft;
+                const {key, name, original, data, updatedAt, summary} = draft;
                 const {connector, original_sha256} = original.origin;
                 const available = connectors.includes(connector);
                 const row = ui.node("article", null, "workspace-draft");
                 const title = connector || `${name} · File ${key.slice(5)}`;
+                const meta = summary || describeDraft(data).summary;
                 row.append(ui.node("h3", title + (active === key ? " · current" : "")),
-                    ui.node("p", `${data.document?.display_name || data.parsed.base.monitor_name || "EDID"} · Original ${original_sha256.slice(0, 12)} · Draft ${data.review.sha256.slice(0, 12)}`));
+                    ui.node("p", updatedAt ? `${meta} · Saved ${updatedAt}` : meta));
+                const techEntries = [
+                    {label: "Original SHA-256", value: original_sha256, copyLabel: "Copy"},
+                    {label: "Draft SHA-256", value: data.review?.sha256, copyLabel: "Copy"},
+                    data.review?.replacement_id ? {label: "Replacement installation ID", value: data.review.replacement_id, copyLabel: "Copy"} : null,
+                ];
+                const tech = renderTechnical(techEntries);
+                if (tech) row.append(tech);
                 if (!data.review.changed) row.append(ui.node("p", Object.keys(data.excludedProperties || {}).length ?
                     "Excluded properties stay in this tab. The EDID bytes are unchanged." :
-                    "Only the original blocks used for Reset differ. These stay in this tab."));
+                    "Only saved extension restore points differ. These stay in this tab."));
                 else if (!connector) row.append(ui.node("p", "Offline file. Export a copy to keep it."));
                 else if (api.statusBar.isMarked(connector)) row.append(ui.node("p",
-                    "This draft stays in the tab. Undo the removal mark before using the edits on this display."));
+                    "This saved copy stays in the tab. Undo the removal mark before using the edits on this display."));
                 else if (!available) row.append(ui.node("p", "Connector unavailable. Refresh the display list after reconnecting."));
                 else if (!groupEligible(data)) row.append(ui.node("p", "Direct trial unavailable. " + data.review.activation_errors.join(" ")));
                 else {
                     const label = ui.node("label");
                     const input = ui.node("input");
                     input.type = "checkbox";
-                    input.disabled = trialBusy || typeof api.batch?.review !== "function";
+                    input.disabled = pendingEdits || trialBusy || typeof api.batch?.review !== "function";
                     input.addEventListener("change", () => {
                         if (input.checked) selected.add(draft);
                         else selected.delete(draft);
                         const distinct = new Set([...selected].map(d => d.original.origin.connector));
-                        status.textContent = distinct.size === selected.size ? "" : "Choose only one draft per connector.";
+                        status.textContent = distinct.size === selected.size ? "" : "Choose only one copy per connector.";
                         document.getElementById("drafts-review").disabled =
-                            distinct.size < 2 || distinct.size !== selected.size;
+                            pendingEdits || distinct.size < 2 || distinct.size !== selected.size;
                         document.getElementById("drafts-combine").disabled =
-                            !combinable || !distinct.size || distinct.size + (marked.length || 1) > 16 ||
+                            pendingEdits || !combinable || !distinct.size || distinct.size + (marked.length || 1) > 16 ||
                             distinct.size !== selected.size;
                     });
                     label.append(input, "Include " + connector + (data.review.can_activate ?
@@ -180,17 +251,28 @@
                     row.append(label);
                 }
                 const actions = ui.node("div", null, "workspace-draft-actions");
-                if (available) actions.append(ui.button("Read and resume", () => pick("resume", draft)));
-                actions.append(ui.button("Open offline", () => pick("offline", draft)),
+                if (available) {
+                    const resumeBtn = ui.button("Read and resume", () => pick("resume", draft));
+                    resumeBtn.disabled = pendingEdits;
+                    actions.append(resumeBtn);
+                    if (!api.statusBar.isMarked(connector) && groupEligible(data)) {
+                        const installBtn = ui.button("Read and review installation", () => pick("review-install", draft), "mod-btn mod-btn-secondary");
+                        installBtn.disabled = pendingEdits || trialBusy;
+                        actions.append(installBtn);
+                    }
+                }
+                const offlineBtn = ui.button("Open offline", () => pick("offline", draft));
+                offlineBtn.disabled = pendingEdits;
+                actions.append(offlineBtn,
                     ui.button("Discard", () => pick("discard", draft), "mod-btn mod-btn-secondary"));
                 row.append(actions);
                 content.append(row);
             }
-            const action = await ui.dialog({title: "Drafts in this tab", wide: true, content,
-                message: "Reloading or closing this tab clears drafts and removal marks. " +
+            const action = await ui.dialog({title: "Saved copies in this tab", wide: true, content,
+                message: "Reloading or closing this tab clears saved copies and removal marks. " +
                     (marked.length ? "Review removals separately" + (combinable ?
                         " or combine them with selected edits on other displays." : ". Only systemd supports group changes.") :
-                        "Select two or more displays for a trial, or combine drafts with systemd removals."),
+                        "Select two or more displays for a trial, or combine saved copies with systemd removals."),
                 actions: [{label: "Close", value: null},
                     ...(marked.length ? [{label: "Review marked removals", id: "drafts-remove", value: "remove",
                         disabled: trialBusy || marked.length > 16}] : []),
@@ -199,11 +281,12 @@
                     {label: "Review selected displays", id: "drafts-review", value: "review", disabled: true}]});
             if (action === "remove") return {action, removals: marked};
             if (action === "combine") {
+                if (pendingEdits) return null;
                 const selection = [...selected];
                 const removals = marked.length ? marked : await chooseRemovals(selection);
                 return removals && {action: "review", selection, removals};
             }
-            return action === "review" ? {action, selection: [...selected]} : choice;
+            return action === "review" ? (pendingEdits ? null : {action, selection: [...selected]}) : choice;
         }
 
         return {identify, capture, restore, displays, choose, prepareBatch,

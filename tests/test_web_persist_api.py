@@ -111,6 +111,7 @@ def test_group_requires_a_connector_read_for_every_review(client, proposed, simu
     for route, option in (("write-group", "confirm"), ("persist-group", "dry_run")):
         result = client.post("/api/" + route, json={"displays": displays, option: True})
         assert result.status_code == 409 and "Read this connector" in result.json["error"]
+        assert result.json["reason"] == "connector_mismatch"
     assert not simulated and not client.get("/api/trials").json["trials"]
     for review in (live, offline):
         assert client.post("/api/export", json=review).data == bytes.fromhex(proposed["edid_hex"])
@@ -177,6 +178,7 @@ def test_reviewed_installation_refuses_a_changed_plan_before_consuming_review(cl
         resolved[:] = ["systemd", None, None, False]
     failure = client.post("/api/persist", json=changed)
     assert failure.status_code == 409 and "installation plan changed" in failure.json["error"]
+    assert failure.json["reason"] == "plan_changed"
     assert not installs
     targets[0] = (Path("/boot/initial.img"), "6.1")
     plans[:] = [Path("initial")]
@@ -563,16 +565,19 @@ def test_http_failure_preserves_actionable_diagnostics_and_direct_install_errors
         BootloaderInvocationError("SteamOS immutable root refuses firmware persistence.")
     )
     assert status_ref == 409 and data_ref["code"] == "unsupported_backend"
+    assert data_ref["stage"] == "bootloader" and data_ref["hint"]
     assert "SteamOS immutable" in data_ref["error"]
 
     status_boot, data_boot = _http.failure(
         BootloaderInvocationError("grub2-mkconfig: exit 12: grub2-mkconfig -o /boot/grub.cfg\nraw stderr")
     )
     assert status_boot == 500 and data_boot["code"] == "bootloader_error"
+    assert data_boot["stage"] == "bootloader" and data_boot["hint"]
     assert data_boot["exit_code"] == 12 and "raw stderr" not in data_boot["error"]
 
     status_init, data_init = _http.failure(InitramfsRegenerateError("Multiple mkinitcpio presets found."))
     assert status_init == 409 and "mkinitcpio" in data_init["error"]
+    assert data_init["stage"] == "initramfs" and data_init["hint"]
 
     status_os, data_os = _http.failure(OSError(errno.ENOSPC, "No space left on device"))
     assert status_os == 500 and data_os["errno"] == "ENOSPC" and "ENOSPC" in data_os["error"]
@@ -611,6 +616,7 @@ def test_persist_api_read_only_permission_errors_and_reset_all(client, monkeypat
     )
     damaged = client.get("/api/installations")
     assert damaged.status_code == 409 and "state dir damaged" in damaged.json["error"]
+    assert damaged.json["reason"] == "installation_changed"
 
     monkeypatch.setattr(
         persist,

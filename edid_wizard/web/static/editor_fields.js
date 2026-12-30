@@ -1647,7 +1647,7 @@
                 throw new Error("This interlaced front porch would be zero lines per field in an EDID descriptor.");
         }
         const manual = ["manual", "manual-vtotal"];
-        const method = choices(Object.entries(catalog.timing_methods), t ? "manual" : "automatic-pc");
+        const method = choices(Object.entries(catalog.timing_methods), t ? "manual" : "cvt-rb2");
         method.dataset.field="method";
         const scan = choices([["p","Progressive"],["i","Interlaced"]], t?.interlaced ? "i" : "p");
         scan.dataset.field="scan";
@@ -2157,9 +2157,9 @@
         let mode = method.value, source = driver.value, current = initial, carried = null;
         let started = Boolean(initial), interlaced = readScan(), alternate = null;
         const rb2 = method.querySelector('option[value="cvt-rb2"]');
-        const progressiveLabel = rb2.text;
+        const progressiveLabel = rb2 ? rb2.text : "";
         const labelScan = () => {
-            rb2.text = interlaced ? "CVT-RB2 (interlaced compatibility only)" : progressiveLabel;
+            if (rb2) rb2.text = interlaced ? "CVT-RB2 (interlaced compatibility only)" : progressiveLabel;
         };
         labelScan();
         // A geometry edit rebuilds the progressive timing from the full interlaced height.
@@ -2206,7 +2206,8 @@
             if (event.target === probe.trigger) return probe.calculate;
             const switching = event.target === scan;
             if (!switching && event.target !== method && event.target !== driver) return;
-            const next = method.value, selected = driver.value, requested = readScan();
+            let next = method.value;
+            const selected = driver.value, requested = readScan();
             if (next === mode && selected === source && requested === interlaced) return;
             const lines = Number(lineUnits.frameValue(height));
             const nextHeight = alternate?.height ? Number(alternate.height) :
@@ -2214,6 +2215,15 @@
             if (switching && requested && nextHeight % 2 === 1) {
                 setScan(interlaced);
                 throw new Error("Interlaced scanning requires an even full-frame height.");
+            }
+            let rbMethodSwitched = false;
+            let rbSwitchLabel = "";
+            if (switching && requested && (next === "cvt-rb2" || next === "cvt-rb3")) {
+                const fallback = method.querySelector('option[value="automatic-hdtv"]') ? "automatic-hdtv" : "cvt";
+                rbSwitchLabel = fallback === "automatic-hdtv" ? "Automatic HDTV" : "CVT";
+                next = fallback;
+                method.value = fallback;
+                rbMethodSwitched = true;
             }
             const direct = mode === "manual", solve = mode === "manual-vtotal";
             const toManual = next === "manual" || next === "manual-vtotal";
@@ -2235,13 +2245,20 @@
                     previous.activeRate = rates.refresh_hz.value;
                     const result = Number(height.value);
                     const retained = !requested && doubledFrom !== null && result === 2 * doubledFrom;
-                    scanNotice.hidden = result === lines && !retained;
-                    if (retained) scanNotice.textContent =
-                        "Progressive scan keeps the doubled full-frame height of " + result +
-                        " lines. Set Height to " + doubledFrom + " to restore the previous line count.";
-                    else if (!scanNotice.hidden) scanNotice.textContent =
-                        "The scan change sets the full-frame height from " + previous.height + " to " + height.value +
-                        " lines. Check the resolution before applying.";
+                    const notices = [];
+                    if (retained) {
+                        notices.push("Progressive scan keeps the doubled full-frame height of " + result +
+                            " lines. Set Height to " + doubledFrom + " to restore the previous line count.");
+                    } else if (result !== lines) {
+                        notices.push("The scan change sets the full-frame height from " + previous.height + " to " +
+                            height.value + " lines. Check the resolution before applying.");
+                    }
+                    if (rbMethodSwitched) {
+                        notices.push("Switched calculation from CVT-RB2/RB3 to " + rbSwitchLabel +
+                            " because CVT-RB2/RB3 only supports progressive scan.");
+                    }
+                    scanNotice.hidden = !notices.length;
+                    scanNotice.textContent = notices.join(" ");
                     doubledFrom = requested && lines > 0 && result === 2 * lines ? lines : null;
                 }
                 alternate = switching ? previous : next === mode ? pairedGeometry() : null;
@@ -2310,6 +2327,7 @@
                     if (operation.params.refresh_hz != null)
                         operation.params.refresh_hz = nextRate(operation.params.refresh_hz);
                     scanParameters(operation.params, before, requested, nextHeight, alternate?.signal);
+                    if (rbMethodSwitched) operation.params.method = next;
                 }
                 const t = await calculateTiming(operation, baseline);
                 return () => {

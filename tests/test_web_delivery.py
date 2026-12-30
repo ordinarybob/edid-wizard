@@ -694,6 +694,7 @@ def test_recovery_needs_a_fresh_review_when_the_original_edid_returns(client, pa
     review.return_value = system.OverrideStatus(True, lg_g4.raw, None)
     stale = client.post(route, json={**request, "confirm": True, "review_sha256": first["review_sha256"]})
     assert stale.status_code == 409 and "recovery review changed" in stale.json["error"]
+    assert stale.json["reason"] == "recovery_stale"
     assert "recovery" not in client.get("/api/trials").json["trials"][0]
     fresh = client.post(route, json={**request, "dry_run": True}).json
     assert fresh["verify_returned"] is True and fresh["edid_sha256"] == fresh["restore_edid_sha256"]
@@ -714,7 +715,9 @@ def test_abandoned_trial_restores_without_poll_or_client(client, payload, effect
     assert closed.wait(timeout=4) and calls[-1] == "undo"
     trial_id = result.json["trial_id"]
     assert client.post("/api/trial", json={"trial_id": trial_id, "decision": "keep"}).status_code == 409
-    assert client.get("/api/trials").json["trials"][0]["state"] == "reverted"
+    reverted = client.get("/api/trials").json["trials"][0]
+    assert reverted["state"] == "reverted"
+    assert reverted["restored_edid_sha256"] == payload["origin"]["original_sha256"]
 
 
 @pytest.mark.parametrize(("exception", "status", "state"), [

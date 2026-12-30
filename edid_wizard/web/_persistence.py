@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from typing import Any
 
 from flask import Flask, Response, abort, g, jsonify, request
 from werkzeug.exceptions import HTTPException
 
-from .. import _polkit, persist, system
+from .. import _extra_bootloaders, _immutable, _polkit, persist, system
 from .._errors import ConfirmGateError, PersistError, format_empty_edid_error
 from .._naming import validate_connector
 from ..persist._state import admin_cli, validate_delivery
@@ -21,12 +22,13 @@ from ._http import (
     _sanitize_public_text,
     body,
     confirmed,
+    conflict,
     fields,
     flag,
     group_entries,
     hex_data,
     is_permission_error,
-    is_unlaunched_polkit_error,
+    is_pre_write_polkit_error,
     matches,
     privilege_or_polkit,
     use_polkit,
@@ -90,7 +92,7 @@ def _change_installation(data: dict[str, Any], *, remove: bool) -> Response:
     current = persist.get_persistence_status(connector)
     method = current.get("installed_method")
     if identifier != current.get("installation_id") or method not in ("systemd", "udev", "firmware"):
-        abort(409, "This installation changed or is missing. Refresh its status.")
+        conflict("installation_changed", "This installation changed or is missing. Refresh its status.")
     if remove:
         removers: dict[str, Callable[..., bool]] = {
             "systemd": persist.remove_systemd_override,
@@ -100,11 +102,11 @@ def _change_installation(data: dict[str, Any], *, remove: bool) -> Response:
         changed = removers[method](connector, confirm=True, expected_installation_id=identifier)
     else:
         if not current.get("pending_confirmation"):
-            abort(409, "This installation is not awaiting confirmation.")
+            conflict("installation_changed", "This installation is not awaiting confirmation.")
         check = persist.confirm_oneshot if method == "udev" and current.get("udev_oneshot") else persist.confirm_grace
         changed = check(connector, confirm=True, expected_installation_id=identifier)
     if not changed:
-        abort(409, "The installation was not changed. Refresh its status.")
+        conflict("installation_changed", "The installation was not changed. Refresh its status.")
     return jsonify(
         success=True, connector=connector, method=method, installation_id=identifier,
         action="removed" if remove else "confirmed",
@@ -321,6 +323,36 @@ def _serialize_reset_report(report: Any, *, dry_run: bool) -> dict[str, Any]:
     }
 
 
+def _probe_persistence_status(
+    connector: str,
+    *,
+    loaded_hex: str | None = None,
+    host_environment: dict[str, Any] | None = None,
+    secure_boot: dict[str, Any] | None = None,
+    desktop_environment: str | None = None,
+) -> dict[str, Any]:
+    """Call get_persistence_status, passing cached probes when the callable accepts them."""
+    fn = persist.get_persistence_status
+    params: Mapping[str, inspect.Parameter]
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if loaded_hex is not None and ("loaded_hex" in params or accepts_var_kw):
+        kwargs["loaded_hex"] = loaded_hex
+    if "host_environment" in params or accepts_var_kw:
+        kwargs["host_environment"] = (
+            dict(host_environment) if isinstance(host_environment, dict) else host_environment
+        )
+    if "secure_boot" in params or accepts_var_kw:
+        kwargs["secure_boot"] = dict(secure_boot) if isinstance(secure_boot, dict) else secure_boot
+    if "desktop_environment" in params or accepts_var_kw:
+        kwargs["desktop_environment"] = desktop_environment
+    return fn(connector, **kwargs)
+
+
 def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
     @app.get("/api/installations")
     def api_installations() -> Response:
@@ -340,7 +372,80 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 exc,
                 default="Cannot verify all installation records.",
             )
-            abort(409, f"{detail} Check them with sudo {admin_cli()} persist-status.")
+            conflict("installation_changed", f"{detail} Check them with sudo {admin_cli()} persist-status.")
+
+    @app.post("/api/installations/status")
+    def api_installations_status() -> Response:
+        data = body(optional=("connector", "loaded_hex")) if (request.content_length or request.get_data()) else {}
+        raw_connector = data.get("connector")
+        raw_loaded = data.get("loaded_hex")
+        if raw_loaded is not None and raw_connector is None:
+            raise ValueError("Supply a connector when passing loaded_hex.")
+        connector: str | None = None
+        if raw_connector is not None:
+            if not isinstance(raw_connector, str):
+                raise ValueError("Expected a valid connector name.")
+            validate_connector(raw_connector)
+            connector = raw_connector
+        loaded_hex: str | None = hex_data(data, "loaded_hex").hex() if raw_loaded is not None else None
+        try:
+            host_env: dict[str, Any] | None = _immutable.detect_host_environment().to_dict()
+        except (OSError, ValueError):
+            host_env = None
+        try:
+            secure_boot: dict[str, Any] | None = _extra_bootloaders.assess_uki_safety().to_dict()
+        except (OSError, ValueError):
+            secure_boot = None
+        try:
+            desktop_env: str | None = persist.detect_desktop_environment()
+        except (OSError, ValueError):
+            desktop_env = None
+        list_error: str | None = None
+        list_status = 0
+        try:
+            listed = list(persist.list_installations())
+        except PermissionError:
+            listed = []
+            list_error = (
+                "Cannot read installation records (read-only status checks do not prompt via Polkit). "
+                f"Check access with sudo {admin_cli()} persist-status."
+            )
+            list_status = 403
+        except (OSError, PersistError) as exc:
+            listed = []
+            list_error = _sanitize_public_text(str(exc), exc, default="Cannot verify all installation records.")
+            list_status = 409
+        targets = list(dict.fromkeys(([connector] if connector else []) + listed))
+        statuses: dict[str, dict[str, Any]] = {}
+        for name in targets:
+            try:
+                statuses[name] = _probe_persistence_status(
+                    name,
+                    loaded_hex=loaded_hex if name == connector else None,
+                    host_environment=host_env,
+                    secure_boot=secure_boot,
+                    desktop_environment=desktop_env,
+                )
+            except (PermissionError, PersistError) as exc:
+                statuses[name] = {
+                    "connector": name,
+                    "error": _sanitize_public_text(str(exc), exc, default="Cannot inspect installation status."),
+                    "needs_sudo": is_permission_error(exc),
+                }
+            except (OSError, ValueError) as exc:
+                statuses[name] = {
+                    "connector": name,
+                    "error": _sanitize_public_text(str(exc), exc, default="Cannot inspect installation status."),
+                    "needs_sudo": False,
+                }
+        return jsonify(
+            connectors=listed,
+            statuses=statuses,
+            host_environment=dict(host_env) if isinstance(host_env, dict) else host_env,
+            secure_boot=dict(secure_boot) if isinstance(secure_boot, dict) else secure_boot,
+            list_error=list_error,
+            list_status=list_status,
+        )
 
     @app.post("/api/installations/verify")
     def api_installations_verify() -> Response:
@@ -373,7 +478,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 exc,
                 default="Cannot verify all installation records.",
             )
-            abort(409, f"{detail} Check them with sudo {admin_cli()} persist-status.")
+            conflict("installation_changed", f"{detail} Check them with sudo {admin_cli()} persist-status.")
 
     @app.route("/api/persist-status", methods=["GET", "POST"])
     def api_persist_status() -> Response:
@@ -473,14 +578,14 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
             else:
                 raise
         if owner and not dry and expected != owner:
-            abort(409, "Review the active installation again before replacing it.")
+            conflict("installation_changed", "Review the active installation again before replacing it.")
         with trials.reserve(connector):
             try:
                 current_edid = system.read_edid_from_drm(connector)
             except system._EmptyEdid as exc:
                 raise ValueError(_empty_edid_message(connector)) from exc
             if current_edid != original:
-                abort(409, "The display changed since preview. Read the connector again.")
+                conflict("display_changed", "The display changed since preview. Read the connector again.")
             if via_polkit:
                 reviews.check(data, device=True, consume=False)
                 helper_payload: dict[str, Any] = {
@@ -501,7 +606,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 try:
                     persist_result = _polkit.invoke_persist_helper("persist", helper_payload)
                 except BaseException as exc:
-                    if not is_unlaunched_polkit_error(exc):
+                    if not is_pre_write_polkit_error(exc):
                         with suppress(HTTPException):
                             reviews.check(data, device=True, consume=True)
                     raise
@@ -565,7 +670,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                             f"Run the check as an administrator with sudo {admin_cli()} persist-status {connector}.",
                         )
                     if owner and previous != owner:
-                        abort(409, "The active installation changed. Read the connector again.")
+                        conflict("installation_changed", "The active installation changed. Read the connector again.")
                     plan = persist.installation_review(
                         connector, original, candidate, previous=previous, method=resolved, grace=grace, oneshot=once,
                         loader=loader, image=image, recovery=recovery,
@@ -612,7 +717,10 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 loader=loader, image=image, recovery=recovery,
             )
             if supplied is not None and plan.sha256 != supplied:
-                abort(409, "The installation plan changed. Check the current display and review the plan again.")
+                conflict(
+                    "plan_changed",
+                    "The installation plan changed. Check the current display and review the plan again.",
+                )
             details = {
                 "connector": connector, "dry_run": dry, "method": resolved, "grace": grace, "oneshot": once,
                 "planned_paths": list(plan.paths), "recovery_entry": recovery, "boot_targets": list(plan.boot_targets),
@@ -687,7 +795,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 except system._EmptyEdid as exc:
                     raise ValueError(_empty_edid_message(edit.connector)) from exc
                 if current_edid != edit.original:
-                    abort(409, f"The display on {edit.connector} changed. Read it again.")
+                    conflict("display_changed", f"The display on {edit.connector} changed. Read it again.")
             polkit_planned: list[dict[str, Any]] | None = None
             if not dry and via_polkit:
                 stored_plan = reviews.lookup_group_plan(supplied)
@@ -695,7 +803,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                     supplied,
                     reviews.group_review(entries, stored_plan, removals=removals, record=False),
                 ):
-                    abort(409, "The reviewed group changed. Check all displays again.")
+                    conflict("plan_changed", "The reviewed group changed. Check all displays again.")
                 plan = stored_plan
             else:
                 try:
@@ -727,7 +835,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
             if not via_polkit:
                 review = reviews.group_review(entries, plan, removals=removals, record=False)
                 if not matches(supplied, review):
-                    abort(409, "The reviewed group changed. Check all displays again.")
+                    conflict("plan_changed", "The reviewed group changed. Check all displays again.")
             if via_polkit:
                 reviews.check_many(entries, consume=False)
                 group_payload: dict[str, Any] = {
@@ -750,7 +858,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 try:
                     group_result = _polkit.invoke_persist_helper("persist_group", group_payload)
                 except BaseException as exc:
-                    if not is_unlaunched_polkit_error(exc):
+                    if not is_pre_write_polkit_error(exc):
                         with suppress(HTTPException):
                             reviews.check_many(entries, consume=True)
                         reviews.consume_group_plan(supplied)
@@ -820,7 +928,7 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 try:
                     removal_result = _polkit.invoke_persist_helper("unpersist_group", removal_payload)
                 except BaseException as exc:
-                    if not is_unlaunched_polkit_error(exc):
+                    if not is_pre_write_polkit_error(exc):
                         with suppress(HTTPException):
                             reviews.removal_review(installations, plan, supplied, consume=True)
                     raise
@@ -877,8 +985,8 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
         is_root = bool(hasattr(os, "geteuid") and os.geteuid() == 0)
         if not dry:
             if trials.has_active():
-                abort(
-                    409,
+                conflict(
+                    "operation_busy",
                     "A display trial or installation is still active. "
                     "Finish or cancel it before removing all saved installations.",
                 )

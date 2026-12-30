@@ -51,7 +51,11 @@ def test_unknown_connection_is_preserved_in_cli_and_web_status(client, monkeypat
     assert result["override_sha256"] == sha256(DISPLAY).hexdigest()
     assert cli.main(["override-status", PORT]) == 0
     assert "connected=unknown  override active=unknown" in capsys.readouterr().out
-    assert client.post(SLOT, json={"connector": PORT}).json == result
+    slot_resp = client.post(SLOT, json={"connector": PORT}).json
+    for k, v in result.items():
+        assert slot_resp[k] == v
+    assert isinstance(slot_resp["retained_backups"], list)
+    assert isinstance(slot_resp["retained_backups_access_limited"], bool)
     read.assert_called_with(PORT, allow_empty=True)
     read.return_value = system.OverrideStatus(False, b"", None)
     unplugged = client.post(SLOT, json={"connector": PORT}).json

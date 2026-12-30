@@ -14,9 +14,9 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from threading import Lock
-from typing import Any, TypeVar
+from typing import Any, NoReturn, TypeVar
 
-from flask import Flask, Response, abort, g, jsonify, request, session
+from flask import Flask, Response, abort, g, has_app_context, jsonify, request, session
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import WSGIRequestHandler
 
@@ -93,7 +93,7 @@ _REDACT_PATH_RE = re.compile(
     r"/(?:home|root|tmp|var/tmp|var/lib|private|mnt|media|opt|srv|run)/[^\s'\",;:)\]]+"
 )
 _SECRET_TERM_RE = re.compile(
-    r"\b(?:password|passwd|secret|token|cookie|authorization|csrf|api[_-]?key|private[_-]?key)\b",
+    r"\b(?:password|passwd|passphrase|secret|token|cookie|authorization|csrf|api[_-]?key|private[_-]?key)\b",
     re.IGNORECASE,
 )
 _DIAGNOSTIC_TERM_RE = re.compile(
@@ -132,6 +132,8 @@ _ERRNO_MESSAGES: dict[int, str] = {
 }
 _T = TypeVar("_T")
 _MAX_DIAGNOSTIC_LEN = 400
+_MAX_ROLLBACK_DIAGNOSTIC_LEN = 2048
+_RECOVERY_PATH_PREFIX = "/var/lib/edid-wizard/"
 
 
 def is_permission_error(exc: BaseException) -> bool:
@@ -148,6 +150,35 @@ def is_unlaunched_polkit_error(exc: BaseException) -> bool:
             exc.code == "polkit_unavailable" and exc.payload.get("launched") is False
         )
     return False
+
+
+def is_pre_write_polkit_error(exc: BaseException) -> bool:
+    """Return True only when a Polkit error explicitly proves no write or mutation started."""
+    if is_unlaunched_polkit_error(exc):
+        return True
+    if isinstance(exc, _polkit.PolkitHelperError) and exc.status_code in (400, 403, 409):
+        payload = exc.payload if isinstance(exc.payload, dict) else {}
+        explicit_pre_write = (
+            payload.get("launched") is False
+            or payload.get("mutated") is False
+            or payload.get("pre_write") is True
+        )
+        return (
+            explicit_pre_write
+            and payload.get("mutated") is not True
+            and not payload.get("backup_path")
+            and not payload.get("rollback_failed")
+        )
+    return False
+
+
+def conflict(reason: str, message: str) -> NoReturn:
+    """Abort with HTTP 409 and attach a structured conflict reason code."""
+    if has_app_context():
+        extra = dict(getattr(g, "error_extra", None) or {})
+        extra["reason"] = reason
+        g.error_extra = extra
+    abort(409, message)
 
 
 _FALLBACK_POLKIT_DETAILS: dict[str, str] = {
@@ -267,11 +298,18 @@ def sudo_remediation(command: str | None = None) -> dict[str, Any]:
     return out
 
 
+def _redact_non_recovery_path(match: re.Match[str]) -> str:
+    value = match.group(0)
+    return value if value.startswith(_RECOVERY_PATH_PREFIX) else "<path>"
+
+
 def _sanitize_public_text(
     text: str,
     exc: BaseException | None = None,
     *,
     default: str,
+    preserve_recovery_paths: bool = False,
+    max_len: int = _MAX_DIAGNOSTIC_LEN,
 ) -> str:
     """Redact private paths, exception filenames, and secret-bearing lines from public messages."""
     first_line = text.splitlines()[0].strip() if text else ""
@@ -282,11 +320,14 @@ def _sanitize_public_text(
             filename = getattr(exc, attr, None)
             if isinstance(filename, (str, bytes)):
                 fn_text = os.fsdecode(filename)
-                if fn_text:
+                if fn_text and not (preserve_recovery_paths and fn_text.startswith(_RECOVERY_PATH_PREFIX)):
                     first_line = first_line.replace(fn_text, "<path>")
-    cleaned = _REDACT_PATH_RE.sub("<path>", first_line)
-    if len(cleaned) > _MAX_DIAGNOSTIC_LEN:
-        cleaned = cleaned[: _MAX_DIAGNOSTIC_LEN - 3].rstrip() + "..."
+    if preserve_recovery_paths:
+        cleaned = _REDACT_PATH_RE.sub(_redact_non_recovery_path, first_line)
+    else:
+        cleaned = _REDACT_PATH_RE.sub("<path>", first_line)
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3].rstrip() + "..."
     return cleaned
 
 
@@ -465,6 +506,7 @@ class Reviews:
     def __init__(self) -> None:
         self._key = secrets.token_bytes(32)
         self._tickets: dict[str, tuple[str, str, str | None]] = {}
+        self._deliveries: dict[str, tuple[str, str, str | None, bytes, bytes, str | None, bool]] = {}
         self._group_plans: dict[str, str] = {}
         self._removal_plans: dict[str, str] = {}
         self._recovery_approvals: dict[str, dict[str, Any]] = {}
@@ -475,7 +517,7 @@ class Reviews:
     ) -> dict[str, Any]:
         if connector is not None:
             if model_profile:
-                abort(409, "A model profile cannot identify a display connector.")
+                conflict("connector_mismatch", "A model profile cannot identify a display connector.")
             validate_connector(connector)
         sha = digest(original)
         message = f"{owner()}/{connector or ''}/{sha}".encode()
@@ -491,21 +533,47 @@ class Reviews:
         value = fields(data["origin"], ("connector", "original_sha256", "token"), ("model_profile",))
         expected = self.origin(original, value["connector"], model_profile=flag(value, "model_profile"))
         if not matches(value["token"], expected["token"]) or value["original_sha256"] != expected["original_sha256"]:
-            abort(409, "The source document or session changed. Read or import it again.")
+            conflict("session_or_restart", "The source display or session changed. Read or import it again.")
         return expected
 
-    def issue(self, origin: dict[str, Any], candidate: bytes, override_sha256: str | None = None) -> str:
+    def issue(
+        self,
+        origin: dict[str, Any],
+        candidate: bytes,
+        override_sha256: str | None = None,
+        *,
+        original: bytes | None = None,
+        connector: str | None = None,
+        model_profile: bool = False,
+    ) -> str:
         """Without a prior digest, a review can never replace an occupied override slot."""
-        return self._remember(secrets.token_urlsafe(32), (origin["token"], digest(candidate), override_sha256))
+        token = secrets.token_urlsafe(32)
+        cand_sha = digest(candidate)
+        with self._lock:
+            self._remember_locked(token, (origin["token"], cand_sha, override_sha256))
+            if original is not None:
+                self._remember_mapping(
+                    self._deliveries,
+                    token,
+                    (origin["token"], cand_sha, override_sha256, original, candidate, connector, model_profile),
+                )
+        return token
+
+    def _remember_locked(self, token: str, binding: tuple[str, str, str | None]) -> str:
+        # A single request can contain two hex-encoded 128-byte EDIDs
+        # per display. Keep enough tickets for any group fitting the body limit.
+        if len(self._tickets) >= MAX_PLAN_BYTES // (4 * 128):
+            evicted = next(iter(self._tickets))
+            del self._tickets[evicted]
+            self._deliveries.pop(evicted, None)
+            self._removal_plans.pop(evicted, None)
+            self._recovery_approvals.pop(evicted, None)
+        self._tickets[token] = binding
+        return token
 
     def _remember(self, token: str, binding: tuple[str, str, str | None]) -> str:
         with self._lock:
-            # A single request can contain two hex-encoded 128-byte EDIDs
-            # per display. Keep enough tickets for any group fitting the body limit.
-            if len(self._tickets) >= MAX_PLAN_BYTES // (4 * 128):
-                del self._tickets[next(iter(self._tickets))]
-            self._tickets[token] = binding
-        return token
+            return self._remember_locked(token, binding)
 
     @staticmethod
     def _remember_mapping(store: dict[str, _T], token: str, value: _T) -> None:
@@ -545,6 +613,7 @@ class Reviews:
             "trial-recovery", message, supplied,
             "The recovery review changed or was already used. Review the display again.",
             consume=consume,
+            reason="recovery_stale",
         )
         with self._lock:
             if supplied is None:
@@ -562,7 +631,14 @@ class Reviews:
             return dict(stored) if stored is not None else None
 
     def _single_use(
-        self, scope: str, message: bytes, supplied: str | None, stale: str, *, consume: bool = True,
+        self,
+        scope: str,
+        message: bytes,
+        supplied: str | None,
+        stale: str,
+        *,
+        consume: bool = True,
+        reason: str = "ticket_stale_or_used",
     ) -> str:
         binding = (scope, digest(message), None)
         if supplied is None:
@@ -570,10 +646,13 @@ class Reviews:
             return self._remember(token, binding)
         with self._lock:
             if self._tickets.get(supplied) != binding:
-                abort(409, stale)
+                conflict(reason, stale)
             if consume:
                 del self._tickets[supplied]
         return supplied
+
+    def resolve_delivery(self, data: dict[str, Any], *, device: bool = False, consume: bool = False) -> Delivery:
+        return self.check_many([data], device=device, consume=consume)[0]
 
     def check(self, data: dict[str, Any], *, device: bool = False, consume: bool = False) -> Delivery:
         return self.check_many([data], device=device, consume=consume)[0]
@@ -626,7 +705,10 @@ class Reviews:
                     not current.connected or current.original != delivery.original or current.override is None
                     or digest(current.override) != delivery.override_sha256
                 ):
-                    abort(409, f"Display or override changed on {delivery.connector}. Read and review it again.")
+                    conflict(
+                        "override_changed",
+                        f"Display or override changed on {delivery.connector}. Read and review it again.",
+                    )
                 if current.activation_issue:
                     raise ValueError(f"Cannot safely restore the existing override on {delivery.connector}")
                 expected = current.override
@@ -641,19 +723,50 @@ class Reviews:
         connectors: set[str] = set()
         tickets: dict[str, tuple[str, str]] = {}
         for data in entries:
+            if "review_id" in data and not any(key in data for key in DELIVERY):
+                token = data.get("review_id")
+                if not isinstance(token, str) or token in tickets:
+                    conflict("ticket_stale_or_used", "Each display needs a separate, current review.")
+                with self._lock:
+                    stored_delivery = self._deliveries.get(token)
+                if stored_delivery is None:
+                    conflict(
+                        "ticket_stale_or_used",
+                        "Review the edited copy again. This review is stale, different or already used.",
+                    )
+                origin_token, cand_sha, _override_sha, original, candidate, connector, model_profile = stored_delivery
+                expected_origin = self.origin(original, connector, model_profile=model_profile)
+                if not matches(origin_token, expected_origin["token"]):
+                    conflict(
+                        "session_or_restart",
+                        "The source display or session changed. Read or import it again.",
+                    )
+                if device:
+                    conn_arg = data.get("connector")
+                    if not isinstance(conn_arg, str):
+                        raise ValueError("Expected a valid connector name.")
+                    validate_connector(conn_arg)
+                    if not connector or connector != conn_arg:
+                        conflict("connector_mismatch", "Read this connector before applying its display settings.")
+                    if connector in connectors:
+                        raise ValueError("A display trial requires distinct connectors")
+                    connectors.add(connector)
+                tickets[token] = origin_token, cand_sha
+                deliveries.append(Delivery(original, candidate, connector, model_profile=model_profile))
+                continue
             original, candidate = hex_data(data, "original_hex"), hex_data(data, "edid_hex")
             origin = self.verify(data, original)
             connector = origin["connector"]
             if device:
                 validate_connector(data["connector"])
                 if not connector or connector != data["connector"]:
-                    abort(409, "Read this connector before applying its display settings.")
+                    conflict("connector_mismatch", "Read this connector before applying its display settings.")
                 if connector in connectors:
                     raise ValueError("A display trial requires distinct connectors")
                 connectors.add(connector)
             token = data["review_token"]
             if not isinstance(token, str) or token in tickets:
-                abort(409, "Each display needs a separate, current review.")
+                conflict("ticket_stale_or_used", "Each display needs a separate, current review.")
             tickets[token] = origin["token"], digest(candidate)
             deliveries.append(Delivery(
                 original, candidate, connector, model_profile=origin.get("model_profile", False),
@@ -662,12 +775,16 @@ class Reviews:
             for index, (token, expected) in enumerate(tickets.items()):
                 stored = self._tickets.get(token)
                 if stored is None or stored[:2] != expected:
-                    abort(409, "Review the current bytes again. This review is stale, different or already used.")
+                    conflict(
+                        "ticket_stale_or_used",
+                        "Review the edited copy again. This review is stale, different or already used.",
+                    )
                 if stored[2] is not None:
                     deliveries[index] = replace(deliveries[index], override_sha256=stored[2])
             if consume:
                 for token in tickets:
                     del self._tickets[token]
+                    self._deliveries.pop(token, None)
         return deliveries
 
 
@@ -706,10 +823,19 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
     elif isinstance(exc, _polkit.PolkitHelperError):
         status = exc.status_code if 400 <= exc.status_code <= 599 else 500
         code = exc.code or "polkit_helper_error"
+        is_rollback = code == "rollback_failed" or (
+            isinstance(exc.payload, dict) and exc.payload.get("rollback_failed") is True
+        )
         message = _sanitize_public_text(
             str(exc),
             exc,
-            default="The privileged helper reported an error.",
+            default=(
+                "Rollback did not finish cleanly. Check the current display state and backup."
+                if is_rollback
+                else "The privileged helper reported an error."
+            ),
+            preserve_recovery_paths=is_rollback,
+            max_len=_MAX_ROLLBACK_DIAGNOSTIC_LEN if is_rollback else _MAX_DIAGNOSTIC_LEN,
         )
         if isinstance(exc.payload, dict):
             for key in _SAFE_POLKIT_ERROR_KEYS:
@@ -723,9 +849,19 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
                     extra["polkit_reason"] = reason
     elif isinstance(exc, (OverrideRollbackError, PersistenceRollbackError)):
         code = "rollback_failed"
-        message = str(exc).splitlines()[0].strip() or (
-            "Rollback did not finish cleanly. Check the current display state and backup."
-        )
+        first_line = str(exc).splitlines()[0].strip() if str(exc) else ""
+        if not first_line or _SECRET_TERM_RE.search(first_line):
+            message = "Rollback did not finish cleanly. Check the current display state and backup."
+        else:
+            for attr in ("filename", "filename2"):
+                filename = getattr(exc, attr, None)
+                if isinstance(filename, (str, bytes)):
+                    fn_text = os.fsdecode(filename)
+                    if fn_text and not fn_text.startswith(_RECOVERY_PATH_PREFIX):
+                        first_line = first_line.replace(fn_text, "<path>")
+            if len(first_line) > _MAX_ROLLBACK_DIAGNOSTIC_LEN:
+                first_line = first_line[: _MAX_ROLLBACK_DIAGNOSTIC_LEN - 3].rstrip() + "..."
+            message = first_line
         extra["rollback_failed"] = True
     elif isinstance(exc, LockdownActiveError):
         status, code, message = 403, "kernel_lockdown", _plain_lockdown_message(exc)
@@ -744,6 +880,12 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
         )
     elif isinstance(exc, (NoSupportedBootloaderError, NoSupportedInitramfsError)):
         status, code = 409, "unsupported_backend"
+        stage = "bootloader" if isinstance(exc, NoSupportedBootloaderError) else "initramfs"
+        extra["stage"] = stage
+        extra["hint"] = (
+            f"No supported {stage} tool was detected. "
+            f"Check installation status with `sudo {admin_cli()} persist-status`."
+        )
         message = _sanitize_public_text(
             str(exc),
             exc,
@@ -765,6 +907,8 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
         status, code, message = 409, "busy", "This operation is busy or timed out. Check its status."
     elif isinstance(exc, (BootloaderInvocationError, InitramfsRegenerateError)):
         is_bootloader = isinstance(exc, BootloaderInvocationError)
+        stage = "bootloader" if is_bootloader else "initramfs"
+        extra["stage"] = stage
         default_msg = (
             "The bootloader operation failed. Check installation and recovery status."
             if is_bootloader
@@ -781,9 +925,16 @@ def failure(exc: Exception) -> tuple[int, dict[str, Any]]:
         )
         if is_refusal:
             status, code = 409, "unsupported_backend"
+            extra["hint"] = (
+                f"This host's {stage} configuration is unsupported for firmware persistence. "
+                f"Inspect details with `sudo {admin_cli()} persist-status`."
+            )
         else:
             code = "bootloader_error" if is_bootloader else "initramfs_error"
-            extra["hint"] = f"Check installation and recovery details with `sudo {admin_cli()} persist-status`."
+            extra["hint"] = (
+                f"The {stage} step failed. Check installation and recovery details with "
+                f"`sudo {admin_cli()} persist-status`."
+            )
     elif isinstance(exc, subprocess.TimeoutExpired):
         status, code = 504, "backend_timeout"
         message = "A system command timed out. Check the current state before retrying."
@@ -897,7 +1048,11 @@ def protect(app: Flask) -> None:
                     supplied = tokens[0]
             if not matches(supplied, session["csrf_token"]):
                 g.refusal = "csrf_token_invalid"
-                abort(403, "Reload the page to refresh the editor security token.")
+                abort(
+                    403,
+                    "Security token expired. Reload the page to refresh it "
+                    "(note: reloading clears unsaved edits and drafts in this tab).",
+                )
 
     @app.get("/api/csrf-token")
     def api_csrf_token() -> Response:

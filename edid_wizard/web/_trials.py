@@ -20,9 +20,10 @@ from .. import _polkit, _signal, persist, system
 from ..persist._state import admin_cli
 from ._http import (
     Reviews,
+    conflict,
     digest,
     failure,
-    is_unlaunched_polkit_error,
+    is_pre_write_polkit_error,
     privilege_or_polkit,
     use_polkit,
 )
@@ -117,6 +118,8 @@ def _start_polkit_session(
 
 class _Outcome(TypedDict, total=False):
     recovery: dict[str, str]
+    restored_edid_sha256: str
+    emergency_baseline_replayed: bool
 
 
 class _Target(_Outcome):
@@ -391,6 +394,11 @@ class Trial:
         self._via_polkit = via_polkit
         self._local_before_signals: dict[str, _signal.SignalReading | None] = {}
         self._metadata: dict[str, str] = {}
+        self._original_sha256: dict[str, str] = {
+            edit.connector: digest(edit.original)
+            for edit in edits
+            if edit.original is not None
+        }
         # Trials owns these counters under its registry lock. A later trial
         # invalidates earlier approvals even if undo restores identical bytes.
         self.recovery_versions = dict.fromkeys(self.connectors, 0)
@@ -538,7 +546,7 @@ class Trial:
             target = next(row for row in self._targets if row["connector"] == connector)
             path = target["backup_path"]
             if not path or not self.awaits_recovery(connector):
-                abort(409, "No retained trial backup is awaiting recovery for this display.")
+                conflict("recovery_stale", "No retained trial backup is awaiting recovery for this display.")
             return path, self._metadata[connector], target["sha256"]
 
     def recovery_snapshot(self, connector: str) -> system.OverrideSnapshot:
@@ -546,7 +554,7 @@ class Trial:
         path, expected, _ = self.recovery_metadata(connector)
         saved = system.load_override_snapshot(path)
         if saved.connector != connector or not saved.activate or saved.metadata_sha256 != expected:
-            abort(409, "The original trial backup changed. Check the recorded backup files.")
+            conflict("recovery_stale", "The original trial backup changed. Check the recorded backup files.")
         return saved
 
     def recovered(self, connector: str, action: str, backup: str) -> None:
@@ -621,6 +629,16 @@ class Trial:
                 if edit.original is not None:
                     persist.record_live_trial_witness(edit.connector, edit.original, edit.candidate)
         with self._lock:
+            if not retain:
+                replayed = {
+                    snap.connector
+                    for snap in snapshots
+                    if getattr(snap, "emergency_baseline_replayed", False)
+                }
+                if replayed:
+                    for target in self._targets:
+                        if target["connector"] in replayed:
+                            target["emergency_baseline_replayed"] = True
             self._state = "kept" if retain else "reverted"
             self._lock.notify_all()
 
@@ -672,6 +690,27 @@ class Trial:
         finally:
             session.close()
         with self._lock:
+            if not kept:
+                raw_replayed = outcome.get("emergency_baseline_replayed")
+                replayed: set[str] = set()
+                if raw_replayed is True:
+                    replayed = {target["connector"] for target in self._targets}
+                elif isinstance(raw_replayed, (list, tuple, set)):
+                    replayed = {str(name) for name in raw_replayed}
+                raw_targets = outcome.get("targets")
+                if isinstance(raw_targets, list):
+                    for entry in raw_targets:
+                        if isinstance(entry, dict) and entry.get("emergency_baseline_replayed") is True:
+                            conn = entry.get("connector")
+                            if isinstance(conn, str):
+                                replayed.add(conn)
+                raw_replayed_conns = outcome.get("replayed_connectors")
+                if isinstance(raw_replayed_conns, (list, tuple, set)):
+                    replayed.update(str(name) for name in raw_replayed_conns)
+                if replayed:
+                    for target in self._targets:
+                        if target["connector"] in replayed:
+                            target["emergency_baseline_replayed"] = True
             self._state = "kept" if kept else "reverted"
             self._lock.notify_all()
 
@@ -752,7 +791,7 @@ class Trial:
         """Claim a pending trial without waiting for the driver's readback."""
         with self._lock:
             if self._state != "pending" or time.monotonic() >= self._deadline:
-                abort(409, "This trial is no longer pending. Check its current status.")
+                conflict("trial_not_pending", "This trial is no longer pending. Check its current status.")
             self._state = "keeping" if decision == "keep" else "reverting"
             self._lock.notify_all()
 
@@ -760,7 +799,7 @@ class Trial:
         if decision == "observe":
             # Final targets cannot change. Read them outside the worker lock and never during history polling.
             if not self.finished:
-                abort(409, "Wait until this trial finishes before checking the display.")
+                conflict("trial_not_pending", "Wait until this trial finishes before checking the display.")
             return {"trial_id": self.trial_id, "observations": [_observe(t) for t in self._targets]}, 200
         with self._lock:
             if wait_start:
@@ -775,6 +814,13 @@ class Trial:
             activation = "not_checked" if kept else self._state
             seconds = max(0, math.ceil(self._deadline - time.monotonic())) if pending else 0
             targets = [target.copy() for target in self._targets]
+            if self._state == "reverted":
+                for row in targets:
+                    if row.get("emergency_baseline_replayed"):
+                        continue
+                    orig_sha = self._original_sha256.get(row["connector"])
+                    if orig_sha is not None:
+                        row["restored_edid_sha256"] = orig_sha
             return {
                 "trial_id": self.trial_id,
                 **(targets[0] if len(targets) == 1 else {"targets": targets}),
@@ -807,6 +853,12 @@ class Trials:
             self._closing = True
             return True
 
+    def abort_shutdown(self) -> None:
+        """Clear the closing guard if a shutdown callback fails before stopping."""
+        with self._lock:
+            self._closing = False
+            self._lock.notify_all()
+
     def shutdown(self) -> None:
         """Stop new changes, undo unconfirmed trials and let active transactions finish."""
         with self._lock:
@@ -821,11 +873,11 @@ class Trials:
 
     def _check(self, connector: str) -> None:
         if self._closing:
-            abort(409, "The local editor is shutting down.")
+            conflict("session_or_restart", "The local editor is shutting down.")
         if connector in self._mutations or any(
             connector in t.connectors and not t.finished for t in self._trials.values()
         ):
-            abort(409, "Another operation is in progress on this connector.")
+            conflict("operation_busy", "Another operation is in progress on this connector.")
 
     @contextmanager
     def reserve(self, connector: str | Sequence[str]) -> Iterator[None]:
@@ -867,7 +919,7 @@ class Trials:
             for connector in trial.connectors:
                 self._check(connector)
             if len(self._trials) >= 32 and self._evict_candidate() is None:
-                abort(409, "All display trials are busy.")
+                conflict("operation_busy", "All display trials are busy.")
             self._mutations.update(trial.connectors)
 
         released = False
@@ -880,7 +932,7 @@ class Trials:
                 pending_data = _start_polkit_session(session, edit_dicts, timeout)
             except BaseException as exc:
                 session.close()
-                if is_unlaunched_polkit_error(exc):
+                if is_pre_write_polkit_error(exc):
                     raise
                 trial._record_failure(edits, exc)
                 with self._lock:
@@ -925,7 +977,7 @@ class Trials:
                 else:
                     oldest = self._evict_candidate(excluding=trial.connectors)
                     if len(self._trials) >= 32 and oldest is None:
-                        abort(409, "All display trials are busy.")
+                        conflict("operation_busy", "All display trials are busy.")
                     authorize()
                     worker = threading.Thread(
                         target=trial.run_polkit_pending,
@@ -949,7 +1001,7 @@ class Trials:
                     session.decide("undo")
                 finally:
                     session.close()
-                abort(409, "The local editor is shutting down.")
+                conflict("session_or_restart", "The local editor is shutting down.")
             return trial
         except BaseException:
             if not released:
@@ -982,7 +1034,7 @@ class Trials:
             if len(self._trials) >= 32:
                 oldest = self._evict_candidate()
                 if oldest is None:
-                    abort(409, "All display trials are busy.")
+                    conflict("operation_busy", "All display trials are busy.")
             authorize()
             worker = threading.Thread(target=trial.run, args=(edits,), name="EDID confirmation", daemon=False)
             worker.start()
@@ -1035,12 +1087,15 @@ class Trials:
         with self.reserve(connector):
             with self._lock:
                 if trial_id not in self._trials:
-                    abort(409, "Trial history changed. Check the retained backups.")
+                    conflict("recovery_stale", "Trial history changed. Check the retained backups.")
                 for newer in reversed(self._trials.values()):
                     if newer is trial:
                         break
                     if connector in newer.connectors and newer.awaits_recovery(connector):
-                        abort(409, "A newer trial used this connector. Check its recovery options first.")
+                        conflict(
+                            "recovery_stale",
+                            "A newer trial used this connector. Check its recovery options first.",
+                        )
                 version = trial.recovery_versions.get(connector)
 
             saved: system.OverrideSnapshot | None = None
@@ -1054,7 +1109,10 @@ class Trials:
                 dict[str, Any], dict[str, Any], str, str, bool,
             ]:
                 if stored is None:
-                    abort(409, "The recovery review changed or was already used. Review the display again.")
+                    conflict(
+                        "recovery_stale",
+                        "The recovery review changed or was already used. Review the display again.",
+                    )
                 backup_val = stored.get("backup_path")
                 meta_val = stored.get("metadata_sha256")
                 if (
@@ -1065,7 +1123,10 @@ class Trials:
                     or not isinstance(backup_val, str)
                     or not isinstance(meta_val, str)
                 ):
-                    abort(409, "The recovery review changed or was already used. Review the display again.")
+                    conflict(
+                        "recovery_stale",
+                        "The recovery review changed or was already used. Review the display again.",
+                    )
                 stored_plan = {k: v for k, v in stored.items() if k not in ("version", "status_endpoint")}
                 return stored_plan, stored, backup_val, meta_val, bool(stored.get("verify_returned", False))
 
@@ -1108,18 +1169,18 @@ class Trials:
                         returned = bool(plan.get("verify_returned", False))
                 else:
                     if bypass and bypass.endpoint != saved.endpoint:
-                        abort(409, "The trial connector changed. Review the display again.")
+                        conflict("connector_mismatch", "The trial connector changed. Review the display again.")
                     # A failed undo can restore the slot alone, or both readbacks
                     # before the final scan or read fails. Require a new review either way.
                     prior_slot = not bypass and current.override == saved.previous
                     retry = prior_slot and current.original == saved.applied
                     returned = prior_slot and current.original == saved.original
                     if returned and current.activation_issue:
-                        abort(409, "The previous display settings could not be verified.")
+                        conflict("recovery_stale", "The previous display settings could not be verified.")
                     if (current.override != saved.applied and not retry and not returned) or current.original not in (
                         saved.original, saved.applied, b"",
                     ):
-                        abort(409, "The current display or override no longer matches this trial.")
+                        conflict("override_changed", "The current display or override no longer matches this trial.")
                     backup_path_str = str(saved.backup_path)
                     metadata_sha256 = saved.metadata_sha256
                     plan = {
@@ -1156,7 +1217,7 @@ class Trials:
                 try:
                     helper_result = _polkit.invoke_live_recovery_helper(helper_op, helper_payload)
                 except BaseException as exc:
-                    if not is_unlaunched_polkit_error(exc):
+                    if not is_pre_write_polkit_error(exc):
                         with suppress(HTTPException):
                             reviews.recovery_review(approval, supplied, consume=True)
                     raise
@@ -1214,7 +1275,7 @@ class Trials:
         with self._lock:
             trial = self.lookup(user, trial_id)
             if any(t is not trial and t.session_id == user and not t.finished for t in self._trials.values()):
-                abort(409, "More than one trial is running. Choose Undo for the intended trial.")
+                conflict("operation_busy", "More than one trial is running. Choose Undo for the intended trial.")
             trial.request_decision("undo")
         trial.wait_finished()
         return trial

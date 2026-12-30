@@ -10,13 +10,13 @@
         const statusButton = byId("trial-status-btn");
         const running = new Set(["starting", "pending", "keeping", "reverting"]);
         const signalStates = new Set(["pending", "kept", "reverted"]);
-        const finishedSignalStates = new Set(["kept", "reverted", "failed"]);
+        const finishedSignalStates = new Set(["kept", "reverted", "failed", "rollback_failed"]);
         const polkitCancelledMessage = "Authentication was cancelled. No changes were made.";
         const messages = {
             starting: "Waiting for Linux to report the new EDID.",
             keeping: "Rechecking the reported EDID without another mode scan.",
             reverting: "Restoring the previous state.",
-            kept: "The server kept the temporary override. Linux reported the requested EDID at that time.",
+            kept: "The temporary override is active. Stopping the server clears in-browser restore controls — restore before installing permanently at startup.",
             reverted: "The server restored the previous EDID settings. Check the picture.",
             failed: "The display trial failed.",
             rollback_failed: "Recovery failed. Check the display and override status before trying to restore a backup.",
@@ -36,7 +36,10 @@
         syncErrorBox.hidden = true;
         const syncErrorText = ui.node("p", "");
         const syncRetryBtn = ui.button("Retry", () => {
+            if (serverStopped) return;
+            pollHalted = false;
             retryAttempts = 0;
+            lastAnnouncedError = "";
             run(() => synchronize(false));
         }, "mod-btn mod-btn-secondary");
         syncErrorBox.append(syncErrorText, syncRetryBtn);
@@ -47,6 +50,9 @@
         let syncing = false;
         let unknown = true;
         let lastSyncError = "";
+        let lastAnnouncedError = "";
+        let pollHalted = false;
+        let serverStopped = false;
         let retryAttempts = 0;
         let timer = null;
         let generation = 0;
@@ -54,6 +60,8 @@
         const cards = new Map();
         const trialStates = new Map();
         const finishedSignalConnectors = new Set();
+        const pushedPendingSignals = new Map();
+        const pendingIdentityActions = [];
         let signalRefreshPending = false;
         const revertReasons = {
             undo: "Reverted by Undo button.",
@@ -74,16 +82,120 @@
             return Boolean(item && (item.signal_before || item.signal_after || item.signal_diff));
         }
 
+        function displayLabel(connector, sourceData = null) {
+            const current = snapshot();
+            const doc = sourceData?.document || (current?.origin?.connector === connector ? current?.data?.document : null);
+            const rec = api.statusBar?.status?.(connector);
+            const name = doc?.display_name || doc?.base?.monitor_name || rec?.display_name || rec?.monitor_name || "";
+            const modes = Array.isArray(doc?.modes) ? doc.modes : [];
+            const preferred = modes.find(m => m?.preferred) || modes[0];
+            const mode = preferred?.signal?.label || "";
+            const extra = [name, mode].filter(Boolean).join(" · ");
+            return extra ? `${connector} (${extra})` : connector;
+        }
+
+        function techDetails(entries, summary = "Technical details / Terminal fallback") {
+            const open = !api.workspace?.getCapabilities?.()?.polkit_available;
+            if (typeof ui.renderTechnicalDetails === "function") {
+                return ui.renderTechnicalDetails(entries, {open, summary});
+            }
+            const rows = (Array.isArray(entries) ? entries : []).filter(e => e && e[1] != null && String(e[1]) !== "");
+            if (!rows.length) return document.createDocumentFragment();
+            const details = ui.node("details", null, "technical-details");
+            details.open = open;
+            details.append(ui.node("summary", summary));
+            for (const [label, value] of rows) {
+                details.append(ui.node("p", `${label}: ${value}`, "workspace-digest"));
+            }
+            return details;
+        }
+
+        function backupPathRow(labelText, backupPath) {
+            const row = ui.node("p", `${labelText} `, "workspace-message");
+            row.append(ui.node("code", backupPath, "workspace-command"));
+            if (typeof ui.copyButton === "function") {
+                row.append(" ", ui.copyButton(backupPath, "Copy backup path"));
+            }
+            return row;
+        }
+
+        function pushPendingSignals(list) {
+            const applyReading = window.EDIDWIZ?.signal?.applyReading;
+            const liveKeys = new Set();
+            for (const trial of list) {
+                if (trial.state !== "pending") continue;
+                for (const item of targets(trial)) {
+                    if (!item?.connector || !item.signal_after) continue;
+                    const key = `${trial.trial_id}:${item.connector}`;
+                    liveKeys.add(key);
+                    const sigKey = JSON.stringify(item.signal_after);
+                    if (pushedPendingSignals.get(key) === sigKey) continue;
+                    pushedPendingSignals.set(key, sigKey);
+                    if (typeof applyReading === "function") {
+                        try {
+                            applyReading(item.connector, item.signal_after, {trialActive: true});
+                        } catch (_) { /* Best-effort signal push must not disrupt trial state. */ }
+                    }
+                }
+            }
+            for (const key of pushedPendingSignals.keys()) {
+                if (!liveKeys.has(key)) pushedPendingSignals.delete(key);
+            }
+        }
+
+        async function rebindCurrentSafe(connector) {
+            if (!connector || typeof api.workspace?.rebindCurrent !== "function") return;
+            try {
+                await api.workspace.rebindCurrent(connector);
+            } catch (_) { /* Keep recovery completion intact if rebind cannot run. */ }
+        }
+
+        async function flushIdentityActions(order = generation) {
+            if (!pendingIdentityActions.length || order !== generation || serverStopped) return;
+            const batch = pendingIdentityActions.splice(0, pendingIdentityActions.length);
+            const cur = snapshot();
+            for (const entry of batch) {
+                if (order !== generation || serverStopped) return;
+                const {connector, kind, restoredSha} = entry;
+                if (!connector) continue;
+                api.workspace?.clearIdentity?.(connector);
+                if (kind === "reverted" && !action && !unknown && typeof restoredSha === "string" && restoredSha) {
+                    const origSha = cur?.origin?.connector === connector ? cur?.origin?.original_sha256 : "";
+                    if (!origSha || restoredSha === origSha) {
+                        await rebindCurrentSafe(connector);
+                        if (order !== generation || serverStopped) return;
+                    }
+                }
+            }
+        }
+
         function recordTrialStates(list, fromMutation = false) {
             const liveIds = new Set();
             for (const trial of list) {
                 liveIds.add(trial.trial_id);
                 const previous = trialStates.get(trial.trial_id);
-                if (finishedSignalStates.has(trial.state) &&
-                    (running.has(previous) || (fromMutation && previous === undefined))) {
+                const transitioned = running.has(previous) || (fromMutation && previous === undefined);
+                if (finishedSignalStates.has(trial.state) && transitioned) {
                     signalRefreshPending = true;
                     for (const item of targets(trial)) {
                         if (item?.connector) finishedSignalConnectors.add(item.connector);
+                    }
+                    if (trial.state === "reverted") {
+                        for (const item of targets(trial)) {
+                            if (item?.connector) {
+                                pendingIdentityActions.push({
+                                    connector: item.connector,
+                                    kind: "reverted",
+                                    restoredSha: item.restored_edid_sha256 || trial.restored_edid_sha256 || "",
+                                });
+                            }
+                        }
+                    } else if (trial.state === "kept") {
+                        for (const item of targets(trial)) {
+                            if (item?.connector) {
+                                pendingIdentityActions.push({connector: item.connector, kind: "kept", restoredSha: ""});
+                            }
+                        }
                     }
                 }
                 trialStates.set(trial.trial_id, trial.state);
@@ -91,6 +203,7 @@
             for (const id of trialStates.keys()) {
                 if (!liveIds.has(id)) trialStates.delete(id);
             }
+            pushPendingSignals(list);
         }
 
         function boundSignalConnector() {
@@ -124,6 +237,15 @@
             const activeConnectors = [...new Set(
                 activeTrials.flatMap(t => targets(t).map(item => item?.connector).filter(Boolean))
             )];
+            const pendingSignals = {};
+            for (const trial of activeTrials) {
+                if (trial.state !== "pending") continue;
+                for (const item of targets(trial)) {
+                    if (item?.connector && item.signal_after) {
+                        pendingSignals[item.connector] = item.signal_after;
+                    }
+                }
+            }
             // Derive currently-kept temporary overrides from the newest trial per connector.
             const latestByConnector = new Map();
             for (const trial of recent) {
@@ -145,6 +267,7 @@
                 active_connectors: activeConnectors,
                 kept_connectors: keptConnectors,
                 sync_error: lastSyncError,
+                pending_signals: pendingSignals,
             };
         }
 
@@ -152,7 +275,7 @@
             const show = unknown && Boolean(lastSyncError);
             syncErrorBox.hidden = !show;
             syncErrorText.textContent = show ? "Trial status unavailable: " + lastSyncError : "";
-            syncRetryBtn.disabled = syncing || action;
+            syncRetryBtn.disabled = syncing || action || serverStopped;
         }
 
         function awaitingDecision(trial) {
@@ -195,37 +318,31 @@
                 new Set(item.targets.map(t => t.connector)).size === item.targets.length;
         }
 
-        async function recoverTarget(id, item, operation) {
+        async function recoverTarget(id, item, operation, {continueToInstall = false} = {}) {
             if (busy() || !panel.open) return;
             const route = "/api/trial/recovery";
-            const request = {trial_id: id, connector: item.connector, action: operation};
+            const payload = {trial_id: id, connector: item.connector, action: operation};
             const correct = row => row?.trial_id === id && row.connector === item.connector && row.action === operation;
-            const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
             const bypass = operation === "bypass";
+            const label = displayLabel(item.connector);
             generation++;
             action = true;
+            clearObservations();
             render();
             let submitted = false;
             let cancelled = false;
+            let recoveryVerified = false;
             try {
-                const plan = await post(route, {...request, dry_run: true});
+                const plan = await post(route, {...payload, dry_run: true});
                 if (!panel.open) return;
-                const priorSlot = !bypass && !!plan && plan.override_sha256 === plan.restore_override_sha256;
-                const retry = priorSlot && plan.edid_sha256 === item.sha256;
-                const returned = priorSlot && plan.edid_sha256 === plan.restore_edid_sha256;
-                if (!correct(plan) || plan.dry_run !== true || plan.backup_path !== item.backup_path ||
-                    !hash(plan.review_sha256) || !hash(plan.metadata_sha256) || !hash(item.sha256) ||
-                    plan.verify_returned !== returned || (plan.override_sha256 !== item.sha256 && !retry && !returned) ||
-                    plan.connected !== true ||
-                    (plan.edid_sha256 !== null && !hash(plan.edid_sha256)) ||
-                    (!bypass && !hash(plan.restore_edid_sha256)) ||
-                    (plan.restore_override_sha256 !== null && !hash(plan.restore_override_sha256))) {
+                const returned = !bypass && (plan?.verify_returned === true ||
+                    (Boolean(plan?.restore_edid_sha256) &&
+                        plan?.override_sha256 === plan?.restore_override_sha256 &&
+                        plan?.edid_sha256 === plan?.restore_edid_sha256));
+                if (!correct(plan) || plan.dry_run !== true || !plan.review_sha256) {
                     throw new Error("The recovery preview does not match this display and trial.");
                 }
                 const content = ui.node("div");
-                content.append(ui.node("p", "Trial backup " + plan.backup_path, "workspace-command"),
-                    ui.node("p", "Current override SHA-256 " + (plan.override_sha256 || "empty"), "workspace-digest"),
-                    ui.node("p", "Reported EDID SHA-256 " + (plan.edid_sha256 || "unavailable"), "workspace-digest"));
                 if (bypass) {
                     content.append(ui.node("p", plan.snapshot_ready ?
                         "Save a separate backup, clear the live override and request one mode scan." :
@@ -236,13 +353,24 @@
                         "Both saved values are present. Verify them again without writing the override slot. " +
                         (plan.override_sha256 && plan.override_sha256 !== plan.edid_sha256 ?
                             "The staged override will stay inactive." : "This requests a new mode scan.")));
-                    content.append(ui.node("p", "Restore reported EDID SHA-256 " + plan.restore_edid_sha256, "workspace-digest"),
-                        ui.node("p", plan.restore_override_sha256 ?
-                            "Restore previous override SHA-256 " + plan.restore_override_sha256 :
-                            "Restore an empty override slot.", "workspace-digest"));
+                    if (!plan.restore_override_sha256) {
+                        content.append(ui.node("p", "Restore an empty override slot."));
+                    }
                 }
+                const detailEntries = [
+                    ["Trial backup", plan.backup_path || item.backup_path, true],
+                    ["Current override SHA-256", plan.override_sha256 || "empty", Boolean(plan.override_sha256)],
+                    ["Reported EDID SHA-256", plan.edid_sha256 || "unavailable", Boolean(plan.edid_sha256)],
+                ];
+                if (!bypass) {
+                    detailEntries.push(
+                        ["Restore reported EDID SHA-256", plan.restore_edid_sha256, Boolean(plan.restore_edid_sha256)],
+                        ["Restore previous override SHA-256", plan.restore_override_sha256 || "empty", Boolean(plan.restore_override_sha256)],
+                    );
+                }
+                content.append(techDetails(detailEntries));
                 const choice = await ui.dialog({
-                    title: (bypass ? "Bypass the live override on " : "Restore the previous settings on ") + item.connector + "?",
+                    title: (bypass ? "Bypass the live override on " : "Restore the previous settings on ") + label + "?",
                     message: "Only this connector will change. Startup settings stay in place. The display may go blank. " +
                         (bypass ? "The saved override will not be reapplied automatically." :
                             "Restoring the saved state can rescan modes. Check the picture afterwards."),
@@ -252,13 +380,11 @@
                 });
                 if (choice !== "confirm" || !panel.open) return;
                 submitted = true;
-                const result = await post(route, {...request, confirm: true, review_sha256: plan.review_sha256});
-                if (!correct(result) || result.dry_run !== false || result.recovery_verified !== true ||
-                    !hash(result.edid_sha256) || !result.backup_path ||
-                    result.override_sha256 !== plan.restore_override_sha256 ||
-                    (!bypass && result.edid_sha256 !== plan.restore_edid_sha256)) {
+                const result = await post(route, {...payload, confirm: true, review_sha256: plan.review_sha256});
+                if (!correct(result) || result.dry_run !== false || result.recovery_verified !== true || !result.backup_path) {
                     throw new Error("The server did not verify the requested recovery.");
                 }
+                recoveryVerified = true;
             } catch (error) {
                 if (isPolkitCancelled(error)) {
                     cancelled = true;
@@ -290,10 +416,23 @@
                 action = false;
                 if (submitted && !cancelled) {
                     invalidate();
+                    if (recoveryVerified) {
+                        api.workspace?.clearIdentity?.(item.connector);
+                    }
+                    signalRefreshPending = true;
+                    finishedSignalConnectors.add(item.connector);
                     unknown = true;
                     await synchronize(false);
+                    if (recoveryVerified && !bypass && !unknown && !serverStopped) {
+                        await rebindCurrentSafe(item.connector);
+                    }
                 }
                 render();
+                flushSignalRefresh();
+            }
+            if (continueToInstall && recoveryVerified && !bypass && !cancelled) {
+                if (panel.open) panel.close();
+                api.workspace?.openInstallReview?.();
             }
         }
 
@@ -302,11 +441,11 @@
             const recover = ["kept", "rollback_failed"].includes(trial.state);
             const showSignal = signalStates.has(trial.state);
             if (recover && targets(trial).some(t => !t.recovery && t.recovery_preview_command)) {
-                content.append(ui.node("p", "Review a recovery here or use the administrator command below. " +
+                content.append(ui.node("p", "Review a recovery here or use the terminal fallback below. " +
                     "The preview checks the backup and current override without changing the display."));
             }
             for (const item of targets(trial)) {
-                if (trial.targets) content.append(ui.node("h4", item.connector));
+                if (trial.targets) content.append(ui.node("h4", displayLabel(item.connector)));
                 if (showSignal && hasSignalData(item)) {
                     const slot = ui.node("div", null, "trial-signal-slot");
                     if (item.connector) slot.dataset.connector = item.connector;
@@ -320,35 +459,60 @@
                     } catch (_) { /* Never break trial card rendering on signal diff errors. */ }
                     content.append(slot);
                 }
-                if (item.sha256) content.append(ui.node("p", "EDID SHA-256 " + item.sha256, "workspace-digest"));
-                if (item.backup_path) content.append(ui.node("p", "Recorded backup " + item.backup_path, "workspace-message"));
+                if (item.backup_path && trial.state === "kept") {
+                    content.append(backupPathRow("Recorded backup", item.backup_path));
+                }
                 if (item.emergency_baseline_replayed === true || (trial.emergency_baseline_replayed === true && !trial.targets)) {
                     const cli = api.workspace?.adminCli?.() ||
                         document.querySelector('meta[name="admin-cli"]')?.content || "edid-wizard";
                     content.append(ui.node(
                         "p",
-                        `Baseline EDID remains in the override slot on ${item.connector} because clearing returned zero bytes. ` +
-                        `After DDC recovers and before installing permanently, run: sudo ${cli} clear-override ${item.connector} --dry-run`,
-                        "workspace-warning"
+                        `Baseline EDID remains in the override slot on ${displayLabel(item.connector)} because clearing returned zero bytes. ` +
+                        "After DDC recovers and before installing permanently, clear the override using the terminal fallback below.",
+                        "workspace-warning",
                     ));
+                    content.append(techDetails([
+                        ["Terminal fallback", `sudo ${cli} clear-override ${item.connector} --dry-run`, true],
+                    ]));
                 }
                 if (item.recovery) {
                     const bypassed = item.recovery.action === "bypass";
                     content.append(ui.node("p", (bypassed ? "Live override bypassed" : "Previous settings restored") +
-                        " on " + item.connector + ". Check the picture."));
-                    if (bypassed) content.append(ui.node("p", "Bypass backup " + item.recovery.backup_path, "workspace-command"));
+                        " on " + displayLabel(item.connector) + ". Check the picture."));
+                    if (bypassed && item.recovery.backup_path) {
+                        content.append(backupPathRow("Bypass backup", item.recovery.backup_path));
+                    }
                 } else if (recover && item.recovery_preview_command) {
                     const controls = ui.node("div", null, "modal-footer");
+                    if (trial.state === "kept" && !trial.targets) {
+                        const continueBtn = ui.button(
+                            "Restore and continue to install",
+                            () => run(() => recoverTarget(trial.trial_id, item, "restore", {continueToInstall: true})),
+                            "mod-btn mod-btn-primary",
+                        );
+                        continueBtn.setAttribute("aria-label", "Restore and continue to install for " + item.connector);
+                        controls.append(continueBtn);
+                    }
                     for (const operation of ["restore", "bypass"]) {
                         const label = operation === "bypass" ? "Review bypass" : "Review restore";
-                        const button = ui.button(label, () => run(() => recoverTarget(trial.trial_id, item, operation)));
-                        button.setAttribute("aria-label", label + " for " + item.connector);
-                        controls.append(button);
+                        const btn = ui.button(label, () => run(() => recoverTarget(trial.trial_id, item, operation)));
+                        btn.setAttribute("aria-label", label + " for " + item.connector);
+                        controls.append(btn);
                     }
-                    content.append(controls, ui.node("code", item.recovery_preview_command, "workspace-command"));
+                    content.append(controls);
                 } else if (recover && !item.backup_path) {
                     content.append(ui.node("p", "No recovery backup was recorded for this display.", "workspace-warning"));
                 }
+                const techEntries = [
+                    ["EDID SHA-256", item.sha256, true],
+                ];
+                if (item.backup_path && trial.state !== "kept") {
+                    techEntries.push(["Recorded backup", item.backup_path, true]);
+                }
+                if (recover && !item.recovery && item.recovery_preview_command) {
+                    techEntries.push(["Terminal fallback", item.recovery_preview_command, true]);
+                }
+                content.append(techDetails(techEntries));
             }
             return content;
         }
@@ -384,6 +548,7 @@
         function clearObservations() {
             for (const card of cards.values()) {
                 card.current.replaceChildren();
+                card.observedState = null;
                 card.observe.disabled = false;
             }
         }
@@ -402,9 +567,14 @@
                 if (data?.trial_id !== id || !Array.isArray(data.observations) || data.observations.length !== expected.length) {
                     throw new Error("The display check did not cover this trial.");
                 }
-                result.replaceChildren(ui.node("p", "Checked at " + new Date().toLocaleTimeString()),
-                    ...data.observations.map((row, i) => comparison(row, expected[i])));
+                const hhmm = new Date().toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+                card.observedState = trial.state;
+                result.replaceChildren(
+                    ui.node("p", `Checked at ${hhmm} — click again to refresh`),
+                    ...data.observations.map((row, i) => comparison(row, expected[i])),
+                );
             } catch (error) {
+                card.observedState = trial.state;
                 result.textContent = "Current state unavailable. " + error.message;
             } finally {
                 if (result.isConnected) card.observe.disabled = false;
@@ -436,7 +606,6 @@
         function render() {
             renderSyncError();
             const checkingDisabled = busy();
-            if (checkingDisabled) clearObservations();
             const ids = new Set(recent.map(t => t.trial_id));
             for (const [id, card] of cards) {
                 if (!ids.has(id)) {
@@ -445,14 +614,19 @@
                 }
             }
             const shortcut = shortcutTarget();
+            const polkitAvailable = Boolean(api.workspace?.getCapabilities?.()?.polkit_available);
             for (const trial of [...recent].reverse()) {
                 const card = cardFor(trial.trial_id);
+                if (card.observedState && card.observedState !== trial.state) {
+                    card.current.replaceChildren();
+                    card.observedState = null;
+                }
                 if (!card.container.isConnected) {
                     if (syncErrorBox.isConnected) syncErrorBox.after(card.container);
                     else body.prepend(card.container);
                 }
                 const pending = awaitingDecision(trial);
-                const name = trial.targets ? `all ${trial.targets.length} displays` : trial.connector;
+                const name = trial.targets ? `all ${trial.targets.length} displays` : displayLabel(trial.connector);
                 const check = trial.targets ? "Check every picture." : "Check the picture.";
                 const prompt = `${check} ${trial.seconds_remaining} seconds remain. ` +
                     "Leaving the countdown to expire automatically reverts to the previous settings. " +
@@ -484,7 +658,7 @@
                 card.state.classList.toggle("workspace-warning", !recovered && ["failed", "rollback_failed"].includes(trial.state));
                 card.observe.hidden = checkingDisabled;
                 const hasSignalRenderer = typeof window.EDIDWIZ?.signal?.renderTrialDiff === "function";
-                const key = JSON.stringify([trial.state, trial.revert_reason ?? null,
+                const key = JSON.stringify([trial.state, trial.revert_reason ?? null, polkitAvailable,
                     trial.emergency_baseline_replayed ?? false, hasSignalRenderer, trial.targets ??
                     [trial.sha256, trial.backup_path, trial.recovery_preview_command, trial.recovery,
                         trial.emergency_baseline_replayed ?? false,
@@ -509,53 +683,71 @@
             const detail = currentTrialStatus();
             const stateKey = JSON.stringify(detail);
             if (stateKey !== displayedStateKey) {
+                const isCleanQuietState = !detail.busy && !detail.active && !detail.unknown &&
+                    !detail.kept_connectors.length && !detail.sync_error &&
+                    !Object.keys(detail.pending_signals || {}).length;
+                const suppressInitial = !displayedStateKey && isCleanQuietState;
                 displayedStateKey = stateKey;
-                document.dispatchEvent(new CustomEvent("edid-trial-change", {detail}));
+                if (!suppressInitial) {
+                    document.dispatchEvent(new CustomEvent("edid-trial-change", {detail}));
+                }
             }
         }
 
         function schedule() {
             clearTimeout(timer);
-            if (action) return;
+            if (action || serverStopped || pollHalted) return;
             if (recent.some(t => running.has(t.state))) {
                 timer = window.setTimeout(() => run(() => synchronize(false)), 900);
             } else if (unknown && retryAttempts < 5) {
-                const delay = Math.min(15000, 1500 * (2 ** retryAttempts));
+                const delay = Math.min(30000, 1500 * (2 ** retryAttempts));
                 retryAttempts++;
                 timer = window.setTimeout(() => run(() => synchronize(false)), delay);
             }
         }
 
         async function synchronize(show = false) {
-            if (syncing || action) return;
+            if (syncing || action || serverStopped) return;
             syncing = true;
             renderSyncError();
             const order = generation;
             try {
                 const result = await request("/api/trials");
-                if (order !== generation) return;
+                if (order !== generation || serverStopped) return;
                 if (!Array.isArray(result.trials) || !result.trials.every(valid)) {
                     throw new Error("Could not verify the state of the last display trial.");
                 }
                 recent = result.trials;
                 unknown = false;
                 lastSyncError = "";
+                lastAnnouncedError = "";
+                pollHalted = false;
                 retryAttempts = 0;
                 recordTrialStates(recent, false);
                 render();
+                await flushIdentityActions(order);
+                if (order !== generation || serverStopped) return;
                 flushSignalRefresh();
                 if (show && recent.length) open();
             } catch (error) {
-                if (order === generation) {
+                if (order === generation && !serverStopped) {
                     unknown = true;
-                    lastSyncError = error?.message || "Could not check trial status.";
+                    const msg = error?.message || "Could not check trial status.";
+                    lastSyncError = msg;
+                    if (error?.status === 401 || error?.status === 403) {
+                        pollHalted = true;
+                        clearTimeout(timer);
+                    }
                     render();
-                    notify(lastSyncError, "error");
+                    if (msg !== lastAnnouncedError) {
+                        lastAnnouncedError = msg;
+                        notify(msg, "error");
+                    }
                 }
             } finally {
                 syncing = false;
                 renderSyncError();
-                schedule();
+                if (!serverStopped) schedule();
             }
         }
 
@@ -588,6 +780,7 @@
             generation++;
             action = true;
             clearTimeout(timer);
+            clearObservations();
             render();
             let lost = false;
             let cancelled = false;
@@ -630,6 +823,7 @@
                     invalidate();
                 }
                 render();
+                await flushIdentityActions();
                 flushSignalRefresh();
                 if (lost) await synchronize(true);
                 else schedule();
@@ -687,9 +881,17 @@
             }
         }
 
-        async function bootOwners(sources, removals) {
+        async function bootOwners(sources, removals, {reuseCurrent = false} = {}) {
             const bar = api.statusBar;
-            if (!await bar.refresh() || bar.problem())
+            const needsRecord = !reuseCurrent && (sources.some(s => !bar.status?.(s.origin.connector)) ||
+                removals.some(r => !bar.status?.(r.connector)));
+            let ok = true;
+            if (bar.loading?.()) {
+                ok = typeof bar.waitForRefresh === "function" ? await bar.waitForRefresh() : await bar.refresh();
+            } else if (needsRecord || bar.problem?.()) {
+                ok = await bar.refresh();
+            }
+            if (!ok || bar.problem())
                 throw new Error("Could not check saved installations. Refresh Installations and try again.");
             checkGroup(sources, removals);
             const {owners: managed, journal} = bar.removalInventory();
@@ -746,7 +948,7 @@
                     if (!Array.isArray(row?.paths) || !row.paths.length ||
                         !row.paths.every(p => typeof p === "string" && p.trim()) ||
                         (installed && (row.success !== true || typeof row.installation_id !== "string" ||
-                            !/^[a-f0-9]{32}$/.test(row.installation_id) || row.installation_id === previous_ids[connector] ||
+                            !row.installation_id || row.installation_id === previous_ids[connector] ||
                             typeof row.backup_path !== "string" || !row.backup_path.trim()))) {
                         throw new Error("Could not verify the installation details for " + connector + ".");
                     }
@@ -766,7 +968,7 @@
             }
             checkGroup(sources, removals);
             const review_sha256 = plan?.review_sha256;
-            if (typeof review_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(review_sha256))
+            if (typeof review_sha256 !== "string" || !review_sha256)
                 throw new Error("The server did not return a valid installation review.");
             const approvals = [];
             const approved = () => approvals.every(box => box.checked);
@@ -777,9 +979,10 @@
                 box.value = connector;
                 approvals.push(box);
                 box.addEventListener("change", () => { byId("confirm-group-boot").disabled = !approved(); });
-                label.append(box, verb + " the systemd installation on " + connector + " ",
-                    ui.node("code", id, "workspace-digest"));
-                return label;
+                label.append(box, verb + " the systemd installation on " + displayLabel(connector));
+                const wrap = ui.node("div");
+                wrap.append(label, techDetails([["Installation ID", id, true]]));
+                return wrap;
             }
             targetsFor(plan, false).forEach((row, i) => {
                 const heading = content.children[i].firstElementChild;
@@ -794,9 +997,12 @@
             });
             for (const record of removals) {
                 const card = ui.node("section", null, "trial-card");
-                card.append(ui.node("h3", record.connector), approval("Remove", record.connector, record.installation_id),
+                card.append(
+                    ui.node("h3", displayLabel(record.connector)),
+                    approval("Remove", record.connector, record.installation_id),
                     ui.node("p", record.pending_confirmation ? "Pending trial. Removal ends this trial." : "Installed"),
-                    ui.node("p", "Backup " + record.backup_path, "workspace-command"));
+                    techDetails([["Backup", record.backup_path, true]]),
+                );
                 if (!record.effective_hex) card.append(ui.node("p", "No current EDID"));
                 if (record.issues.length) card.append(ui.node("p", record.issues.join(" "), "workspace-warning"));
                 content.append(card);
@@ -819,7 +1025,7 @@
             });
             if (choice !== "install" || !approved()) return;
             checkGroup(sources, removals);
-            const latest = await bootOwners(sources, removals);
+            const latest = await bootOwners(sources, removals, {reuseCurrent: true});
             if (displays.some(({connector}) => latest[connector] !== previous_ids[connector])) throw new Error(changedOwners);
             let installed, refreshed;
             let cancelled = false;
@@ -863,19 +1069,27 @@
                     record.transaction_pending === false && record.service_reload_id === null &&
                     record.backup_verified === true && record.backup_path === backup_path &&
                     record.persisted_hex === displays.find(d => d.connector === connector).edid_hex;
-                summary.append(ui.node("h3", connector),
-                    ui.node("p", "Installation ID " + installation_id, "workspace-digest"),
-                    ui.node("p", "Backup " + backup_path, "workspace-command"),
+                summary.append(
+                    ui.node("h3", displayLabel(connector)),
                     matched ? ui.node("p", "Next-boot trial pending.") :
-                        ui.node("p", "Refresh Installations to verify this record before restarting.", "workspace-warning"));
+                        ui.node("p", "Refresh Installations to verify this record before restarting.", "workspace-warning"),
+                    techDetails([
+                        ["Installation ID", installation_id, true],
+                        ["Backup", backup_path, true],
+                    ]),
+                );
             }
             for (const {connector, installation_id, backup_path} of removals) {
                 const absent = checked && !api.statusBar.owners().includes(connector);
-                summary.append(ui.node("h3", connector),
-                    ui.node("p", "Installation ID " + installation_id, "workspace-digest"),
-                    ui.node("p", "Backup " + backup_path, "workspace-command"),
+                summary.append(
+                    ui.node("h3", displayLabel(connector)),
                     absent ? ui.node("p", "Startup override removed. The active display is unchanged.") :
-                        ui.node("p", "Refresh Installations to verify removal before restarting.", "workspace-warning"));
+                        ui.node("p", "Refresh Installations to verify removal before restarting.", "workspace-warning"),
+                    techDetails([
+                        ["Installation ID", installation_id, true],
+                        ["Backup", backup_path, true],
+                    ]),
+                );
             }
             await ui.dialog({title: "Systemd installation results", content: summary,
                 message: "Save each ID and backup path. Use Installations to check or remove a trial. " +
@@ -887,10 +1101,15 @@
             if (typeof driverNote === "string" && driverNote.trim()) {
                 content.append(ui.node("p", driverNote.trim(), "workspace-warning"));
             }
+            const alreadyShown = new Set([
+                ...(Array.isArray(data?.review?.signal_stress_errors) ? data.review.signal_stress_errors : []),
+                ...(Array.isArray(data?.review?.signal_stress_warnings) ? data.review.signal_stress_warnings : []),
+            ].map(item => String(item ?? "").trim()).filter(Boolean));
             const stressWarnings = Array.isArray(data?.review?.stress_warnings)
                 ? data.review.stress_warnings
                 : (Array.isArray(data?.stress_warnings) ? data.stress_warnings : []);
-            const filtered = stressWarnings.map(item => String(item ?? "").trim()).filter(Boolean);
+            const filtered = stressWarnings.map(item => String(item ?? "").trim())
+                .filter(text => text && !alreadyShown.has(text));
             if (filtered.length) {
                 const box = ui.node("div", null, "workspace-warning");
                 box.append(ui.node("strong", "Signal stress warnings"));
@@ -909,8 +1128,8 @@
             const state = slot.active ? "matches the reported EDID" :
                 slot.replayable ? "differs from the reported EDID" : "could not be validated";
             const note = ui.node("div");
-            note.append(ui.node("p", "Existing override " + state + ". SHA-256"),
-                ui.node("p", slot.override_sha256, "workspace-command"));
+            note.append(ui.node("p", "Existing override " + state + "."),
+                techDetails([["Existing override SHA-256", slot.override_sha256, true]]));
             if (!slot.replayable) note.append(ui.node("p",
                 "Live trial unavailable. The driver may be unable to restore this override.", "workspace-warning"));
             return note;
@@ -932,7 +1151,7 @@
                 checkGroup(sources, removals);
                 if (!diff.total_byte_changes) throw new Error("No changes to test on " + connector);
                 const block = ui.node("section", null, "trial-card");
-                block.append(ui.node("h3", connector), ui.comparison(data, diff));
+                block.append(ui.node("h3", displayLabel(connector, data)), ui.comparison(data, diff));
                 appendReviewWarnings(block, data);
                 if (!removals.length && data.review.can_activate) block.append(overrideReview(data.review));
                 comparisons.append(block);
@@ -972,24 +1191,30 @@
             }
         }
 
-        async function start() {
+        async function start(options = {}) {
+            if (!options?.fromGuided && api.recovery?.busy?.()) {
+                throw new Error("Finish the current action before starting a display trial.");
+            }
             if (busy()) throw new Error("Resolve the current trial before testing another override.");
             const source = snapshot();
             const {payload, data} = await reviewDelivery();
             fresh(source);
+            const diff = await post("/api/diff", {original_hex: source.original_hex, modified_hex: data.edid_hex});
+            fresh(source);
             const connector = source.origin.connector;
             const content = ui.node("div");
-            // Show the fresh server review bound to this one-time ticket.
-            content.append(ui.renderReview(data));
+            // Show the fresh server review and diff bound to this one-time ticket.
+            content.append(ui.comparison(data, diff));
             appendReviewWarnings(content, data);
             content.append(overrideReview(data.review));
             const blocked = data.review.live_override?.replayable === false;
             const durationSeconds = blocked ? null : duration(content, 15);
             const choice = await ui.dialog({
-                title: `Test a live override on ${connector}?`,
+                title: `Test a live override on ${displayLabel(connector, data)}?`,
                 message: "The trial requests one mode scan. The screen may go blank. Keep rechecks the EDID without " +
-                    "another scan. Leave this server running so it can try to restore the previous settings if time runs out.",
-                content, actions: [{label: "Cancel", value: null},
+                    "another scan. Press F8 at any time during the test to undo immediately. " +
+                    "An independent out-of-process watchdog automatically reverts the display if the timer expires or the app stops.",
+                content, wide: true, actions: [{label: "Cancel", value: null},
                     {label: "Start trial", id: "start-display-trial", value: "write", danger: true, disabled: blocked}],
             });
             if (choice !== "write" || blocked) return;
@@ -1010,24 +1235,36 @@
             }
         }
 
+        function onVisibilityChange() {
+            if (document.hidden || serverStopped || pollHalted) return;
+            retryAttempts = 0;
+            run(() => synchronize(false));
+        }
+
+        function onServerStopped() {
+            serverStopped = true;
+            pollHalted = true;
+            generation++;
+            clearTimeout(timer);
+            document.removeEventListener("visibilitychange", onVisibilityChange);
+            renderSyncError();
+        }
+
         function init() {
             api.batch = Object.freeze({review: reviewGroup});
             document.body.append(panel);
-            panel.addEventListener("close", clearObservations);
             document.addEventListener("keydown", undoWithKey);
+            document.addEventListener("edid-server-stopped", onServerStopped);
             byId("mod-write-btn").addEventListener("click", () => run(start));
             statusButton.addEventListener("click", () => {
+                if (serverStopped) return;
+                pollHalted = false;
                 retryAttempts = 0;
+                lastAnnouncedError = "";
                 if (recent.length || unknown) open();
                 run(() => synchronize(true));
             });
-            document.addEventListener("visibilitychange", () => {
-                if (document.hidden) clearObservations();
-                else {
-                    retryAttempts = 0;
-                    run(() => synchronize(false));
-                }
-            });
+            document.addEventListener("visibilitychange", onVisibilityChange);
             run(async () => {
                 await synchronize(false);
                 if (recent.some(t => running.has(t.state) || t.state === "rollback_failed")) open();

@@ -114,7 +114,7 @@
     font-variant-numeric: tabular-nums;
     min-height: 2.25rem;
 }
-.wiz-choice:hover, .wiz-chip:hover {
+.wiz-choice:hover, .wiz-chip:hover, .wiz-chip[aria-pressed="true"] {
     background: var(--bg-hover);
     border-color: var(--accent);
 }
@@ -133,9 +133,47 @@
 .wiz-box > legend { padding: 0 .4rem; color: var(--accent); font-weight: 600; }
 .wiz-value, .wiz-summary > strong { font-weight: 600; font-size: 1.05rem; }
 .wiz-summary { background: var(--bg-secondary); }
-.wiz-summary p, .wiz-box p, .wiz-dialog ul { margin: 0; }
-.wiz-dialog ul { padding-left: 1.2rem; }
-.wiz-dialog li + li { margin-top: .2rem; }
+.wiz-summary p, .wiz-box p, .wiz-dialog ul, .wiz-stack ul, .wiz-live p, .wiz-live ul { margin: 0; }
+.wiz-dialog ul, .wiz-stack ul, .wiz-live ul { padding-left: 1.2rem; }
+.wiz-dialog li + li, .wiz-stack li + li, .wiz-live li + li { margin-top: .2rem; }
+.wiz-live {
+    display: grid;
+    gap: .35rem;
+    padding: .7rem .9rem;
+    border: 1px solid var(--border);
+    border-inline-start: 3px solid var(--accent);
+    border-radius: .55rem;
+    background: var(--bg-secondary);
+    font-size: .86rem;
+    line-height: 1.45;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+}
+.wiz-live .wiz-live-title { font-weight: 650; color: var(--accent); }
+.wiz-advanced {
+    border: 1px solid var(--border);
+    border-radius: .65rem;
+    padding: .65rem .9rem;
+    background: var(--bg-secondary);
+    min-width: 0;
+}
+.wiz-advanced > summary {
+    cursor: pointer;
+    color: var(--accent);
+    font-weight: 600;
+    font-size: .88rem;
+}
+.wiz-advanced[open] > summary { margin-bottom: .65rem; }
+.wiz-advanced > :not(summary) + :not(summary) { margin-top: .65rem; }
+#guided-inline-panel .wiz-summary,
+#guided-inline-panel .wiz-field input:not([type=checkbox]),
+#guided-inline-panel .wiz-field select,
+#guided-inline-panel .wiz-choice,
+#guided-inline-panel .wiz-chip,
+#guided-inline-panel .wiz-live,
+#guided-inline-panel .wiz-advanced {
+    background: var(--bg-primary);
+}
 .wiz-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr));

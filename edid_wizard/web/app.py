@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import shlex
+import stat
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, Response, abort, g, jsonify, render_template, request, session
+from flask import Flask, Response, g, jsonify, render_template, request, session
 
-from .. import _extra_bootloaders, _immutable, _polkit, _signal, editor, interchange, persist, system
+from .. import _extra_bootloaders, _immutable, _polkit, _signal, backup, editor, interchange, persist, system
 from .._errors import PersistError, format_empty_edid_error
 from .._logging import get_logger
 from .._naming import validate_connector
@@ -21,6 +25,7 @@ from ..modifier.transfer import cru_extension_copy
 from ..parser import EdidData, parse_edid
 from ..parser._common import BIT_DEPTHS, SAMPLE_RATES_KHZ
 from ..parser.cta import iter_vic_table, resolve_vic
+from ..persist import cascade as _persist_cascade
 from ..persist._state import admin_cli, digest, validate_delivery
 from ..system import list_drm_connectors, read_edid_from_drm
 from ..validation import FRL_GBPS, validate_draft, validate_export
@@ -29,6 +34,7 @@ from ._http import (
     Reviews,
     body,
     confirmed,
+    conflict,
     describe_polkit_reason_safe,
     fields,
     flag,
@@ -442,7 +448,127 @@ def _trial_response(trial: Trial, decision: str = "status", *, wait: bool = Fals
 
 
 _PROFILE_BASELINE = "Open an independent original EDID to resolve or export checked default blocks."
+_MAX_RETAINED_BACKUPS = 5
+_MAX_BACKUP_SCAN_ENTRIES = 4096
+_MAX_SIDECAR_BYTES = 6 * 256 * 128 + 4096
 logger = get_logger(__name__)
+
+
+def _discover_retained_backups(
+    connector: str, current_override_sha256: str | None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Best-effort read-only discovery of up to 5 newest override backups for connector."""
+    access_limited = False
+    try:
+        backup_dir = backup._directory(system._DEFAULT_BACKUP_DIR, create=False)
+        dir_stat = backup_dir.lstat()
+        if not stat.S_ISDIR(dir_stat.st_mode):
+            return [], False
+        resolved_dir = backup_dir.resolve(strict=True)
+    except PermissionError:
+        return [], True
+    except (FileNotFoundError, NotADirectoryError, OSError, ValueError):
+        return [], False
+
+    dir_fd: int | None = None
+    metadata_entries: list[tuple[float, str]] = []
+    prefix = f"{connector}_"
+    try:
+        o_directory = getattr(os, "O_DIRECTORY", 0)
+        if os.name == "posix" and o_directory:
+            flags = (
+                os.O_RDONLY
+                | o_directory
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            dir_fd = os.open(backup_dir, flags)
+            scandir_target: int | Path = dir_fd
+        else:
+            scandir_target = backup_dir
+        with os.scandir(scandir_target) as stream:
+            for index, entry in enumerate(stream):
+                if index >= _MAX_BACKUP_SCAN_ENTRIES:
+                    break
+                name = entry.name
+                if not name.startswith(prefix) or not name.endswith(".override.json"):
+                    continue
+                try:
+                    if entry.is_symlink():
+                        continue
+                    st_info = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(st_info.st_mode):
+                        continue
+                    metadata_entries.append((st_info.st_mtime, name))
+                except PermissionError:
+                    access_limited = True
+                except OSError:
+                    continue
+    except PermissionError:
+        return [], True
+    except OSError:
+        return [], False
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+    metadata_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    found: list[dict[str, Any]] = []
+    cli = admin_cli()
+    for _, name in metadata_entries:
+        if len(found) >= _MAX_RETAINED_BACKUPS:
+            break
+        sidecar_path = backup_dir / name
+        expected_bin_name = f"{name.removesuffix('.override.json')}.bin"
+        try:
+            resolved_sidecar = sidecar_path.resolve(strict=True)
+            if resolved_sidecar.parent != resolved_dir:
+                continue
+            raw = backup._read_file(sidecar_path, _MAX_SIDECAR_BYTES)
+            record = editor.strict_json(raw.decode("utf-8"))
+            if not isinstance(record, dict) or record.get("connector") != connector:
+                continue
+            bin_name = record.get("file")
+            orig_sha = record.get("original_sha256")
+            applied_hex = record.get("applied")
+            if (
+                not isinstance(bin_name, str)
+                or bin_name != expected_bin_name
+                or "/" in bin_name
+                or "\\" in bin_name
+                or bin_name in (".", "..")
+                or not isinstance(orig_sha, str)
+                or not re.fullmatch("[0-9a-f]{64}", orig_sha)
+                or not isinstance(applied_hex, str)
+                or not applied_hex
+                or len(applied_hex) % 2
+                or not re.fullmatch("[0-9a-fA-F]+", applied_hex)
+            ):
+                continue
+            bin_path = backup_dir / bin_name
+            if bin_path.is_symlink():
+                continue
+            resolved_bin = bin_path.resolve(strict=True)
+            if resolved_bin.parent != resolved_dir or not stat.S_ISREG(bin_path.lstat().st_mode):
+                continue
+            applied_sha = hashlib.sha256(bytes.fromhex(applied_hex)).hexdigest()
+            backup_path_str = str(resolved_bin)
+            quoted = shlex.quote(backup_path_str)
+            found.append({
+                "backup_path": backup_path_str,
+                "applied_sha256": applied_sha,
+                "original_sha256": orig_sha,
+                "matches_current_override": bool(
+                    current_override_sha256 is not None and applied_sha == current_override_sha256
+                ),
+                "recovery_preview_command": f"sudo {cli} restore-override {quoted} --dry-run",
+                "recovery_command": f"sudo {cli} restore-override {quoted} --confirm",
+            })
+        except PermissionError:
+            access_limited = True
+        except (OSError, UnicodeDecodeError, ValueError, TypeError):
+            continue
+    return found, access_limited
 
 
 def _host_environment_info() -> dict[str, Any] | None:
@@ -459,6 +585,121 @@ def _secure_boot_info() -> dict[str, Any] | None:
         return _extra_bootloaders.assess_uki_safety().to_dict()
     except (OSError, ValueError):
         return None
+
+
+def _live_method_status(
+    method: str,
+    available: Sequence[str],
+    skip_reasons: Sequence[str],
+) -> dict[str, Any]:
+    """Return read-only availability and filtered reason for one live method."""
+    if method in available:
+        return {"available": True, "reason": ""}
+    filtered: list[str] = []
+    for reason in skip_reasons:
+        if not reason:
+            continue
+        low = reason.lower()
+        skip_for_systemd = method == "systemd" and "udevadm" in low
+        skip_for_udev = method == "udev" and (
+            "systemctl" in low or ("systemd" in low and "udev" not in low and "lockdown" not in low)
+        )
+        if not skip_for_systemd and not skip_for_udev:
+            filtered.append(reason)
+    text = "; ".join(dict.fromkeys(filtered))
+    if not text:
+        tool = "systemctl" if method == "systemd" else "udevadm"
+        text = f"{method} ({tool}) is unavailable on this host."
+    return {"available": False, "reason": text}
+
+
+def _persistence_capabilities(
+    host_environment: dict[str, Any] | None,
+    secure_boot: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Best-effort read-only persistence preflight without prompting Polkit."""
+    try:
+        uses_systemd_udev = bool(persist._paths.uses_systemd_udev())
+    except (OSError, ValueError):
+        uses_systemd_udev = False
+
+    try:
+        lockdown_mode: str | None = persist.detect_lockdown_mode()
+    except (OSError, ValueError):
+        lockdown_mode = None
+
+    live_available: list[str] = []
+    live_skip_reasons: list[str] = []
+    try:
+        live_available, live_skip_reasons = _persist_cascade._probe_live_eligibility(
+            connector=None,
+            propagate_permission_errors=False,
+        )
+    except (OSError, ValueError) as exc:
+        live_skip_reasons = [str(exc) or "Could not inspect live persistence methods on this host."]
+
+    systemd_status = _live_method_status("systemd", live_available, live_skip_reasons)
+    udev_status = _live_method_status("udev", live_available, live_skip_reasons)
+
+    fw_available = True
+    fw_reason = ""
+    if host_environment is not None and host_environment.get("firmware_supported") is False:
+        fw_available = False
+        raw_reason = host_environment.get("firmware_refusal_reason")
+        fw_reason = (
+            raw_reason.strip()
+            if isinstance(raw_reason, str) and raw_reason.strip()
+            else "Firmware persistence is not supported on this immutable host."
+        )
+    elif (
+        secure_boot is not None
+        and secure_boot.get("enabled") is True
+        and secure_boot.get("can_rebuild_uki") is False
+    ):
+        fw_available = False
+        raw_sb_reason = secure_boot.get("reason")
+        fw_reason = (
+            raw_sb_reason.strip()
+            if isinstance(raw_sb_reason, str) and raw_sb_reason.strip()
+            else "UEFI Secure Boot is enabled without verified UKI signing keys."
+        )
+    else:
+        try:
+            bootloader = persist._resolve_status_bootloader_backend()
+        except (OSError, ValueError):
+            bootloader = None
+        try:
+            initramfs = persist._resolve_status_initramfs_backend()
+        except (OSError, ValueError):
+            initramfs = None
+        if bootloader is None and initramfs is None:
+            fw_available = False
+            fw_reason = "No supported bootloader or initramfs manager was detected on this host."
+        elif bootloader is None:
+            fw_available = False
+            fw_reason = "No supported bootloader manager was detected on this host."
+        elif initramfs is None:
+            fw_available = False
+            fw_reason = "No supported initramfs manager was detected on this host."
+
+    first_live = next((m for m in live_available if m in ("systemd", "udev")), None)
+    if first_live is not None:
+        default_method = first_live
+    elif fw_available:
+        default_method = "firmware"
+    else:
+        default_method = "auto"
+
+    return {
+        "uses_systemd_udev": uses_systemd_udev,
+        "lockdown_mode": lockdown_mode,
+        "default_method": default_method,
+        "persist_methods": {
+            "firmware": {"available": fw_available, "reason": fw_reason},
+            "systemd": systemd_status,
+            "udev": udev_status,
+        },
+    }
 
 
 def _connector_status_code(connector: str) -> str:
@@ -551,7 +792,10 @@ def create_app() -> Flask:
         result = _build_response(edid)
         result.update(
             edid_hex=edid.raw.hex(), document=info, review=review, origin=origin,
-            review_token=reviews.issue(origin, edid.raw, prior), warnings=info["warnings"],
+            review_token=reviews.issue(
+                origin, edid.raw, prior, original=original, connector=connector, model_profile=model_profile,
+            ),
+            warnings=info["warnings"],
         )
         return result
 
@@ -647,6 +891,9 @@ def create_app() -> Flask:
     @app.get("/api/capabilities")
     def api_capabilities() -> Response:
         polkit_info = _polkit.polkit_status()
+        host_environment = _host_environment_info()
+        secure_boot = _secure_boot_info()
+        persistence = _persistence_capabilities(host_environment, secure_boot)
         return jsonify(
             polkit_available=_polkit.is_polkit_available(),
             polkit_reason=polkit_info.reason,
@@ -654,29 +901,42 @@ def create_app() -> Flask:
             admin_cli=admin_cli(),
             is_root=bool(hasattr(os, "geteuid") and os.geteuid() == 0),
             can_shutdown=callable(app.config.get("EDID_WIZARD_SHUTDOWN")),
-            host_environment=_host_environment_info(),
-            secure_boot=_secure_boot_info(),
+            host_environment=host_environment,
+            secure_boot=secure_boot,
+            **persistence,
         )
 
     @app.post("/api/shutdown")
-    def api_shutdown() -> Response:
+    def api_shutdown() -> tuple[Response, int]:
         if request.content_length or request.get_data():
             body()
+        shutdown_fn = app.config.get("EDID_WIZARD_SHUTDOWN")
+        if not callable(shutdown_fn):
+            return jsonify(
+                error="Stopping the server from the browser is not available in this launch mode.",
+                code="shutdown_unsupported",
+                status=501,
+                success=False,
+                request_id=getattr(g, "request_id", None),
+            ), 501
         if not trials.try_begin_shutdown():
-            abort(
-                409,
+            conflict(
+                "operation_busy",
                 "A display trial or installation is still active. Finish or cancel it before stopping the server.",
             )
-        shutdown_fn = app.config.get("EDID_WIZARD_SHUTDOWN")
-        if callable(shutdown_fn):
+        try:
             shutdown_fn()
-        return jsonify(shutting_down=True)
+        except BaseException:
+            trials.abort_shutdown()
+            raise
+        return jsonify(shutting_down=True), 200
 
     @app.get("/api/status")
     def api_status() -> Response:
         connectors = list_drm_connectors()
         connected: list[dict[str, Any]] = []
         errors: dict[str, str] = {}
+        error_kinds: dict[str, str] = {}
         statuses: dict[str, str] = {}
         connector_entries: list[dict[str, Any]] = []
         for connector in connectors:
@@ -687,28 +947,45 @@ def create_app() -> Flask:
                     "connector": connector, "manufacturer": base.manufacturer_id,
                     "model_code": str(base.model_code), "monitor_name": display.display_name or "",
                     "display_id": f"{base.manufacturer_id}{base.model_code:04X}", "edid_sha256": digest(display.raw),
-                    "status": "connected", "edid_error": None,
+                    "status": "connected", "connected": True, "edid_error": None,
                 })
                 statuses[connector] = "connected"
-                connector_entries.append({"connector": connector, "status": "connected", "edid_error": None})
+                connector_entries.append({
+                    "connector": connector, "status": "connected", "connected": True,
+                    "edid_error": None, "error_kind": None,
+                })
             except (OSError, ValueError) as exc:
                 conn_status = _connector_status_code(connector)
+                conn_bool: bool | None = (
+                    True if conn_status == "connected" else (False if conn_status == "disconnected" else None)
+                )
                 if isinstance(exc, system._EmptyEdid):
-                    conn_bool: bool | None = (
-                        True if conn_status == "connected" else (False if conn_status == "disconnected" else None)
-                    )
                     err_msg = format_empty_edid_error(connector, connected=conn_bool)
+                    kind = "disconnected" if conn_status == "disconnected" else "empty"
                 elif isinstance(exc, PermissionError):
                     err_msg = "Permission denied reading EDID on this connector"
+                    kind = "permission_denied"
+                elif conn_status == "disconnected":
+                    err_msg = "No readable EDID on this connector"
+                    kind = "disconnected"
+                elif isinstance(exc, ValueError):
+                    err_msg = "No readable EDID on this connector"
+                    kind = "parse_error"
                 else:
                     err_msg = "No readable EDID on this connector"
+                    kind = "unreadable"
                 errors[connector] = err_msg
+                error_kinds[connector] = kind
                 statuses[connector] = conn_status
-                connector_entries.append({"connector": connector, "status": conn_status, "edid_error": err_msg})
+                connector_entries.append({
+                    "connector": connector, "status": conn_status, "connected": conn_bool,
+                    "edid_error": err_msg, "error_kind": kind,
+                })
         return jsonify(
             connector_count=len(connectors),
             connected_displays=connected,
             read_errors=errors,
+            read_error_kinds=error_kinds,
             statuses=statuses,
             connectors=connector_entries,
         )
@@ -748,9 +1025,17 @@ def create_app() -> Flask:
         result = current.summary(connector)
         if "sha256" in data:
             if current.override is None or result["override_sha256"] != data["sha256"]:
-                abort(409, "The temporary override changed or was cleared. Check the display sources again.")
+                conflict(
+                    "override_changed",
+                    "The temporary override changed or was cleared. Check the display sources again.",
+                )
             parse_edid(current.override)
             result["override_hex"] = current.override.hex()
+        raw_ov_sha = result.get("override_sha256")
+        ov_sha = raw_ov_sha if isinstance(raw_ov_sha, str) else None
+        retained, limited = _discover_retained_backups(connector, ov_sha)
+        result["retained_backups"] = retained
+        result["retained_backups_access_limited"] = limited
         return jsonify(result)
 
     @app.post("/api/installation-original")
@@ -790,7 +1075,10 @@ def create_app() -> Flask:
             raise PermissionError("Administrator access is required to read the saved backup.")
         if (not state.get("pre_install_hex") or state["installation_id"] != data["installation_id"]
                 or state["pre_install_sha256"] != data["sha256"]):
-            abort(409, "The installation changed or its backup is unavailable. Refresh the installation status.")
+            conflict(
+                "installation_changed",
+                "The installation changed or its backup is unavailable. Refresh the installation status.",
+            )
         return jsonify(connector=connector, installation_id=state["installation_id"],
                        sha256=state["pre_install_sha256"], edid_hex=state["pre_install_hex"])
 
@@ -905,15 +1193,21 @@ def create_app() -> Flask:
                 try:
                     current = read_edid_from_drm(connector)
                 except system._EmptyEdid:
-                    abort(409, _empty_edid_message(connector))
+                    conflict("display_changed", _empty_edid_message(connector))
                 except PermissionError:
                     g.needs_sudo = True
                     g.sudo_command = f"sudo {admin_cli()} read {connector}"
                     raise
                 except (OSError, ValueError):
-                    abort(409, f"Cannot verify {connector}. Check the connection and read the display again.")
+                    conflict(
+                        "display_changed",
+                        f"Cannot verify {connector}. Check the connection and read the display again.",
+                    )
                 if current != original:
-                    abort(409, f"The EDID on {connector} changed. Read the display again before comparing this file.")
+                    conflict(
+                        "display_changed",
+                        f"The EDID on {connector} changed. Read the display again before comparing this file.",
+                    )
                 positions: dict[str, tuple[int, ...]] = {}
             elif context == "replace_extensions":
                 raw, indices, restored = interchange.replace_indexed_extensions(

@@ -873,6 +873,7 @@ def test_try_begin_shutdown_blocks_subsequent_writes_and_rejects_active_mutation
         assert trials.try_begin_shutdown() is False
         blocked = client.post("/api/shutdown", json={})
         assert blocked.status_code == 409
+        assert blocked.get_json()["reason"] == "operation_busy"
         assert not invoked.wait(timeout=0.1)
 
     # Once idle, /api/shutdown atomically sets _closing=True so a subsequent /api/write returns 409.
@@ -884,6 +885,7 @@ def test_try_begin_shutdown_blocks_subsequent_writes_and_rejects_active_mutation
 
     after_write = client.post("/api/write", json={**proposed, "timeout_seconds": 15})
     assert after_write.status_code == 409
+    assert after_write.get_json()["reason"] == "session_or_restart"
     assert "shutting down" in after_write.get_json()["error"].lower()
 
 

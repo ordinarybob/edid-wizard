@@ -859,6 +859,7 @@ def _resolve_pkexec(pkexec_path: str | None) -> str:
             "Install the pkexec package, or run the command with sudo in a terminal.",
             status_code=503,
             code="polkit_unavailable",
+            payload={"launched": False},
         )
     return resolved
 
@@ -922,6 +923,7 @@ def _invoke_oneshot_helper(
             "or run the command with sudo in a terminal.",
             status_code=503,
             code="polkit_unavailable",
+            payload={"launched": False},
         ) from exc
 
     stderr_raw: bytes | str | None = None
@@ -1516,6 +1518,7 @@ class PolkitLiveTrialSession:
                 "or run the command with sudo in a terminal.",
                 status_code=503,
                 code="polkit_unavailable",
+                payload={"launched": False},
             ) from exc
 
         try:

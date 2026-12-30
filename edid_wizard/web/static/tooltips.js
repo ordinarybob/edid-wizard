@@ -1,8 +1,7 @@
 /* Field help shared by the editor, change review and guided tasks. */
 "use strict";
 
-const HDMI_VRR_OFF = "Turning HDMI VRR off clears Cinema VRR, Negative M VRR, QMS and both QMS TFR flags. " +
-    "M Delta and FVA stay unchanged.";
+const HDMI_VRR_OFF = "Turning HDMI VRR off also clears CinemaVRR (24p movie cadence switching), Negative M VRR (downward frame-rate smoothing), and Quick Media Switching (QMS / seamless refresh switching). M Delta and Fast VActive (FVA) stay unchanged.";
 
 window.TOOLTIPS = {
     "manufacturer_id": {
@@ -85,6 +84,14 @@ window.TOOLTIPS = {
         label: "Vertical active",
         description: "Visible lines in the encoded timing. Interlaced detailed timings store lines per field. A full frame combines two fields.",
     },
+    "dtd_h_active": {
+        label: "Horizontal active",
+        description: "Visible pixels per line in this detailed timing (up to 4,095 in EDID DTD blocks or 65,536 in DisplayID blocks).",
+    },
+    "dtd_v_active": {
+        label: "Vertical active",
+        description: "Visible full-frame lines in this detailed timing (up to 4,095 per field in EDID DTD blocks or 65,536 in DisplayID blocks). Interlaced timings require an even full-frame line count.",
+    },
     "aspect_ratio": {
         label: "Aspect ratio",
         description: "The standard timing derives its height from width and aspect ratio. Code 0 means 1:1 before EDID 1.3 and 16:10 from EDID 1.3 onward.",
@@ -108,6 +115,7 @@ window.TOOLTIPS = {
     "vrr_goal_min": {
         label: "Minimum variable refresh rate",
         description: "Enter a positive whole number below the maximum. To turn VRR off, choose Disable variable refresh.",
+        impact: "Raising the minimum above 24 Hz also clears HDMI CinemaVRR (24p movie cadence switching) if enabled.",
     },
     "vrr_goal_max": {
         label: "Maximum variable refresh rate",
@@ -407,6 +415,14 @@ window.TOOLTIPS = {
         label: "Vertical sync polarity",
         description: "A checked box indicates a positive vertical sync pulse. Use the polarity specified by the timing.",
     },
+    "h_sync_polarity": {
+        label: "Horizontal sync polarity",
+        description: "Choose whether the horizontal sync pulse is positive (+) or negative (−), matching the timing formula or display specification.",
+    },
+    "v_sync_polarity": {
+        label: "Vertical sync polarity",
+        description: "Choose whether the vertical sync pulse is positive (+) or negative (−), matching the timing formula or display specification.",
+    },
     "interlaced": {
         label: "Interlaced scan",
         description: "Each field carries alternating lines of the image. Two fields make up one frame. Use a timing with compatible field geometry.",
@@ -487,6 +503,50 @@ window.TOOLTIPS = {
         label: "Filter video formats",
         description: "Type part of a resolution, refresh rate or code to narrow the available formats.",
     },
+    "base.monitor_name": {
+        label: "Base block monitor name",
+        description: "A printable ASCII name of up to 13 characters stored in the base block (descriptor tag 0xFC). A CTA-861 product information name takes precedence when present.",
+    },
+    "base.manufacturer_id": {
+        label: "Base block manufacturer ID",
+        description: "Three uppercase PNP letters identifying the manufacturer in the EDID base block. Some drivers and color profiles pair this code with the model code.",
+    },
+    "base.model_code": {
+        label: "Base block model code",
+        description: "A 16-bit product code (0 to 65535) in the EDID base block identifying the model within the manufacturer’s product line.",
+    },
+    "base.serial_number": {
+        label: "Base block serial number",
+        description: "A 32-bit numeric serial number stored in the EDID base block. Zero means unspecified. DisplayID records can hold a separate serial number.",
+    },
+    "base.features.model_year": {
+        label: "Base block model year",
+        description: "Manufacture or model year in the EDID base block (1990–2245). When the week byte flags a model year, this value represents the model year rather than the manufacture year.",
+    },
+    "cta.product_information.name": {
+        label: "CTA product name",
+        description: "Product name stored in the CTA-861 Product Information Block (up to 25 7-bit ASCII bytes). Takes precedence over the base block monitor name when present.",
+    },
+    "displayid.product_identity.model_year": {
+        label: "DisplayID model year",
+        description: "Model year in the DisplayID Product Identity block. Use 2000–2255 for DisplayID 1.x or 2015–2255 for DisplayID 2.x. An unspecified year appears blank.",
+    },
+    "displayid.product_identity.manufacturer": {
+        label: "DisplayID manufacturer",
+        description: "Manufacturer identifier in the DisplayID Product Identity block. Use a three-letter uppercase PNP code for DisplayID 1.x or a three-byte OUI such as AA-BB-CC for DisplayID 2.x.",
+    },
+    "displayid.product_identity.serial_number": {
+        label: "DisplayID serial number",
+        description: "A 32-bit unit serial number stored in the DisplayID Product Identity block. Separate from the EDID base block serial number.",
+    },
+    "displayid.product_identity.product_code": {
+        label: "DisplayID product code",
+        description: "A 16-bit manufacturer-assigned product code (0 to 65535) in the DisplayID Product Identity block.",
+    },
+    "displayid.product_identity.model_string": {
+        label: "DisplayID product name",
+        description: "Product name string in the DisplayID Product Identity block. Use printable ASCII for DisplayID 2.x and structure 1.2; an existing UTF-8 name in structure 1.2 can stay unchanged.",
+    },
 };
 
 // Templates and decoded fields may have different names for the same value.
@@ -554,7 +614,6 @@ const _W3FIX_TOOLTIP_ALIASES = {
     "video_cap_ce_overscan": "ce_overunderscan",
     "video_cap_it_overscan": "it_overunderscan",
     "video_cap_pt_overscan": "pt_overunderscan",
-    "name": "monitor_name",
     "width": "h_active",
     "height": "v_active",
     "max_frl_rate": "new_frl_rate",

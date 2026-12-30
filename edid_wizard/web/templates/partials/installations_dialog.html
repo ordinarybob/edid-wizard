@@ -1,0 +1,54 @@
+<dialog id="installations-dialog" class="modal-dialog workspace-dialog installations-dialog" aria-labelledby="installations-dialog-title">
+    <div class="modal-header">
+        <h2 id="installations-dialog-title" class="modal-title">Saved installations</h2>
+        <button type="button" id="installations-dialog-close" class="modal-close" aria-label="Close installations">×</button>
+    </div>
+    <div class="modal-body installations-body">
+        <p class="guided-hint">Manage saved startup overrides independently of the open editor. Check the picture before keeping a trial.</p>
+        <p class="guided-hint">To inspect or clear a kept temporary override, open Display sources or Trial history in the bottom bar.</p>
+        <div class="guided-pick-row">
+            <label for="guided-recovery-select">Installation</label>
+            <select id="guided-recovery-select" disabled><option value="">Checking installations…</option></select>
+            <button type="button" class="mod-btn" id="guided-recovery-refresh">Refresh status</button>
+            <button type="button" class="mod-btn" id="guided-verify-polkit-btn" hidden>Verify with Polkit</button>
+        </div>
+        <p id="guided-recovery-notice" role="status"></p>
+        <div id="guided-recovery-details"></div>
+        <p id="guided-temp-override-note" class="guided-hint" hidden></p>
+        <div class="guided-actions">
+            <button type="button" class="mod-btn" id="guided-open-saved-btn" aria-describedby="guided-recovery-notice" disabled>Open saved copy offline</button>
+            <button type="button" class="mod-btn" id="guided-open-original-btn"
+                    aria-describedby="guided-recovery-notice" disabled
+                    title="The EDID saved before installation may already include an override.">Open pre-install copy offline</button>
+            <button type="button" class="mod-btn mod-btn-primary" id="guided-confirm-btn" aria-describedby="guided-recovery-notice" disabled>Keep installation</button>
+            <button type="button" class="mod-btn" id="guided-reload-btn" aria-describedby="guided-recovery-notice" disabled hidden>Retry service reload</button>
+            <button type="button" class="mod-btn" id="guided-mark-btn" aria-describedby="guided-recovery-notice" disabled>Mark for removal</button>
+            <button type="button" class="mod-btn" id="guided-revert-btn" aria-describedby="guided-recovery-notice" disabled>Remove installation</button>
+            <button type="button" class="mod-btn mod-btn-danger" id="guided-reset-all-btn" hidden>Reset all installations</button>
+        </div>
+        <details id="guided-reset-all-command" class="guided-command" hidden>
+            <summary>Preview resetting all installations in an administrator terminal</summary>
+            <code></code>
+            <p>Review every listed installation, then replace <samp>--dry-run</samp> with <samp>--review-sha256 DIGEST --confirm</samp> using the 64-character digest printed by the dry run.</p>
+        </details>
+        <fieldset id="guided-remove-group" hidden disabled>
+            <legend>Remove several systemd installations</legend>
+            <p id="guided-remove-group-help">Choose 2 to 16 saved installations, including disconnected displays.
+                Check an installation to mark it for removal in this tab. Review it here or combine it with edits in Drafts.
+                Removal stops future loading. Active displays and existing backups stay unchanged.</p>
+            <div id="guided-remove-group-list"></div>
+            <details id="guided-remove-group-command" class="guided-command" hidden>
+                <summary>Preview these removals in an administrator terminal</summary>
+                <code></code>
+                <p>Review every installation. To remove the same set, replace <samp>--dry-run</samp>
+                    with <samp>--review-sha256 DIGEST --confirm</samp> using the 64-character review digest printed by that preview for <samp>DIGEST</samp>.</p>
+            </details>
+            <div class="guided-actions">
+                <button type="button" class="mod-btn" id="guided-remove-group-review"
+                        aria-describedby="guided-remove-group-help guided-remove-group-notice" disabled>Review removal</button>
+                <button type="button" class="mod-btn" id="guided-remove-group-clear" disabled>Clear selection</button>
+                <span id="guided-remove-group-notice" class="guided-hint" role="status"></span>
+            </div>
+        </fieldset>
+    </div>
+</dialog>

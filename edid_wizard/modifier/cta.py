@@ -112,11 +112,11 @@ def set_hdr_static(
     data[2] = _apply_bit(data[2], 1, metadata_type1)
     peak, average, low = max_luminance_cd_m2, max_frame_avg_luminance_cd_m2, min_luminance_cd_m2
     if clear_max and peak is not None:
-        raise ValueError("Cannot set and clear max_luminance_cd_m2 in the same call")
+        raise ValueError("Cannot set and clear Peak luminance in the same call")
     if clear_avg and average is not None:
-        raise ValueError("Cannot set and clear max_frame_avg_luminance_cd_m2 in the same call")
+        raise ValueError("Cannot set and clear Frame-average peak luminance in the same call")
     if clear_min and low is not None:
-        raise ValueError("Cannot set and clear min_luminance_cd_m2 in the same call")
+        raise ValueError("Cannot set and clear Minimum luminance in the same call")
     if luminance_codes is not None:
         if any(v is not None for v in (peak, average, low)) or clear_max or clear_avg or clear_min:
             raise ValueError("Use either luminance codes or physical HDR luminance values/clear options")
@@ -141,27 +141,34 @@ def set_hdr_static(
     if peak is not None:
         hi_lum = _decode_max_lum(255)
         try:
-            _number("max_luminance_cd_m2", peak, 50, hi_lum)
+            _number("Peak luminance", peak, 50, hi_lum)
         except ValueError as exc:
             raise ValueError(
-                f"max_luminance_cd_m2 must be 50–{hi_lum:.2f} cd/m² (exact ceiling {hi_lum}), got {peak}"
+                f"Peak luminance must be 50–{hi_lum:.2f} cd/m² (exact ceiling {hi_lum}), got {peak}"
             ) from exc
         data[3:4] = bytes([_encode_max_lum(peak)])
     if average is not None:
-        _number("max_frame_avg_luminance_cd_m2", average, 50, _decode_max_lum(255))
+        hi_lum = _decode_max_lum(255)
+        try:
+            _number("Frame-average peak luminance", average, 50, hi_lum)
+        except ValueError as exc:
+            raise ValueError(
+                f"Frame-average peak luminance must be 50–{hi_lum:.2f} cd/m² "
+                f"(exact ceiling {hi_lum}), got {average}"
+            ) from exc
         # CTA-861-I §7.5.13 permits each optional field to be unspecified.
         if len(data) == 3:
             data.append(0)
         data[4:5] = bytes([_encode_max_lum(average)])
     if low is not None:
         if len(data) < 4 or not data[3]:
-            raise ValueError("min_luminance_cd_m2 requires max_luminance_cd_m2")
+            raise ValueError("Minimum luminance requires Peak luminance")
         # §7.5.13 defines the reference as the decoded byte, even when all three
         # requests arrive in one call. This keeps joint and sequential edits equal.
         reference = _decode_max_lum(data[3])
         if type(low) not in (int, float) or not 0 < low <= reference / 100:
             raise ValueError(
-                f"min_luminance_cd_m2 must be positive and at most {reference / 100:.4g} cd/m² "
+                f"Minimum luminance must be positive and at most {reference / 100:.4g} cd/m² "
                 f"for the encoded peak of {reference:g} cd/m² (code {data[3]})"
             )
         if len(data) == 4:

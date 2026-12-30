@@ -10,40 +10,63 @@
                     data-mode="expert" aria-pressed="false"
                     title="Switch to the full Expert editor">Expert</button>
         </div>
-        <select id="connector-select" aria-label="Display connector" disabled>
-            <option value="">Loading connectors…</option>
-        </select>
-        <button type="button" id="read-btn" disabled title="Read the EDID from the selected connector">Read</button>
-        <button type="button" id="refresh-btn" title="Refresh connectors and read their display names">Identify displays</button>
-        <button type="button" id="display-sources-btn" aria-haspopup="dialog" disabled>Display sources</button>
-        <button type="button" id="file-label" title="Open an EDID file or model profile for offline editing">Open file</button>
-        <input type="file" id="file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe,.json" hidden>
-        <button type="button" id="recover-file-btn" title="Review a missing checksum, repeated copies or speaker allocation repairs offline">Recover file</button>
-        <input type="file" id="recover-file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe" hidden>
-        <button type="button" id="wizards-btn">Wizards</button>
+        <div id="header-source-controls" class="header-source-controls">
+            <select id="connector-select" aria-label="Display connector" disabled>
+                <option value="">Loading connectors…</option>
+            </select>
+            <button type="button" id="read-btn" disabled title="Read the EDID from the selected connector">Read display</button>
+            <button type="button" id="refresh-btn" title="Refresh connectors and read their display names">Identify displays</button>
+        </div>
     </div>
     <div id="header-right">
         <div class="mod-actions header-actions" id="mod-actions" data-section="actions" hidden>
             <button type="button" class="mod-btn mod-btn-primary" id="mod-preview-btn"
-                    title="Compare the proposed bytes to the loaded EDID">Preview</button>
+                    title="Compare proposed changes with the loaded EDID">Review changes</button>
             <button type="button" class="mod-btn mod-btn-success" id="mod-apply-btn"
-                    title="Review pending edits and apply them in this browser">Apply</button>
-            <button type="button" class="mod-btn" id="mod-export-btn"
-                    title="Review and save a file without writing to the display">Export</button>
+                    title="Review pending edits and apply them to working edits">Apply</button>
             <button type="button" class="mod-btn mod-btn-write" id="mod-persist-btn" disabled
                     title="Check how this connector can load an override on Linux">Install</button>
             <button type="button" class="mod-btn mod-btn-secondary" id="mod-reset-btn"
-                    title="Discard edits and restore the original bytes in this browser">Reset</button>
+                    title="Discard edits and restore the opened EDID in this tab">Reset</button>
+            <span id="mod-actions-reason" class="header-action-reason" hidden></span>
         </div>
-        <button id="record-btn" type="button" aria-pressed="false"
-                title="Record actions and checkbox states locally. Excludes typed values, display identifiers and EDID bytes.">Record</button>
-        <button id="record-download-btn" type="button" hidden>Save log</button>
-        <button id="settings-btn" type="button">Settings</button>
-        <button id="drafts-btn" type="button" disabled aria-haspopup="dialog">Drafts (0)</button>
-        <button id="history-btn" type="button" disabled>History</button>
-        <button id="cancel-all-btn" type="button" hidden disabled aria-haspopup="dialog"
-                title="Discard this tab’s edits, drafts and removal marks">Cancel all</button>
-        <button id="stop-server-btn" type="button" title="Stop the local EDID Wizard server">Stop server</button>
+        <details class="header-menu" id="header-file-menu">
+            <summary class="header-menu-trigger">File</summary>
+            <div class="header-menu-panel">
+                <button type="button" class="header-menu-item" id="file-label"
+                        title="Open an EDID file or model profile for offline editing">Open file</button>
+                <input type="file" id="file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe,.json" hidden>
+                <button type="button" class="header-menu-item" id="recover-file-btn"
+                        title="Review a missing checksum, repeated copies or speaker allocation repairs offline">Recover file</button>
+                <input type="file" id="recover-file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe" hidden>
+                <button type="button" class="header-menu-item" id="save-original-btn" hidden aria-haspopup="dialog"
+                        title="Save the original EDID without any edits">Save original</button>
+                <button type="button" class="header-menu-item" id="review-file-btn" hidden aria-haspopup="dialog"
+                        title="Compare a complete EDID with a new read of this display">Review file for display</button>
+                <button type="button" class="header-menu-item" id="display-sources-btn" aria-haspopup="dialog" disabled>Display sources</button>
+                <button type="button" class="header-menu-item" id="mod-export-btn" disabled
+                        title="Review and save a file without writing to the display">Export file</button>
+            </div>
+        </details>
+        <details class="header-menu" id="header-more-menu">
+            <summary class="header-menu-trigger">More</summary>
+            <div class="header-menu-panel">
+                <button type="button" class="header-menu-item" id="drafts-btn" disabled aria-haspopup="dialog">Saved copies (0)</button>
+                <button type="button" class="header-menu-item" id="multi-display-btn" disabled aria-haspopup="dialog">Multi-display actions…</button>
+                <button class="header-menu-item" id="history-btn" type="button" disabled>History</button>
+                <button type="button" class="header-menu-item" id="wizards-btn">Guided tasks</button>
+                <button class="header-menu-item" id="settings-btn" type="button">Settings</button>
+                <hr class="header-menu-sep">
+                <button type="button" class="header-menu-item" id="record-btn" aria-pressed="false"
+                        title="Record actions and checkbox states locally. Excludes typed values, display identifiers and EDID bytes.">Record action log</button>
+                <button type="button" class="header-menu-item" id="record-download-btn" hidden>Save action log</button>
+                <hr class="header-menu-sep">
+                <button type="button" class="header-menu-item menu-item-danger" id="cancel-all-btn" hidden disabled aria-haspopup="dialog"
+                        title="Discard this tab’s edits, saved copies and removal marks">Clear all tab work</button>
+                <button type="button" class="header-menu-item menu-item-danger" id="stop-server-btn"
+                        title="Stop the local EDID Wizard server">Stop server</button>
+            </div>
+        </details>
     </div>
 </header>
 <p id="model-profile-source" role="note" hidden></p>

@@ -113,7 +113,7 @@ def test_hdr_average_cannot_replace_the_peak_for_a_minimum():
     source = edid(cta("e3 06 04 01"))
     average = op("set_hdr_static", max_frame_avg_luminance_cd_m2=400)
     minimum = op("set_hdr_static", min_luminance_cd_m2=0.32)
-    with pytest.raises(ValueError, match="Operation 2: min_luminance_cd_m2 requires max_luminance_cd_m2"):
+    with pytest.raises(ValueError, match="Operation 2: Minimum luminance requires Peak luminance"):
         edit_document(source, [average, minimum])
     peak = op("set_hdr_static", max_luminance_cd_m2=800)
     result = edit_document(source, [average, peak, minimum])

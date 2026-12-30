@@ -77,6 +77,8 @@ def test_authenticated_page_serves_each_local_resource_once(page, client):
 def test_page_distinguishes_editor_actions_and_device_operations(page):
     elements = page.elements
     for name in ("guided-home", "guided-read-btn", "persist-status-bar", "mode-toggle",
+                 "guided-inline-panel", "guided-delivery-bar", "installations-dialog",
+                 "guided-trial-reason", "wiz-live", "wiz-download-draft",
                  "mod-preview-btn", "mod-export-btn", "mod-apply-btn", "mod-reset-btn"):
         assert name in elements
     for name in ("guided-confirm-btn", "mod-write-btn", "mod-persist-btn"):
@@ -139,7 +141,7 @@ def test_native_file_open_and_bounded_history_controls_have_distinct_roles(page)
     for picker, action in (("file-input", "file-label"), ("guided-file-input", "guided-open-btn")):
         assert "hidden" in page.elements[picker] and page.elements[picker]["type"] == "file"
         assert ("button", page.elements[action]) in page.tags
-    for name in ("history-drawer", "modal-root"):
+    for name in ("history-drawer", "modal-root", "installations-dialog"):
         panel = page.elements[name]
         assert ("dialog", panel) in page.tags
         assert "open" not in panel and panel["aria-labelledby"] in page.elements

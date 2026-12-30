@@ -10,6 +10,7 @@ body.quick-fix-mode #main {
 #signal-strip {
     grid-column: 1 / -1;
     grid-row: 2;
+    position: relative;
     min-width: 0;
     max-width: 100%;
 }
@@ -20,18 +21,10 @@ body.quick-fix-mode #main {
     grid-row: 3;
 }
 
-#header #stop-server-btn {
-    background: transparent;
-}
-#header #stop-server-btn:enabled:hover {
-    color: var(--error);
-    border-color: var(--error);
-}
-
 .signal-strip {
     background: var(--bg-secondary);
     border-bottom: 1px solid var(--border);
-    padding: .42rem clamp(.65rem, 1.5vw, 1.25rem);
+    padding: .28rem clamp(.6rem, 1.4vw, 1.2rem);
     overflow-wrap: anywhere;
 }
 .signal-strip :focus-visible {
@@ -59,32 +52,42 @@ body.quick-fix-mode #main {
 .signal-summary-text {
     flex: 1 1 12rem;
     min-width: 0;
-    font-size: .82rem;
+    font-size: .76rem;
     font-family: var(--mono);
     color: var(--text-primary);
-    line-height: 1.35;
+    line-height: 1.25;
     overflow-wrap: anywhere;
 }
 
 .signal-strip-actions {
     display: flex;
     align-items: center;
-    gap: .4rem;
+    gap: .35rem;
     flex-wrap: wrap;
     margin-left: auto;
 }
 
 .signal-btn {
-    min-height: 1.9rem;
-    padding: .25rem .6rem;
-    font-size: .78rem;
+    min-height: 1.65rem;
+    padding: .18rem .5rem;
+    font-size: .75rem;
     white-space: nowrap;
 }
 
 .signal-details-panel {
-    margin-top: .5rem;
-    padding-top: .5rem;
-    border-top: 1px solid var(--border);
+    position: absolute;
+    top: 100%;
+    right: clamp(.65rem, 1.5vw, 1.25rem);
+    width: min(44rem, 94vw);
+    max-height: 60dvh;
+    overflow: auto;
+    z-index: 60;
+    margin-top: 2px;
+    padding: .65rem;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: .45rem;
+    box-shadow: 0 8px 28px var(--shadow-elev);
     min-width: 0;
 }
 
