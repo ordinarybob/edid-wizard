@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.1
+
+### AMD live-test fix, Ubuntu dracut detection and 10-second recovery boot menus
+
+- **Fixed live EDID tests on AMD GPUs.** Live override trials and rollbacks now trigger an `amdgpu` display reprobe so modern Linux kernels immediately pick up and revert temporary overrides instead of timing out on cached EDID data.
+- **Fixed firmware installs on newer Ubuntu releases using `dracut`.** Systems that ship a `dracut` compatibility wrapper at `update-initramfs` (such as Ubuntu 25.10 and 26.10) now select `dracut` automatically instead of failing on a missing `initramfs-tools` setup.
+- **Enforced a 10-second recovery boot menu floor across bootloaders.** GRUB, `systemd-boot` (including UKI), Limine, and rEFInd now raise boot menu timeouts shorter than 10 seconds to 10 seconds while keeping longer timeouts and indefinite waits untouched (fixing rEFInd's immediate-boot vs. indefinite-wait handling and tightening Limine detection).
+- **Packaging, label, and documentation cleanup.** Included the sealed Arch `PKGBUILD` in `SHA256SUMS`, aligned the minimum Flask requirement to 3.0 across native packages, and refreshed remaining UI labels and guides.
+
 ## 0.6.0
 
 ### Redesigned web editor, clearer validation and CLI ergonomics
