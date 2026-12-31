@@ -1225,13 +1225,21 @@ class TestBoosterIsFirmwareFileRegistered:
 class TestE4InitramfsFixes:
     def test_e4_6_sbin_resolution_in_probe_and_regenerate(self, tmp_path: Path) -> None:
         image = tmp_path / "initrd.img-6.8.0-45-generic"
+        fake_sbin = tmp_path / "sbin" / "update-initramfs"
+        fake_sbin.parent.mkdir(parents=True, exist_ok=True)
+        fake_sbin.write_text("#!/bin/sh\nexec mkinitramfs \"$@\"\n", encoding="utf-8")
+        hook_fn = tmp_path / "hook-functions"
+        hook_fn.write_text("# initramfs-tools hook-functions\n", encoding="utf-8")
         backend = UpdateInitramfsBackend(hooks_dir=str(tmp_path / "hooks"))
         assert backend.bind_images((image,))
-        with patch.object(images._subproc, "find_executable", return_value="/usr/sbin/update-initramfs"):
+        with (
+            patch.object(images._subproc, "find_executable", return_value=str(fake_sbin)),
+            patch.object(UpdateInitramfsBackend, "_HOOK_FUNCTIONS", hook_fn),
+        ):
             assert UpdateInitramfsBackend.probe() is True
             with patch.object(images, "_run", return_value=_completed(0)) as mock_run:
                 backend.regenerate()
-        assert mock_run.call_args.args[0][0] == "/usr/sbin/update-initramfs"
+        assert mock_run.call_args.args[0][0] == str(fake_sbin)
 
     def test_e4_16_dracut_opensuse_debian_and_pop_os_update_initramfs(self, tmp_path: Path) -> None:
         # openSUSE and Debian/Ubuntu dracut image names.
