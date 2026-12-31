@@ -686,13 +686,27 @@ class DracutBackend(_FileHookBackend):
 
 class UpdateInitramfsBackend(_FileHookBackend):
     _executable = True
+    _HOOK_FUNCTIONS = Path("/usr/share/initramfs-tools/hook-functions")
 
     def __init__(self, *, hooks_dir: str = "/etc/initramfs-tools/hooks") -> None:
         self._hooks_dir = Path(hooks_dir).resolve()
 
     @classmethod
     def probe(cls) -> bool:
-        return _subproc.find_executable("update-initramfs") is not None
+        binary = _subproc.find_executable("update-initramfs")
+        if binary is None:
+            return False
+        bin_path = Path(binary)
+        try:
+            if bin_path.is_file():
+                head = bin_path.read_bytes()[:4096].decode("utf-8", errors="replace")
+                if re.search(r"\bdracut\b", head) and not re.search(r"\bmkinitramfs\b", head):
+                    return False
+                if not cls._HOOK_FUNCTIONS.is_file():
+                    return False
+        except OSError:
+            pass
+        return True
 
     def _bind_targets(self, targets: tuple[BootTarget, ...]) -> bool:
         self._reset_binding()

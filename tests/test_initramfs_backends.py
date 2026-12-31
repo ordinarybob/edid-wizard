@@ -111,9 +111,41 @@ class TestDracutRegisterFirmware:
 
 
 class TestUpdateInitramfsBackend:
-    def test_probe_present(self) -> None:
-        with patch("edid_wizard._subprocess.find_executable", return_value="/usr/sbin/update-initramfs"):
+    def test_probe_present(self, tmp_path: Path) -> None:
+        wrapper = tmp_path / "update-initramfs"
+        wrapper.write_text("#!/bin/sh\nexec mkinitramfs \"$@\"\n", encoding="utf-8")
+        hook_fn = tmp_path / "hook-functions"
+        hook_fn.write_text("# initramfs-tools hook-functions\n", encoding="utf-8")
+        with (
+            patch("edid_wizard._subprocess.find_executable", return_value=str(wrapper)),
+            patch.object(UpdateInitramfsBackend, "_HOOK_FUNCTIONS", hook_fn),
+        ):
             assert UpdateInitramfsBackend.probe() is True
+
+    def test_probe_rejects_dracut_compat_wrapper(self, tmp_path: Path) -> None:
+        wrapper = tmp_path / "update-initramfs"
+        wrapper.write_text(
+            "#!/bin/sh\n# Taken from initramfs-tools and adapted for dracut\n"
+            "dracut --force \"$initramfs\" \"$version\"\n",
+            encoding="utf-8",
+        )
+        hook_fn = tmp_path / "hook-functions"
+        hook_fn.write_text("# present\n", encoding="utf-8")
+        with (
+            patch("edid_wizard._subprocess.find_executable", return_value=str(wrapper)),
+            patch.object(UpdateInitramfsBackend, "_HOOK_FUNCTIONS", hook_fn),
+        ):
+            assert UpdateInitramfsBackend.probe() is False
+
+    def test_probe_rejects_missing_hook_functions(self, tmp_path: Path) -> None:
+        wrapper = tmp_path / "update-initramfs"
+        wrapper.write_text("#!/bin/sh\nexec mkinitramfs \"$@\"\n", encoding="utf-8")
+        missing = tmp_path / "missing-hook-functions"
+        with (
+            patch("edid_wizard._subprocess.find_executable", return_value=str(wrapper)),
+            patch.object(UpdateInitramfsBackend, "_HOOK_FUNCTIONS", missing),
+        ):
+            assert UpdateInitramfsBackend.probe() is False
 
     def test_regenerate_invokes_selected_kernel(self, tmp_path: Path) -> None:
         backend = UpdateInitramfsBackend(hooks_dir=str(tmp_path / "hooks"))

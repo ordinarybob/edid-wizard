@@ -1243,6 +1243,49 @@ class _Endpoint:
             self.scanned_status = identity
         finally:
             os.close(fd)
+        self._trigger_amdgpu_hotplug()
+
+    def _trigger_amdgpu_hotplug(self) -> bool:
+        """Ask amdgpu DC to re-read DDC/edid_override via its sibling trigger_hotplug node."""
+        trigger_path = self.path.with_name("trigger_hotplug")
+        try:
+            info = trigger_path.lstat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        if _connector_driver(self.connector, drm_base=self.drm_base) != "amdgpu":
+            return False
+        if _node(self.path) != self.identity:
+            raise ValueError(f"The override endpoint changed for {self.connector}")
+        flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(trigger_path, flags)
+        except OSError as exc:
+            logger.debug("Cannot open %s for amdgpu hotplug re-detect: %s", trigger_path, exc)
+            return False
+        try:
+            if _identity(os.fstat(fd)) != _identity(info):
+                raise ValueError(f"The DRM trigger_hotplug endpoint changed for {self.connector}")
+            # amdgpu_dm_debugfs.c:parse_write_buffer_into_params copies 42 bytes from user buf
+            # regardless of write(2) count; keep 48 mapped bytes behind the 2-byte view.
+            backed = b"1\n" + (b"\x00" * 46)
+            try:
+                written = os.write(fd, memoryview(backed)[:2])
+            except OSError as exc:
+                if exc.errno in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EACCES, errno.EPERM):
+                    logger.debug(
+                        "Skipping amdgpu trigger_hotplug on %s (%s); relying on status detect",
+                        self.connector,
+                        exc,
+                    )
+                    return False
+                raise
+            if written != 2:
+                raise OSError(errno.EIO, "Short DRM trigger_hotplug write", str(trigger_path))
+            return True
+        finally:
+            os.close(fd)
 
     def _observed(self, *, cleared: bool, allow_empty: bool = False) -> bytes | None:
         """Linux 6.1 can clear the DRM property along with the override."""

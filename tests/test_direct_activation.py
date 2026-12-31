@@ -1290,3 +1290,115 @@ def test_empty_edid_does_not_authorize_an_initial_write(live):
         device.apply(activate=True)
     assert not isinstance(error.value, system._EmptyEdid)
     assert not device.commands and not live.notices
+
+
+def _bind_driver(device: Device, driver_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.name == "posix":
+        drv_dir = device.drm / "card0" / "device"
+        drv_dir.mkdir(parents=True, exist_ok=True)
+        link = drv_dir / "driver"
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(f"/sys/bus/pci/drivers/{driver_name}")
+    else:
+        monkeypatch.setattr(system, "_connector_driver", lambda _conn, **_kw: driver_name)
+
+
+def test_amdgpu_triggers_hotplug_on_apply_and_restore(tmp_path, monkeypatch, lg_g4_raw):
+    device = Device(tmp_path, lg_g4_raw)
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(system, "_DEFAULT_BACKUP_DIR", str(device.backup))
+    monkeypatch.setattr(system, "_REPROBE_TIMEOUT", 0)
+    if os.name != "posix":
+        monkeypatch.setattr(system, "_lock", lambda fd: None)
+    monkeypatch.setattr(system, "_write_once", device.program)
+    _bind_driver(device, "amdgpu", monkeypatch)
+
+    force = device.node(DP).with_name("force")
+    force.write_bytes(b"unspecified\n")
+    trigger = device.node(DP).with_name("trigger_hotplug")
+    trigger.write_bytes(b"")
+
+    status_writes: list[bytes] = []
+    trigger_writes: list[bytes] = []
+    real_write = os.write
+
+    def intercept_write(fd, data):
+        st = os.fstat(fd)
+        if os.path.samestat(st, (device.drm / DP / "status").stat()):
+            # Simulate amdgpu_dm: status "detect" alone does NOT refresh drm/.../edid.
+            status_writes.append(bytes(data))
+            return len(data)
+        if os.path.samestat(st, trigger.stat()):
+            payload = bytes(data)
+            trigger_writes.append(payload)
+            if payload == b"1\n":
+                (device.drm / DP / "edid").write_bytes(device.node(DP).read_bytes() or device.original)
+            return len(data)
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", intercept_write)
+
+    snapshot = device.apply(activate=True, expected_original=device.original)
+    assert (device.drm / DP / "edid").read_bytes() == device.candidate
+    assert status_writes == [b"detect\n"]
+    assert trigger_writes == [b"1\n"]
+
+    saved = system.load_override_snapshot(snapshot.backup_path)
+    system.restore_override(saved, confirm=True, **device.options)
+    assert (device.drm / DP / "edid").read_bytes() == device.original
+    assert device.node(DP).read_bytes() == b""
+    assert status_writes == [b"detect\n", b"detect\n"]
+    assert trigger_writes == [b"1\n", b"1\n"]
+
+
+def test_non_amdgpu_skips_trigger_hotplug(live, monkeypatch):
+    _bind_driver(live.device, "i915", monkeypatch)
+    trigger = live.device.node(DP).with_name("trigger_hotplug")
+    trigger.write_bytes(b"")
+    trigger_writes: list[bytes] = []
+    prev_write = os.write
+
+    def intercept_write(fd, data):
+        if os.path.samestat(os.fstat(fd), trigger.stat()):
+            trigger_writes.append(bytes(data))
+            return len(data)
+        return prev_write(fd, data)
+
+    monkeypatch.setattr(os, "write", intercept_write)
+    live.device.apply(activate=True, expected_original=live.device.original)
+    assert live.notices == [DP]
+    assert trigger_writes == []
+
+
+def test_amdgpu_trigger_hotplug_einval_falls_back(live, monkeypatch):
+    import errno
+
+    _bind_driver(live.device, "amdgpu", monkeypatch)
+    trigger = live.device.node(DP).with_name("trigger_hotplug")
+    trigger.write_bytes(b"")
+    prev_write = os.write
+
+    def intercept_write(fd, data):
+        if os.path.samestat(os.fstat(fd), trigger.stat()):
+            raise OSError(errno.EINVAL, "MST end device")
+        return prev_write(fd, data)
+
+    monkeypatch.setattr(os, "write", intercept_write)
+    snapshot = live.device.apply(activate=True, expected_original=live.device.original)
+    assert snapshot.activate
+    assert live.active.read_bytes() == live.device.candidate
+    assert live.notices == [DP]
+
+
+def test_amdgpu_trigger_hotplug_refuses_symlink(live, monkeypatch, tmp_path):
+    if os.name != "posix":
+        pytest.skip("symlink test requires POSIX")
+    _bind_driver(live.device, "amdgpu", monkeypatch)
+    target = tmp_path / "decoy"
+    target.write_bytes(b"")
+    trigger = live.device.node(DP).with_name("trigger_hotplug")
+    trigger.symlink_to(target)
+    live.device.apply(activate=True, expected_original=live.device.original)
+    assert target.read_bytes() == b""
+    assert live.notices == [DP]
