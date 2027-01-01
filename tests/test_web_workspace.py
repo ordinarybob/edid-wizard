@@ -135,8 +135,8 @@ def test_first_read_and_field_ownership(display_page):
     assert dlg.locator('[data-field="dsc_frl_rate"]').input_value() == "8"
     page.keyboard.press("Escape")
     page.locator(".ew-dialog").wait_for(state="detached")
-    assert page.locator("#mod-write-btn").is_disabled()
-    assert page.locator("#mod-persist-btn").is_disabled()
+    assert page.locator("#mod-write-btn").is_enabled()
+    assert "Experimental" in page.locator("#mod-actions-reason").inner_text()
     assert not screen.bodies("/api/write")
 
 
@@ -695,7 +695,8 @@ def test_complete_file_draft_keeps_only_matching_extension_origins(display_page,
     page.locator("#diff-apply-btn", has_text="Keep as offline draft").click()
     page.locator("#drafts-btn", has_text="Saved copies (1)").wait_for(state="attached")
     assert page.evaluate("EDIDWIZ.workspace.snapshot().data.blockOrigins") == [None, None, 3]
-    assert page.locator("#mod-write-btn").is_disabled() and page.locator("#mod-persist-btn").is_disabled()
+    assert page.locator("#mod-write-btn").is_enabled()
+    assert "Experimental" in page.locator("#mod-actions-reason").inner_text()
     _open_menu_item(page, "#header-file-menu", "#mod-export-btn")
     page.locator("#export-download").wait_for()
     assert page.locator("#export-download").is_disabled()
@@ -969,8 +970,8 @@ def test_explicit_draft_only_and_no_write_when_exceeding_source(display_page):
     assert screen.bodies("/api/export")[0]["draft"] is True
     assert download.value.suggested_filename == "edid-draft.bin"
     assert download.value.path().read_bytes().hex() == screen.bodies("/api/export")[0]["edid_hex"]
-    assert page.locator("#mod-write-btn").is_disabled()
-    assert page.locator("#mod-persist-btn").is_disabled()
+    assert page.locator("#mod-write-btn").is_enabled()
+    assert "Experimental" in page.locator("#mod-actions-reason").inner_text()
     assert not screen.bodies("/api/write")
 
 

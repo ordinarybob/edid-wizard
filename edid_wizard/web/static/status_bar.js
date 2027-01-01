@@ -31,6 +31,8 @@
     let trialSyncError = "";
     let lastTrialKey = "";
     let lastMarksNotice = "";
+    let polkitVerifiedList = false;
+    const polkitVerifiedConnectors = new Set();
 
     const isStopped = () => serverStopped || Boolean(document.body?.classList?.contains("server-stopped"));
 
@@ -217,10 +219,15 @@
             if (trialSyncError) parts.push(trialSyncError);
             parts.push(strings?.trials_unknown?.body || "Could not verify whether a display trial is active. Use Recheck trials in the bottom bar to retry.");
         } else if (label === "access_limited") {
-            const accessNote = Array.isArray(status?.access_notes) && status.access_notes.length
-                ? status.access_notes.join(" ") : "";
-            if (accessNote) parts.push(accessNote);
-            if (strings?.access_limited?.body) parts.push(strings.access_limited.body);
+            const polkitReady = Boolean(workspace().getCapabilities?.()?.polkit_available === true);
+            if (!status?.installation_id && polkitReady) {
+                parts.push("Administrator verification is needed to inspect saved installations. Choose Verify with Polkit under Installations, or continue directly to test or install.");
+            } else {
+                const accessNote = Array.isArray(status?.access_notes) && status.access_notes.length
+                    ? status.access_notes.join(" ") : "";
+                if (accessNote) parts.push(accessNote);
+                if (strings?.access_limited?.body) parts.push(strings.access_limited.body);
+            }
         } else if (label === "mismatch_needs_investigation" && status?.issues?.length) {
             parts.push(status.issues.join(" "));
         } else if (label === "service_reload_pending") {
@@ -243,7 +250,7 @@
             (Array.isArray(status?.reboot_witnesses) && status.reboot_witnesses.length)) {
             parts.push("Recent automatic recovery event recorded; open Installations for details.");
         }
-        if (unavailable) {
+        if (unavailable && !(label === "access_limited" && unavailableStatus === 403)) {
             parts.push("Installations check failed: " + unavailable);
         }
         const body = parts.filter(Boolean).join(" ");
@@ -274,6 +281,7 @@
         byId("status-persisted").textContent = summary.installation;
         byId("status-active").textContent = summary.live;
         root.dataset.stateLabel = summary.label;
+        root.dataset.polkitReady = workspace().getCapabilities?.()?.polkit_available === true ? "true" : "false";
         const headline = strings?.[summary.label]?.headline || fallbackHeadlines[summary.label] || "Display status";
         byId("status-summary-headline").textContent = revalidating ? headline + " · Refreshing…" : headline;
         byId("status-summary-body").textContent = summary.body;
@@ -343,6 +351,7 @@
                 }
                 discovered = result.connectors;
                 if (epoch === generation && !isStopped()) {
+                    polkitVerifiedList = true;
                     owners = Array.from(new Set(discovered)).sort();
                     unavailable = "";
                     unavailableStatus = 0;
@@ -360,6 +369,7 @@
                 });
                 verifiedStatus = validateStatusPayload(status, target);
                 if (epoch === generation && !isStopped()) {
+                    polkitVerifiedConnectors.add(target);
                     records.set(target, verifiedStatus);
                     if ((verifiedStatus.transaction_pending || verifiedStatus.service_reload_id ||
                         verifiedStatus.installation_id) && !owners.includes(target)) {
@@ -430,7 +440,7 @@
         marksChanged();
     }
 
-    function refresh() {
+    function refresh({passive = false} = {}) {
         if (isStopped()) return Promise.resolve(false);
         deferredVisibilityRefresh = false;
         const epoch = ++generation;
@@ -455,13 +465,20 @@
                 });
                 if (epoch !== generation || isStopped()) return false;
                 if (result?.list_error) {
-                    problem = typeof result.list_error === "string"
-                        ? result.list_error
-                        : "Could not check saved installations.";
-                    problemCode = Number.isInteger(result.list_status) ? result.list_status : 0;
-                    names = Array.isArray(result.connectors) && result.connectors.length && result.connectors.every(validConnector)
-                        ? result.connectors
-                        : owners;
+                    const errCode = Number.isInteger(result.list_status) ? result.list_status : 0;
+                    if (passive && errCode === 403 && polkitVerifiedList) {
+                        names = owners;
+                        problem = "";
+                        problemCode = 0;
+                    } else {
+                        problem = typeof result.list_error === "string"
+                            ? result.list_error
+                            : "Could not check saved installations.";
+                        problemCode = errCode;
+                        names = Array.isArray(result.connectors) && result.connectors.length && result.connectors.every(validConnector)
+                            ? result.connectors
+                            : owners;
+                    }
                 } else {
                     if (!Array.isArray(result?.connectors) || !result.connectors.every(validConnector)) {
                         throw new Error("Invalid installation list.");
@@ -470,17 +487,48 @@
                 }
                 const statusMap = result?.statuses && typeof result.statuses === "object" ? result.statuses : {};
                 for (const name of names) {
-                    latest.set(name, validateStatusEntry(statusMap[name], name));
+                    const incoming = validateStatusEntry(statusMap[name], name);
+                    const prior = records.get(name);
+                    if (passive && polkitVerifiedConnectors.has(name) && prior && !prior.error && !isAccessLimited(prior) &&
+                        (incoming.error || isAccessLimited(incoming))) {
+                        latest.set(name, prior);
+                    } else {
+                        latest.set(name, incoming);
+                    }
                 }
                 if (connector && !latest.has(connector)) {
-                    latest.set(connector, validateStatusEntry(statusMap[connector], connector));
+                    const incoming = validateStatusEntry(statusMap[connector], connector);
+                    const prior = records.get(connector);
+                    if (passive && polkitVerifiedConnectors.has(connector) && prior && !prior.error && !isAccessLimited(prior) &&
+                        (incoming.error || isAccessLimited(incoming))) {
+                        latest.set(connector, prior);
+                    } else {
+                        latest.set(connector, incoming);
+                    }
                 }
             } catch (error) {
                 if (epoch !== generation || isStopped()) return false;
-                names = owners;
-                problem = error?.message || "Could not check saved installations.";
-                problemCode = error?.status || 0;
-                if (connector) latest.set(connector, {connector, error: problem});
+                if (passive && error?.status === 403 && polkitVerifiedList) {
+                    names = owners;
+                    problem = "";
+                    problemCode = 0;
+                    for (const name of names) {
+                        const prior = records.get(name);
+                        if (prior) latest.set(name, prior);
+                    }
+                } else {
+                    names = owners;
+                    problem = error?.message || "Could not check saved installations.";
+                    problemCode = error?.status || 0;
+                    if (connector) {
+                        const prior = records.get(connector);
+                        if (passive && polkitVerifiedConnectors.has(connector) && prior && !prior.error && !isAccessLimited(prior)) {
+                            latest.set(connector, prior);
+                        } else {
+                            latest.set(connector, {connector, error: problem});
+                        }
+                    }
+                }
             }
             if (epoch !== generation || isStopped()) return false;
             const selected = connector ? latest.get(connector) : null;
@@ -582,7 +630,7 @@
         if (!deferredVisibilityRefresh || isStopped() || fetching) return;
         if (isVisibilityRefreshDeferred()) return;
         deferredVisibilityRefresh = false;
-        refresh();
+        refresh({passive: true});
     }
 
     function onDialogClose(event) {
@@ -597,7 +645,7 @@
         }
         const elapsed = Date.now() - lastRefreshAt;
         if (elapsed >= 1500) {
-            refresh();
+            refresh({passive: true});
             return;
         }
         if (visibilityDebounceTimer !== null) return;
@@ -608,7 +656,7 @@
                 deferredVisibilityRefresh = true;
                 return;
             }
-            if (Date.now() - lastRefreshAt >= 1500) refresh();
+            if (Date.now() - lastRefreshAt >= 1500) refresh({passive: true});
         }, 1500 - elapsed);
     }
 
@@ -649,6 +697,9 @@
             if (trialStateKey(next) === lastTrialKey) return;
             applyTrialState(next);
             refresh();
+        });
+        document.addEventListener("edid-capabilities-change", () => {
+            if (!isStopped()) render();
         });
         document.addEventListener("visibilitychange", onVisibilityChange);
         document.addEventListener("close", onDialogClose, true);

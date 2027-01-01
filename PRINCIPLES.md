@@ -18,7 +18,7 @@ Protect the prior state. Save recoverable originals before changing overrides or
 
 ## 5. Bandwidth Validation
 
-Check timing and link limits. For new HDMI timings, check the uncompressed 8-bit signal budget (including audio overhead derived from the EDID's declared audio blocks) and 4:2:0-only modes when explicitly declared. Documented HDMI 2.1 VIC minimum-FRL pairs and advertised DSC 1.2 fits are classified as `trial_confirmable` (rejected on normal export and still blocked on live activation in 0.6.0 until supervised-trial override confirmation is wired). Avoid assuming a compression ratio, higher bit depth or unsupported hardware feature. A known original compressed mode does not prove other modes will fit. [Editing and standards](STANDARDS.md) describes the scope.
+Check timing and link limits. For new HDMI timings, check the uncompressed 8-bit signal budget (including audio overhead derived from the EDID's declared audio blocks) and 4:2:0-only modes when explicitly declared. Documented HDMI 2.1 VIC minimum-FRL pairs and advertised DSC 1.2 fits are classified as `trial_confirmable` (blocked under strict default checks, and allowed for live testing, export, or installation only with explicit experimental confirmation under the normal timed trial and recovery failsafes). Avoid assuming a compression ratio, higher bit depth or unsupported hardware feature. A known original compressed mode does not prove other modes will fit. [Editing and standards](STANDARDS.md) describes the scope.
 
 ## 6. Defense in Depth
 

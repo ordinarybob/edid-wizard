@@ -42,6 +42,13 @@
     };
     const isAccessLimited = record =>
         Boolean(record && (record.state_label === "access_limited" || record.verification_access_limited === true));
+    const isPolkitReady = () => Boolean(
+        (typeof w().getCapabilities === "function" ? w().getCapabilities() : null)?.polkit_available === true
+    );
+    const polkitCanCheckFor = record => Boolean(
+        isPolkitReady() && isAccessLimited(record) && !record.installation_id &&
+        !record.transaction_pending && !record.service_reload_id
+    );
     const validDigest = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 
     function adminCliName() {
@@ -199,8 +206,16 @@
         }
         if (w().hasPending()) return "Open Review changes to apply pending edits before testing or installing.";
         if (!snapshot.data.review.changed) return "Change a setting to enable testing and installation.";
-        if (!snapshot.data.review.can_activate && !(installation && replacementFor(snapshot))) {
-            return snapshot.data.review.activation_errors.join(" ") ||
+        const canActivate = Boolean(
+            snapshot.data.review.can_activate ||
+            (snapshot.data.review.can_experimental_activate && !snapshot.data.review.replacement_id) ||
+            (installation && replacementFor(snapshot))
+        );
+        if (!canActivate) {
+            const errs = snapshot.data.review.hard_blocking_errors?.length
+                ? snapshot.data.review.hard_blocking_errors
+                : snapshot.data.review.activation_errors;
+            return errs.join(" ") ||
                 "These changes cannot be used on the original display.";
         }
         if (installation) {
@@ -220,7 +235,9 @@
             if (record.pending_confirmation) {
                 return "Open Installations → Keep installation or Remove installation before installing again.";
             }
-            if (!record?.installation_id && record?.issues?.length) return record.issues.join(" ");
+            if (!record?.installation_id && record?.issues?.length && !polkitCanCheckFor(record)) {
+                return record.issues.join(" ");
+            }
         }
         return "";
     }
@@ -343,7 +360,8 @@
 
         const inspected = owner && status().status(owner);
         const checkPort = owner && w().readyForDevice() && inspected?.issues?.length &&
-            !inspected.installation_id && !inspected.service_reload_id ? owner : "";
+            !inspected.installation_id && !inspected.service_reload_id &&
+            !polkitCanCheckFor(inspected) ? owner : "";
         const priorHelp = get("guided-owner-help");
         if ((priorHelp?.dataset.connector || "") !== checkPort) {
             priorHelp?.remove();
@@ -604,7 +622,7 @@
         }
         if (options && Object.hasOwn(descriptions, options.method)) {
             const {review, previousId} = options;
-            if (!review?.valid_export) {
+            if (!review?.valid_export && !(options.allow_experimental && review?.can_experimental_activate)) {
                 details.append(element(
                     "p",
                     "Terminal install commands are withheld because this copy did not pass full export validation " +
@@ -615,9 +633,10 @@
                 return details;
             }
             if (!validDigest(review.sha256)) return details;
-            const modeFlags = options.grace ? " --grace" :
+            const modeFlags = (options.grace ? " --grace" :
                 options.oneshot ? " --oneshot" :
-                    " --no-grace" + (options.allow_untested ? " --allow-untested" : "");
+                    " --no-grace" + (options.allow_untested ? " --allow-untested" : "")) +
+                (options.allow_experimental ? " --allow-experimental" : "");
             const step1Cmd = "sudo " + cli + " persist " + connector + " edid-modified.bin --method " +
                 options.method + modeFlags + " --dry-run";
             const step2Cmd = "sudo " + cli + " persist " + connector + " edid-modified.bin --method " +
@@ -1368,10 +1387,39 @@
             form.append(element("p", polkitNoteText, "guided-hint"));
         }
 
+        const isExperimental = Boolean(
+            reference.data.review.can_experimental_activate &&
+            !reference.data.review.can_activate &&
+            !reference.data.review.replacement_id
+        );
+        let expBox = null;
+        if (isExperimental) {
+            const expWrap = element("div", null, "workspace-warning");
+            expWrap.append(element("strong", "Experimental hardware settings"));
+            const expList = element("ul", null, "guided-paths");
+            for (const item of Array.isArray(reference.data.review.experimental_issues)
+                ? reference.data.review.experimental_issues : []) {
+                const text = String((item && typeof item === "object" ? item.message : item) ?? "").trim();
+                if (text) expList.append(element("li", text));
+            }
+            expWrap.append(expList);
+            const expLabel = element("label");
+            expBox = element("input");
+            expBox.type = "checkbox";
+            expBox.id = "persist-allow-experimental";
+            expLabel.append(
+                expBox,
+                element("span", " I understand these settings exceed standard EDID safety limits and want to continue with automatic recovery."),
+            );
+            expWrap.append(expLabel);
+            form.append(expWrap);
+        }
+
         const checkRow = element("div", null, "guided-actions");
         const checkBtn = element("button", "Check installation", "mod-btn mod-btn-primary");
         checkBtn.type = "button";
         checkBtn.id = "persist-check";
+        checkBtn.disabled = Boolean(isExperimental);
         checkRow.append(checkBtn);
         form.append(checkRow);
 
@@ -1482,6 +1530,9 @@
             if (mode.value === "permanent" && !liveTested && untestedBox.checked) {
                 selected.allow_untested = true;
             }
+            if (isExperimental && expBox?.checked) {
+                selected.allow_experimental = true;
+            }
             return selected;
         }
 
@@ -1504,7 +1555,7 @@
             }
             checkingPlan = false;
             currentPlan = null;
-            checkBtn.disabled = false;
+            checkBtn.disabled = Boolean(isExperimental && !expBox?.checked);
             checkBtn.textContent = "Check installation";
             setConfirmDisabled(true);
             previewBox.replaceChildren();
@@ -1640,6 +1691,9 @@
                 const plan = await post("/api/persist", {...packet, ...options, connector, dry_run: true}, localAbort.signal);
                 if (myEpoch !== planEpoch || localAbort.signal.aborted) return;
                 await assertCurrent(reference, packet, previous);
+                if (isAccessLimited(previous) && !previous.installation_id && plan.previous_installation_id) {
+                    throw new Error("An existing installation was found on this display. Open Installations → Verify with Polkit to review or replace it.");
+                }
                 if (plan.previous_installation_id !== previous.installation_id) {
                     await status().refresh();
                     throw new Error("The saved installation changed. Refresh its status and try again.");
@@ -1761,7 +1815,7 @@
                 if (planAbort === localAbort) planAbort = null;
                 if (myEpoch === planEpoch) {
                     checkingPlan = false;
-                    checkBtn.disabled = false;
+                    checkBtn.disabled = Boolean(isExperimental && !expBox?.checked);
                     checkBtn.textContent = "Check installation";
                 }
             }
@@ -1783,6 +1837,11 @@
         untestedBox.addEventListener("change", () => {
             clearPlan("Settings changed. Click Check installation to preview the updated plan.");
         });
+        expBox?.addEventListener("change", () => {
+            clearPlan(expBox.checked
+                ? "Confirmation recorded. Click Check installation to preview."
+                : "Confirm the experimental hardware warning above before checking or installing.");
+        });
         checkBtn.addEventListener("click", () => {
             runPlanCheck();
         });
@@ -1790,9 +1849,11 @@
         explain();
         previewBox.append(element(
             "p",
-            caps?.is_root === true
-                ? "Checking installation plan…"
-                : "Choose a method and recovery option, then click Check installation. Checking makes no system changes.",
+            isExperimental
+                ? "Confirm the experimental hardware warning above, then click Check installation."
+                : caps?.is_root === true
+                    ? "Checking installation plan…"
+                    : "Choose a method and recovery option, then click Check installation. Checking makes no system changes.",
             "guided-hint",
         ));
 
@@ -1809,7 +1870,7 @@
                 disabled: true,
             }],
         });
-        if (caps?.is_root === true) {
+        if (caps?.is_root === true && !isExperimental) {
             runPlanCheck();
         }
         const choice = await dialogPromise;

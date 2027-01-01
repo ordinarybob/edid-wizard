@@ -79,7 +79,10 @@ def apply_locked(record: Installation, tx: Transaction) -> bool:
             raise ConfirmGateError("Pending one-shot does not match the installation and boot")
 
     baseline = record.baseline()
-    validate_connector_candidate(connector, baseline, candidate)
+    if record.experimental:
+        validate_connector_candidate(connector, baseline, candidate, allow_experimental=True)
+    else:
+        validate_connector_candidate(connector, baseline, candidate)
     observed = override_status(connector)
     actual, prior = observed.original, observed.override
     if not observed.connected:

@@ -56,6 +56,7 @@
 #persist-status-bar[data-state-label="persisted_pending_reboot"] #status-cell-summary,
 #persist-status-bar[data-state-label="service_reload_pending"] #status-cell-summary,
 #persist-status-bar[data-state-label="reload_pending"] #status-cell-summary { border-left-color: var(--warning); }
+#persist-status-bar[data-state-label="access_limited"][data-polkit-ready="true"] #status-cell-summary { border-left-color: var(--accent); }
 #persist-status-bar[data-state-label="active_matches_persisted"] #status-cell-summary,
 #persist-status-bar[data-state-label="active"] #status-cell-summary { border-left-color: var(--success); }
 #status-manage-btn { align-self: center; min-height: 1.9rem; padding: .24rem .6rem; font-size: .76rem; white-space: nowrap; }

@@ -138,6 +138,7 @@ def _publish_local(record: Installation, tx: Transaction, python: str) -> None:
 def prepare_record(
     connector: str, data: bytes, method: str, roots: Paths, *, grace: bool, oneshot: bool,
     expected_original: bytes | None, expected_previous_installation_id: str | None = None,
+    allow_experimental: bool = False,
 ) -> tuple[Installation, Installation | None, DisplayBaseline, str]:
     """Read and validate ownership, original EDID and boot prerequisites without writing anything.
 
@@ -160,7 +161,12 @@ def prepare_record(
                 f"sudo edid-wizard unpersist {connector} --confirm before changing methods, "
                 "directories or trial mode"
             )
-    baseline = validate_baseline(connector, data, expected_original, previous, method=method, grace=grace)
+    if allow_experimental:
+        baseline = validate_baseline(
+            connector, data, expected_original, previous, method=method, grace=grace, allow_experimental=True,
+        )
+    else:
+        baseline = validate_baseline(connector, data, expected_original, previous, method=method, grace=grace)
     record = Installation(
         connector, method, roots, digest(data), digest(baseline.original), grace=grace, oneshot=oneshot,
         systemd_udev=method == "udev" and _paths.uses_systemd_udev(),
@@ -170,6 +176,7 @@ def prepare_record(
         installed_at=_utc_timestamp(),
         display_name=_safe_display_name(data),
         summary=_install_summary(method, grace=grace, oneshot=oneshot),
+        experimental=allow_experimental,
     )
     # A confirmed one-shot uses the 91 rule. Its ordinary successor uses 90.
     # The shared helper and dispatcher must still have exactly the same paths.
@@ -197,9 +204,15 @@ def _check_display(
     # live state with the actual slot, never the saved fallback for recovery.
     if record.method == "firmware":
         check_firmware_selector(record.connector)
-    current = validate_baseline(
-        record.connector, candidate, baseline.active, previous, method=record.method, grace=False,
-    )
+    if record.experimental:
+        current = validate_baseline(
+            record.connector, candidate, baseline.active, previous, method=record.method, grace=False,
+            allow_experimental=True,
+        )
+    else:
+        current = validate_baseline(
+            record.connector, candidate, baseline.active, previous, method=record.method, grace=False,
+        )
     if current != baseline:
         raise ConfirmGateError(f"The active override changed for {record.connector}")
 
@@ -217,6 +230,7 @@ def install(
     expected_original: bytes | None, oneshot: bool = False, bootloader: BootloaderBackend | None = None,
     initramfs: InitramfsBackend | None = None, expected_previous_installation_id: str | None = None,
     reviewed_firmware: str | None = None, require_firmware_mapping: bool = False,
+    allow_experimental: bool = False,
 ) -> InstallResult:
     from . import detect_lockdown_mode, probe_debugfs_writable, require_root
 
@@ -236,9 +250,16 @@ def install(
             )
 
     with connector_lock(connector, roots):
-        record, previous, baseline, python = prepare_record(
-            connector, data, method, roots, grace=grace, oneshot=oneshot, expected_original=expected_original,
-            expected_previous_installation_id=expected_previous_installation_id,
+        record, previous, baseline, python = (
+            prepare_record(
+                connector, data, method, roots, grace=grace, oneshot=oneshot, expected_original=expected_original,
+                expected_previous_installation_id=expected_previous_installation_id, allow_experimental=True,
+            )
+            if allow_experimental
+            else prepare_record(
+                connector, data, method, roots, grace=grace, oneshot=oneshot, expected_original=expected_original,
+                expected_previous_installation_id=expected_previous_installation_id,
+            )
         )
         with _target(record, bootloader, initramfs) as target:
             if target:
@@ -404,6 +425,8 @@ class _GroupTarget:
 def _prepare_group(
     edits: Sequence[system.DisplayEdit], roots: Paths, previous_ids: dict[str, str],
     removals: tuple[tuple[str, str], ...],
+    *,
+    allow_experimental: bool = False,
 ) -> tuple[Transaction, list[_GroupTarget], list[Installation], str]:
     from . import preflight_install
 
@@ -426,9 +449,17 @@ def _prepare_group(
                 "firmware persistence is supported, or disable Secure Boot/lockdown."
             ) from exc
         identifier = previous_ids.get(name, "")
-        record, previous, baseline, python = prepare_record(
-            name, edit.candidate, "systemd", roots, grace=True, oneshot=False,
-            expected_original=edit.original, expected_previous_installation_id=identifier,
+        record, previous, baseline, python = (
+            prepare_record(
+                name, edit.candidate, "systemd", roots, grace=True, oneshot=False,
+                expected_original=edit.original, expected_previous_installation_id=identifier,
+                allow_experimental=True,
+            )
+            if allow_experimental
+            else prepare_record(
+                name, edit.candidate, "systemd", roots, grace=True, oneshot=False,
+                expected_original=edit.original, expected_previous_installation_id=identifier,
+            )
         )
         files = [*record.files, record.backup]
         if previous:
@@ -485,16 +516,20 @@ def _prepare_group(
 def preflight_group(
     edits: Sequence[system.DisplayEdit], *, previous_ids: Mapping[str, str] | None = None,
     removals: Sequence[tuple[str, str]] = (), roots: Paths | None = None,
+    allow_experimental: bool = False,
 ) -> str:
     """Review ordered installs, replacements and optional systemd removals together."""
     requested = tuple(edits)
     _, ids, removed = _group_request(requested, previous_ids, removals)
+    if allow_experimental:
+        return _prepare_group(requested, roots or Paths(), ids, removed, allow_experimental=True)[3]
     return _prepare_group(requested, roots or Paths(), ids, removed)[3]
 
 
 def install_group(
     edits: Sequence[system.DisplayEdit], *, confirm: bool = False, previous_ids: Mapping[str, str] | None = None,
     removals: Sequence[tuple[str, str]] = (), review_sha256: str | None = None, roots: Paths | None = None,
+    allow_experimental: bool = False,
 ) -> list[InstallResult]:
     """Commit systemd trials and removals together. Return only the independently recoverable trials."""
     from . import require_root
@@ -510,7 +545,11 @@ def install_group(
         raise ConfirmGateError("A valid group review SHA-256 is required for replacement or removal")
     roots = roots or Paths()
     with _group_locks(names, roots):
-        tx, prepared, retiring, current = _prepare_group(requested, roots, ids, removed)
+        tx, prepared, retiring, current = (
+            _prepare_group(requested, roots, ids, removed, allow_experimental=True)
+            if allow_experimental
+            else _prepare_group(requested, roots, ids, removed)
+        )
         if review_sha256 is not None and review_sha256 != current:
             raise ConfirmGateError("The reviewed group changed. Review the installations again.")
         for record in retiring:
@@ -711,7 +750,12 @@ def _restore_previous(
             target.preflight(replacing=True)
         # Driver or validation rules may have changed since the trial was armed.
         payload = bytes.fromhex(previous[str(record.primary[0])]["data"])
-        system.validate_connector_candidate(record.connector, bytes.fromhex(backup["original"]), payload)
+        if prior.experimental:
+            system.validate_connector_candidate(
+                record.connector, bytes.fromhex(backup["original"]), payload, allow_experimental=True,
+            )
+        else:
+            system.validate_connector_candidate(record.connector, bytes.fromhex(backup["original"]), payload)
         tx.check_owner()
         if prior.oneshot:
             tx.consume(record.primary[1])

@@ -879,7 +879,7 @@
                 (removals.length && names.length > 16) || new Set(names).size !== names.length ||
                 !sources.every(s => available.has(s.origin.connector) && !api.statusBar.isMarked(s.origin.connector) &&
                     s.data.review.changed &&
-                    (s.data.review.can_activate || s.data.review.replacement_id) &&
+                    (s.data.review.can_activate || s.data.review.can_experimental_activate || s.data.review.replacement_id) &&
                     current.some(d => s.key === d.key && s.revision === d.revision &&
                         s.data.review.replacement_id === d.data.review.replacement_id &&
                         s.origin.connector === d.origin.connector && s.original_hex === d.original_hex &&
@@ -931,14 +931,48 @@
             return owners;
         }
 
-        async function reviewBootGroup(sources, displays, content, removals = []) {
+        function experimentalWarning(content, reviews, checkboxId, onChange) {
+            const items = [];
+            const seen = new Set();
+            for (const review of reviews) {
+                if (!review?.can_experimental_activate || review?.can_activate || review?.replacement_id) continue;
+                for (const raw of Array.isArray(review.experimental_issues) ? review.experimental_issues : []) {
+                    const text = String((raw && typeof raw === "object" ? raw.message : raw) ?? "").trim();
+                    if (!text || seen.has(text)) continue;
+                    seen.add(text);
+                    items.push(text);
+                }
+            }
+            if (!items.length) return null;
+            const box = ui.node("div", null, "workspace-warning");
+            box.append(ui.node("strong", "Experimental hardware settings"));
+            const list = ui.node("ul", null, "guided-paths");
+            for (const text of items) list.append(ui.node("li", text));
+            box.append(list);
+            const label = ui.node("label", null, "workspace-draft-label");
+            const check = ui.node("input");
+            check.type = "checkbox";
+            check.id = checkboxId;
+            check.addEventListener("change", () => onChange(check.checked));
+            label.append(check, "I understand these settings exceed standard EDID safety limits and want to continue with automatic recovery.");
+            box.append(label);
+            content.append(box);
+            return {isApproved: () => check.checked, box: check};
+        }
+
+        async function reviewBootGroup(sources, displays, content, removals = [], allowExperimental = false) {
             const route = "/api/persist-group";
             checkGroup(sources, removals);
             const previous_ids = await bootOwners(sources, removals);
             const replacing = Object.keys(previous_ids).length > 0;
             const mixed = removals.length > 0;
+            const anyExp = Boolean(allowExperimental || sources.some(s =>
+                s.data.review.can_experimental_activate &&
+                !s.data.review.can_activate &&
+                !s.data.review.replacement_id));
             const payload = replacing ? {displays, previous_ids} : {displays};
             if (mixed) payload.removals = removals.map(({connector, installation_id}) => ({connector, installation_id}));
+            if (anyExp) payload.allow_experimental = true;
 
             function targetsFor(response, installed) {
                 const rows = response?.displays;
@@ -978,6 +1012,18 @@
                 throw new Error("The server did not return a valid installation review.");
             const approvals = [];
             const approved = () => approvals.every(box => box.checked);
+            if (anyExp && !allowExperimental) {
+                const expGate = experimentalWarning(
+                    content,
+                    sources.map(s => s.data.review),
+                    "group-boot-allow-experimental",
+                    () => {
+                        const btn = byId("confirm-group-boot");
+                        if (btn) btn.disabled = !approved();
+                    },
+                );
+                if (expGate) approvals.push(expGate.box);
+            }
             function approval(verb, connector, id, record = null) {
                 const label = ui.node("label", null, "workspace-draft-label");
                 const box = ui.node("input");
@@ -1147,7 +1193,13 @@
             checkGroup(sources, removals);
             const content = ui.node("div");
             const unsafePrior = sources.some(s => s.data.review.live_override?.replayable === false);
-            const direct = !removals.length && !unsafePrior && sources.every(s => s.data.review.can_activate);
+            const anyExp = sources.some(s =>
+                s.data.review.can_experimental_activate &&
+                !s.data.review.can_activate &&
+                !s.data.review.replacement_id);
+            const direct = !removals.length && !unsafePrior && sources.every(s =>
+                s.data.review.can_activate ||
+                (s.data.review.can_experimental_activate && !s.data.review.replacement_id));
             const durationSeconds = direct ? duration(content, 30) : null;
             const comparisons = ui.node("div");
             content.append(comparisons);
@@ -1161,11 +1213,25 @@
                 const block = ui.node("section", null, "trial-card");
                 block.append(ui.node("h3", displayLabel(connector, data)), ui.comparison(data, diff));
                 appendReviewWarnings(block, data);
-                if (!removals.length && data.review.can_activate) block.append(overrideReview(data.review));
+                if (!removals.length && (data.review.can_activate ||
+                    (data.review.can_experimental_activate && !data.review.replacement_id))) {
+                    block.append(overrideReview(data.review));
+                }
                 comparisons.append(block);
                 displays.push({connector, origin, original_hex, edid_hex, review_token});
             }
-            if (removals.length) return reviewBootGroup(sources, displays, comparisons, removals);
+            if (removals.length) return reviewBootGroup(sources, displays, comparisons, removals, false);
+            const expGate = anyExp ? experimentalWarning(
+                content,
+                sources.map(s => s.data.review),
+                "group-allow-experimental",
+                checked => {
+                    const writeBtn = byId("start-group-trial");
+                    const bootBtn = byId("check-group-boot");
+                    if (writeBtn) writeBtn.disabled = !direct || !checked;
+                    if (bootBtn) bootBtn.disabled = !checked;
+                },
+            ) : null;
             const choice = await ui.dialog({
                 title: `Review ${sources.length} displays`, wide: true,
                 message: direct ? "The trial requests one mode scan per display. Any screen may go blank. " +
@@ -1174,14 +1240,17 @@
                     unsafePrior ? "Check the existing overrides. A live trial requires a safe undo on every display." :
                     "An edit relies on a saved original. Only a next-boot replacement is available for this group.",
                 content, actions: [{label: "Cancel", value: null},
-                    {label: "Check next-boot trial", id: "check-group-boot", value: "boot"},
-                    {label: "Start group trial", id: "start-group-trial", value: "write", danger: true, disabled: !direct}],
+                    {label: "Check next-boot trial", id: "check-group-boot", value: "boot", disabled: Boolean(expGate)},
+                    {label: "Start group trial", id: "start-group-trial", value: "write", danger: true, disabled: !direct || Boolean(expGate)}],
             });
-            if (choice === "boot") return reviewBootGroup(sources, displays, comparisons);
+            if (expGate && !expGate.isApproved()) return;
+            if (choice === "boot") return reviewBootGroup(sources, displays, comparisons, [], Boolean(expGate));
             if (choice !== "write" || !direct) return;
             checkGroup(sources);
             try {
-                await mutation("/api/write-group", {displays, confirm: true, timeout_seconds: durationSeconds()}, sources);
+                const body = {displays, confirm: true, timeout_seconds: durationSeconds()};
+                if (expGate) body.allow_experimental = true;
+                await mutation("/api/write-group", body, sources);
             } catch (error) {
                 if (isPolkitCancelled(error)) {
                     showPolkitCancelled();
@@ -1216,6 +1285,18 @@
             appendReviewWarnings(content, data);
             content.append(overrideReview(data.review));
             const blocked = data.review.live_override?.replayable === false;
+            const isExp = Boolean(
+                data.review.can_experimental_activate && !data.review.can_activate && !data.review.replacement_id
+            );
+            const expGate = isExp ? experimentalWarning(
+                content,
+                [data.review],
+                "trial-allow-experimental",
+                checked => {
+                    const startBtn = byId("start-display-trial");
+                    if (startBtn) startBtn.disabled = blocked || !checked;
+                },
+            ) : null;
             const durationSeconds = blocked ? null : duration(content, 15);
             const choice = await ui.dialog({
                 title: `Test a live override on ${displayLabel(connector, data)}?`,
@@ -1223,13 +1304,15 @@
                     "another scan. Press F8 at any time during the test to undo immediately. " +
                     "An independent out-of-process watchdog automatically reverts the display if the timer expires or the app stops.",
                 content, wide: true, actions: [{label: "Cancel", value: null},
-                    {label: "Start trial", id: "start-display-trial", value: "write", danger: true, disabled: blocked}],
+                    {label: "Start trial", id: "start-display-trial", value: "write", danger: true, disabled: blocked || Boolean(expGate)}],
             });
-            if (choice !== "write" || blocked) return;
+            if (choice !== "write" || blocked || (expGate && !expGate.isApproved())) return;
             fresh(source);
             if (!readyForDevice() || hasPending()) throw new Error("The display changed. Read it again.");
             try {
-                await mutation("/api/write", {...payload, connector, confirm: true, timeout_seconds: durationSeconds()}, source);
+                const body = {...payload, connector, confirm: true, timeout_seconds: durationSeconds()};
+                if (expGate) body.allow_experimental = true;
+                await mutation("/api/write", body, source);
             } catch (error) {
                 if (isPolkitCancelled(error)) {
                     showPolkitCancelled();

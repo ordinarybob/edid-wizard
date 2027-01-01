@@ -7,9 +7,12 @@
     let inFlight = false;
     let queuedToken = null;
 
+    const revealManual = () => document.documentElement.classList.remove("auto-signin");
+
     async function signIn(rawToken) {
         const token = typeof rawToken === "string" ? rawToken.trim() : "";
         if (!token) {
+            revealManual();
             input.value = "";
             message.textContent = "Paste a launch token from your terminal launch link, or re-open EDID Wizard from your application menu.";
             if (!button.disabled) input.focus();
@@ -69,6 +72,7 @@
         } catch {
             message.textContent = "The local EDID Wizard server is not responding. Start EDID Wizard again.";
         }
+        revealManual();
         inFlight = false;
         button.disabled = false;
         if (queuedToken !== null) {
@@ -81,12 +85,21 @@
     }
 
     function exchange() {
-        if (!location.hash) return;
+        if (!location.hash) {
+            revealManual();
+            return;
+        }
         const values = new URLSearchParams(location.hash.slice(1)).getAll("token");
         history.replaceState(null, "", "/");
-        if (values.length !== 1) return;
+        if (values.length !== 1) {
+            revealManual();
+            return;
+        }
         const token = values[0].trim();
-        if (!token) return;
+        if (!token) {
+            revealManual();
+            return;
+        }
         if (inFlight) {
             queuedToken = token;
             return;

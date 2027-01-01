@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0
+
+### Opt-in experimental hardware probing, new Quick Fix tuning cards and desktop UX fixes
+
+- **Opt-in experimental hardware probing.** Default validation stays strict, and structural, identity, interface-type, and driver-size limits remain hard-blocked. Edits that push past a display's advertised refresh, clock, range, VRR, HDMI link, or blanking limits can now be tested on a live display, exported, or installed after explicit confirmation (`--allow-experimental` in the CLI, or a confirmation checkbox in live trial, export, and installation dialogs) — protected by the same 15-second live rollback, next-boot recovery, and 10-second boot menu failsafes.
+- **Two new Quick Fix cards for probing display and link limits.** Added **Push higher refresh rate** (reduced blanking timings, optional YCbCr 4:2:0, and optional range/VRR expansion) and **HDMI link & DSC tuning** (presets to lower FRL rate and force DSC or match HDMI 2.0 TMDS, plus direct FRL, TMDS, SCDC, and DSC controls), expanding Quick Fix to a 4×2 grid.
+- **Cleaner desktop launch and Polkit flow.** Fixed the brief sign-in screen flash when launching from the desktop icon, kept **Review installation** enabled when Polkit is ready even before protected files are inspected, replaced the bright orange status warning with a calm status notice when Polkit is ready, and kept verified installation status intact when switching browser tabs.
+
 ## 0.6.1
 
 ### AMD live-test fix, Ubuntu dracut detection and 10-second recovery boot menus

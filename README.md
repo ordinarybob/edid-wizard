@@ -5,7 +5,7 @@
   CLI + local web editor · CRU-compatible · reversible live tests &amp; boot recovery · never touches monitor EEPROM</p>
 
   <p>
-    <a href="https://github.com/ordinarybob/edid-wizard/releases/latest"><img src="https://img.shields.io/badge/release-v0.6.1-6cb6ff" alt="Release v0.6.1"></a>
+    <a href="https://github.com/ordinarybob/edid-wizard/releases/latest"><img src="https://img.shields.io/badge/release-v0.7.0-6cb6ff" alt="Release v0.7.0"></a>
     <img src="https://img.shields.io/badge/platform-Linux-3b82f6" alt="Platform Linux">
     <img src="https://img.shields.io/badge/python-3.10%2B-3776ab" alt="Python 3.10+">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="MIT License"></a>
@@ -43,7 +43,7 @@ See [Safety principles](PRINCIPLES.md) and [Troubleshooting](TROUBLESHOOTING.md)
 
 ## What it does
 
-- **Two modes, one engine:** **Quick fix** guides five common adjustments (refresh rate cap, VRR range, custom resolution, color depth, HDR). **Expert** exposes resolution lists, extensions, data blocks, individual fields, and byte-level diffs. The CLI and local web editor share the same parser, editor, and validator.
+- **Two modes, one engine:** **Quick fix** guides seven common adjustments (refresh rate cap, push higher refresh rate, VRR range, custom resolution, HDMI link & DSC tuning, color depth, HDR), with opt-in experimental confirmation when testing beyond a display's advertised limits. **Expert** exposes resolution lists, extensions, data blocks, individual fields, and byte-level diffs. The CLI and local web editor share the same parser, editor, and validator.
 - **Friendly CLI workflows:** Plain-English `status` and `inspect` summaries, interactive terminal confirmation for persistence and recovery commands (optional `--yes` alias for `--confirm`), structured `--json` output across data and action CLI subcommands (excluding `gui`, `grace-revert`, and internal hooks), quick-fix flags (`--cap-refresh` with nominal ±0.5 Hz matching or `--cap-refresh-strict` for exact Hz, `--vrr-goal`, `--limit-color-depth`), automatic placement and timing formula selection (`--target auto`, `--method auto`), and dedicated `convert`, `repair`, `backups`, and `rehearse-recovery` commands.
 - **Live negotiated signal readout:** Inspect active resolution, refresh rate, bit depth, color format, HDR, VRR, DSC, and link status in the web editor or with `edid-wizard signal`.
 - **One-click desktop workflow:** Launches straight into your browser from the desktop icon with **More → Stop server** and optional Polkit authentication (falling back cleanly to terminal `sudo` commands when unconfigured).
@@ -64,25 +64,25 @@ Prebuilt native packages (with CLI, desktop icon, and one-click Polkit authentic
 
 - **Debian / Ubuntu:**
   ```bash
-  sudo apt install ./edid-wizard_0.6.1-1_all.deb
+  sudo apt install ./edid-wizard_0.7.0-1_all.deb
   ```
 - **Fedora / RHEL:**
   ```bash
-  sudo dnf install ./edid-wizard-0.6.1-1.fc42.noarch.rpm
+  sudo dnf install ./edid-wizard-0.7.0-1.fc42.noarch.rpm
   ```
 - **openSUSE:**
   ```bash
-  sudo zypper install ./edid-wizard-0.6.1-1.fc42.noarch.rpm
+  sudo zypper install ./edid-wizard-0.7.0-1.fc42.noarch.rpm
   ```
 - **Fedora Silverblue / Kinoite / Bazzite (`rpm-ostree`):**
   ```bash
-  rpm-ostree install ./edid-wizard-0.6.1-1.fc42.noarch.rpm
+  rpm-ostree install ./edid-wizard-0.7.0-1.fc42.noarch.rpm
   ```
 - **Arch Linux:** download the pre-sealed `PKGBUILD` from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and run `makepkg -si` (from a repository checkout, seal checksums with `packaging/seal-arch.py` first).
 - **SteamOS / Steam Deck:** install into `/var/opt/edid-wizard` using `--method systemd` or `--method udev` so overrides survive OS updates without disabling `steamos-readonly` — see [SteamOS safe mode](INSTALL.md#steamos-and-steam-deck-safe-mode).
 - **From source or Python wheel:**
   ```bash
-  python -m pip install "./edid_wizard-0.6.1-py3-none-any.whl[gui]"
+  python -m pip install "./edid_wizard-0.7.0-py3-none-any.whl[gui]"
   ```
 
 Omit `[gui]` if you only want the command-line tool. For manual root-owned `/opt/edid-wizard` installation or Polkit setup from a wheel, see [Installation](INSTALL.md).

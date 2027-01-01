@@ -635,7 +635,7 @@ class TestGuidedControls:
         page.set_viewport_size({"width": 1366, "height": 768})
         page.locator("#guided-read-btn").click()
         cards = page.locator("#guided-home [data-wizard-id]")
-        assert cards.count() == 5
+        assert cards.count() == 7
         for card in cards.all():
             card.click()
             page.locator("#guided-inline-panel").wait_for(state="visible")

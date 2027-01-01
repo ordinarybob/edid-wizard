@@ -162,6 +162,7 @@ def test_quick_fix_and_expert_mode_controls(page):
         assert ("button", control) in page.tags
     assert {attrs["data-wizard-id"] for tag, attrs in page.tags if tag == "button" and "data-wizard-id" in attrs} == {
         "cap_refresh", "fix-vrr-range", "custom-resolution", "limit-color-depth", "fix-hdr",
+        "push-refresh", "hdmi-link-dsc",
     }
 
 

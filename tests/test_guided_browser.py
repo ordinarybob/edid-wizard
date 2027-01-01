@@ -112,7 +112,7 @@ def test_sources_stepper_and_failed_read_cannot_reuse_an_old_target(display_page
     assert p.locator("#guided-source-section").is_visible()
     assert p.locator("#guided-tasks-section").is_visible()
     assert p.locator("#guided-delivery-bar").is_visible()
-    assert p.locator("#guided-tasks-section [data-wizard-id]:disabled").count() == 5
+    assert p.locator("#guided-tasks-section [data-wizard-id]:disabled").count() == 7
     for btn_id in ("trial", "persist", "export", "preview", "reset"):
         assert p.locator(f"#guided-{btn_id}-btn").is_disabled()
     p.locator("#guided-read-btn").click()
@@ -120,7 +120,10 @@ def test_sources_stepper_and_failed_read_cannot_reuse_an_old_target(display_page
     first_task = p.locator("#guided-tasks-section [data-wizard-id]:not(:disabled)").first
     assert first_task.evaluate("el => el === document.activeElement")
     assert PORT in p.locator("#guided-source").inner_text()
-    for task in ("cap_refresh", "fix-vrr-range", "custom-resolution", "limit-color-depth", "fix-hdr"):
+    for task in (
+        "cap_refresh", "fix-vrr-range", "custom-resolution", "limit-color-depth", "fix-hdr",
+        "push-refresh", "hdmi-link-dsc",
+    ):
         p.locator(f'[data-wizard-id="{task}"]').click()
         p.locator("#guided-inline-panel").wait_for(state="visible")
         assert p.locator("#guided-inline-error").is_hidden()
@@ -1044,7 +1047,8 @@ def test_restricted_installation_files_do_not_look_absent(display_page):  # noqa
     }
     model.read()
     _status(p, "access_limited")
-    assert "administrator" in p.locator("#status-summary-body").inner_text()
+    summary_body = p.locator("#status-summary-body").inner_text()
+    assert "Polkit" in summary_body and "sudo" in summary_body
     assert p.locator("#status-persisted").inner_text() == "Unavailable"
     assert p.locator("#status-active").inner_text() == "Matches browser copy"
     assert p.locator("#guided-confirm-btn").is_disabled()
@@ -1744,3 +1748,97 @@ def test_identify_preserves_connected_unreadable_and_selection(display_page):  #
     labels = p.locator("#guided-connector-select option").all_text_contents()
     assert labels[0].startswith(PORT) and "connected · EDID unavailable" in labels[0]
     assert labels[1] == f"{ALT} · disconnected"
+
+
+def test_polkit_ready_access_limited_allows_review_and_preserves_verified_on_visibility(display_page):  # noqa: F811
+    model, p = display_page, display_page.page
+    model.capabilities = {
+        "is_root": False,
+        "polkit_available": True,
+        "polkit_reason": "ready",
+        "polkit_detail": "",
+        "uses_systemd_udev": True,
+        "lockdown_mode": None,
+        "default_method": "systemd",
+        "persist_methods": {
+            "firmware": {"available": True, "reason": ""},
+            "systemd": {"available": True, "reason": ""},
+            "udev": {"available": True, "reason": ""},
+        },
+        "host_environment": None,
+        "secure_boot": None,
+    }
+    model.replies["/api/capabilities"] = lambda _body: model.capabilities
+    model.replies[INSTALLATIONS_STATUS] = _installations_reply(
+        model, connectors=[], list_error="Permission denied", list_status=403,
+    )
+    model.status[PORT] = {
+        "state_label": "access_limited",
+        "verification_access_limited": True,
+        "issues": ["Backup or system verification needs administrator access."],
+        "effective_hex": DISPLAY.hex(),
+    }
+    p.reload()
+    _edit(model, expect_ready=False)
+    _status(p, "access_limited")
+    assert p.locator("#persist-status-bar").get_attribute("data-polkit-ready") == "true"
+    summary_body = p.locator("#status-summary-body").inner_text()
+    assert "Administrator verification is needed to inspect saved installations." in summary_body
+    assert "Installations check failed:" not in summary_body
+    assert p.locator("#guided-persist-btn").is_enabled()
+    assert p.locator("#mod-persist-btn").is_enabled()
+    assert p.locator("#guided-owner-help").count() == 0
+
+    # Verify with Polkit finds an existing installation, and a passive visibilitychange keeps it.
+    verified_rec = _record(
+        connector=PORT, pending_confirmation=False, apply_verified=True,
+        state_label="active_matches_persisted", verification_access_limited=False,
+        issues=[],
+    )
+    model.replies["/api/installations/verify"] = lambda _body: {"connectors": [PORT]}
+    model.replies[STATUS] = lambda body: {"connector": body["connector"], **verified_rec}
+    p.locator("#status-manage-btn").click()
+    p.locator("#guided-verify-polkit-btn:enabled").click()
+    p.locator(f'#guided-recovery-select option[value="{PORT}"]').wait_for(state="attached")
+    p.locator("#installations-dialog-close").click()
+    p.evaluate("EDIDWIZ.statusBar.refresh({passive: true})")
+    p.wait_for_timeout(150)
+    assert p.evaluate("EDIDWIZ.statusBar.owners()") == [PORT]
+    assert p.evaluate("EDIDWIZ.statusBar.problem()") == ""
+
+
+def test_push_refresh_and_hdmi_link_dsc_experimental_confirmation(display_page):  # noqa: F811
+    model, p = display_page, display_page.page
+    model.read()
+    # 1. Push higher refresh rate to 165 Hz (exceeds default display range / timing bounds).
+    p.locator('[data-wizard-id="push-refresh"]').click()
+    p.locator("#guided-inline-panel").wait_for(state="visible")
+    p.locator("#wiz-push-hz").fill("165")
+    p.locator("#guided-inline-apply:enabled").wait_for()
+    p.locator("#guided-inline-apply").click()
+    p.locator("#guided-inline-panel").wait_for(state="hidden")
+    # Experimental settings stay enabled for Test on display with confirmation checkbox.
+    assert p.locator("#guided-trial-btn").is_enabled()
+    p.locator("#guided-trial-btn").click()
+    p.locator("#trial-allow-experimental").wait_for(state="visible")
+    assert p.locator("#start-display-trial").is_disabled()
+    p.locator("#trial-allow-experimental").check()
+    assert p.locator("#start-display-trial").is_enabled()
+    model.replies["/api/write"] = lambda body: {
+        "trial_id": "t1", "connector": body["connector"], "state": "active",
+        "timeout_seconds": 15, "remaining_seconds": 15,
+    }
+    p.locator("#start-display-trial").click()
+    p.wait_for_timeout(100)
+    writes = model.bodies("/api/write")
+    assert writes and writes[-1].get("allow_experimental") is True
+    p.evaluate("EDIDWIZ.trials?.close?.()")
+
+    # 2. HDMI link & DSC card opens and applies a Force DSC preset.
+    p.locator('[data-wizard-id="hdmi-link-dsc"]').click()
+    p.locator("#guided-inline-panel").wait_for(state="visible")
+    p.get_by_role("button", name="Force DSC 24 Gbit/s (FRL 3)").click()
+    p.locator("#guided-inline-apply:enabled").wait_for()
+    p.locator("#guided-inline-apply").click()
+    p.locator("#guided-inline-panel").wait_for(state="hidden")
+    assert p.evaluate("EDIDWIZ.workspace.snapshot().data.review.changed") is True

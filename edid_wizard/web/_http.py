@@ -700,12 +700,19 @@ class Reviews:
         with self._lock:
             self._group_plans.pop(supplied, None)
 
-    def device_edits(self, entries: list[dict[str, Any]]) -> list[system.DisplayEdit]:
+    def device_edits(
+        self, entries: list[dict[str, Any]], *, allow_experimental: bool = False,
+    ) -> list[system.DisplayEdit]:
         edits = []
         for delivery in self.check_many(entries):
             if delivery.connector is None:
                 raise ValueError("Read the intended display before starting a trial")
-            system.validate_connector_candidate(delivery.connector, delivery.original, delivery.candidate)
+            if allow_experimental:
+                system.validate_connector_candidate(
+                    delivery.connector, delivery.original, delivery.candidate, allow_experimental=True,
+                )
+            else:
+                system.validate_connector_candidate(delivery.connector, delivery.original, delivery.candidate)
             # None means only an empty slot was authorized. An existing
             # override must still match the server-held review digest, then
             # the exact bytes are checked again under the transaction lock.

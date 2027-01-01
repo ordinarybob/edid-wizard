@@ -390,15 +390,13 @@ def test_inflated_compression_is_only_an_offline_draft(display_page):
     record.get_by_label("Edit section…", exact=True).select_option(label="Maximum DSC chunk")
     set_field(page, "chunk_kb", 49)
     message = review(page)
-    assert "Display use blocked" in message and "DSC chunk limit" in message
+    assert "Experimental hardware settings" in message and "DSC chunk limit" in message
     accept(page, draft=True)
     assert current(page) != DISPLAY
     # The binding still identifies the monitor for its status and recovery actions.
     assert page.evaluate("EDIDWIZ.workspace.readyForDevice()")
-    assert page.locator("#mod-write-btn").is_disabled()
-    assert "DSC chunk limit" in page.locator("#mod-write-reason").inner_text()
-    reason = page.evaluate("EDIDWIZ.workspace.delivery().then(()=>'allowed',error=>error.message)")
-    assert "DSC chunk limit" in reason
+    assert page.locator("#mod-write-btn").is_enabled()
+    assert "Experimental" in page.locator("#mod-actions-reason").inner_text()
     assert not display_page.bodies("/api/write")
 
 

@@ -1195,6 +1195,7 @@ def invoke_validate_delivery_helper(
     active_hex: str,
     candidate_hex: str,
     *,
+    allow_experimental: bool = False,
     timeout: float = 30.0,
     helper_path: str | None = None,
     pkexec_path: str | None = None,
@@ -1203,9 +1204,14 @@ def invoke_validate_delivery_helper(
     validate_connector(connector)
     if not isinstance(active_hex, str) or not isinstance(candidate_hex, str):
         raise ValueError("active_hex and candidate_hex must be hex strings.")
+    payload: dict[str, Any] = {
+        "connector": connector, "active_hex": active_hex, "candidate_hex": candidate_hex,
+    }
+    if allow_experimental:
+        payload["allow_experimental"] = True
     return invoke_live_recovery_helper(
         "validate_delivery",
-        {"connector": connector, "active_hex": active_hex, "candidate_hex": candidate_hex},
+        payload,
         timeout=timeout,
         helper_path=helper_path,
         pkexec_path=pkexec_path,
@@ -1469,6 +1475,7 @@ class PolkitLiveTrialSession:
         *,
         session_uid: int | None = None,
         session_env: dict[str, str] | None = None,
+        allow_experimental: bool = False,
     ) -> dict[str, Any]:
         """Start a live trial in the root helper and wait until the display change is pending."""
         if self._started:
@@ -1483,6 +1490,8 @@ class PolkitLiveTrialSession:
             raise ValueError("timeout_seconds must be an integer from 1 through 120.")
 
         payload: dict[str, Any] = {"edits": edits, "timeout_seconds": timeout_seconds}
+        if allow_experimental:
+            payload["allow_experimental"] = True
         if session_uid is not None:
             if type(session_uid) is not int or session_uid <= 0:
                 raise ValueError("session_uid must be a positive integer.")

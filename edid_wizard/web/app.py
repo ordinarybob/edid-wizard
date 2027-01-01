@@ -768,22 +768,26 @@ def create_app() -> Flask:
         )
         if model_profile:
             review["can_activate"] = False
+            review["can_experimental_activate"] = False
+            review["requires_experimental_override"] = False
             review["ok_for_supervised_trial"] = False
             review["activation_errors"] = [
                 "A model profile opens offline. Read the intended display before applying any change.",
                 *review["activation_errors"],
             ]
-        if connector and review["can_activate"]:
+        if connector and (review["can_activate"] or review["can_experimental_activate"]):
             # File export remains available even if this card cannot take the override.
             try:
                 system.validate_driver_capacity(connector, edid.raw)
             except (OSError, ValueError) as exc:
+                msg = str(exc) if isinstance(exc, ValueError) else "Cannot check the display driver's EDID limit."
                 review["can_activate"] = False
+                review["can_experimental_activate"] = False
+                review["requires_experimental_override"] = False
                 review["ok_for_supervised_trial"] = False
-                review["activation_errors"] = [
-                    str(exc) if isinstance(exc, ValueError) else "Cannot check the display driver's EDID limit."
-                ]
-        elif connector and review["changed"] and review["can_draft"]:
+                review["activation_errors"] = [msg]
+                review["hard_blocking_errors"] = list(dict.fromkeys([*review["hard_blocking_errors"], msg]))
+        if connector and not review["can_activate"] and review["changed"] and review["can_draft"]:
             # Keep direct trials and exports tied to this exact read. An
             # independently verified replacement is a separate action.
             try:
@@ -804,7 +808,7 @@ def create_app() -> Flask:
             if replacement:
                 review["replacement_id"] = replacement
         prior = None
-        if connector and review["can_activate"]:
+        if connector and (review["can_activate"] or review["can_experimental_activate"]):
             # A read-only editor may lack debugfs access. Such a review
             # permits a live trial only if the locked slot proves empty.
             try:
@@ -1363,7 +1367,10 @@ def create_app() -> Flask:
 
     @app.post("/api/export")
     def api_export() -> Response:
-        data = body(*DELIVERY, optional=("format", "draft", "default_extensions", "template_extensions"))
+        data = body(
+            *DELIVERY,
+            optional=("format", "draft", "default_extensions", "template_extensions", "allow_experimental"),
+        )
         delivery = reviews.check(data)
         fmt, draft = data.get("format", "bin"), flag(data, "draft")
         if "template_extensions" in data:
@@ -1393,36 +1400,53 @@ def create_app() -> Flask:
             if draft:
                 validate_draft(delivery.candidate, edited_from=delivery.original)
             else:
-                validate_export(delivery.original, delivery.candidate)
+                if flag(data, "allow_experimental"):
+                    validate_export(delivery.original, delivery.candidate, allow_experimental=True)
+                else:
+                    validate_export(delivery.original, delivery.candidate)
             content = interchange.export_edid(delivery.candidate, fmt)
             filename = f"edid-{'draft' if draft else 'modified'}.{fmt}"
         return Response(content, mimetype="application/octet-stream",
                         headers={"Content-Disposition": f"attachment; filename={filename}"})
 
-    def start_trial(entries: list[dict[str, Any]], timeout: int) -> tuple[Response, int]:
+    def start_trial(
+        entries: list[dict[str, Any]], timeout: int, *, allow_experimental: bool = False,
+    ) -> tuple[Response, int]:
         if type(timeout) is not int or not 1 <= timeout <= 120:
             raise ValueError("timeout_seconds must be an integer from 1 through 120")
-        edits = reviews.device_edits(entries)
+        edits = (
+            reviews.device_edits(entries, allow_experimental=True)
+            if allow_experimental
+            else reviews.device_edits(entries)
+        )
         via_polkit = privilege_or_polkit("write_trial" if len(edits) == 1 else "write_group_trial")
+        trial_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
         trial = trials.start(
             owner(),
             edits,
             timeout,
             authorize=lambda: reviews.check_many(entries, consume=True),
             via_polkit=via_polkit,
+            **trial_kw,
         )
         return _trial_response(trial, wait=True)
 
     @app.post("/api/write")
     def api_write() -> tuple[Response, int]:
-        data = body(*DELIVERY, "connector", "confirm", optional=("timeout_seconds",))
+        data = body(*DELIVERY, "connector", "confirm", optional=("timeout_seconds", "allow_experimental"))
         confirmed(data)
+        if flag(data, "allow_experimental"):
+            return start_trial([data], data.get("timeout_seconds", 15), allow_experimental=True)
         return start_trial([data], data.get("timeout_seconds", 15))
 
     @app.post("/api/write-group")
     def api_write_group() -> tuple[Response, int]:
-        data = body("displays", "confirm", optional=("timeout_seconds",))
+        data = body("displays", "confirm", optional=("timeout_seconds", "allow_experimental"))
         confirmed(data)
+        if flag(data, "allow_experimental"):
+            return start_trial(
+                group_entries(data["displays"]), data.get("timeout_seconds", 30), allow_experimental=True,
+            )
         return start_trial(group_entries(data["displays"]), data.get("timeout_seconds", 30))
 
     @app.get("/api/trials")

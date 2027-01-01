@@ -1,5 +1,5 @@
 Name:           edid-wizard
-Version:        0.6.1
+Version:        0.7.0
 Release:        1%{?dist}
 Summary:        Inspect and edit EDIDs and manage display overrides on Linux
 
@@ -335,6 +335,11 @@ chmod 0644 %{buildroot}%{_datadir}/applications/edid-wizard.desktop
 %attr(0644,root,root) %{_datadir}/applications/edid-wizard.desktop
 
 %changelog
+* Thu Dec 31 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.7.0-1
+- Add opt-in experimental hardware probing (--allow-experimental and web confirmation)
+- Add Quick Fix cards for Push higher refresh rate and HDMI link & DSC tuning
+- Eliminate desktop-launch login flash and polish Polkit status and installation review flow
+
 * Thu Dec 31 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.6.1-1
 - Fix live EDID override activation and rollback on AMD GPUs (amdgpu)
 - Detect Ubuntu dracut update-initramfs compatibility wrappers and select dracut

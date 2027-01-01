@@ -27,6 +27,7 @@ from typing import Any, TextIO
 from . import _live_guard, _quarantine, _relight, _watchdog
 from ._atomic import atomic_write
 from ._capabilities import cid_manufacturer
+from ._errors import ValidationError
 from ._invariants import validate_complete_edid
 from ._logging import get_logger
 from ._naming import extract_card_number, extract_connector_suffix, validate_connector
@@ -789,12 +790,20 @@ def validate_driver_capacity(connector: str, data: bytes, *, drm_base: str = _DR
 
 
 def validate_connector_candidate(
-    connector: str, original: bytes, candidate: bytes, *, drm_base: str = _DRM,
+    connector: str,
+    original: bytes,
+    candidate: bytes,
+    *,
+    drm_base: str = _DRM,
+    allow_experimental: bool = False,
 ) -> None:
     """Check device-specific transport, display capabilities and physical blanking floor before delivery."""
     validate_driver_capacity(connector, candidate, drm_base=drm_base)
-    validate_candidate(original, candidate)
-    check_signal_stress_activation(original, candidate)
+    if allow_experimental:
+        validate_candidate(original, candidate, allow_experimental=True)
+    else:
+        validate_candidate(original, candidate)
+        check_signal_stress_activation(original, candidate)
 
 
 def scan_all_edids(
@@ -975,9 +984,23 @@ def _metadata(snapshot: OverrideSnapshot) -> bytes:
     return json.dumps(record, sort_keys=True, separators=(",", ":")).encode() + b"\n"
 
 
+def _validate_connector_recovery(
+    connector: str,
+    original: bytes,
+    candidate: bytes,
+    *,
+    drm_base: str = _DRM,
+) -> None:
+    """Validate a saved override for recovery: try strict first, retry experimental only on ValidationError."""
+    try:
+        validate_connector_candidate(connector, original, candidate, drm_base=drm_base)
+    except ValidationError:
+        validate_connector_candidate(connector, original, candidate, drm_base=drm_base, allow_experimental=True)
+
+
 def _validate_recovery(
     original: bytes, previous: bytes | None, applied: bytes, activate: bool, baseline: bytes | None,
-    *, for_write: bool,
+    *, for_write: bool, allow_experimental: bool = False,
 ) -> None:
     if baseline is not None:
         if not activate or not applied or previous != original or applied == original:
@@ -986,19 +1009,37 @@ def _validate_recovery(
     validate_complete_edid(original)
     # A current trial requires two safe directions. An older snapshot may
     # still identify bytes that can be cleared but must never be sent again.
-    for payload in (previous, applied or None):
-        if payload is not None:
-            if for_write:
-                validate_candidate(original, payload)
+    if previous is not None:
+        if for_write:
+            try:
+                validate_candidate(original, previous)
+            except ValidationError:
+                validate_candidate(original, previous, allow_experimental=True)
+        else:
+            validate_complete_edid(previous)
+    if applied:
+        if for_write:
+            if allow_experimental:
+                validate_candidate(original, applied, allow_experimental=True)
             else:
-                validate_complete_edid(payload)
+                validate_candidate(original, applied)
+        else:
+            validate_complete_edid(applied)
 
 
-def _validate_snapshot(snapshot: OverrideSnapshot, *, for_write: bool = False) -> None:
-    _validate_recovery(
-        snapshot.original, snapshot.previous, snapshot.applied, snapshot.activate, snapshot.baseline,
-        for_write=for_write,
-    )
+def _validate_snapshot(
+    snapshot: OverrideSnapshot, *, for_write: bool = False, allow_experimental: bool = False,
+) -> None:
+    if allow_experimental:
+        _validate_recovery(
+            snapshot.original, snapshot.previous, snapshot.applied, snapshot.activate, snapshot.baseline,
+            for_write=for_write, allow_experimental=True,
+        )
+    else:
+        _validate_recovery(
+            snapshot.original, snapshot.previous, snapshot.applied, snapshot.activate, snapshot.baseline,
+            for_write=for_write,
+        )
 
 
 def load_override_snapshot(backup_path: str | Path) -> OverrideSnapshot:
@@ -1098,7 +1139,10 @@ def _check_restore_display(snapshot: OverrideSnapshot, actual: bytes) -> None:
     if (snapshot.applied or snapshot.previous is None
             or _display_identity(actual) != _display_identity(snapshot.original)):
         raise ValueError(f"The connected display changed for {snapshot.connector}")
-    validate_candidate(actual, snapshot.previous)
+    try:
+        validate_candidate(actual, snapshot.previous)
+    except ValidationError:
+        validate_candidate(actual, snapshot.previous, allow_experimental=True)
 
 
 @dataclass
@@ -1360,6 +1404,8 @@ class _Endpoint:
         activate: bool,
         expected_override: bytes | None = None,
         expected_baseline: bytes | None = None,
+        *,
+        allow_experimental: bool = False,
     ) -> OverrideSnapshot:
         original = self.current()
         if expected is not None and original != expected:
@@ -1374,7 +1420,12 @@ class _Endpoint:
         baseline = expected_baseline if expected_baseline != original else None
         if baseline is not None and expected_override != original:
             raise ValueError("The previous active override must match the installation being replaced")
-        _validate_recovery(original, previous, data, activate, baseline, for_write=bool(data))
+        if allow_experimental:
+            _validate_recovery(
+                original, previous, data, activate, baseline, for_write=bool(data), allow_experimental=True,
+            )
+        else:
+            _validate_recovery(original, previous, data, activate, baseline, for_write=bool(data))
         if activate:
             self.check_force()
         directory = _DEFAULT_BACKUP_DIR if backup_dir is None else backup_dir
@@ -1521,7 +1572,7 @@ class _Endpoint:
                     check_cid_match(parse_edid(base_ref), parse_edid(snapshot.previous))
                     validate_draft(snapshot.previous)
                     try:
-                        validate_connector_candidate(
+                        _validate_connector_recovery(
                             self.connector, base_ref, snapshot.previous, drm_base=self.drm_base,
                         )
                     except ValueError as exc:
@@ -1530,7 +1581,7 @@ class _Endpoint:
                             self.connector, exc,
                         )
                 else:
-                    validate_connector_candidate(
+                    _validate_connector_recovery(
                         self.connector, base_ref, snapshot.previous, drm_base=self.drm_base,
                     )
                 actual = self.current()
@@ -1568,7 +1619,10 @@ class _Endpoint:
                     # If the reset failed and the original active state persists,
                     # retain the corresponding override so undo remains retryable.
                     if self._observed(cleared=True) == snapshot.applied and self.read() is None:
-                        validate_candidate(snapshot.baseline, snapshot.applied)
+                        try:
+                            validate_candidate(snapshot.baseline, snapshot.applied)
+                        except ValidationError:
+                            validate_candidate(snapshot.baseline, snapshot.applied, allow_experimental=True)
                         # A delayed reprobe can expose another display during validation.
                         if self._observed(cleared=True) == snapshot.applied:
                             self.replay(snapshot.applied, expected=None, active=snapshot.applied)
@@ -1930,6 +1984,7 @@ def _operation(
     watchdog_dir: str | None = None,
     session_context: Mapping[str, Any] | None = None,
     clear_quarantine: bool = False,
+    allow_experimental: bool = False,
 ) -> Iterator[tuple[list[OverrideSnapshot], Callable[[], None]]]:
     """Lock in stable order. Complete every snapshot before writing any display."""
     if type(activate) is not bool:
@@ -1953,9 +2008,11 @@ def _operation(
                 for edit in edits:
                     if edit.expected_override is not None:
                         devices[edit.connector].require_override(edit.expected_override or None)
+            prep_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
             snapshots = [
                 devices[edit.connector].prepare(
                     edit.candidate, edit.original, backup_dir, activate, edit.expected_override, expected_baseline,
+                    **prep_kw,
                 )
                 for edit in edits
             ]
@@ -2001,6 +2058,7 @@ def write_edid_to_drm(
     expected_override: bytes | None = None,
     expected_baseline: bytes | None = None,
     clear_quarantine: bool = False,
+    allow_experimental: bool = False,
 ) -> OverrideSnapshot:
     """Verify the override and, with activate=True, require exact live DRM adoption.
 
@@ -2014,6 +2072,7 @@ def write_edid_to_drm(
     require_root("write_edid_to_drm")
     if not clear_quarantine:
         _quarantine.check_not_quarantined(connector, data, clear=False, drm_base=drm_base)
+    op_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
     with _operation(
         [DisplayEdit(connector, expected_original, data, expected_override)],
         backup_dir=backup_dir,
@@ -2022,6 +2081,7 @@ def write_edid_to_drm(
         expected_baseline=expected_baseline,
         activate=activate,
         clear_quarantine=clear_quarantine,
+        **op_kw,
     ) as (snapshots, _):
         snapshot = snapshots[0]
     if not _live_guard.arm_live_override_guard(
@@ -2048,6 +2108,7 @@ def write_trial(
     watchdog_dir: str | None = None,
     clear_quarantine: bool = False,
     session_context: Mapping[str, Any] | None = None,
+    allow_experimental: bool = False,
 ) -> Iterator[tuple[OverrideSnapshot, Callable[[], None]]]:
     """Keep one lock from preflight through the final readback or verified undo.
 
@@ -2068,6 +2129,7 @@ def write_trial(
     ):
         raise ValueError("A staged mode scan requires the exact reviewed EDID and override")
     kept = False
+    op_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
     with _operation(
         [DisplayEdit(connector, expected_original, data, expected_override)],
         reprobe=reprobe,
@@ -2080,6 +2142,7 @@ def write_trial(
         watchdog_dir=watchdog_dir,
         session_context=session_context,
         clear_quarantine=clear_quarantine,
+        **op_kw,
     ) as (snapshots, keep):
         snapshot = snapshots[0]
 
@@ -2325,7 +2388,7 @@ def _bypass_review(target: _Endpoint) -> BypassReview:
             raise ValueError(f"The staged override and reported display identities differ on {target.connector}")
         ready = True
         try:
-            validate_connector_candidate(target.connector, original, previous, drm_base=target.drm_base)
+            _validate_connector_recovery(target.connector, original, previous, drm_base=target.drm_base)
         except (OSError, ValueError):
             issue = "The current driver or display cannot safely replay this override."
     if target.recovery_property() != original:
@@ -2686,6 +2749,7 @@ def write_group_trial(
     watchdog_dir: str | None = None,
     clear_quarantine: bool = False,
     session_context: Mapping[str, Any] | None = None,
+    allow_experimental: bool = False,
 ) -> Iterator[tuple[list[OverrideSnapshot], Callable[[], None]]]:
     """Apply distinct edits in one trial. Undo all unless every target verifies and the caller keeps."""
     _require_confirm(confirm)
@@ -2699,11 +2763,15 @@ def write_group_trial(
         validate_connector(edit.connector)
         _validate_input(edit.original)
         _validate_input(edit.candidate)
-        validate_candidate(edit.original, edit.candidate)
-        check_signal_stress_activation(edit.original, edit.candidate)
+        if allow_experimental:
+            validate_candidate(edit.original, edit.candidate, allow_experimental=True)
+        else:
+            validate_candidate(edit.original, edit.candidate)
+            check_signal_stress_activation(edit.original, edit.candidate)
         if not clear_quarantine:
             _quarantine.check_not_quarantined(edit.connector, edit.candidate, clear=False, drm_base=drm_base)
     kept = False
+    op_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
     with _operation(
         requested,
         backup_dir=backup_dir,
@@ -2715,6 +2783,7 @@ def write_group_trial(
         watchdog_dir=watchdog_dir,
         session_context=session_context,
         clear_quarantine=clear_quarantine,
+        **op_kw,
     ) as (snapshots, keep):
         saved = snapshots.copy()
 
@@ -2802,7 +2871,7 @@ def review_restore_override(
         if verify:
             target.check_force()
         if snapshot.previous is not None and (verify or current.override != snapshot.previous):
-            validate_connector_candidate(
+            _validate_connector_recovery(
                 connector, snapshot.baseline or snapshot.original, snapshot.previous, drm_base=drm_base,
             )
         if target.current() != current.original:

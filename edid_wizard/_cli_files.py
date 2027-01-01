@@ -221,13 +221,14 @@ def cmd_validate(args: argparse.Namespace) -> int:
     stress_records: list[dict[str, str]] = []
     stress_errors: list[str] = []
     stress_warnings: list[str] = []
+    allow_experimental = bool(getattr(args, "allow_experimental", False))
     try:
         data = load_edid(args.file, getattr(args, "input_format", "auto"))
         edid = parse_edid(data)
         cat_obs = [item.to_dict() for item in classified_observations(edid)]
         if scope == "file":
             warnings = observations(edid)
-            validation.validate_export(data, data)
+            validation.validate_export(data, data, allow_experimental=allow_experimental)
         else:
             try:
                 baseline = read_drm_edid(connector) if connector is not None else load_edid(args.original)
@@ -243,13 +244,24 @@ def cmd_validate(args: argparse.Namespace) -> int:
             ]
             stress_errors = [f.message for f in findings if f.severity == "error"]
             stress_warnings = [f.message for f in findings if f.severity != "error"]
-            issues.extend(stress_errors)
-            warnings.extend(editor.validate_export_with_advice(before, edid))
+            if allow_experimental:
+                warnings.extend(stress_errors)
+            else:
+                issues.extend(stress_errors)
+            warnings.extend(editor.validate_export_with_advice(before, edid, allow_experimental=allow_experimental))
             if connector is not None:
-                system.validate_connector_candidate(connector, baseline, data)
+                system.validate_connector_candidate(
+                    connector, baseline, data, allow_experimental=allow_experimental,
+                )
+            else:
+                validation.validate_export(baseline, data, allow_experimental=allow_experimental)
     except (ValueError, OSError) as exc:
         if isinstance(exc, ValidationError) and exc.report is not None:
-            active = (*exc.report.blocking, *exc.report.trial_confirmable)
+            active = (
+                exc.report.hard_blocking
+                if allow_experimental
+                else (*exc.report.blocking, *exc.report.trial_confirmable)
+            )
             if active:
                 for item in active:
                     if item.message not in issues:
@@ -669,7 +681,8 @@ def cmd_modify(args: argparse.Namespace) -> int:
         edited, restored = _edit(original, args, donor, profiles)
         candidate = serialize(edited)
     modified = parse_edid(candidate)
-    review = editor.review_document(original.raw, candidate)
+    allow_experimental = bool(getattr(args, "allow_experimental", False))
+    review = editor.review_document(original.raw, candidate, allow_experimental=allow_experimental)
     if profiles:
         notice = "Offline profile edit. Check the complete output against the intended display before use."
         review.update(can_activate=False, activation_errors=[notice, *review["activation_errors"]])
@@ -733,7 +746,7 @@ def cmd_modify(args: argparse.Namespace) -> int:
         if draft:
             validation.validate_draft(candidate, edited_from=original.raw)
         else:
-            validation.validate_export(original.raw, candidate)
+            validation.validate_export(original.raw, candidate, allow_experimental=allow_experimental)
         wire = encode_output(candidate, encoding)
     if dry:
         if json_requested(args):

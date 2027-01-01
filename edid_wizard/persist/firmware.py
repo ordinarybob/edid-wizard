@@ -353,16 +353,19 @@ def install_firmware_edid(
     grace_state_dir: str = GRACE_STATE_DIR, initramfs: InitramfsBackend | None = None,
     bootloader: BootloaderBackend | None = None, expected_original: bytes | None = None,
     expected_previous_installation_id: str | None = None, review_sha256: str | None = None,
+    allow_experimental: bool = False,
 ) -> InstallResult:
     """Commit a verified file, kernel mapping, image registration, image and supported recovery entry."""
     from ._manage import install
 
     resolved_fw = effective_firmware_dir(firmware_dir, bootloader=bootloader, initramfs=initramfs)
     roots = Paths(state=grace_state_dir, firmware=resolved_fw, services=grace_service_dir, scripts=grace_script_dir)
+    extra: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
     return install(
         connector, edid_data, "firmware", roots, confirm=confirm, grace=install_grace,
         expected_original=expected_original, bootloader=bootloader, initramfs=initramfs,
         expected_previous_installation_id=expected_previous_installation_id, reviewed_firmware=review_sha256,
+        **extra,
     )
 
 

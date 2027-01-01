@@ -3252,8 +3252,18 @@ def _check_modes(before: EdidData, after: EdidData, old: Inventory, new: Invento
         raise ValueError("\n".join(blocking))
 
 
-def _format_report(report: ValidationReport, *, allow_trial_overrides: bool) -> str:
-    active = report.blocking if allow_trial_overrides else (*report.blocking, *report.trial_confirmable)
+def _format_report(
+    report: ValidationReport,
+    *,
+    allow_trial_overrides: bool = False,
+    allow_experimental: bool = False,
+) -> str:
+    if allow_experimental:
+        active = report.hard_blocking
+    elif allow_trial_overrides:
+        active = report.blocking
+    else:
+        active = (*report.blocking, *report.trial_confirmable)
     return "\n".join(dict.fromkeys(issue.message for issue in active))
 
 
@@ -3504,19 +3514,43 @@ def validate_export_report(
     candidate: bytes,
     *,
     allow_trial_overrides: bool = False,
+    allow_experimental: bool = False,
 ) -> ValidationReport:
     """Validate the candidate as an exported file and return all collected issues."""
-    del allow_trial_overrides  # Export keeps blocking issues separate from trial_confirmable.
+    del allow_trial_overrides, allow_experimental  # Export keeps all tiers separate on the report.
     _, _, _, _, issues = _comparison_report(original, candidate, activation=False)
     return ValidationReport(scope="export", issues=tuple(issues))
 
 
-def validate_export(original: bytes, candidate: bytes, *, allow_trial_overrides: bool = False) -> None:
+def validate_export(
+    original: bytes,
+    candidate: bytes,
+    *,
+    allow_trial_overrides: bool = False,
+    allow_experimental: bool = False,
+) -> None:
     """Validate the candidate as a file, allowing explicit offline identity edits."""
-    report = validate_export_report(original, candidate, allow_trial_overrides=allow_trial_overrides)
-    active = report.blocking if allow_trial_overrides else (*report.blocking, *report.trial_confirmable)
+    report = validate_export_report(
+        original,
+        candidate,
+        allow_trial_overrides=allow_trial_overrides,
+        allow_experimental=allow_experimental,
+    )
+    if allow_experimental:
+        active = report.hard_blocking
+    elif allow_trial_overrides:
+        active = report.blocking
+    else:
+        active = (*report.blocking, *report.trial_confirmable)
     if active:
-        raise ValidationError(_format_report(report, allow_trial_overrides=allow_trial_overrides), report=report)
+        raise ValidationError(
+            _format_report(
+                report,
+                allow_trial_overrides=allow_trial_overrides,
+                allow_experimental=allow_experimental,
+            ),
+            report=report,
+        )
 
 
 def validate_candidate_report(
@@ -3524,9 +3558,10 @@ def validate_candidate_report(
     candidate: bytes,
     *,
     allow_trial_overrides: bool = False,
+    allow_experimental: bool = False,
 ) -> ValidationReport:
     """Validate a candidate for live activation/trial and return all collected issues."""
-    del allow_trial_overrides
+    del allow_trial_overrides, allow_experimental
     before, after, old, new, issues = _comparison_report(original, candidate, activation=True)
     if before is None or after is None or old is None or new is None:
         return ValidationReport(scope="activation", issues=tuple(issues))
@@ -3713,9 +3748,32 @@ def validate_candidate_report(
     return ValidationReport(scope="activation", issues=tuple(issues))
 
 
-def validate_candidate(original: bytes, candidate: bytes, *, allow_trial_overrides: bool = False) -> None:
+def validate_candidate(
+    original: bytes,
+    candidate: bytes,
+    *,
+    allow_trial_overrides: bool = False,
+    allow_experimental: bool = False,
+) -> None:
     """Require a compatible, known display and a complete timing inventory."""
-    report = validate_candidate_report(original, candidate, allow_trial_overrides=allow_trial_overrides)
-    active = report.blocking if allow_trial_overrides else (*report.blocking, *report.trial_confirmable)
+    report = validate_candidate_report(
+        original,
+        candidate,
+        allow_trial_overrides=allow_trial_overrides,
+        allow_experimental=allow_experimental,
+    )
+    if allow_experimental:
+        active = report.hard_blocking
+    elif allow_trial_overrides:
+        active = report.blocking
+    else:
+        active = (*report.blocking, *report.trial_confirmable)
     if active:
-        raise ValidationError(_format_report(report, allow_trial_overrides=allow_trial_overrides), report=report)
+        raise ValidationError(
+            _format_report(
+                report,
+                allow_trial_overrides=allow_trial_overrides,
+                allow_experimental=allow_experimental,
+            ),
+            report=report,
+        )

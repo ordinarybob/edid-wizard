@@ -854,9 +854,11 @@ def change_advice(before: EdidData, after: EdidData) -> list[str]:
     return warnings
 
 
-def validate_export_with_advice(before: EdidData, after: EdidData) -> list[str]:
+def validate_export_with_advice(
+    before: EdidData, after: EdidData, *, allow_experimental: bool = False,
+) -> list[str]:
     """Preserve advice about valid file edits even if the target later rejects them."""
-    validate_export(before.raw, after.raw)
+    validate_export(before.raw, after.raw, allow_experimental=allow_experimental)
     return change_advice(before, after)
 
 
@@ -873,6 +875,7 @@ def review_document(
     candidate: bytes,
     *,
     allow_trial_overrides: bool = False,
+    allow_experimental: bool = False,
 ) -> dict[str, Any]:
     """Explain separate file, hardware, and signal-stress checks without authorizing either."""
     draft_report = validate_draft_report(candidate, edited_from=original)
@@ -887,6 +890,8 @@ def review_document(
     export_issues: list[dict[str, object]] = []
     activation_issues: list[dict[str, object]] = []
     trial_confirmable_issues: list[dict[str, object]] = []
+    hard_blocking_errors: list[str] = []
+    experimental_issues: list[dict[str, object]] = []
     ok_for_supervised_trial = False
     signal_stress: list[dict[str, str]] = []
     signal_stress_errors: list[str] = []
@@ -897,6 +902,7 @@ def review_document(
     except ValueError as exc:
         msg = str(exc)
         errors.append(msg)
+        hard_blocking_errors.append(msg)
         export_issues.append({
             "code": "parse_error",
             "tier": "structural_integrity",
@@ -917,35 +923,61 @@ def review_document(
         signal_stress_errors = [finding.message for finding in stress_findings if finding.severity == "error"]
         signal_stress_warnings = [finding.message for finding in stress_findings if finding.severity != "error"]
 
-        export_report = validate_export_report(original, candidate, allow_trial_overrides=allow_trial_overrides)
+        export_report = validate_export_report(
+            original, candidate, allow_trial_overrides=allow_trial_overrides, allow_experimental=allow_experimental,
+        )
         export_issues = [issue.to_dict() for issue in export_report.issues]
         export_active = (
-            export_report.blocking
+            export_report.hard_blocking
+            if allow_experimental
+            else export_report.blocking
             if allow_trial_overrides
             else (*export_report.blocking, *export_report.trial_confirmable)
         )
         errors = list(dict.fromkeys(issue.message for issue in export_active))
-        if not export_report.blocking:
-            warnings.extend(change_advice(before, after))
+        hard_blocking_errors = list(dict.fromkeys(issue.message for issue in export_report.hard_blocking))
+        seen_exp: set[tuple[str, str]] = set()
+        for issue in export_report.experimental_overrides:
+            dedup_key = (issue.code, issue.message)
+            if dedup_key not in seen_exp:
+                seen_exp.add(dedup_key)
+                experimental_issues.append(issue.to_dict())
+        if not export_report.hard_blocking:
+            if not export_report.blocking or allow_experimental:
+                warnings.extend(change_advice(before, after))
             candidate_report = validate_candidate_report(
-                original, candidate, allow_trial_overrides=allow_trial_overrides,
+                original, candidate, allow_trial_overrides=allow_trial_overrides, allow_experimental=allow_experimental,
             )
             activation_issues = [issue.to_dict() for issue in candidate_report.issues]
             trial_confirmable_issues = [issue.to_dict() for issue in candidate_report.trial_confirmable]
             ok_for_supervised_trial = candidate_report.ok_for_supervised_trial
+            for issue in candidate_report.hard_blocking:
+                if issue.message not in hard_blocking_errors:
+                    hard_blocking_errors.append(issue.message)
+            for issue in candidate_report.experimental_overrides:
+                dedup_key = (issue.code, issue.message)
+                if dedup_key not in seen_exp:
+                    seen_exp.add(dedup_key)
+                    experimental_issues.append(issue.to_dict())
             cand_active = (
-                candidate_report.blocking
+                candidate_report.hard_blocking
+                if allow_experimental
+                else candidate_report.blocking
                 if allow_trial_overrides
                 else (*candidate_report.blocking, *candidate_report.trial_confirmable)
             )
             activation = list(dict.fromkeys(issue.message for issue in cand_active))
-            if not allow_trial_overrides:
+            if not allow_trial_overrides and not allow_experimental:
                 for msg in signal_stress_errors:
                     if msg not in activation:
                         activation.append(msg)
         else:
             trial_confirmable_issues = [issue.to_dict() for issue in export_report.trial_confirmable]
             ok_for_supervised_trial = False
+
+    can_activate = not errors and not activation
+    can_experimental_activate = not draft and not hard_blocking_errors
+    requires_experimental_override = can_experimental_activate and not can_activate
 
     return {
         "sha256": hashlib.sha256(candidate).hexdigest(),
@@ -954,7 +986,11 @@ def review_document(
         "can_draft": not draft,
         "draft_errors": draft,
         "valid_export": not errors,
-        "can_activate": not errors and not activation,
+        "can_activate": can_activate,
+        "can_experimental_activate": can_experimental_activate,
+        "requires_experimental_override": requires_experimental_override,
+        "hard_blocking_errors": hard_blocking_errors,
+        "experimental_issues": experimental_issues,
         "errors": errors,
         "activation_errors": errors or activation,
         "warnings": warnings,

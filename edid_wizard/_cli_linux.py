@@ -136,6 +136,7 @@ def cmd_write(args: argparse.Namespace) -> int:
     stage = bool(getattr(args, "stage", False))
     no_trial = bool(getattr(args, "no_trial", False))
     allow_single = bool(getattr(args, "allow_single_display_unsupervised", False))
+    allow_experimental = bool(getattr(args, "allow_experimental", False))
     clear_q = bool(getattr(args, "clear_quarantine", False))
     seconds = getattr(args, "grace", None)
     word = getattr(args, "confirm_word", None)
@@ -164,7 +165,10 @@ def cmd_write(args: argparse.Namespace) -> int:
             raise UsageError("An interactive terminal is required for a display trial")
     candidate = load_edid(args.input, getattr(args, "input_format", "auto"))
     actual = read_drm_edid(connector)
-    system.validate_connector_candidate(connector, actual, candidate)
+    if allow_experimental:
+        system.validate_connector_candidate(connector, actual, candidate, allow_experimental=True)
+    else:
+        system.validate_connector_candidate(connector, actual, candidate)
     if not dry_run:
         _quarantine.check_not_quarantined(connector, candidate, clear=clear_q)
     elif not clear_q:
@@ -239,6 +243,8 @@ def cmd_write(args: argparse.Namespace) -> int:
         trial_extra: dict[str, Any] = {"trial_timeout": float(seconds)}
         if clear_q:
             trial_extra["clear_quarantine"] = True
+        if allow_experimental:
+            trial_extra["allow_experimental"] = True
         with system.write_trial(
             connector, candidate, confirm=True, activate=True, backup_dir=directory, expected_original=actual,
             expected_override=expected, **trial_extra,
@@ -269,7 +275,11 @@ def cmd_write(args: argparse.Namespace) -> int:
             return EX_GENERIC
         persist.record_live_trial_witness(connector, actual, candidate)
     else:
-        write_extra: dict[str, Any] = {"clear_quarantine": True} if clear_q else {}
+        write_extra: dict[str, Any] = {}
+        if clear_q:
+            write_extra["clear_quarantine"] = True
+        if allow_experimental:
+            write_extra["allow_experimental"] = True
         snapshot = system.write_edid_to_drm(
             connector, candidate, confirm=True, activate=not stage, backup_dir=directory, expected_original=actual,
             expected_override=expected, **write_extra,
@@ -300,6 +310,7 @@ def cmd_write(args: argparse.Namespace) -> int:
 
 def reviewed_displays(
     displays: list[list[str]], *, replacements: Collection[str] = (), removals: Collection[str] = (),
+    allow_experimental: bool = False,
 ) -> list[system.DisplayEdit]:
     connectors = [item[0] for item in displays]
     if removals:
@@ -329,7 +340,10 @@ def reviewed_displays(
         # A managed override may hide original capabilities. Group preflight
         # checks its replacement against the saved baseline after verifying the ID.
         if connector not in replacements:
-            system.validate_connector_candidate(connector, original, candidate)
+            if allow_experimental:
+                system.validate_connector_candidate(connector, original, candidate, allow_experimental=True)
+            else:
+                system.validate_connector_candidate(connector, original, candidate)
         edits.append(system.DisplayEdit(connector, original, candidate))
     return edits
 
@@ -346,7 +360,12 @@ def cmd_write_group(args: argparse.Namespace) -> int:
         if sys.stdin is None or not sys.stdin.isatty():
             raise UsageError("An interactive terminal is required for a display trial")
         system.require_root("write-group")
-    edits = reviewed_displays(args.display)
+    allow_experimental = bool(getattr(args, "allow_experimental", False))
+    edits = (
+        reviewed_displays(args.display, allow_experimental=True)
+        if allow_experimental
+        else reviewed_displays(args.display)
+    )
     backup = backup_location(args.backup_dir, default=system._DEFAULT_BACKUP_DIR)
     review: str | None = None
     warnings_by_connector: dict[str, list[str]] = {}
@@ -413,8 +432,9 @@ def cmd_write_group(args: argparse.Namespace) -> int:
         assert review is not None
         print(review_hint(review))
         return preview_exit(args)
+    group_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
     with system.write_group_trial(
-        edits, confirm=True, backup_dir=args.backup_dir, trial_timeout=float(seconds),
+        edits, confirm=True, backup_dir=args.backup_dir, trial_timeout=float(seconds), **group_kw,
     ) as (snapshots, keep):
         for snapshot in snapshots:
             print(snapshot.connector, file=out_stream)

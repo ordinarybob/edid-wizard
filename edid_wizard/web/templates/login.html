@@ -6,17 +6,21 @@
     <meta name="csrf-token" content="{{ csrf_token }}">
     <title>Open EDID Wizard</title>
     <link rel="stylesheet" href="/static/login.css">
+    <script src="/static/login_init.js"></script>
     <script src="/static/login.js" defer></script>
 </head>
 <body>
 <main>
     <h1>Open EDID Wizard</h1>
-    <p>If you launched EDID Wizard from your desktop or application menu, re-open it from there to sign in automatically. If you started it from a terminal, open the private launch link or paste the token below.</p>
-    <form id="login" method="post" autocomplete="off">
-        <label for="token">Launch token</label>
-        <input id="token" type="password" required autocomplete="off" spellcheck="false" aria-describedby="message">
-        <button type="submit">Open editor</button>
-    </form>
+    <p id="auto-status" role="status">Opening EDID Wizard…</p>
+    <div id="manual-login">
+        <p>If you launched EDID Wizard from your desktop or application menu, re-open it from there to sign in automatically. If you started it from a terminal, open the private launch link or paste the token below.</p>
+        <form id="login" method="post" autocomplete="off">
+            <label for="token">Launch token</label>
+            <input id="token" type="password" required autocomplete="off" spellcheck="false" aria-describedby="message">
+            <button type="submit">Open editor</button>
+        </form>
+    </div>
     <p id="message" role="status"></p>
     <noscript>Enable JavaScript to use this local editor.</noscript>
 </main>

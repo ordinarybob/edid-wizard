@@ -52,7 +52,7 @@ def test_picker_focus_escape_and_true_rate_cap(display_page):  # noqa: F811
     assert p.locator("#wizards-btn").is_disabled()
     model.read()
     open_header_menu_item(p, "#wizards-btn")
-    assert p.locator(".wiz-choice").count() == 5
+    assert p.locator(".wiz-choice").count() == 7
     p.locator(".wiz-choice").filter(has_text="Limit refresh rate").click()
     assert p.locator("#wiz-title").evaluate("node => node === document.activeElement")
     assert p.locator("#wiz-max-hz").get_attribute("data-tooltip-key") == "refresh_cap"

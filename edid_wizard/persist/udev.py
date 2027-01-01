@@ -117,6 +117,7 @@ def install_udev_override(
     grace_state_dir: str = GRACE_STATE_DIR, apply_script_dir: str = GRACE_SCRIPT_DIR,
     expected_original: bytes | None = None,
     expected_previous_installation_id: str | None = None,
+    allow_experimental: bool = False,
 ) -> InstallResult:
     """Install an event-driven override. One-shot trials also apply once synchronously."""
     from ._manage import install
@@ -125,6 +126,13 @@ def install_udev_override(
         state=grace_state_dir, overrides=edid_dir, rules=rules_dir,
         services=grace_service_dir, scripts=apply_script_dir,
     )
+    if allow_experimental:
+        return install(
+            connector, edid_data, "udev", roots, confirm=confirm, grace=install_grace,
+            oneshot=oneshot, expected_original=expected_original,
+            expected_previous_installation_id=expected_previous_installation_id,
+            allow_experimental=True,
+        )
     return install(
         connector, edid_data, "udev", roots, confirm=confirm, grace=install_grace,
         oneshot=oneshot, expected_original=expected_original,

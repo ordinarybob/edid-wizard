@@ -549,7 +549,7 @@ def preflight_install(
 def preflight_candidate(
     connector: str, data: bytes, method: str, *, expected_original: bytes, grace: bool = False,
     oneshot: bool = False, bootloader: BootloaderBackend | None = None, initramfs: InitramfsBackend | None = None,
-    roots: Paths | None = None,
+    roots: Paths | None = None, allow_experimental: bool = False,
 ) -> str | None:
     """Check a resolved method against actual ownership and return the installation it would replace.
 
@@ -583,9 +583,15 @@ def preflight_candidate(
                 roots = replace(roots, firmware=resolved_fw)
     try:
         check_pending(connector, roots)
-        record, previous, _, _ = prepare_record(
-            connector, data, method, roots, grace=grace, oneshot=oneshot, expected_original=expected_original,
-        )
+        if allow_experimental:
+            record, previous, _, _ = prepare_record(
+                connector, data, method, roots, grace=grace, oneshot=oneshot, expected_original=expected_original,
+                allow_experimental=True,
+            )
+        else:
+            record, previous, _, _ = prepare_record(
+                connector, data, method, roots, grace=grace, oneshot=oneshot, expected_original=expected_original,
+            )
         if method == "firmware":
             target = FirmwareTarget.resolve(record, bootloader, initramfs)
             target.preflight(replacing=previous is not None)

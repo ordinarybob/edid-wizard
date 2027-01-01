@@ -1,6 +1,6 @@
 # Quick start
 
-[Install EDID Wizard 0.6.1](INSTALL.md) first. If you installed a native `.deb`, `.rpm` or Arch package, the `edid-wizard` command (`/usr/bin/edid-wizard`), desktop launcher and Polkit desktop authentication are already set up. If you installed a wheel or source copy, use your virtual environment or administrator path (on SteamOS, `/var/opt/edid-wizard/bin/edid-wizard` with `--method systemd` or `--method udev`). You can inspect, edit and export files without administrator privileges. If you only want to learn the editor, open `fixtures/lg-g4-oled.bin` and stop after exporting. Use your own display’s EDID for every hardware operation.
+[Install EDID Wizard 0.7.0](INSTALL.md) first. If you installed a native `.deb`, `.rpm` or Arch package, the `edid-wizard` command (`/usr/bin/edid-wizard`), desktop launcher and Polkit desktop authentication are already set up. If you installed a wheel or source copy, use your virtual environment or administrator path (on SteamOS, `/var/opt/edid-wizard/bin/edid-wizard` with `--method systemd` or `--method udev`). You can inspect, edit and export files without administrator privileges. If you only want to learn the editor, open `fixtures/lg-g4-oled.bin` and stop after exporting. Use your own display’s EDID for every hardware operation.
 
 ## Save the original
 
@@ -48,7 +48,7 @@ For a disconnected display, open **Installations** and choose its full connector
 
 ## Make a change
 
-Run `edid-wizard gui`. In **Quick fix**, choose the same connector and **Read display** inside **Display or file** (single-display setups read automatically on launch). Select **Limit refresh rate**, **Adjust variable refresh**, **Add or replace a resolution**, **Limit color depth** or **Edit static HDR metadata**. Pick settings within the display’s advertised limits.
+Run `edid-wizard gui`. In **Quick fix**, choose the same connector and **Read display** inside **Display or file** (single-display setups read automatically on launch). Select **Limit refresh rate**, **Push higher refresh rate**, **Adjust variable refresh**, **Add or replace a resolution**, **HDMI link & DSC tuning**, **Limit color depth** or **Edit static HDR metadata**. Default validation stays within the display’s advertised limits; to probe beyond them under the same timed live rollback and next-boot recovery failsafes, confirm the experimental option in the live test, export, or installation dialog (or pass `--allow-experimental` in the CLI).
 
 For **Add or replace a resolution**, set **Active image** and **Timing method** first (expand **Advanced** to choose **Timing list** and **Placement** — append, insert or replace — or **Link axis constraints** under **Manual**). Check how much room the list has before adding a mode.
 

@@ -280,6 +280,7 @@ def cmd_persist(args: argparse.Namespace) -> int:
     no_grace = bool(getattr(args, "no_grace", False))
     allow_untested = bool(getattr(args, "allow_untested", False))
     allow_single = bool(getattr(args, "allow_single_display_unsupervised", False))
+    allow_experimental = bool(getattr(args, "allow_experimental", False))
     rehearse = bool(getattr(args, "rehearse", False))
     if no_grace and (explicit_grace or oneshot):
         raise UsageError("--no-grace cannot be combined with --grace or --oneshot")
@@ -309,7 +310,11 @@ def cmd_persist(args: argparse.Namespace) -> int:
     source = Path(args.edid_file).absolute()
     candidate = load_edid(source, getattr(args, "input_format", "auto"))
     actual = read_drm_edid(connector)
-    owner = validate_delivery(connector, actual, candidate)
+    owner = (
+        validate_delivery(connector, actual, candidate, allow_experimental=True)
+        if allow_experimental
+        else validate_delivery(connector, actual, candidate)
+    )
     method, loader, image, recovery = _preflight_install(connector, method, grace=explicit_grace)
     if not explicit_grace and not oneshot and not no_grace:
         if method == "udev" and not persist._paths.uses_systemd_udev():
@@ -337,10 +342,11 @@ def cmd_persist(args: argparse.Namespace) -> int:
             state_dir=Paths().state,
         )
     previous = previous_id
+    exp_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
     if dry:
         previous = persist.preflight_candidate(
             connector, candidate, method, grace=grace, oneshot=oneshot, expected_original=actual,
-            bootloader=loader, initramfs=image,
+            bootloader=loader, initramfs=image, **exp_kw,
         )
         if owner and previous != owner:
             raise PersistError("The active installation changed. Read the connector again.")
@@ -500,16 +506,17 @@ def cmd_persist(args: argparse.Namespace) -> int:
             connector, candidate, confirm=True, expected_original=actual, install_grace=grace,
             bootloader=loader, initramfs=image, expected_previous_installation_id=expected,
             review_sha256=plan_sha256 if key is not None or interactive_confirm else None,
+            **exp_kw,
         )
     elif method == "systemd":
         result = persist.install_systemd_override(
             connector, candidate, confirm=True, expected_original=actual, install_grace=grace,
-            expected_previous_installation_id=expected,
+            expected_previous_installation_id=expected, **exp_kw,
         )
     elif method == "udev":
         result = persist.install_udev_override(
             connector, candidate, confirm=True, expected_original=actual, install_grace=grace, oneshot=oneshot,
-            expected_previous_installation_id=expected,
+            expected_previous_installation_id=expected, **exp_kw,
         )
     else:
         raise ValueError(f"Unknown selected method: {method}")
@@ -573,9 +580,16 @@ def cmd_persist_group(args: argparse.Namespace) -> int:
             raise UsageError("Use --dry-run to review the installations and removals together")
         if not dry and not interactive_confirm:
             system.require_root("unpersist-group")
-    edits = reviewed_displays(args.display, replacements=previous_ids, removals=removed)
+    allow_experimental = bool(getattr(args, "allow_experimental", False))
+    edits = (
+        reviewed_displays(args.display, replacements=previous_ids, removals=removed, allow_experimental=True)
+        if allow_experimental
+        else reviewed_displays(args.display, replacements=previous_ids, removals=removed)
+    )
     removals = list(removed.items())
     options: dict[str, Any] = {"removals": removals} if removals else {}
+    if allow_experimental:
+        options["allow_experimental"] = True
     review = persist.preflight_group(edits, previous_ids=previous_ids, **options)
     if dry:
         if as_json:
@@ -656,7 +670,9 @@ def cmd_persist_group(args: argparse.Namespace) -> int:
             return EX_GENERIC
     connectors = [edit.connector for edit in edits]
     try:
-        results = persist.install_group(edits, confirm=True, previous_ids=previous_ids, review_sha256=review, **options)
+        results = persist.install_group(
+            edits, confirm=True, previous_ids=previous_ids, review_sha256=review, **options,
+        )
     except (ValueError, OSError, PersistError, subprocess.SubprocessError, OverflowError):
         # The command handler needs the original exception for the exit status and rollback warning.
         if removals and not as_json:

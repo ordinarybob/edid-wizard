@@ -117,6 +117,8 @@ def _polkit_preflight_group(
     edits: list[system.DisplayEdit],
     previous_ids: dict[str, str],
     removals: list[tuple[str, str]],
+    *,
+    allow_experimental: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     preflight_payload: dict[str, Any] = {
         "edits": [
@@ -130,6 +132,8 @@ def _polkit_preflight_group(
         "previous_ids": previous_ids,
         "removals": [[c, i] for c, i in removals],
     }
+    if allow_experimental:
+        preflight_payload["allow_experimental"] = True
     helper_data = _polkit.invoke_live_recovery_helper("preflight_group", preflight_payload)
     raw_plan = helper_data.get("plan_sha256")
     if not isinstance(raw_plan, str) or not re.fullmatch("[0-9a-f]{64}", raw_plan):
@@ -511,11 +515,12 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
     def api_persist() -> tuple[Response, int]:
         data = body(*DELIVERY, "connector", optional=(
             "dry_run", "method", "grace", "oneshot", "confirm", "previous_installation_id", "review_sha256",
-            "allow_untested", "allow_single_display_unsupervised",
+            "allow_untested", "allow_single_display_unsupervised", "allow_experimental",
         ))
         dry = flag(data, "dry_run")
         allow_untested = flag(data, "allow_untested")
         allow_single = flag(data, "allow_single_display_unsupervised")
+        allow_experimental = flag(data, "allow_experimental")
         explicit_mode = "grace" in data or "oneshot" in data
         grace, once = (flag(data, name) for name in ("grace", "oneshot"))
         if dry and flag(data, "confirm"):
@@ -547,7 +552,11 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
         owner: str | None = None
         owner_deferred = False
         try:
-            owner = validate_delivery(connector, original, candidate)
+            owner = (
+                validate_delivery(connector, original, candidate, allow_experimental=True)
+                if allow_experimental
+                else validate_delivery(connector, original, candidate)
+            )
         except (PermissionError, PersistError) as exc:
             if isinstance(exc, ConfirmGateError) or not is_permission_error(exc):
                 raise
@@ -562,7 +571,13 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                     )
                 owner_deferred = True
             elif via_polkit:
-                owner_res = _polkit.invoke_validate_delivery_helper(connector, original.hex(), candidate.hex())
+                owner_res = (
+                    _polkit.invoke_validate_delivery_helper(
+                        connector, original.hex(), candidate.hex(), allow_experimental=True,
+                    )
+                    if allow_experimental
+                    else _polkit.invoke_validate_delivery_helper(connector, original.hex(), candidate.hex())
+                )
                 raw_owner = owner_res.get("replacement_id")
                 if raw_owner is not None and not isinstance(raw_owner, str):
                     raise _polkit.PolkitHelperError(
@@ -592,6 +607,8 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                     "allow_untested": allow_untested,
                     "allow_single_display_unsupervised": allow_single,
                 }
+                if allow_experimental:
+                    helper_payload["allow_experimental"] = True
                 if explicit_mode:
                     helper_payload["grace"] = grace
                     helper_payload["oneshot"] = once
@@ -624,6 +641,8 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                         "allow_single_display_unsupervised": allow_single,
                         "expected_owner": owner,
                     }
+                    if allow_experimental:
+                        preview_payload["allow_experimental"] = True
                     return jsonify(**_polkit.invoke_live_recovery_helper("preflight_persist", preview_payload)), 200
 
                 if owner_deferred:
@@ -649,9 +668,10 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                         if refusal is not None:
                             return refusal
                     try:
+                        exp_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
                         previous = persist.preflight_candidate(
                             connector, candidate, resolved, grace=grace, oneshot=once, expected_original=original,
-                            bootloader=loader, initramfs=image,
+                            bootloader=loader, initramfs=image, **exp_kw,
                         )
                     except (PermissionError, PersistError) as exc:
                         if isinstance(exc, ConfirmGateError) or not is_permission_error(exc):
@@ -725,21 +745,22 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
             # Consume under the connector reservation. The backend checks the
             # source again under its own process-wide installation lock.
             reviews.check(data, device=True, consume=True)
+            exp_kw = {"allow_experimental": True} if allow_experimental else {}
             if resolved == "firmware":
                 result = persist.install_firmware_edid(
                     connector, candidate, confirm=True, install_grace=grace, expected_original=original,
                     bootloader=loader, initramfs=image, expected_previous_installation_id=expected,
-                    review_sha256=supplied,
+                    review_sha256=supplied, **exp_kw,
                 )
             elif resolved == "systemd":
                 result = persist.install_systemd_override(
                     connector, candidate, confirm=True, install_grace=grace, expected_original=original,
-                    expected_previous_installation_id=expected,
+                    expected_previous_installation_id=expected, **exp_kw,
                 )
             elif resolved == "udev":
                 result = persist.install_udev_override(
                     connector, candidate, confirm=True, install_grace=grace, oneshot=once, expected_original=original,
-                    expected_previous_installation_id=expected,
+                    expected_previous_installation_id=expected, **exp_kw,
                 )
             else:
                 raise ValueError("No supported installation method was found")
@@ -755,8 +776,9 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
 
     @app.post("/api/persist-group")
     def api_persist_group() -> Response:
-        data, supplied = _group_request("displays", "previous_ids", "removals")
+        data, supplied = _group_request("displays", "previous_ids", "removals", "allow_experimental")
         dry = supplied is None
+        allow_experimental = flag(data, "allow_experimental")
         removals = _removal_entries(data["removals"], minimum=1) if "removals" in data else []
         entries = group_entries(data["displays"], removal_count=len(removals))
         # Verify all signed reads and edits together. Group preflight checks each
@@ -803,7 +825,8 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 plan = stored_plan
             else:
                 try:
-                    plan = persist.preflight_group(edits, previous_ids=previous_ids, **options)
+                    group_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
+                    plan = persist.preflight_group(edits, previous_ids=previous_ids, **group_kw, **options)
                 except (PermissionError, PersistError) as exc:
                     if isinstance(exc, ConfirmGateError) or not is_permission_error(exc):
                         raise
@@ -815,7 +838,11 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                         raise PermissionError(
                             f"Cannot verify group installations. Run sudo {admin_cli()} persist-status."
                         ) from exc
-                    plan, polkit_planned = _polkit_preflight_group(edits, previous_ids, removals)
+                    plan, polkit_planned = (
+                        _polkit_preflight_group(edits, previous_ids, removals, allow_experimental=True)
+                        if allow_experimental
+                        else _polkit_preflight_group(edits, previous_ids, removals)
+                    )
             if dry:
                 review = reviews.group_review(entries, plan, removals=removals)
                 planned = polkit_planned if polkit_planned is not None else [
@@ -851,6 +878,8 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                     group_payload["removals"] = [
                         {"connector": name, "installation_id": ident} for name, ident in removals
                     ]
+                if allow_experimental:
+                    group_payload["allow_experimental"] = True
                 try:
                     group_result = _polkit.invoke_persist_helper("persist_group", group_payload)
                 except BaseException as exc:
@@ -865,8 +894,9 @@ def register_persistence(app: Flask, reviews: Reviews, trials: Trials) -> None:
                 return jsonify(**group_result)
             reviews.check_many(entries, consume=True)
             reviews.consume_group_plan(supplied)
+            group_kw = {"allow_experimental": True} if allow_experimental else {}
             results = persist.install_group(
-                edits, previous_ids=previous_ids, review_sha256=plan, confirm=True, **options,
+                edits, previous_ids=previous_ids, review_sha256=plan, confirm=True, **group_kw, **options,
             )
             if len(results) != len(edits) or any(
                 not item.success or not item.backup_path or not re.fullmatch("[0-9a-f]{32}", item.installation_id)

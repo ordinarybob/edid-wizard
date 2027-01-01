@@ -40,11 +40,18 @@ def install_systemd_override(
     connector: str, edid_data: bytes, *, confirm: bool = False, edid_dir: str = OVERRIDE_DIR,
     service_dir: str = SERVICE_DIR, install_grace: bool = False, grace_script_dir: str = GRACE_SCRIPT_DIR,
     grace_state_dir: str = GRACE_STATE_DIR, expected_original: bytes | None = None,
-    expected_previous_installation_id: str | None = None,
+    expected_previous_installation_id: str | None = None, allow_experimental: bool = False,
 ) -> InstallResult:
     from ._manage import install
 
     roots = Paths(state=grace_state_dir, overrides=edid_dir, services=service_dir, scripts=grace_script_dir)
+    if allow_experimental:
+        return install(
+            connector, edid_data, "systemd", roots, confirm=confirm, grace=install_grace,
+            expected_original=expected_original,
+            expected_previous_installation_id=expected_previous_installation_id,
+            allow_experimental=True,
+        )
     return install(
         connector, edid_data, "systemd", roots, confirm=confirm, grace=install_grace,
         expected_original=expected_original,

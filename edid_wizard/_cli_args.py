@@ -604,6 +604,10 @@ def build_parser() -> argparse.ArgumentParser:
     _cru_flags(cru_g)
     _input(modify)
     _output(modify, formats=(*EXPORT_FORMATS, "cru-bin"))
+    modify.add_argument(
+        "--allow-experimental", action="store_true",
+        help="Allow export of edits that exceed stock EDID or conservative link/blanking limits",
+    )
     _json(modify)
     _legacy_flags(modify)
 
@@ -677,6 +681,10 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--original", help="Check file export against the supplied original without reading a device")
     source.add_argument("--connector", help="Read the current DRM display and check activation limits without writing")
     _input(validate)
+    validate.add_argument(
+        "--allow-experimental", action="store_true",
+        help="Allow edits that exceed stock EDID or conservative link/blanking limits (still enforces hard stops)",
+    )
     _json(validate)
 
     _json(sub.add_parser("list", help="List DRM connectors"))
@@ -737,6 +745,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--clear-quarantine", action="store_true",
         help="Clear a recorded link-failure quarantine marker for this connector and candidate before testing",
     )
+    write.add_argument(
+        "--allow-experimental", action="store_true",
+        help="Allow testing edits that exceed stock EDID or conservative link/blanking limits",
+    )
 
     group = sub.add_parser("write-group", help="Test distinct EDIDs together, with one timed confirmation")
     boot_group = sub.add_parser("persist-group", help="Stage reviewed systemd boot trials for multiple displays")
@@ -753,6 +765,10 @@ def build_parser() -> argparse.ArgumentParser:
         batch.add_argument(
             "--display", action="append", required=True, nargs="+", metavar="ARG",
             help="Repeat for each display: CONNECTOR CANDIDATE or CONNECTOR ORIGINAL CANDIDATE",
+        )
+        batch.add_argument(
+            "--allow-experimental", action="store_true",
+            help="Allow edits that exceed stock EDID or conservative link/blanking limits",
         )
         _confirm(batch, preview=True)
         _json(batch)
@@ -910,6 +926,10 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument(
         "--allow-single-display-unsupervised", action="store_true",
         help="Permit --no-grace --allow-untested on a sole active local display without SSH or serial recovery",
+    )
+    install.add_argument(
+        "--allow-experimental", action="store_true",
+        help="Allow installing edits that exceed stock EDID or conservative link/blanking limits",
     )
     _input(install)
     _confirm(install, preview=True)

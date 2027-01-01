@@ -104,6 +104,8 @@ def _start_polkit_session(
     session: _polkit.PolkitLiveTrialSession,
     edit_dicts: list[dict[str, Any]],
     timeout_seconds: int,
+    *,
+    allow_experimental: bool = False,
 ) -> dict[str, Any]:
     params = inspect.signature(session.start).parameters
     accepts_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
@@ -113,6 +115,8 @@ def _start_polkit_session(
         kwargs["session_uid"] = meta["session_uid"]
     if "session_env" in meta and ("session_env" in params or accepts_var_kw):
         kwargs["session_env"] = meta["session_env"]
+    if allow_experimental and ("allow_experimental" in params or accepts_var_kw):
+        kwargs["allow_experimental"] = True
     return session.start(edit_dicts, timeout_seconds, **kwargs)
 
 
@@ -359,13 +363,17 @@ def _write(
     edits: list[system.DisplayEdit],
     *,
     timeout: int = 30,
+    allow_experimental: bool = False,
 ) -> Iterator[tuple[list[system.OverrideSnapshot], Callable[[], None]]]:
     watchdog_timeout = float(timeout)
     if len(edits) == 1:
         edit = edits[0]
         extra: dict[str, Any] = {}
-        if "trial_timeout" in inspect.signature(system.write_trial).parameters:
+        params = inspect.signature(system.write_trial).parameters
+        if "trial_timeout" in params:
             extra["trial_timeout"] = watchdog_timeout
+        if allow_experimental and "allow_experimental" in params:
+            extra["allow_experimental"] = True
         with system.write_trial(
             edit.connector, edit.candidate, confirm=True, activate=True, expected_original=edit.original,
             expected_override=edit.expected_override, **extra,
@@ -373,8 +381,11 @@ def _write(
             yield [snapshot], keep
     else:
         extra = {}
-        if "trial_timeout" in inspect.signature(system.write_group_trial).parameters:
+        params = inspect.signature(system.write_group_trial).parameters
+        if "trial_timeout" in params:
             extra["trial_timeout"] = watchdog_timeout
+        if allow_experimental and "allow_experimental" in params:
+            extra["allow_experimental"] = True
         with system.write_group_trial(edits, confirm=True, **extra) as result:
             yield result
 
@@ -387,11 +398,13 @@ class Trial:
         timeout: int,
         *,
         via_polkit: bool = False,
+        allow_experimental: bool = False,
     ) -> None:
         self.session_id = session_id
         self.connectors = frozenset(edit.connector for edit in edits)
         self.trial_id = secrets.token_urlsafe(24)
         self._via_polkit = via_polkit
+        self._allow_experimental = allow_experimental
         self._local_before_signals: dict[str, _signal.SignalReading | None] = {}
         self._metadata: dict[str, str] = {}
         self._original_sha256: dict[str, str] = {
@@ -600,7 +613,11 @@ class Trial:
 
     def _run_direct(self, edits: list[system.DisplayEdit]) -> None:
         before_map = {edit.connector: _safe_read_signal(edit.connector) for edit in edits}
-        with _write(edits, timeout=self.timeout) as (snapshots, keep):
+        with (
+            _write(edits, timeout=self.timeout, allow_experimental=True)
+            if self._allow_experimental
+            else _write(edits, timeout=self.timeout)
+        ) as (snapshots, keep):
             after_map = {edit.connector: _safe_read_signal(edit.connector) for edit in edits}
             with self._lock:
                 if not self._recovery(edits, snapshots):
@@ -739,7 +756,11 @@ class Trial:
                 self._local_before_signals[edit.connector] = read_local_compositor_signal(edit.connector)
         session = _polkit.PolkitLiveTrialSession()
         try:
-            pending_data = _start_polkit_session(session, edit_dicts, self.timeout)
+            pending_data = (
+                _start_polkit_session(session, edit_dicts, self.timeout, allow_experimental=True)
+                if self._allow_experimental
+                else _start_polkit_session(session, edit_dicts, self.timeout)
+            )
             self._enter_polkit_pending(edits, pending_data)
         except BaseException:
             session.close()
@@ -912,9 +933,14 @@ class Trials:
         timeout: int,
         *,
         authorize: Callable[[], object],
+        allow_experimental: bool = False,
     ) -> Trial:
         edit_dicts = _polkit_edit_dicts(edits)
-        trial = Trial(user, edits, timeout, via_polkit=True)
+        trial = (
+            Trial(user, edits, timeout, via_polkit=True, allow_experimental=True)
+            if allow_experimental
+            else Trial(user, edits, timeout, via_polkit=True)
+        )
         with self._lock:
             for connector in trial.connectors:
                 self._check(connector)
@@ -929,7 +955,11 @@ class Trials:
         session = _polkit.PolkitLiveTrialSession()
         try:
             try:
-                pending_data = _start_polkit_session(session, edit_dicts, timeout)
+                pending_data = (
+                    _start_polkit_session(session, edit_dicts, timeout, allow_experimental=True)
+                    if allow_experimental
+                    else _start_polkit_session(session, edit_dicts, timeout)
+                )
             except BaseException as exc:
                 session.close()
                 if is_pre_write_polkit_error(exc):
@@ -1021,10 +1051,19 @@ class Trials:
         *,
         authorize: Callable[[], object],
         via_polkit: bool = False,
+        allow_experimental: bool = False,
     ) -> Trial:
         if via_polkit:
-            return self._start_polkit(user, edits, timeout, authorize=authorize)
-        trial = Trial(user, edits, timeout, via_polkit=False)
+            return (
+                self._start_polkit(user, edits, timeout, authorize=authorize, allow_experimental=True)
+                if allow_experimental
+                else self._start_polkit(user, edits, timeout, authorize=authorize)
+            )
+        trial = (
+            Trial(user, edits, timeout, via_polkit=False, allow_experimental=True)
+            if allow_experimental
+            else Trial(user, edits, timeout, via_polkit=False)
+        )
         with self._lock:
             for connector in trial.connectors:
                 self._check(connector)

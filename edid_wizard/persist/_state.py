@@ -172,6 +172,7 @@ class Installation:
     installed_at: str = ""
     display_name: str = ""
     summary: str = ""
+    experimental: bool = False
 
     def human_label(self) -> str:
         """Return a readable summary label for this installation."""
@@ -361,7 +362,10 @@ class Installation:
         if digest(reported) != self.sha256:
             return False
         # A matching installation can predate the current display and driver checks.
-        system.validate_connector_candidate(self.connector, baseline, reported)
+        if self.experimental:
+            system.validate_connector_candidate(self.connector, baseline, reported, allow_experimental=True)
+        else:
+            system.validate_connector_candidate(self.connector, baseline, reported)
         if self.method == "firmware":
             _check_firmware_display(self.connector, reported)
             return True
@@ -409,7 +413,7 @@ def read_installation(connector: str, state_dir: str = GRACE_STATE_DIR) -> Insta
     return _decode_installation(connector, path, data)
 
 
-_OPTIONAL_INSTALL_FIELDS = frozenset({"installed_at", "display_name", "summary"})
+_OPTIONAL_INSTALL_FIELDS = frozenset({"installed_at", "display_name", "summary", "experimental"})
 
 
 def _decode_installation(connector: str, path: Path, data: bytes) -> Installation:
@@ -432,7 +436,9 @@ def _decode_installation(connector: str, path: Path, data: bytes) -> Installatio
             or record.method not in {"systemd", "udev", "firmware"}
             or record.record != path
             or not re.fullmatch("[0-9a-f]{32}", record.installation_id)
-            or not all(type(v) is bool for v in (record.grace, record.oneshot, record.rehearsal, record.systemd_udev))
+            or not all(type(v) is bool for v in (
+                record.grace, record.oneshot, record.rehearsal, record.systemd_udev, record.experimental,
+            ))
             or not all(type(v) is str for v in (record.installed_at, record.display_name, record.summary))
             or (record.oneshot and (record.grace or record.method != "udev"))
             or (record.rehearsal and not record.grace)
@@ -525,7 +531,9 @@ def installed_method(connector: str, *, state_dir: str = GRACE_STATE_DIR) -> str
     return None
 
 
-def validate_delivery(connector: str, active: bytes, candidate: bytes) -> str | None:
+def validate_delivery(
+    connector: str, active: bytes, candidate: bytes, *, allow_experimental: bool = False,
+) -> str | None:
     """Check a persistence request and pin the owner when its override hides real limits.
 
     Ordinary edits are validated against the user's read. A local override can
@@ -539,7 +547,10 @@ def validate_delivery(connector: str, active: bytes, candidate: bytes) -> str | 
     # cannot change the maximum size the current driver's transport accepts.
     system.validate_driver_capacity(connector, candidate)
     try:
-        validate_candidate(active, candidate)
+        if allow_experimental:
+            validate_candidate(active, candidate, allow_experimental=True)
+        else:
+            validate_candidate(active, candidate)
     except ValueError as validation_error:
         owner = read_installation(connector)
         if (
@@ -561,7 +572,10 @@ def validate_delivery(connector: str, active: bytes, candidate: bytes) -> str | 
             raise
         if not matches:
             raise validation_error
-        validate_candidate(original, candidate)
+        if allow_experimental:
+            validate_candidate(original, candidate, allow_experimental=True)
+        else:
+            validate_candidate(original, candidate)
         return owner.installation_id
     return None
 
@@ -578,7 +592,7 @@ class DisplayBaseline:
 
 def validate_baseline(
     connector: str, candidate: bytes, expected: bytes | None, previous: Installation | None,
-    *, method: str, grace: bool,
+    *, method: str, grace: bool, allow_experimental: bool = False,
 ) -> DisplayBaseline:
     from . import read_edid_from_drm
 
@@ -639,8 +653,14 @@ def validate_baseline(
     if previous and grace and prior is None:
         prior = previous.primary[0].read_bytes()
     if prior is not None:
-        system.validate_connector_candidate(connector, original, prior)
-    system.validate_connector_candidate(connector, original, candidate)
+        if previous and previous.experimental:
+            system.validate_connector_candidate(connector, original, prior, allow_experimental=True)
+        else:
+            system.validate_connector_candidate(connector, original, prior)
+    if allow_experimental:
+        system.validate_connector_candidate(connector, original, candidate, allow_experimental=True)
+    else:
+        system.validate_connector_candidate(connector, original, candidate)
     return DisplayBaseline(original, actual, slot)
 
 

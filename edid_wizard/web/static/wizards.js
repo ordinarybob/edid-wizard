@@ -816,6 +816,9 @@
         } else if (review.replacement_id) {
             add(temp, "p", "The saved original supports this edit. Click Apply to browser copy, then open Review installation to replace the active override.",
                 "wiz-warning");
+        } else if (review.can_experimental_activate && !review.can_activate && review.can_draft) {
+            add(temp, "p", "Experimental hardware settings: click Apply to browser copy, then Test on display (auto-reverts in 15 s if unconfirmed) or Review installation.",
+                "wiz-warning");
         } else if (!review.valid_export && review.can_draft) {
             add(temp, "p", "Normal export and display use are blocked. See the blocking errors below, or adjust your settings.",
                 "wiz-warning");
@@ -870,6 +873,9 @@
                 "wiz-warning");
         } else if (review.replacement_id) {
             add(temp, "p", "The saved original supports this edit. Click Review changes to inspect the full comparison.",
+                "wiz-warning");
+        } else if (review.can_experimental_activate && !review.can_activate && review.can_draft) {
+            add(temp, "p", "Experimental hardware settings — click Review changes to inspect the warnings. You can apply and test on display with confirmation.",
                 "wiz-warning");
         } else if (!review.valid_export && review.can_draft) {
             add(temp, "p", "Draft only — normal export and display use are blocked. Click Review changes to inspect the blocking errors.",
@@ -987,6 +993,9 @@
                 "wiz-warning");
         } else if (review.replacement_id) {
             add(body, "p", "The saved original supports this edit. Click Apply changes, then open Review installation to replace the active override.",
+                "wiz-warning");
+        } else if (review.can_experimental_activate && !review.can_activate && review.can_draft) {
+            add(body, "p", "Experimental hardware settings: click Apply changes, then Test on display (auto-reverts in 15 s if unconfirmed) or Review installation.",
                 "wiz-warning");
         } else if (!review.valid_export && review.can_draft) {
             session.consent = check(body, "draft",

@@ -27,6 +27,13 @@ FrlFailureReason = Literal[
 NOMINAL_RATE_TOLERANCE_HZ: float = 0.5
 NOMINAL_H_RATE_TOLERANCE_KHZ: float = 0.5
 
+HARD_BLOCK_CODES: frozenset[str] = frozenset({
+    "display_identity_mismatch",
+    "edid_interface_type_mismatch",
+    "edid_version_mismatch",
+    "no_usable_video_modes",
+})
+
 
 @dataclass(frozen=True, slots=True)
 class ValidationIssue:
@@ -87,14 +94,37 @@ class ValidationReport:
     def ok_for_supervised_trial(self) -> bool:
         return not self.blocking
 
+    @property
+    def hard_blocking(self) -> tuple[ValidationIssue, ...]:
+        return tuple(
+            issue
+            for issue in self.issues
+            if issue.tier == "structural_integrity" or issue.code in HARD_BLOCK_CODES
+        )
+
+    @property
+    def experimental_overrides(self) -> tuple[ValidationIssue, ...]:
+        return tuple(
+            issue
+            for issue in self.issues
+            if issue.tier in ("hardware_safety", "trial_confirmable") and issue.code not in HARD_BLOCK_CODES
+        )
+
+    @property
+    def ok_for_experimental(self) -> bool:
+        return not self.hard_blocking
+
     def to_dict(self) -> dict[str, object]:
         return {
             "scope": self.scope,
             "ok": self.ok,
             "ok_for_supervised_trial": self.ok_for_supervised_trial,
+            "ok_for_experimental": self.ok_for_experimental,
             "issues": [issue.to_dict() for issue in self.issues],
             "blocking": [issue.to_dict() for issue in self.blocking],
+            "hard_blocking": [issue.to_dict() for issue in self.hard_blocking],
             "trial_confirmable": [issue.to_dict() for issue in self.trial_confirmable],
+            "experimental_overrides": [issue.to_dict() for issue in self.experimental_overrides],
             "warnings": [issue.to_dict() for issue in self.warnings],
         }
 

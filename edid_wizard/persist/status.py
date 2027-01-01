@@ -666,7 +666,10 @@ def get_persistence_status(
                 active = record.matches_active(installed, baseline=baseline)
             else:
                 # Even an inactive file can be selected by the next boot.
-                system.validate_connector_candidate(connector, baseline, installed)
+                if record.experimental:
+                    system.validate_connector_candidate(connector, baseline, installed, allow_experimental=True)
+                else:
+                    system.validate_connector_candidate(connector, baseline, installed)
         except PermissionError:
             active = False
             _add_note(
@@ -877,6 +880,7 @@ def get_persistence_status(
         "human_label": record.human_label() if record else "",
         "installation_sha256": record.sha256 if record and not record.rehearsal else None,
         "installed_method": record.method if record else None,
+        "experimental": bool(record.experimental) if record else False,
         "activation": "incomplete" if issues else (record.activation if record else "none"),
         "pending_confirmation": pending,
         "trial_boot_id": trial_boot,

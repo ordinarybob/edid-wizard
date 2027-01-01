@@ -738,11 +738,19 @@
             rReason === "invalidated" ? `Re-read ${conn} before testing or installing.` :
             rReason === "loading" ? "Wait for the current read to finish." :
             !current.review.changed ? "Make a change before starting a trial or installing." : "";
-        const writeReason = bindingBlock || (current && !current.review?.can_activate ? (current.review.activation_errors || []).join(" ") : "");
+        const isExperimental = Boolean(
+            current?.review?.can_experimental_activate &&
+            !current?.review?.can_activate &&
+            !current?.review?.replacement_id
+        );
+        const canTest = Boolean(current?.review?.can_activate || isExperimental);
+        const writeReason = bindingBlock || (current && !canTest ? (current.review.activation_errors || []).join(" ") : "");
         const writeBtn = $("mod-write-btn");
         if (writeBtn) {
             writeBtn.disabled = !current || !!writeReason || busy;
-            writeBtn.title = writeReason || "Test this EDID temporarily on the connected display.";
+            writeBtn.title = writeReason || (isExperimental
+                ? "Test these experimental settings temporarily on the connected display (confirmation required)."
+                : "Test this EDID temporarily on the connected display.");
         }
         const writeReasonEl = $("mod-write-reason");
         if (writeReasonEl) {
@@ -772,6 +780,7 @@
                 rReason === "invalidated" ? `Re-read ${conn} to test` :
                 !current.review.changed ? "No changes yet" :
                 !current.review.can_activate && current.review.replacement_id ? "Use Install to replace override" :
+                isExperimental ? "Experimental — confirm in trial" :
                 !current.review.can_activate ? "Direct test blocked" :
                 persistBtn?.disabled && persistBtn.title ? persistBtn.title : "";
             actionsReason.textContent = compact;
@@ -1990,8 +1999,14 @@
         const active = reference.data;
         if (!active.review.changed) throw new Error("No changes are ready to apply.");
         const eligible = review => review.can_activate ||
+            (review.can_experimental_activate && !review.replacement_id) ||
             Boolean(replacementId && review.replacement_id === replacementId);
-        if (!eligible(active.review)) throw new Error(active.review.activation_errors.join(" "));
+        if (!eligible(active.review)) {
+            const errs = active.review.hard_blocking_errors?.length
+                ? active.review.hard_blocking_errors
+                : active.review.activation_errors;
+            throw new Error(errs.join(" "));
+        }
         // A previous device request might have consumed the review. Never retry a mutation.
         const data = await reviewReference(reference, active, []);
         if (!readyForDevice() || data.edid_hex !== active.edid_hex ||

@@ -112,8 +112,8 @@
         }
 
         function groupEligible({review}) {
-            return review.changed && (review.can_activate || (typeof review.replacement_id === "string" &&
-                /^[a-f0-9]{32}$/.test(review.replacement_id)));
+            return review.changed && (review.can_activate || review.can_experimental_activate ||
+                (typeof review.replacement_id === "string" && /^[a-f0-9]{32}$/.test(review.replacement_id)));
         }
 
         async function prepareBatch(selection, revision, check, removals = [], onOriginMismatch = null) {
@@ -273,7 +273,8 @@
                             distinct.size !== selected.size;
                     });
                     label.append(input, "Include " + connector + (data.review.can_activate ?
-                        " in a display trial" : " in a next-boot replacement only"));
+                        " in a display trial" : (data.review.can_experimental_activate && !data.review.replacement_id) ?
+                        " in an experimental display trial" : " in a next-boot replacement only"));
                     row.append(label);
                 }
                 const actions = ui.node("div", null, "workspace-draft-actions");

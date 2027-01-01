@@ -425,6 +425,7 @@ def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
             "review_sha256",
             "allow_untested",
             "allow_single_display_unsupervised",
+            "allow_experimental",
         ),
     )
     connector = data["connector"]
@@ -444,6 +445,7 @@ def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
 
     allow_untested = _flag(data, "allow_untested")
     allow_single = _flag(data, "allow_single_display_unsupervised")
+    allow_experimental = _flag(data, "allow_experimental")
 
     expected = ""
     if "previous_installation_id" in data:
@@ -455,7 +457,11 @@ def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
     if "review_sha256" in data and data["review_sha256"] is not None:
         supplied = _sha256_hex(data["review_sha256"])
 
-    owner = validate_delivery(connector, original, candidate)
+    owner = (
+        validate_delivery(connector, original, candidate, allow_experimental=True)
+        if allow_experimental
+        else validate_delivery(connector, original, candidate)
+    )
     if owner and expected != owner:
         raise _HelperStatusError(
             409,
@@ -504,6 +510,7 @@ def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
             "The installation plan changed. Check the current display and review the plan again.",
         )
 
+    exp_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
     if resolved == "firmware":
         result = persist.install_firmware_edid(
             connector,
@@ -515,6 +522,7 @@ def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
             initramfs=image,
             expected_previous_installation_id=expected,
             review_sha256=supplied,
+            **exp_kw,
         )
     elif resolved == "systemd":
         result = persist.install_systemd_override(
@@ -524,6 +532,7 @@ def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
             install_grace=grace,
             expected_original=original,
             expected_previous_installation_id=expected,
+            **exp_kw,
         )
     elif resolved == "udev":
         result = persist.install_udev_override(
@@ -534,6 +543,7 @@ def _persist_single(payload: dict[str, Any]) -> dict[str, Any]:
             oneshot=once,
             expected_original=original,
             expected_previous_installation_id=expected,
+            **exp_kw,
         )
     else:
         raise ValueError("No supported installation method was found")
@@ -572,8 +582,9 @@ def _persist_group(payload: dict[str, Any]) -> dict[str, Any]:
     data = _fields(
         payload,
         (),
-        ("edits", "displays", "previous_ids", "removals", "review_sha256"),
+        ("edits", "displays", "previous_ids", "removals", "review_sha256", "allow_experimental"),
     )
+    allow_experimental = _flag(data, "allow_experimental")
     has_edits = "edits" in data
     has_displays = "displays" in data
     if has_edits == has_displays:
@@ -625,12 +636,14 @@ def _persist_group(payload: dict[str, Any]) -> dict[str, Any]:
                 f"The display on {edit.connector} changed. Read it again.",
             )
 
+    group_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
     results = persist.install_group(
         edits,
         previous_ids=previous_ids,
         removals=removals,
         review_sha256=review_sha256,
         confirm=True,
+        **group_kw,
     )
     if len(results) != len(edits) or any(
         not item.success or not item.backup_path or not _HEX_32_RE.match(item.installation_id)
@@ -1032,6 +1045,7 @@ def _handle_preflight_persist(payload: dict[str, Any]) -> dict[str, Any]:
             "allow_untested",
             "allow_single_display_unsupervised",
             "expected_owner",
+            "allow_experimental",
         ),
     )
     connector = data["connector"]
@@ -1051,6 +1065,7 @@ def _handle_preflight_persist(payload: dict[str, Any]) -> dict[str, Any]:
 
     allow_untested = _flag(data, "allow_untested")
     allow_single = _flag(data, "allow_single_display_unsupervised")
+    allow_experimental = _flag(data, "allow_experimental")
 
     expected_owner: str | None = None
     if "expected_owner" in data and data["expected_owner"] is not None:
@@ -1058,7 +1073,11 @@ def _handle_preflight_persist(payload: dict[str, Any]) -> dict[str, Any]:
         if raw_owner != "":
             expected_owner = _installation_id(raw_owner, field="expected_owner")
 
-    owner = validate_delivery(connector, original, candidate)
+    owner = (
+        validate_delivery(connector, original, candidate, allow_experimental=True)
+        if allow_experimental
+        else validate_delivery(connector, original, candidate)
+    )
     if expected_owner is not None and owner is not None and owner != expected_owner:
         raise _HelperStatusError(
             409,
@@ -1087,6 +1106,7 @@ def _handle_preflight_persist(payload: dict[str, Any]) -> dict[str, Any]:
             allow_single_display_unsupervised=allow_single,
         )
 
+    exp_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
     previous = persist.preflight_candidate(
         connector,
         candidate,
@@ -1096,6 +1116,7 @@ def _handle_preflight_persist(payload: dict[str, Any]) -> dict[str, Any]:
         expected_original=original,
         bootloader=loader,
         initramfs=image,
+        **exp_kw,
     )
     effective_owner = expected_owner or owner
     if effective_owner and previous != effective_owner:
@@ -1132,7 +1153,8 @@ def _handle_preflight_persist(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_preflight_group(payload: dict[str, Any]) -> dict[str, Any]:
-    data = _fields(payload, ("edits",), ("previous_ids", "removals"))
+    data = _fields(payload, ("edits",), ("previous_ids", "removals", "allow_experimental"))
+    allow_experimental = _flag(data, "allow_experimental")
     raw_entries = data["edits"]
     removals = _removal_entries(data["removals"], minimum=1) if "removals" in data and data["removals"] else []
     if not isinstance(raw_entries, list) or not raw_entries:
@@ -1177,6 +1199,8 @@ def _handle_preflight_group(payload: dict[str, Any]) -> dict[str, Any]:
             )
 
     options: dict[str, Any] = {"removals": removals} if removals else {}
+    if allow_experimental:
+        options["allow_experimental"] = True
     plan = persist.preflight_group(edits, previous_ids=previous_ids, **options)
     planned = [
         {
@@ -1264,11 +1288,13 @@ def _handle_override_status(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_validate_delivery(payload: dict[str, Any]) -> dict[str, Any]:
-    data = _fields(payload, ("connector", "active_hex", "candidate_hex"))
+    data = _fields(payload, ("connector", "active_hex", "candidate_hex"), ("allow_experimental",))
     connector = data["connector"]
     validate_connector(connector)
     active = _decode_edid_hex(data, "active_hex")
     candidate = _decode_edid_hex(data, "candidate_hex")
+    if _flag(data, "allow_experimental"):
+        return {"replacement_id": validate_delivery(connector, active, candidate, allow_experimental=True)}
     return {"replacement_id": validate_delivery(connector, active, candidate)}
 
 
@@ -1481,8 +1507,9 @@ def _parse_trial_edits(op: str, payload: dict[str, Any]) -> tuple[list[system.Di
     data = _fields(
         payload,
         ("edits",),
-        ("timeout_seconds", "session_uid", "session_env", "clear_quarantine"),
+        ("timeout_seconds", "session_uid", "session_env", "clear_quarantine", "allow_experimental"),
     )
+    allow_experimental = _flag(data, "allow_experimental")
     raw_edits = data["edits"]
     if not isinstance(raw_edits, list):
         raise ValueError("edits must be a list of display edits.")
@@ -1517,7 +1544,10 @@ def _parse_trial_edits(op: str, payload: dict[str, Any]) -> tuple[list[system.Di
             raw_override = item["expected_override_hex"]
             expected_override = b"" if raw_override == "" else _decode_edid_hex(item, "expected_override_hex")
 
-        system.validate_connector_candidate(connector, original, candidate)
+        if allow_experimental:
+            system.validate_connector_candidate(connector, original, candidate, allow_experimental=True)
+        else:
+            system.validate_connector_candidate(connector, original, candidate)
         edits.append(system.DisplayEdit(connector, original, candidate, expected_override))
     return edits, timeout_seconds
 
@@ -1530,6 +1560,7 @@ def _enter_live_trial(
     *,
     session_context: dict[str, Any] | None = None,
     clear_quarantine: bool = False,
+    allow_experimental: bool = False,
 ) -> Iterator[tuple[list[system.OverrideSnapshot], Callable[[], None]]]:
     watchdog_timeout = float(timeout_seconds)
     if op == "write_trial":
@@ -1542,6 +1573,8 @@ def _enter_live_trial(
             extra["session_context"] = session_context
         if clear_quarantine and "clear_quarantine" in params:
             extra["clear_quarantine"] = True
+        if allow_experimental and "allow_experimental" in params:
+            extra["allow_experimental"] = True
         with system.write_trial(
             edit.connector,
             edit.candidate,
@@ -1561,6 +1594,8 @@ def _enter_live_trial(
             extra["session_context"] = session_context
         if clear_quarantine and "clear_quarantine" in params:
             extra["clear_quarantine"] = True
+        if allow_experimental and "allow_experimental" in params:
+            extra["allow_experimental"] = True
         with system.write_group_trial(edits, confirm=True, **extra) as result:
             yield result
 
@@ -1732,15 +1767,18 @@ def handle_live_session(
 
         edits, timeout_seconds = _parse_trial_edits(op, payload)
         session_context, clear_quarantine = _parse_trial_options(payload)
+        allow_experimental = _flag(payload, "allow_experimental")
         signals_before = {edit.connector: _safe_read_live_signal(edit.connector) for edit in edits}
         retain = False
 
+        trial_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
         with _enter_live_trial(
             op,
             edits,
             timeout_seconds,
             session_context=session_context,
             clear_quarantine=clear_quarantine,
+            **trial_kw,
         ) as (snapshots, keep):
             signals_payload: dict[str, dict[str, Any]] = {}
             for edit in edits:

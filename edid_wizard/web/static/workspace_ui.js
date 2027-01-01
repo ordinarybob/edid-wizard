@@ -682,31 +682,56 @@
                 block.append(sectionEl);
             };
 
+            const isExperimental = Boolean(
+                review.can_experimental_activate && !review.can_activate && !review.replacement_id
+            );
             addTier(
                 "Cannot keep as draft",
                 collect(review.draft_errors),
                 "review-section-draft workspace-warning",
                 {note: "Saving a draft is blocked until these issues are resolved."},
             );
-            addTier(
-                "File export blocked (offline draft still available) — Display use blocked",
-                collect(review.errors),
-                "review-section-export workspace-warning",
-            );
-            addTier(
-                review.replacement_id
-                    ? "Use Review installation to replace the active override (direct live test blocked)"
-                    : "Display use blocked (file export still available)",
-                collect(review.activation_errors),
-                "review-section-activation workspace-warning",
-            );
+            if (isExperimental) {
+                addTier(
+                    "Experimental hardware settings (requires confirmation to test or install)",
+                    collect(review.experimental_issues),
+                    "review-section-trial",
+                    {
+                        note: "These settings go beyond standard EDID safety checks. Confirm the checkbox when testing on display (auto-reverts if unconfirmed) or installing.",
+                        badgeText: "Experimental",
+                        badgeClass: "badge-warn",
+                    },
+                );
+                addTier(
+                    "Display use blocked",
+                    collect(review.hard_blocking_errors),
+                    "review-section-export workspace-warning",
+                );
+            } else {
+                addTier(
+                    "File export blocked (offline draft still available) — Display use blocked",
+                    collect(review.errors),
+                    "review-section-export workspace-warning",
+                );
+                addTier(
+                    review.replacement_id
+                        ? "Use Review installation to replace the active override (direct live test blocked)"
+                        : "Display use blocked (file export still available)",
+                    collect(review.activation_errors),
+                    "review-section-activation workspace-warning",
+                );
+            }
             const trialItems = collect(review.trial_confirmable_issues);
             addTier(
                 "Requires supervised live trial check",
                 trialItems,
                 "review-section-trial",
                 {
-                    note: review.ok_for_supervised_trial ? "Classified as trial-confirmable; live activation remains blocked in this release (export as a file or adjust the setting)." : "",
+                    note: review.ok_for_supervised_trial
+                        ? (isExperimental
+                            ? "Classified as experimental / trial-confirmable; confirm the checkbox when testing or installing (auto-reverts if unconfirmed)."
+                            : "Export as a file or resolve the blocking errors above.")
+                        : "",
                     badgeText: "Supervised trial",
                     badgeClass: "badge-warn",
                 },
@@ -1013,9 +1038,24 @@
             const warning = node("label", null, "workspace-draft-label");
             warning.append(draft, " Save an offline draft. This does not establish compatibility with a display.");
             ordinary.append(warning);
+            let expBox = null;
+            if (!review.valid_export && review.can_experimental_activate) {
+                expBox = node("input");
+                expBox.type = "checkbox";
+                expBox.id = "mod-export-experimental";
+                const expLabel = node("label", null, "workspace-draft-label");
+                expLabel.append(expBox, " Export with experimental hardware settings (exceeds standard EDID limits)");
+                ordinary.append(expLabel);
+                draft.addEventListener("change", () => {
+                    if (draft.checked) expBox.checked = false;
+                });
+                expBox.addEventListener("change", () => {
+                    if (expBox.checked) draft.checked = false;
+                });
+            }
             const cruBox = node("div", null, "export-cru-panel");
             const selectedDefaults = extensionDefaults(cruBox, data, select, draft);
-            if (!review.valid_export && review.can_draft) {
+            if (!review.valid_export && review.can_draft && !review.can_experimental_activate) {
                 ordinary.append(node("p", "Only a draft can be saved. Select the checkbox to acknowledge the warning.",
                     "workspace-warning"));
             }
@@ -1046,12 +1086,15 @@
                 action.textContent = partial ? "Download template" : "Download";
                 action.disabled = partial ? !partial.template_extensions.length :
                     select.value === "cru-bin" ? !selectedDefaults().length :
-                    draft.checked ? !review.can_draft : !review.valid_export;
+                    draft.checked ? !review.can_draft :
+                    expBox?.checked ? !review.can_experimental_activate :
+                    !review.valid_export;
             });
             if (await modalResult !== "download") return null;
             const partial = template();
             if (partial) return partial.template_extensions.length ? partial : null;
             const options = {format: select.value, draft: draft.checked};
+            if (!draft.checked && expBox?.checked) options.allow_experimental = true;
             const indices = selectedDefaults();
             if (indices.length) options.default_extensions = indices;
             return options;
