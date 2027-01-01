@@ -218,6 +218,7 @@ _MULTIPART_CSRF_ENDPOINTS: frozenset[str] = frozenset({
     "api_import_cru_file_copy",
     "api_import_cru_extension_copy",
     "api_import_cru_indexed_copy",
+    "api_session_leave",
 })
 
 

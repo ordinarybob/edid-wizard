@@ -50,6 +50,7 @@ from ._http import (
 )
 from ._http import LocalRequestHandler as LocalRequestHandler
 from ._http import privilege as privilege
+from ._lifecycle import ClientLifecycle, validate_client_id
 from ._persistence import _installation_id, register_persistence
 from ._trials import (
     Trial,
@@ -831,8 +832,14 @@ def create_app() -> Flask:
         )
         return result
 
+    def _lifecycle() -> ClientLifecycle | None:
+        value = app.config.get("EDID_WIZARD_AUTO_SHUTDOWN")
+        return value if isinstance(value, ClientLifecycle) else None
+
     @app.get("/")
     def index() -> str:
+        if session.get("owner") and (lc := _lifecycle()) is not None:
+            lc.touch_activity()
         template = "index.html" if session.get("owner") else "login.html"
         return render_template(template, csrf_token=session["csrf_token"], admin_cli=admin_cli(), frl_gbps=FRL_GBPS)
 
@@ -926,6 +933,7 @@ def create_app() -> Flask:
         host_environment = _host_environment_info()
         secure_boot = _secure_boot_info()
         persistence = _persistence_capabilities(host_environment, secure_boot)
+        lc = _lifecycle()
         return jsonify(
             polkit_available=_polkit.is_polkit_available(),
             polkit_reason=polkit_info.reason,
@@ -933,6 +941,8 @@ def create_app() -> Flask:
             admin_cli=admin_cli(),
             is_root=bool(hasattr(os, "geteuid") and os.geteuid() == 0),
             can_shutdown=callable(app.config.get("EDID_WIZARD_SHUTDOWN")),
+            auto_shutdown=lc is not None,
+            heartbeat_interval_ms=lc.heartbeat_interval_ms if lc is not None else 15_000,
             host_environment=host_environment,
             secure_boot=secure_boot,
             **persistence,
@@ -962,6 +972,34 @@ def create_app() -> Flask:
             trials.abort_shutdown()
             raise
         return jsonify(shutting_down=True), 200
+
+    @app.post("/api/session/heartbeat")
+    def api_session_heartbeat() -> tuple[Response, int]:
+        cid = validate_client_id(body("client_id")["client_id"])
+        lc = _lifecycle()
+        if lc is not None:
+            lc.heartbeat(cid)
+        return jsonify(active=lc is not None), 200
+
+    @app.post("/api/session/leave")
+    def api_session_leave() -> tuple[Response, int]:
+        if request.mimetype == "multipart/form-data":
+            if request.files:
+                raise ValueError("Unexpected file upload.")
+            unknown = set(request.form.keys()) - {"csrf_token", "client_id"}
+            if unknown:
+                raise ValueError("The request contained an unrecognized setting. Reload the page and try again.")
+            client_ids = request.form.getlist("client_id")
+            if len(client_ids) != 1:
+                raise ValueError("Invalid browser tab client identifier.")
+            raw_cid: Any = client_ids[0]
+        else:
+            raw_cid = body("client_id")["client_id"]
+        cid = validate_client_id(raw_cid)
+        lc = _lifecycle()
+        if lc is not None:
+            lc.leave(cid)
+        return jsonify(left=True), 200
 
     @app.get("/api/status")
     def api_status() -> Response:

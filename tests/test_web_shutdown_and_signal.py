@@ -7,6 +7,7 @@ import io
 import os
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -166,6 +167,8 @@ def test_capabilities_reports_polkit_root_and_shutdown(app, client, monkeypatch)
     assert caps["polkit_available"] is False
     assert caps["is_root"] is False
     assert caps["can_shutdown"] is False
+    assert caps["auto_shutdown"] is False
+    assert caps["heartbeat_interval_ms"] == 15_000
     assert caps["polkit_reason"] == "policy_missing"
     assert caps["polkit_detail"]
     assert caps["admin_cli"]
@@ -1172,3 +1175,197 @@ def test_trial_run_polkit_and_api_write_undo_paths(app, client, monkeypatch, lg_
     assert started.status_code == 200 and started.get_json()["state"] == "pending"
     decided = client.post("/api/trial", json={"trial_id": started.get_json()["trial_id"], "decision": decision})
     assert decided.status_code == 200 and decided.get_json()["state"] == expected_state
+
+
+# ---------------------------------------------------------------------------
+# ClientLifecycle & /api/session/{heartbeat,leave} auto-shutdown
+# ---------------------------------------------------------------------------
+
+
+def _wait_event(event: threading.Event, timeout: float = 2.0) -> bool:
+    return event.wait(timeout=timeout)
+
+
+def test_session_heartbeat_and_leave_auth_csrf_and_validation(app, client):
+    from edid_wizard.web._lifecycle import ClientLifecycle
+
+    lc = ClientLifecycle(grace_seconds=5.0, heartbeat_interval_ms=500)
+    app.config["EDID_WIZARD_AUTO_SHUTDOWN"] = lc
+
+    caps = client.get("/api/capabilities").get_json()
+    assert caps["auto_shutdown"] is True
+    assert caps["heartbeat_interval_ms"] == 500
+
+    # Unauthenticated requests rejected.
+    unauth = local_client(app)
+    assert unauth.post("/api/session/heartbeat", json={"client_id": "tab-123456"}).status_code == 401
+    assert unauth.post("/api/session/leave", json={"client_id": "tab-123456"}).status_code == 401
+
+    # Missing CSRF rejected.
+    no_csrf = authenticated_client(app, csrf=False)
+    assert no_csrf.post("/api/session/heartbeat", json={"client_id": "tab-123456"}).status_code == 403
+    assert no_csrf.post("/api/session/leave", json={"client_id": "tab-123456"}).status_code == 403
+
+    # Invalid client_id rejected.
+    assert client.post("/api/session/heartbeat", json={"client_id": "bad"}).status_code == 400
+    assert client.post("/api/session/leave", json={"client_id": "bad!id!123"}).status_code == 400
+
+    # Valid JSON heartbeat registers tab.
+    hb = client.post("/api/session/heartbeat", json={"client_id": "tab-alpha-01"})
+    assert hb.status_code == 200 and hb.get_json() == {"active": True}
+    assert lc.active_count() == 1
+
+    # Multipart beacon with bad/missing CSRF rejected, extra field rejected, valid beacon accepted.
+    csrf = no_csrf.get("/api/csrf-token").get_json()["csrf_token"]
+    assert no_csrf.post(
+        "/api/session/leave",
+        data={"csrf_token": "wrong", "client_id": "tab-alpha-01"},
+        content_type="multipart/form-data",
+    ).status_code == 403
+    assert no_csrf.post(
+        "/api/session/leave",
+        data={"csrf_token": csrf, "client_id": "tab-alpha-01", "extra": "nope"},
+        content_type="multipart/form-data",
+    ).status_code == 400
+    beacon = no_csrf.post(
+        "/api/session/leave",
+        data={"csrf_token": csrf, "client_id": "tab-alpha-01"},
+        content_type="multipart/form-data",
+    )
+    assert beacon.status_code == 200 and beacon.get_json() == {"left": True}
+    assert lc.active_count() == 0
+
+    # JSON leave fallback also works.
+    assert client.post("/api/session/heartbeat", json={"client_id": "tab-beta-002"}).status_code == 200
+    assert lc.active_count() == 1
+    leave_json = client.post("/api/session/leave", json={"client_id": "tab-beta-002"})
+    assert leave_json.status_code == 200 and leave_json.get_json() == {"left": True}
+    assert lc.active_count() == 0
+
+
+def test_lifecycle_single_tab_reload_and_multi_tab():
+    from edid_wizard.web._lifecycle import ClientLifecycle
+    from edid_wizard.web._trials import Trials
+
+    # 1. Single tab leaves -> shuts down after grace_seconds.
+    trials1 = Trials()
+    stopped1 = threading.Event()
+    lc1 = ClientLifecycle(grace_seconds=0.15, heartbeat_timeout=1.0, startup_timeout=2.0)
+    lc1.start(trials1, stopped1.set)
+    try:
+        lc1.heartbeat("tab-single-01")
+        lc1.leave("tab-single-01")
+        assert not stopped1.is_set()
+        assert _wait_event(stopped1, timeout=1.5)
+    finally:
+        lc1.stop()
+
+    # 2. Reload flow: leave + touch_activity/heartbeat before grace prevents shutdown.
+    now = [100.0]
+    lc2 = ClientLifecycle(
+        grace_seconds=0.5, heartbeat_timeout=2.0, startup_timeout=5.0, clock=lambda: now[0],
+    )
+    lc2.heartbeat("tab-reload-01")
+    lc2.leave("tab-reload-01")
+    now[0] = 100.4
+    assert lc2.should_shutdown_at()[0] is False
+    lc2.touch_activity()
+    now[0] = 100.8
+    assert lc2.should_shutdown_at()[0] is False
+    lc2.heartbeat("tab-reload-02")
+    now[0] = 101.5
+    assert lc2.should_shutdown_at()[0] is False
+
+    # 3. Multi-tab: closing one of two tabs stays alive; closing second shuts down.
+    lc2.heartbeat("tab-reload-03")
+    lc2.leave("tab-reload-02")
+    now[0] = 102.5
+    assert lc2.active_count() == 1
+    assert lc2.should_shutdown_at()[0] is False
+    lc2.leave("tab-reload-03")
+    now[0] = 102.8
+    assert lc2.should_shutdown_at()[0] is False
+    now[0] = 103.1
+    assert lc2.should_shutdown_at()[0] is True
+
+
+def test_lifecycle_heartbeat_expiry_startup_timeout_and_active_trial_guard():
+    from edid_wizard.web._lifecycle import ClientLifecycle
+    from edid_wizard.web._trials import Trials
+
+    # 1. Crashed/silent browser evicted after heartbeat_timeout.
+    trials_exp = Trials()
+    stopped_exp = threading.Event()
+    lc_exp = ClientLifecycle(grace_seconds=0.05, heartbeat_timeout=0.25, startup_timeout=2.0)
+    lc_exp.start(trials_exp, stopped_exp.set)
+    try:
+        lc_exp.heartbeat("tab-crash-01")
+        assert _wait_event(stopped_exp, timeout=1.5)
+    finally:
+        lc_exp.stop()
+
+    # 2. Never-connected server exits after startup_timeout.
+    trials_start = Trials()
+    stopped_start = threading.Event()
+    lc_start = ClientLifecycle(grace_seconds=0.05, heartbeat_timeout=1.0, startup_timeout=0.15)
+    lc_start.start(trials_start, stopped_start.set)
+    try:
+        assert _wait_event(stopped_start, timeout=1.5)
+    finally:
+        lc_start.stop()
+
+    # 3. Active trial/mutation blocks auto-shutdown until released.
+    trials_busy = Trials()
+    stopped_busy = threading.Event()
+    lc_busy = ClientLifecycle(
+        grace_seconds=0.05, heartbeat_timeout=1.0, startup_timeout=2.0, busy_retry_seconds=0.05,
+    )
+    lc_busy.start(trials_busy, stopped_busy.set)
+    try:
+        with trials_busy.reserve(CONNECTOR):
+            lc_busy.heartbeat("tab-busy-01")
+            lc_busy.leave("tab-busy-01")
+            time.sleep(0.25)
+            assert not stopped_busy.is_set()
+        assert _wait_event(stopped_busy, timeout=1.5)
+    finally:
+        lc_busy.stop()
+
+
+@pytest.mark.parametrize("no_browser", [False, True])
+def test_cmd_gui_wires_auto_shutdown_only_for_browser_launches(monkeypatch, no_browser):
+    import webbrowser
+
+    from edid_wizard.web._lifecycle import ClientLifecycle
+
+    monkeypatch.delenv("EDID_WIZARD_NO_AUTH", raising=False)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(webbrowser, "open", lambda _url: True)
+    terminal = io.StringIO()
+    monkeypatch.setattr(terminal, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stderr", terminal)
+
+    observed: list[Any] = []
+
+    def fake_make_server(host: str, port: int, target_app: Any, *, threaded: bool, request_handler: Any) -> Any:
+        def serve_forever() -> None:
+            observed.append(target_app.config.get("EDID_WIZARD_AUTO_SHUTDOWN"))
+
+        return SimpleNamespace(
+            server_port=5056,
+            serve_forever=serve_forever,
+            shutdown=lambda: None,
+            server_close=lambda: None,
+        )
+
+    monkeypatch.setattr("werkzeug.serving.make_server", fake_make_server)
+    rc = cli.cmd_gui(
+        argparse.Namespace(port=0, no_browser=no_browser, auth_token="b" * 32, insecure_no_auth=False),
+    )
+    assert rc == 0
+    assert len(observed) == 1
+    if no_browser:
+        assert observed[0] is None
+    else:
+        assert isinstance(observed[0], ClientLifecycle)
+        assert observed[0]._stopped is True

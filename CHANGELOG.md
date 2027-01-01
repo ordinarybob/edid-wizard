@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.1
+
+### Automatic server shutdown when the browser window closes
+
+- **Automatic server exit on window/tab close.** Browser-launched sessions (including launching from the desktop icon) now shut down automatically 5 seconds after the last EDID Wizard tab closes, so closing the browser window no longer leaves background `edid-wizard` processes running.
+- **Safe across reloads, multiple tabs, background tabs, and active display trials.** Page reloads and closing one of several open tabs keep the server running, active live trials and installations block auto-shutdown until they complete, crashed browsers are cleaned up automatically after an idle timeout, and terminal `--no-browser` or root sessions keep manual `Ctrl+C` / **More → Stop server** control.
+
 ## 0.7.0
 
 ### Opt-in experimental hardware probing, new Quick Fix tuning cards and desktop UX fixes

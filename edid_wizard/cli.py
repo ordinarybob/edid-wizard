@@ -778,6 +778,7 @@ def cmd_gui(args: argparse.Namespace) -> int:
         from werkzeug.serving import make_server
 
         from .web import listener_config
+        from .web._lifecycle import ClientLifecycle
         from .web.app import LocalRequestHandler, create_app
     except ImportError as exc:
         if sys.stderr is None or not sys.stderr.isatty():
@@ -790,6 +791,7 @@ def cmd_gui(args: argparse.Namespace) -> int:
     app = create_app()
     token = token or secrets.token_urlsafe(32)
     app.config["EDID_WIZARD_AUTH_TOKEN"] = token
+    lifecycle: ClientLifecycle | None = None
     try:
         server = make_server("127.0.0.1", port, app, threaded=True, request_handler=LocalRequestHandler)
     except SystemExit as exc:
@@ -804,6 +806,8 @@ def cmd_gui(args: argparse.Namespace) -> int:
                 if shutdown_event.is_set():
                     return
                 shutdown_event.set()
+            if lifecycle is not None:
+                lifecycle.stop()
             stop = getattr(server, "shutdown", None)
             if callable(stop):
                 threading.Thread(
@@ -811,6 +815,9 @@ def cmd_gui(args: argparse.Namespace) -> int:
                 ).start()
 
         app.config["EDID_WIZARD_SHUTDOWN"] = request_shutdown
+        if not terminal_only:
+            lifecycle = ClientLifecycle()
+            app.config["EDID_WIZARD_AUTO_SHUTDOWN"] = lifecycle
         base = f"http://127.0.0.1:{server.server_port}/"
         launch = f"{base}#token={quote(token, safe='')}"
         print(f"EDID Wizard listening on {base}  Press Ctrl+C to stop.", file=sys.stderr)
@@ -830,10 +837,14 @@ def cmd_gui(args: argparse.Namespace) -> int:
                 )
                 raise OSError("Launch from an interactive terminal to receive a private URL.")
             print(f"Open this private link on this computer:\n{launch}", file=sys.stderr)
+        if lifecycle is not None:
+            lifecycle.start(app.extensions["edid_wizard_trials"], request_shutdown)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if lifecycle is not None:
+            lifecycle.stop()
         try:
             server.server_close()
         finally:

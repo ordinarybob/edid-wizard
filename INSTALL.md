@@ -1,6 +1,6 @@
 # Installation
 
-EDID Wizard 0.7.0 runs on Linux with Python 3.10 or newer. The CLI uses only the Python standard library at runtime; the local web editor adds Flask (`>=3.0`).
+EDID Wizard 0.7.1 runs on Linux with Python 3.10 or newer. The CLI uses only the Python standard library at runtime; the local web editor adds Flask (`>=3.0`).
 
 For most Linux systems, install a native package from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) (build recipes also live in the [packaging directory](https://github.com/ordinarybob/edid-wizard/tree/main/packaging)). Native packages install `/usr/bin/edid-wizard`, the desktop application launcher, the app icon and scoped Polkit helpers automatically so one-click desktop authentication works out of the box.
 
@@ -10,10 +10,10 @@ To check the published timing and format examples before installing from source,
 
 ### Debian and Ubuntu (`.deb`)
 
-Download `edid-wizard_0.7.0-1_all.deb` from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it with `apt`:
+Download `edid-wizard_0.7.1-1_all.deb` from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it with `apt`:
 
 ```bash
-sudo apt install ./edid-wizard_0.7.0-1_all.deb
+sudo apt install ./edid-wizard_0.7.1-1_all.deb
 edid-wizard --version
 ```
 
@@ -21,21 +21,21 @@ You can launch **EDID Wizard** from your desktop application menu or run `edid-w
 
 ### Fedora, RHEL and openSUSE (`.rpm`)
 
-Download the `0.7.0` `.rpm` package from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it with `dnf`:
+Download the `0.7.1` `.rpm` package from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it with `dnf`:
 
 ```bash
-sudo dnf install ./edid-wizard-0.7.0-1*.noarch.rpm
+sudo dnf install ./edid-wizard-0.7.1-1*.noarch.rpm
 edid-wizard --version
 ```
 
-On openSUSE, install the same package with `sudo zypper install ./edid-wizard-0.7.0-1*.noarch.rpm`.
+On openSUSE, install the same package with `sudo zypper install ./edid-wizard-0.7.1-1*.noarch.rpm`.
 
 ### Fedora Silverblue, Kinoite and Bazzite (`rpm-ostree`)
 
 Layer the `.rpm` package onto your OSTree system and reboot into the new deployment:
 
 ```bash
-rpm-ostree install ./edid-wizard-0.7.0-1*.noarch.rpm
+rpm-ostree install ./edid-wizard-0.7.1-1*.noarch.rpm
 systemctl reboot
 ```
 
@@ -50,7 +50,7 @@ makepkg -si
 edid-wizard --version
 ```
 
-If building from a repository checkout instead of a release asset, seal checksums first with `python3 packaging/seal-arch.py --sdist dist/edid_wizard-0.7.0.tar.gz`, then run `cd packaging/arch && makepkg -si`. Verify downloaded release files with `sha256sum -c SHA256SUMS` (note GitHub publishes `.SRCINFO` as `default.SRCINFO`).
+If building from a repository checkout instead of a release asset, seal checksums first with `python3 packaging/seal-arch.py --sdist dist/edid_wizard-0.7.1.tar.gz`, then run `cd packaging/arch && makepkg -si`. Verify downloaded release files with `sha256sum -c SHA256SUMS` (note GitHub publishes `.SRCINFO` as `default.SRCINFO`).
 
 This installs `/usr/bin/edid-wizard`, the desktop entry, icon and Polkit policy.
 
@@ -58,11 +58,11 @@ This installs `/usr/bin/edid-wizard`, the desktop entry, icon and Polkit policy.
 
 Do **not** run `steamos-readonly disable`. SteamOS uses an A/B read-only root filesystem that overwrites `/usr`, `/lib/firmware` and GRUB on OS updates. Because of this, EDID Wizard blocks firmware persistence on SteamOS and uses `/var/opt/edid-wizard` as its persistent administrator installation path.
 
-Download `edid_wizard-0.7.0-py3-none-any.whl` from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it into `/var/opt/edid-wizard`:
+Download `edid_wizard-0.7.1-py3-none-any.whl` from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and install it into `/var/opt/edid-wizard`:
 
 ```bash
 sudo /usr/bin/python3 -I -m venv /var/opt/edid-wizard
-sudo /var/opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./edid_wizard-0.7.0-py3-none-any.whl
+sudo /var/opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./edid_wizard-0.7.1-py3-none-any.whl
 sudo /var/opt/edid-wizard/bin/edid-wizard --version
 ```
 
@@ -83,7 +83,7 @@ edid-wizard --help
 To install from **PyPI** (once published), replace the install line with `python -m pip install "edid-wizard[gui]"`. For a **local wheel**, create and activate the environment as above and replace the install line with the following, adjusting the path to your copy.
 
 ```bash
-python -m pip install "./dist/edid_wizard-0.7.0-py3-none-any.whl[gui]"
+python -m pip install "./dist/edid_wizard-0.7.1-py3-none-any.whl[gui]"
 ```
 
 Omit `[gui]` for the CLI alone. Extract the source archive for the documentation, example plans, desktop launcher and offline sample. In later sessions, activate the same environment or run `.venv/bin/edid-wizard` directly. Run `python -I -m edid_wizard --version` to check the installed package even from a directory containing another source copy.
@@ -92,11 +92,11 @@ Omit `[gui]` for the CLI alone. Extract the source archive for the documentation
 
 Run `edid-wizard gui` in a terminal. It listens on `127.0.0.1` and opens the browser with a private, per-launch sign-in link. Use `edid-wizard gui --no-browser` to print the full link in an interactive terminal and open it yourself. This also works if the usual browser launcher fails. Keep it private. Opening the plain address alone shows a sign-in page in a fresh session. Use `edid-wizard gui --port 0` to choose an available port.
 
-Keep the terminal open during a display trial unless using the desktop launcher below. Closing the tab leaves the server running. Use **More → Stop server** in the web editor (or press Ctrl+C in the terminal) to stop it after a trial ends. A standard user can edit, inspect and export. When [one-click desktop authentication](INSTALL.md#one-click-desktop-authentication-polkit) is configured on the same root-owned installation (not a personal `.venv`), the standard web editor can also run live trials and startup changes; otherwise, export the reviewed binary and follow the [terminal trial](QUICKSTART.md#test-on-a-display) or [installation handoff](QUICKSTART.md#continue-an-installation-in-the-terminal) with the root-owned CLI below.
+Keep the terminal open during a display trial unless using the desktop launcher below. When launched with a browser (including from the desktop icon), the local server stops automatically a few seconds after the last EDID Wizard tab closes once any active trial or installation finishes. Use **More → Stop server** in the web editor (or press Ctrl+C in the terminal, or when using `--no-browser`) to stop it immediately. A standard user can edit, inspect and export. When [one-click desktop authentication](INSTALL.md#one-click-desktop-authentication-polkit) is configured on the same root-owned installation (not a personal `.venv`), the standard web editor can also run live trials and startup changes; otherwise, export the reviewed binary and follow the [terminal trial](QUICKSTART.md#test-on-a-display) or [installation handoff](QUICKSTART.md#continue-an-installation-in-the-terminal) with the root-owned CLI below.
 
 ### Optional desktop entry
 
-The [launcher](examples/edid-wizard.desktop) sets `Terminal=false` and `Exec=edid-wizard gui --port 0`, so clicking the desktop icon opens the web editor directly in your browser on an available port with no leftover terminal window. Use **More → Stop server** in the web editor to shut it down when finished (running `edid-wizard gui` from a terminal still supports Ctrl+C). Your desktop may find an older system copy even after you activate a virtual environment in the terminal. With your personal environment active, check the exact executable you want the desktop to use.
+The [launcher](examples/edid-wizard.desktop) sets `Terminal=false` and `Exec=edid-wizard gui --port 0`, so clicking the desktop icon opens the web editor directly in your browser on an available port with no leftover terminal window. Closing the last EDID Wizard tab stops the server automatically a few seconds later (once any active trial or installation finishes); you can also use **More → Stop server** in the web editor to shut it down right away (running `edid-wizard gui` from a terminal still supports Ctrl+C). Your desktop may find an older system copy even after you activate a virtual environment in the terminal. With your personal environment active, check the exact executable you want the desktop to use.
 
 ```bash
 launcher="${VIRTUAL_ENV:?Activate your personal environment first}/bin/edid-wizard"
@@ -104,7 +104,7 @@ printf '%s\n' "$launcher"
 "$launcher" --version
 ```
 
-Check that the version is `0.7.0`. From the extracted source directory, copy the template only if you have no personal entry yet.
+Check that the version is `0.7.1`. From the extracted source directory, copy the template only if you have no personal entry yet.
 
 ```bash
 entry="$HOME/.local/share/applications/edid-wizard.desktop"
@@ -122,7 +122,7 @@ If you installed a native `.deb`, `.rpm` or Arch package above, `/usr/bin/edid-w
 
 Otherwise, prepare a trusted, non-editable wheel for privileged operations. Systemd, udev and next-boot trials require an interpreter and package available at boot. The installer checks ownership, permissions, path and an isolated import. A working personal virtual environment can fail these checks.
 
-Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.7.0 wheel.
+Build as your normal user in a clean copy of the source. You can skip the build if you already have a trusted 0.7.1 wheel.
 
 ```bash
 python -m pip install build
@@ -133,7 +133,7 @@ For a new installation under `/opt` (or `/var/opt/edid-wizard` on SteamOS), run 
 
 ```bash
 sudo /usr/bin/python3 -I -m venv /opt/edid-wizard
-sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.7.0-py3-none-any.whl
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --no-deps ./dist/edid_wizard-0.7.1-py3-none-any.whl
 sudo /opt/edid-wizard/bin/python -I -m edid_wizard --version
 sudo /opt/edid-wizard/bin/edid-wizard grace-revert --help
 ```
@@ -273,13 +273,13 @@ Review all recipients and follow [the same confirmation procedure](#apply-an-ove
 The installation above provides the CLI. To use **Test on display** or **Review installation** (**Install** in Expert mode) directly from the browser, also install the web dependencies. As a normal user with the same Python version, [download the wheels](https://pip.pypa.io/en/stable/cli/pip_download/) into a new directory.
 
 ```bash
-python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.7.0-py3-none-any.whl[gui]"
+python -m pip download --only-binary=:all: --dest web-wheels "./dist/edid_wizard-0.7.1-py3-none-any.whl[gui]"
 ```
 
 Review the files, then [install from the local directory](https://pip.pypa.io/en/stable/cli/pip_install/) and start the server in a private, interactive terminal.
 
 ```bash
-sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.7.0"
+sudo /opt/edid-wizard/bin/python -I -m pip install --no-index --find-links ./web-wheels "edid-wizard[gui]==0.7.1"
 sudo /opt/edid-wizard/bin/edid-wizard gui --port 0 --no-browser
 ```
 

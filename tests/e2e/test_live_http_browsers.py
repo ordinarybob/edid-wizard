@@ -168,6 +168,7 @@ def live_server(monkeypatch):
     thread.start()
     try:
         yield {
+            "app": app,
             "origin": f"http://127.0.0.1:{port}",
             "token": app.config["EDID_WIZARD_AUTH_TOKEN"],
             "stopped": stopped,
@@ -453,5 +454,86 @@ def test_login_origin_null_403_and_needs_sudo_paths(browser_name, live_server):
 
             assert page_errors == []
         finally:
+            context.close()
+            browser.close()
+
+
+def test_auto_shutdown_when_last_tab_closes(browser_name, live_server):
+    import time
+
+    from edid_wizard.web._lifecycle import ClientLifecycle
+
+    sync = pytest.importorskip("playwright.sync_api")
+    app = live_server["app"]
+    origin = live_server["origin"]
+    token = live_server["token"]
+    stopped = live_server["stopped"]
+    launch_url = f"{origin}/#token={quote(token, safe='')}"
+
+    lifecycle = ClientLifecycle(
+        grace_seconds=0.6,
+        heartbeat_timeout=10.0,
+        startup_timeout=10.0,
+        heartbeat_interval_ms=250,
+    )
+    app.config["EDID_WIZARD_AUTO_SHUTDOWN"] = lifecycle
+    lifecycle.start(app.extensions["edid_wizard_trials"], app.config["EDID_WIZARD_SHUTDOWN"])
+
+    def wait_for_count(expected: int, timeout_s: float = 4.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if lifecycle.active_count() == expected:
+                return
+            time.sleep(0.05)
+        assert lifecycle.active_count() == expected
+
+    with sync.sync_playwright() as playwright:
+        browser = _launch_browser(playwright, browser_name)
+        context = browser.new_context(
+            viewport={"width": 1366, "height": 768},
+            accept_downloads=True,
+            service_workers="block",
+        )
+        page1 = context.new_page()
+        page_errors: list[str] = []
+        page1.on("pageerror", lambda exc: page_errors.append(str(exc)))
+        page1.set_default_timeout(int(os.environ.get("EDID_WIZARD_BROWSER_TIMEOUT_MS", "15000")))
+        try:
+            # 1. Opening the launch URL authenticates and registers Tab 1 via heartbeat.
+            with page1.expect_response(f"{origin}/api/session/heartbeat") as hb_resp:
+                page1.goto(launch_url)
+            assert hb_resp.value.status == 200
+            page1.locator("#connector-select:enabled").wait_for(state="attached")
+            wait_for_count(1)
+            assert not stopped.is_set()
+
+            # 2. Reloading Tab 1 extends grace and keeps the server alive past grace_seconds.
+            page1.reload()
+            page1.locator("#connector-select:enabled").wait_for(state="attached")
+            page1.wait_for_timeout(900)
+            assert not stopped.is_set()
+            wait_for_count(1)
+
+            # 3. Opening Tab 2 and closing Tab 1 keeps the server alive.
+            page2 = context.new_page()
+            page2.on("pageerror", lambda exc: page_errors.append(str(exc)))
+            page2.set_default_timeout(int(os.environ.get("EDID_WIZARD_BROWSER_TIMEOUT_MS", "15000")))
+            with page2.expect_response(f"{origin}/api/session/heartbeat") as hb2_resp:
+                page2.goto(f"{origin}/")
+            assert hb2_resp.value.status == 200
+            page2.locator("#connector-select:enabled").wait_for(state="attached")
+            wait_for_count(2)
+
+            page1.close()
+            page2.wait_for_timeout(900)
+            assert not stopped.is_set()
+            wait_for_count(1)
+
+            # 4. Closing the last remaining tab sends pagehide leave and shuts down cleanly.
+            page2.close()
+            assert stopped.wait(timeout=4.0)
+            assert page_errors == []
+        finally:
+            lifecycle.stop()
             context.close()
             browser.close()

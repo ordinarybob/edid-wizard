@@ -16,7 +16,117 @@
     let appliedDuringTrial = false;
     let lastTrialConnector = null;
     let initialized = false;
+    let autoShutdownEnabled = false;
+    let heartbeatTimer = null;
+    let heartbeatIntervalMs = 15000;
+    let leaveSent = false;
+    let lifecycleBound = false;
+    const clientId = createClientId();
     const polkitCancelledMessage = "Authentication was cancelled. No changes were made.";
+
+    function createClientId() {
+        if (typeof crypto?.randomUUID === "function") {
+            return crypto.randomUUID();
+        }
+        const bytes = new Uint8Array(16);
+        if (typeof crypto?.getRandomValues === "function") {
+            crypto.getRandomValues(bytes);
+        } else {
+            for (let i = 0; i < bytes.length; i++) {
+                bytes[i] = Math.floor(Math.random() * 256);
+            }
+        }
+        return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    function sendHeartbeat() {
+        if (stopped || stopping || !autoShutdownEnabled) return;
+        fetchJson("/api/session/heartbeat", {
+            method: "POST",
+            body: JSON.stringify({client_id: clientId}),
+        }).catch(() => {});
+    }
+
+    function sendLeave() {
+        if (leaveSent || stopped || stopping || !autoShutdownEnabled) return;
+        leaveSent = true;
+        if (heartbeatTimer !== null) {
+            window.clearInterval(heartbeatTimer);
+            heartbeatTimer = null;
+        }
+        const csrf = document.querySelector('meta[name="csrf-token"]')?.content || "";
+        if (!csrf) return;
+        try {
+            if (typeof navigator?.sendBeacon === "function" && typeof FormData === "function") {
+                const fd = new FormData();
+                fd.append("csrf_token", csrf);
+                fd.append("client_id", clientId);
+                if (navigator.sendBeacon("/api/session/leave", fd)) return;
+            }
+        } catch (_) {
+            // Fall through to keepalive fetch fallback.
+        }
+        try {
+            fetch("/api/session/leave", {
+                method: "POST",
+                keepalive: true,
+                credentials: "same-origin",
+                mode: "same-origin",
+                referrerPolicy: "same-origin",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-CSRF-Token": csrf,
+                },
+                body: JSON.stringify({client_id: clientId}),
+            }).catch(() => {});
+        } catch (_) {
+            // Ignore unload network errors.
+        }
+    }
+
+    function onVisibilityChange() {
+        if (document.visibilityState === "visible" && !stopped && !stopping && autoShutdownEnabled) {
+            sendHeartbeat();
+        }
+    }
+
+    function onPageShow(event) {
+        if (!event?.persisted || stopped || stopping || !autoShutdownEnabled) return;
+        leaveSent = false;
+        sendHeartbeat();
+        if (heartbeatTimer === null) {
+            heartbeatTimer = window.setInterval(sendHeartbeat, heartbeatIntervalMs);
+        }
+    }
+
+    function startSessionKeepalive(intervalMs) {
+        if (stopped || stopping || autoShutdownEnabled) return;
+        autoShutdownEnabled = true;
+        leaveSent = false;
+        heartbeatIntervalMs = Math.max(100, Math.min(60000, Number(intervalMs) || 15000));
+        sendHeartbeat();
+        heartbeatTimer = window.setInterval(sendHeartbeat, heartbeatIntervalMs);
+        if (!lifecycleBound) {
+            window.addEventListener("pagehide", sendLeave);
+            window.addEventListener("pageshow", onPageShow);
+            document.addEventListener("visibilitychange", onVisibilityChange);
+            lifecycleBound = true;
+        }
+    }
+
+    function stopSessionKeepalive() {
+        if (heartbeatTimer !== null) {
+            window.clearInterval(heartbeatTimer);
+            heartbeatTimer = null;
+        }
+        autoShutdownEnabled = false;
+        if (lifecycleBound) {
+            window.removeEventListener("pagehide", sendLeave);
+            window.removeEventListener("pageshow", onPageShow);
+            document.removeEventListener("visibilitychange", onVisibilityChange);
+            lifecycleBound = false;
+        }
+    }
 
     const detailTooltips = {
         "Mode": "Active resolution, refresh rate, and display power state (DPMS) reported for this output.",
@@ -604,6 +714,9 @@
     }
 
     function applyCapabilities(caps) {
+        if (caps && caps.auto_shutdown === true && !stopped && !stopping) {
+            startSessionKeepalive(caps.heartbeat_interval_ms);
+        }
         const stopBtn = byId("stop-server-btn");
         if (!stopBtn) return;
         const disabledTitle = "Stopping the server from the browser is disabled for this session.";
@@ -626,6 +739,7 @@
     function enterStoppedState() {
         if (stopped) return;
         stopped = true;
+        stopSessionKeepalive();
         requestSeq++;
         inFlight = null;
         document.removeEventListener("edid-workspace-change", onWorkspaceChange);

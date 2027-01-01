@@ -1,5 +1,5 @@
 Name:           edid-wizard
-Version:        0.7.0
+Version:        0.7.1
 Release:        1%{?dist}
 Summary:        Inspect and edit EDIDs and manage display overrides on Linux
 
@@ -335,6 +335,10 @@ chmod 0644 %{buildroot}%{_datadir}/applications/edid-wizard.desktop
 %attr(0644,root,root) %{_datadir}/applications/edid-wizard.desktop
 
 %changelog
+* Thu Dec 31 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.7.1-1
+- Automatically shut down browser-launched GUI server after the last tab closes
+- Keep reloads, multi-tab sessions, background tabs, active trials, and --no-browser sessions safe
+
 * Thu Dec 31 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.7.0-1
 - Add opt-in experimental hardware probing (--allow-experimental and web confirmation)
 - Add Quick Fix cards for Push higher refresh rate and HDMI link & DSC tuning
