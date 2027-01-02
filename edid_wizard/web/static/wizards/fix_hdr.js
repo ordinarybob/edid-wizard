@@ -10,13 +10,15 @@
     const decodeMinLum = (code, ref) => ref * ((code / 255) ** 2) / 100;
     const formatNits = val => Number(val.toPrecision(5));
 
-    function hasEditableCta(doc) {
-        for (const ext of doc?.extensions || []) {
-            if (ext.error || !ext.decoded) continue;
-            if (ext.tag === 2 && ext.decoded.revision === 3) return true;
-            if (ext.tag === 0x70 && (ext.records || []).some(r => r.tag === 0x81)) return true;
-        }
-        return false;
+    const HDR_VENDOR_PREFIX = Object.freeze({
+        dolby_vision: "0146d000",
+        hdr10_plus: "018b8490",
+    });
+
+    function rowMatchesVendorPrefixes(row, prefixes) {
+        if (!prefixes.length || row?.tag !== 7) return false;
+        const payload = typeof row.payload === "string" ? row.payload.toLowerCase() : "";
+        return prefixes.some(prefix => payload.startsWith(prefix));
     }
 
     function scanOtherHdrBlocks(ctaSections) {
@@ -49,15 +51,51 @@
         return items;
     }
 
+    function findColorimetryBlocks(rows) {
+        const matches = [];
+        rows.forEach((row, index) => {
+            const d = row.decoded;
+            const payload = typeof row.payload === "string" ? row.payload.toLowerCase() : "";
+            if ((d?.bt2020_rgb !== undefined && d?.bt2020_ycc !== undefined && d?.dci_p3 !== undefined)
+                || (row.tag === 7 && payload.startsWith("05"))) {
+                matches.push({index, data: d || null});
+            }
+        });
+        return matches;
+    }
+
+    function detectHdrVendorBlocks(ctaSections) {
+        let hasDolbyVision = false;
+        let hasHdr10Plus = false;
+        for (const section of ctaSections) {
+            for (const row of section.rows) {
+                if (rowMatchesVendorPrefixes(row, [HDR_VENDOR_PREFIX.dolby_vision])) hasDolbyVision = true;
+                if (rowMatchesVendorPrefixes(row, [HDR_VENDOR_PREFIX.hdr10_plus])) hasHdr10Plus = true;
+            }
+        }
+        return {hasDolbyVision, hasHdr10Plus};
+    }
+
+    function formatColorimetrySpaces(d) {
+        if (!d) return [];
+        const spaces = [];
+        if (d.bt2020_rgb) spaces.push("BT.2020 RGB");
+        if (d.bt2020_ycc) spaces.push("BT.2020 YCbCr");
+        if (d.bt2020_cycc) spaces.push("BT.2020 cYCC");
+        if (d.dci_p3) spaces.push("DCI-P3");
+        if (d.ictcp) spaces.push("ICtCp");
+        return spaces;
+    }
+
     window.registerWizard({
         id: "fix-hdr",
-        title: "Edit static HDR metadata",
+        title: "HDR & colorimetry",
         reviewTitle: "HDR metadata",
-        description: "Change HDR10/HLG flags and static brightness.",
-        checkEligibility(doc) {
-            return hasEditableCta(doc) ? "" : "Requires an editable CTA-861 extension.";
+        description: "Change HDR10/HLG flags, static brightness, BT.2020/DCI-P3 colorimetry, or remove Dolby Vision/HDR10+.",
+        checkEligibility(doc, ui) {
+            return ui.ctaGroups(doc).length ? "" : "Requires an editable CTA-861 extension.";
         },
-        build({root, doc, ui}) {
+        build({root, doc, ui, prefill}) {
             const {add, button, check, ctaGroups, group, invalid, list, numeric, read, select} = ui;
             const choices = [];
             const available = ctaGroups(doc);
@@ -86,12 +124,23 @@
             const panel = add(root, "div", null, "wiz-stack");
 
             const otherItems = scanOtherHdrBlocks(available);
+            const {hasDolbyVision, hasHdr10Plus} = detectHdrVendorBlocks(available);
             const otherBox = group(root, "Other HDR & wide-gamut blocks");
             list(otherBox, otherItems.length ? otherItems : ["None detected"]);
+            const removeDvCheck = hasDolbyVision
+                ? check(otherBox, "hdr-remove-dv", "Remove Dolby Vision block (keep HDR10 / HLG)",
+                    Boolean(prefill?.remove_dolby_vision))
+                : null;
+            const removeHdr10PlusCheck = hasHdr10Plus
+                ? check(otherBox, "hdr-remove-hdr10plus", "Remove HDR10+ block (keep HDR10 / HLG)",
+                    Boolean(prefill?.remove_hdr10_plus))
+                : null;
             if (ui.jumpToExpert) {
                 const otherRow = add(otherBox, "div", null, "wiz-chips");
                 button(otherRow, "Edit in Expert → Extensions", () => ui.jumpToExpert("extensions"));
             }
+
+            let prefillColorApplied = false;
 
             const channels = [
                 ["max_luminance", "Peak luminance", "hdr_max_lum"],
@@ -158,6 +207,36 @@
                     "Luminance codes remain set until you remove them below.", "wiz-warning");
                 sdrLumWarning.hidden = true;
 
+                const colorMatches = findColorimetryBlocks(item.rows);
+                const colData = colorMatches[0]?.data || null;
+                const origColor = {
+                    bt2020_rgb: Boolean(colData?.bt2020_rgb),
+                    bt2020_ycc: Boolean(colData?.bt2020_ycc),
+                    dci_p3: Boolean(colData?.dci_p3),
+                };
+                const colorBox = group(pane, "Wide-gamut colorimetry (BT.2020 / DCI-P3)",
+                    "Only colorimetry flags you change are sent to the CTA Colorimetry Data Block.");
+                const colorGrid = add(colorBox, "div", null, "wiz-grid");
+                const bt2020Rgb = check(colorGrid, "hdr-bt2020-rgb", "BT.2020 RGB", origColor.bt2020_rgb);
+                const bt2020Ycc = check(colorGrid, "hdr-bt2020-ycc", "BT.2020 YCbCr", origColor.bt2020_ycc);
+                const dciP3 = check(colorGrid, "hdr-dci-p3", "DCI-P3", origColor.dci_p3);
+                if (!prefillColorApplied && prefill) {
+                    prefillColorApplied = true;
+                    if (prefill.bt2020 != null) {
+                        bt2020Rgb.checked = Boolean(prefill.bt2020);
+                        bt2020Ycc.checked = Boolean(prefill.bt2020);
+                    }
+                    if (prefill.bt2020_rgb != null) {
+                        bt2020Rgb.checked = Boolean(prefill.bt2020_rgb);
+                    }
+                    if (prefill.bt2020_ycc != null) {
+                        bt2020Ycc.checked = Boolean(prefill.bt2020_ycc);
+                    }
+                    if (prefill.dci_p3 != null) {
+                        dciP3.checked = Boolean(prefill.dci_p3);
+                    }
+                }
+
                 for (const [label, isSdrOnly, pq, hlg] of [
                     ["SDR only", true, false, false],
                     ["HDR10", false, true, false],
@@ -176,12 +255,25 @@
                             toggles[2].checked = pq;
                             toggles[3].checked = hlg;
                             toggles[4].checked = pq || hlg;
+                            if (create) create.checked = true;
                         }
                         toggles[2].dispatchEvent(new Event("change", {bubbles: true}));
                         updateSdrWarning();
+                        updateSpaceWarning();
                         ui.requestLivePreview?.();
                     });
                 }
+                button(presets, "Enable HDR10 + BT.2020", () => {
+                    if (create) create.checked = true;
+                    toggles[2].checked = true;
+                    toggles[4].checked = true;
+                    bt2020Rgb.checked = true;
+                    bt2020Ycc.checked = true;
+                    toggles[2].dispatchEvent(new Event("change", {bubbles: true}));
+                    updateSdrWarning();
+                    updateSpaceWarning();
+                    ui.requestLivePreview?.();
+                });
 
                 const box = group(pane, "Luminance",
                     "Set the desired content levels for this display mode. Review the encoded values. "
@@ -249,35 +341,89 @@
                     sdrLumWarning.hidden = !(hasStoredLum && !anyHdrFlag && mode.value !== "clear");
                 }
 
-                function updateSpaceWarning() {
-                    if (item.free == null) {
-                        spaceWarning.hidden = true;
-                        return;
-                    }
-                    let neededBytes = 0;
+                function selectedRemovalPrefixes() {
+                    const prefixes = [];
+                    if (removeDvCheck?.checked) prefixes.push(HDR_VENDOR_PREFIX.dolby_vision);
+                    if (removeHdr10PlusCheck?.checked) prefixes.push(HDR_VENDOR_PREFIX.hdr10_plus);
+                    return prefixes;
+                }
+
+                function hasColorChangesNow() {
+                    return bt2020Rgb.checked !== origColor.bt2020_rgb
+                        || bt2020Ycc.checked !== origColor.bt2020_ycc
+                        || dciP3.checked !== origColor.dci_p3;
+                }
+
+                function hasStaticModificationsNow() {
+                    return flags.some(([key], i) => toggles[i].checked !== originalFlag(hdr, key))
+                        || (mode.value === "physical"
+                            && inputs.some(inp => inp.value.trim() !== "" || Boolean(inp.validity?.badInput)))
+                        || (mode.value === "codes"
+                            && codes.some(c => c.value.trim() !== "" || Boolean(c.validity?.badInput)));
+                }
+
+                function computeSpaceBudget() {
+                    const hasColorChanges = hasColorChangesNow();
+                    const removalPrefixes = selectedRemovalPrefixes();
+                    const hasSideChanges = hasColorChanges || removalPrefixes.length > 0;
+                    const staticNeededActive = Boolean(
+                        hdr || create?.checked || hasStaticModificationsNow() || !hasSideChanges,
+                    );
+
+                    let hdrNeeded = 0;
                     if (!hdr) {
-                        let extra = 0;
-                        if (mode.value === "physical") {
-                            extra = inputs[2].value.trim() ? 3
-                                : inputs[1].value.trim() ? 2
-                                : inputs[0].value.trim() ? 1 : 0;
-                        } else if (mode.value === "codes") {
-                            extra = codes.filter(c => c.value.trim() !== "").length;
+                        if (staticNeededActive) {
+                            let extra = 0;
+                            if (mode.value === "physical") {
+                                extra = inputs[2].value.trim() ? 3
+                                    : inputs[1].value.trim() ? 2
+                                    : inputs[0].value.trim() ? 1 : 0;
+                            } else if (mode.value === "codes") {
+                                extra = codes.filter(c => c.value.trim() !== "").length;
+                            }
+                            hdrNeeded = 4 + extra;
                         }
-                        neededBytes = 4 + extra;
                     } else if (mode.value === "physical") {
                         let targetLen = currentPayloadLen;
                         if (inputs[2].value.trim()) targetLen = Math.max(targetLen, 6);
                         else if (inputs[1].value.trim()) targetLen = Math.max(targetLen, 5);
                         else if (inputs[0].value.trim()) targetLen = Math.max(targetLen, 4);
-                        neededBytes = Math.max(0, targetLen - currentPayloadLen);
+                        hdrNeeded = Math.max(0, targetLen - currentPayloadLen);
                     } else if (mode.value === "codes") {
                         const enteredCount = codes.filter(c => c.value.trim() !== "").length;
-                        neededBytes = Math.max(0, (3 + enteredCount) - currentPayloadLen);
+                        hdrNeeded = Math.max(0, (3 + enteredCount) - currentPayloadLen);
                     }
-                    if (item.free < neededBytes) {
-                        spaceWarning.textContent = "Not enough free space in this block (" + item.free
-                            + " free bytes available, need " + neededBytes
+
+                    const colorNeeded = !colorMatches.length && hasColorChanges ? 4 : 0;
+                    const rawNeeded = hdrNeeded + colorNeeded;
+
+                    const removedRows = removalPrefixes.length
+                        ? item.rows.filter(r => rowMatchesVendorPrefixes(r, removalPrefixes))
+                        : [];
+                    const canRemoveFirst = removedRows.length > 0
+                        && (item.collection === undefined || removedRows.length < item.rows.length);
+                    const freedBytes = canRemoveFirst
+                        ? removedRows.reduce(
+                            (sum, r) => sum + 1 + (typeof r.payload === "string" ? r.payload.length / 2 : 0),
+                            0,
+                        )
+                        : 0;
+                    return {rawNeeded, freedBytes, canRemoveFirst, removalPrefixes};
+                }
+
+                function updateSpaceWarning() {
+                    if (item.free == null) {
+                        spaceWarning.hidden = true;
+                        return;
+                    }
+                    const {rawNeeded, freedBytes} = computeSpaceBudget();
+                    const effectiveFree = item.free + freedBytes;
+                    if (effectiveFree < rawNeeded) {
+                        const freeText = freedBytes > 0
+                            ? item.free + " free bytes available plus " + freedBytes + " bytes freed by block removal"
+                            : item.free + " free bytes available";
+                        spaceWarning.textContent = "Not enough free space in this block (" + freeText
+                            + ", need " + rawNeeded
                             + " bytes for these settings). Free space in Expert → Extensions or omit optional luminance fields.";
                         spaceWarning.hidden = false;
                     } else {
@@ -449,101 +595,177 @@
                     });
                 }
                 for (const toggle of toggles) {
-                    toggle.addEventListener("change", updateSdrWarning);
+                    toggle.addEventListener("change", () => {
+                        updateSdrWarning();
+                        updateSpaceWarning();
+                    });
                 }
+                create?.addEventListener("change", updateSpaceWarning);
+                bt2020Rgb.addEventListener("change", updateSpaceWarning);
+                bt2020Ycc.addEventListener("change", updateSpaceWarning);
+                dciP3.addEventListener("change", updateSpaceWarning);
                 showUnits();
 
                 function collect() {
-                    if (create && !create.checked) {
-                        invalid(create, 'Check "Create a static HDR record here" to add a new static HDR block.');
+                    const colorParams = {};
+                    if (bt2020Rgb.checked !== origColor.bt2020_rgb) colorParams.bt2020_rgb = bt2020Rgb.checked;
+                    if (bt2020Ycc.checked !== origColor.bt2020_ycc) colorParams.bt2020_ycc = bt2020Ycc.checked;
+                    if (dciP3.checked !== origColor.dci_p3) colorParams.dci_p3 = dciP3.checked;
+                    const hasColorChanges = Object.keys(colorParams).length > 0;
+
+                    const removalSteps = [];
+                    if (removeDvCheck?.checked) {
+                        removalSteps.push({type: "remove_hdr_vendor_block", params: {kind: "dolby_vision"}});
                     }
-                    if (create && !toggles.slice(1).some(t => t.checked)) {
-                        invalid(toggles[2], "Select at least one HDR transfer or metadata feature "
-                            + "(PQ, HLG, Traditional HDR, or Static metadata type 1 — or choose an HDR preset above).");
+                    if (removeHdr10PlusCheck?.checked) {
+                        removalSteps.push({type: "remove_hdr_vendor_block", params: {kind: "hdr10_plus"}});
+                    }
+                    const hasSideChanges = hasColorChanges || removalSteps.length > 0;
+                    const hasStaticInput = hasStaticModificationsNow();
+
+                    if (create && !create.checked) {
+                        if (!hasSideChanges) {
+                            invalid(create, 'Check "Create a static HDR record here" to add a new static HDR block.');
+                        }
+                        if (hasStaticInput) {
+                            invalid(create, 'Check "Create a static HDR record here" to apply your static HDR '
+                                + "transfer or luminance changes (or reset them to apply only colorimetry / block removal).");
+                        }
                     }
                     const params = {};
-                    flags.forEach(([key], i) => {
-                        if (toggles[i].checked !== originalFlag(hdr, key)) params[key] = toggles[i].checked;
-                    });
                     let hadQuantizedSame = false;
-                    if (mode.value === "physical") {
-                        const entered = inputs.map(read);
-                        if (entered[0] !== undefined && (entered[0] < 50 || entered[0] > MAX_HDR_LUM)) {
-                            invalid(inputs[0], "Peak luminance must be between 50 and " + MAX_HDR_LUM_ATTR + " cd/m².");
+                    const editStatic = !create || create.checked;
+                    if (editStatic) {
+                        if (create && !toggles.slice(1).some(t => t.checked)) {
+                            invalid(toggles[2], "Select at least one HDR transfer or metadata feature "
+                                + "(PQ, HLG, Traditional HDR, or Static metadata type 1 — or choose an HDR preset above).");
                         }
-                        if (entered[1] !== undefined && (entered[1] < 50 || entered[1] > MAX_HDR_LUM)) {
-                            invalid(inputs[1], "Frame-average peak must be between 50 and " + MAX_HDR_LUM_ATTR + " cd/m².");
-                        }
-                        if (entered[2] !== undefined) {
-                            if (!(entered[2] > 0)) {
-                                invalid(inputs[2], "Use a positive luminance or leave this field blank.");
+                        flags.forEach(([key], i) => {
+                            if (toggles[i].checked !== originalFlag(hdr, key)) params[key] = toggles[i].checked;
+                        });
+                        if (mode.value === "physical") {
+                            const entered = inputs.map(read);
+                            if (entered[0] !== undefined && (entered[0] < 50 || entered[0] > MAX_HDR_LUM)) {
+                                invalid(inputs[0], "Peak luminance must be between 50 and " + MAX_HDR_LUM_ATTR + " cd/m².");
                             }
-                            const refCode = entered[0] !== undefined
-                                ? encodeMaxLum(entered[0])
-                                : (hdr?.max_luminance || 0);
-                            if (!refCode) {
-                                invalid(inputs[2], "Minimum luminance requires a Peak luminance value. Enter Peak luminance above first.");
+                            if (entered[1] !== undefined && (entered[1] < 50 || entered[1] > MAX_HDR_LUM)) {
+                                invalid(inputs[1], "Frame-average peak must be between 50 and " + MAX_HDR_LUM_ATTR + " cd/m².");
                             }
-                            const ref = decodeMaxLum(refCode);
-                            if (entered[2] > ref / 100) {
-                                invalid(inputs[2], "Minimum luminance cannot exceed 1% of the encoded peak ("
-                                    + Number((ref / 100).toPrecision(4)) + " cd/m²).");
+                            if (entered[2] !== undefined) {
+                                if (!(entered[2] > 0)) {
+                                    invalid(inputs[2], "Use a positive luminance or leave this field blank.");
+                                }
+                                const refCode = entered[0] !== undefined
+                                    ? encodeMaxLum(entered[0])
+                                    : (hdr?.max_luminance || 0);
+                                if (!refCode) {
+                                    invalid(inputs[2], "Minimum luminance requires a Peak luminance value. Enter Peak luminance above first.");
+                                }
+                                const ref = decodeMaxLum(refCode);
+                                if (entered[2] > ref / 100) {
+                                    invalid(inputs[2], "Minimum luminance cannot exceed 1% of the encoded peak ("
+                                        + Number((ref / 100).toPrecision(4)) + " cd/m²).");
+                                }
                             }
+                            if (entered[0] !== undefined) {
+                                const code = encodeMaxLum(entered[0]);
+                                if (code === hdr?.max_luminance) hadQuantizedSame = true;
+                                else params.max_luminance_cd_m2 = entered[0];
+                            }
+                            if (entered[1] !== undefined) {
+                                const code = encodeMaxLum(entered[1]);
+                                if (code === hdr?.max_frame_avg_luminance) hadQuantizedSame = true;
+                                else params.max_frame_avg_luminance_cd_m2 = entered[1];
+                            }
+                            if (entered[2] !== undefined) {
+                                const ref = decodeMaxLum(entered[0] !== undefined
+                                    ? encodeMaxLum(entered[0])
+                                    : hdr.max_luminance);
+                                const code = encodeMinLum(entered[2], ref);
+                                if (code === hdr?.min_luminance) hadQuantizedSame = true;
+                                else params.min_luminance_cd_m2 = entered[2];
+                            }
+                        } else if (mode.value === "codes") {
+                            if (isExtended) {
+                                rawDetails.open = true;
+                                invalid(mode, "This extended static HDR block (>6 bytes) preserves extra fields; edit brightness in cd/m² instead.");
+                            }
+                            const values = codes.map(read);
+                            if (values[1] === undefined && values[2] !== undefined) {
+                                rawDetails.open = true;
+                                invalid(codes[1], "Enter 0 for an unspecified frame average before the minimum code.");
+                            }
+                            params.luminance_codes = values.filter(value => value !== undefined);
+                        } else {
+                            if (isExtended) {
+                                rawDetails.open = true;
+                                invalid(mode, "This extended static HDR block (>6 bytes) preserves extra fields; edit brightness in cd/m² instead.");
+                            }
+                            params.luminance_codes = [];
                         }
-                        if (entered[0] !== undefined) {
-                            const code = encodeMaxLum(entered[0]);
-                            if (code === hdr?.max_luminance) hadQuantizedSame = true;
-                            else params.max_luminance_cd_m2 = entered[0];
-                        }
-                        if (entered[1] !== undefined) {
-                            const code = encodeMaxLum(entered[1]);
-                            if (code === hdr?.max_frame_avg_luminance) hadQuantizedSame = true;
-                            else params.max_frame_avg_luminance_cd_m2 = entered[1];
-                        }
-                        if (entered[2] !== undefined) {
-                            const ref = decodeMaxLum(entered[0] !== undefined
-                                ? encodeMaxLum(entered[0])
-                                : hdr.max_luminance);
-                            const code = encodeMinLum(entered[2], ref);
-                            if (code === hdr?.min_luminance) hadQuantizedSame = true;
-                            else params.min_luminance_cd_m2 = entered[2];
-                        }
-                    } else if (mode.value === "codes") {
-                        if (isExtended) {
-                            rawDetails.open = true;
-                            invalid(mode, "This extended static HDR block (>6 bytes) preserves extra fields; edit brightness in cd/m² instead.");
-                        }
-                        const values = codes.map(read);
-                        if (values[1] === undefined && values[2] !== undefined) {
-                            rawDetails.open = true;
-                            invalid(codes[1], "Enter 0 for an unspecified frame average before the minimum code.");
-                        }
-                        params.luminance_codes = values.filter(value => value !== undefined);
-                    } else {
-                        if (isExtended) {
-                            rawDetails.open = true;
-                            invalid(mode, "This extended static HDR block (>6 bytes) preserves extra fields; edit brightness in cd/m² instead.");
-                        }
-                        params.luminance_codes = [];
                     }
-                    if (!Object.keys(params).length) {
+
+                    const {rawNeeded, freedBytes, canRemoveFirst, removalPrefixes} = computeSpaceBudget();
+                    const removeFirst = Boolean(
+                        removalSteps.length
+                        && canRemoveFirst
+                        && item.free != null
+                        && item.free < rawNeeded
+                        && item.free + freedBytes >= rawNeeded,
+                    );
+                    const steps = [];
+                    if (removeFirst) steps.push(...removalSteps);
+                    if (editStatic && Object.keys(params).length) {
+                        const step = {type: "set_hdr_static", extension: item.extension, params};
+                        if (item.collection !== undefined) step.collection = item.collection;
+                        if (item.record_index !== undefined) {
+                            const shift = removeFirst
+                                ? item.rows.slice(0, item.record_index)
+                                    .filter(r => rowMatchesVendorPrefixes(r, removalPrefixes)).length
+                                : 0;
+                            params.record_index = item.record_index - shift;
+                        }
+                        steps.push(step);
+                    }
+                    if (hasColorChanges) {
+                        if (colorMatches.length > 1) {
+                            const colIdx = colorMatches[0].index;
+                            const shift = removeFirst
+                                ? item.rows.slice(0, colIdx)
+                                    .filter(r => rowMatchesVendorPrefixes(r, removalPrefixes)).length
+                                : 0;
+                            colorParams.record_index = colIdx - shift;
+                        }
+                        const colStep = {type: "set_colorimetry", extension: item.extension, params: colorParams};
+                        if (item.collection !== undefined) colStep.collection = item.collection;
+                        steps.push(colStep);
+                    }
+                    if (!removeFirst) steps.push(...removalSteps);
+
+                    if (!steps.length) {
                         throw new Error(hadQuantizedSame
                             ? "The entered values encode to the exact same CTA codes already stored."
                             : "No HDR fields have changed.");
                     }
-                    const step = {type: "set_hdr_static", extension: item.extension, params};
-                    if (item.collection !== undefined) step.collection = item.collection;
-                    if (item.record_index !== undefined) params.record_index = item.record_index;
-                    return [step];
+                    return steps;
                 }
 
-                return {pane, collect};
+                return {pane, collect, updateSpaceWarning};
             }
+
+            function syncActiveSpaceWarning() {
+                panes.get(choices[destination.selectedIndex])?.updateSpaceWarning?.();
+            }
+
+            removeDvCheck?.addEventListener("change", syncActiveSpaceWarning);
+            removeHdr10PlusCheck?.addEventListener("change", syncActiveSpaceWarning);
 
             function choose() {
                 const item = choices[destination.selectedIndex];
                 if (!panes.has(item)) panes.set(item, buildPane(item));
-                panel.replaceChildren(panes.get(item).pane);
+                const activePane = panes.get(item);
+                panel.replaceChildren(activePane.pane);
+                activePane.updateSpaceWarning();
             }
 
             destination.addEventListener("change", () => {
@@ -557,25 +779,65 @@
                     return panes.get(choices[destination.selectedIndex]).collect();
                 },
                 summarize(parent, result, steps) {
-                    const step = steps?.[0];
-                    const item = (step && choices.find(c =>
-                        c.extension === step.extension
-                        && c.collection === step.collection
-                        && c.record_index === step.params?.record_index))
-                        || choices[destination.selectedIndex];
+                    const hdrStepIdx = steps ? steps.findIndex(s => s.type === "set_hdr_static") : -1;
+                    const hdrStep = hdrStepIdx >= 0 ? steps[hdrStepIdx] : null;
+                    const colStep = steps?.find(s => s.type === "set_colorimetry");
+                    const rmSteps = (steps || []).filter(s => s.type === "remove_hdr_vendor_block");
+                    const removedPrefixes = rmSteps
+                        .map(rm => HDR_VENDOR_PREFIX[rm.params?.kind])
+                        .filter(Boolean);
+                    const countRemovedBefore = (rows, idx) => rows.slice(0, idx)
+                        .filter(r => rowMatchesVendorPrefixes(r, removedPrefixes)).length;
+                    const removedBeforeHdrStep = hdrStepIdx >= 0
+                        && (steps || []).some((s, i) => i < hdrStepIdx && s.type === "remove_hdr_vendor_block");
+                    const refStep = hdrStep || colStep;
+                    const item = (refStep && choices.find(c => {
+                        if (c.extension !== refStep.extension || c.collection !== refStep.collection) return false;
+                        if (!hdrStep) return true;
+                        const stepIdx = hdrStep.params?.record_index;
+                        if (!removedBeforeHdrStep) return c.record_index === stepIdx;
+                        if (c.record_index === undefined) return stepIdx === undefined;
+                        return (c.record_index - countRemovedBefore(c.rows, c.record_index)) === stepIdx;
+                    })) || choices[destination.selectedIndex];
                     const target = ctaGroups(result).find(g =>
                         g.extension === item.extension && g.collection === item.collection);
-                    const hdr = target?.rows[item.record_index ?? item.rows.length]?.decoded;
-                    if (hdr?.static_metadata_type1 === undefined) throw new Error("Cannot verify the selected HDR record.");
-                    add(parent, "strong", item.label + " · encoded HDR settings");
-                    const features = flags.filter(([key]) => originalFlag(hdr, key)).map(([, title]) => title);
-                    add(parent, "p", features.join(", ") || "All static HDR features cleared.");
-                    list(parent, describeClean(hdr));
-                    const rawCodes = describeCodes(hdr);
-                    if (rawCodes.length) {
-                        const details = add(parent, "details");
-                        add(details, "summary", "Encoded CTA luminance codes");
-                        add(details, "p", rawCodes.join(" · "), "wiz-help");
+                    if (hdrStep) {
+                        const origIdx = item.record_index ?? item.rows.length;
+                        const removedBefore = countRemovedBefore(item.rows, origIdx);
+                        const expectedIdx = origIdx - removedBefore;
+                        let hdr = expectedIdx >= 0 ? target?.rows[expectedIdx]?.decoded : undefined;
+                        if (hdr?.static_metadata_type1 === undefined && target?.rows) {
+                            const hdrOrdinal = item.rows.slice(0, origIdx)
+                                .filter(r => r.decoded?.static_metadata_type1 !== undefined).length;
+                            const staticRows = target.rows.filter(
+                                r => r.decoded?.static_metadata_type1 !== undefined,
+                            );
+                            hdr = staticRows[hdrOrdinal]?.decoded;
+                        }
+                        if (hdr?.static_metadata_type1 === undefined) {
+                            throw new Error("Cannot verify the selected HDR record.");
+                        }
+                        add(parent, "strong", item.label + " · encoded HDR settings");
+                        const features = flags.filter(([key]) => originalFlag(hdr, key)).map(([, title]) => title);
+                        add(parent, "p", features.join(", ") || "All static HDR features cleared.");
+                        list(parent, describeClean(hdr));
+                        const rawCodes = describeCodes(hdr);
+                        if (rawCodes.length) {
+                            const details = add(parent, "details");
+                            add(details, "summary", "Encoded CTA luminance codes");
+                            add(details, "p", rawCodes.join(" · "), "wiz-help");
+                        }
+                    }
+                    if (colStep) {
+                        const colMatches = target ? findColorimetryBlocks(target.rows) : [];
+                        const colDecoded = colMatches[0]?.data || null;
+                        const spaces = formatColorimetrySpaces(colDecoded);
+                        add(parent, "strong", item.label + " · colorimetry updated");
+                        add(parent, "p", spaces.length ? spaces.join(", ") : "Wide-gamut colorimetry flags cleared.");
+                    }
+                    for (const rm of rmSteps) {
+                        const label = rm.params?.kind === "dolby_vision" ? "Dolby Vision" : "HDR10+";
+                        add(parent, "p", label + " block removed (HDR10 / HLG preserved).", "wiz-warning-text");
                     }
                 },
             };

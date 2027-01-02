@@ -131,6 +131,12 @@ from .hdmi import (  # noqa: F401
 )
 from .lists import edit_list
 from .localized import add_localized_table, remove_localized_table, set_localized_strings
+from .probe import (
+    force_rgb_444,
+    remove_hdr_vendor_block,
+    strip_audio_for_bandwidth,
+    unlock_color_depth,
+)
 from .program import (
     PlannedTiming,
     plan_timing,
@@ -158,6 +164,10 @@ __all__: list[str] = [
     "set_hdr10_plus",
     "set_infoframes",
     "limit_color_depth",
+    "force_rgb_444",
+    "unlock_color_depth",
+    "remove_hdr_vendor_block",
+    "strip_audio_for_bandwidth",
     "set_vrr_goal",
     "cap_refresh",
     "copy_extension",

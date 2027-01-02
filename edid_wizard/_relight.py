@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import json
+import math
 import os
 import re
 import secrets
@@ -19,7 +21,7 @@ from typing import Any
 
 from ._atomic import atomic_write
 from ._logging import get_logger
-from ._naming import extract_connector_suffix
+from ._naming import extract_connector_suffix, validate_connector
 
 logger = get_logger(__name__)
 
@@ -28,18 +30,61 @@ _MAX_KSCREEN_FILES = 32
 _MAX_KSCREEN_BYTES = 64 * 1024
 _CMD_TIMEOUT = 5.0
 _MAX_ENV_VALUE_LEN = 1024
-_SESSION_ENV_ALLOWLIST = (
+_SESSION_ENV_ALLOWLIST: tuple[str, ...] = (
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
     "WAYLAND_DISPLAY",
     "DISPLAY",
+    "XAUTHORITY",
     "SWAYSOCK",
     "HYPRLAND_INSTANCE_SIGNATURE",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "XDG_CURRENT_DESKTOP",
 )
-_ABS_PATH_ENV_KEYS = frozenset({"XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "SWAYSOCK"})
+_ABS_PATH_ENV_KEYS: frozenset[str] = frozenset({
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "SWAYSOCK",
+    "XAUTHORITY",
+})
+SESSION_ENV_ALLOWLIST: tuple[str, ...] = _SESSION_ENV_ALLOWLIST
+ABS_PATH_ENV_KEYS: frozenset[str] = _ABS_PATH_ENV_KEYS
+_VALID_MODE_COMPOSITORS: frozenset[str] = frozenset({"kde", "sway", "hyprland", "gnome", "x11"})
+_SAFE_PORT_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9-]{0,63}\Z", re.ASCII)
+_SAFE_OUTPUT_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z", re.ASCII)
+_SAFE_DECIMAL_RE = re.compile(r"\A\d{1,2}(?:\.\d{1,4})?\Z", re.ASCII)
+_SAFE_HYPR_POS_RE = re.compile(r"\A(?:auto|(-?\d{1,6})x(-?\d{1,6}))\Z", re.ASCII)
+_MAX_MODE_SWITCHES = 16
+_MODE_DIM_MIN = 320
+_MODE_DIM_MAX = 16384
+_MODE_HZ_MIN = 10.0
+_MODE_HZ_MAX = 1000.0
+_MAX_HYPR_POS = 65536
+_SAFE_HYPR_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z", re.ASCII)
+_ALLOWED_MODE_SWITCH_KEYS: frozenset[str] = frozenset({
+    "connector",
+    "port",
+    "compositor",
+    "output_name",
+    "compositor_output",
+    "previous_mode",
+    "applied_mode",
+    "applied",
+    "uncertain",
+    "gdctl_scale",
+    "gdctl_vrr",
+    "hyprland_pos",
+    "hyprland_scale",
+    "hyprland_transform",
+    "hyprland_vrr",
+    "hyprland_bitdepth",
+    "hyprland_color_management",
+    "hyprland_current_format",
+    "hyprland_mirror_of",
+})
+_ALLOWED_MODE_SPEC_KEYS: frozenset[str] = frozenset({"width", "height", "refresh_hz"})
 _GDCTL_MONITOR_RE = re.compile(r"Monitor\s+([A-Za-z0-9-]+)\b")
 _NAMED_LAYOUT_RELS = (
     Path(".config/monitors.xml"),
@@ -72,6 +117,7 @@ class PreTrialDisplayState:
     captured_at: float
     session_context: SessionContext | None = None
     layout_meta: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+    mode_switches: tuple[dict[str, Any], ...] = ()
 
 
 Runner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
@@ -97,6 +143,249 @@ def _valid_session_env_value(key: str, value: str) -> bool:
     elif key == "HYPRLAND_INSTANCE_SIGNATURE":
         return not ("/" in value or ".." in value or any(ch.isspace() for ch in value))
     return True
+
+
+valid_session_env_value = _valid_session_env_value
+
+
+def _validate_mode_spec(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    if not set(raw.keys()).issubset(_ALLOWED_MODE_SPEC_KEYS):
+        return None
+    width = raw.get("width")
+    height = raw.get("height")
+    raw_hz = raw.get("refresh_hz")
+    if not isinstance(width, int) or isinstance(width, bool) or not (_MODE_DIM_MIN <= width <= _MODE_DIM_MAX):
+        return None
+    if not isinstance(height, int) or isinstance(height, bool) or not (_MODE_DIM_MIN <= height <= _MODE_DIM_MAX):
+        return None
+    if not isinstance(raw_hz, (int, float)) or isinstance(raw_hz, bool):
+        return None
+    try:
+        hz = float(raw_hz)
+    except OverflowError:
+        return None
+    if not math.isfinite(hz) or not (_MODE_HZ_MIN <= hz <= _MODE_HZ_MAX):
+        return None
+    return {"width": width, "height": height, "refresh_hz": hz}
+
+
+def validate_mode_switch_entry(raw: Any) -> dict[str, Any] | None:
+    """Strictly validate a persisted watchdog/relight compositor mode-switch entry."""
+    if not isinstance(raw, Mapping):
+        return None
+    if any(not isinstance(key, str) or key not in _ALLOWED_MODE_SWITCH_KEYS for key in raw):
+        return None
+
+    connector = raw.get("connector")
+    if not isinstance(connector, str):
+        return None
+    try:
+        validate_connector(connector)
+    except ValueError:
+        return None
+    expected_port = extract_connector_suffix(connector)
+    if not _SAFE_PORT_TOKEN_RE.fullmatch(expected_port):
+        return None
+
+    raw_port = raw.get("port")
+    if raw_port is None:
+        port = expected_port
+    elif isinstance(raw_port, str) and _SAFE_PORT_TOKEN_RE.fullmatch(raw_port) and raw_port == expected_port:
+        port = raw_port
+    else:
+        return None
+
+    compositor = raw.get("compositor")
+    if not isinstance(compositor, str) or compositor not in _VALID_MODE_COMPOSITORS:
+        return None
+
+    previous_mode = _validate_mode_spec(raw.get("previous_mode"))
+    if previous_mode is None:
+        return None
+
+    raw_applied_mode = raw.get("applied_mode")
+    applied_mode: dict[str, Any] | None = None
+    if raw_applied_mode is not None:
+        applied_mode = _validate_mode_spec(raw_applied_mode)
+        if applied_mode is None:
+            return None
+
+    has_applied = "applied" in raw and raw["applied"] is not None
+    has_uncertain = "uncertain" in raw and raw["uncertain"] is not None
+    if has_applied:
+        if not isinstance(raw["applied"], bool):
+            return None
+        applied = raw["applied"]
+    else:
+        applied = not has_uncertain
+    if has_uncertain:
+        if not isinstance(raw["uncertain"], bool):
+            return None
+        uncertain = raw["uncertain"]
+    else:
+        uncertain = False
+    if not (applied or uncertain):
+        return None
+
+    def _validate_output(val: Any) -> str | None:
+        if val is None:
+            return None
+        if isinstance(val, str) and _SAFE_OUTPUT_TOKEN_RE.fullmatch(val) and ".." not in val:
+            return val
+        return ""
+
+    out_a = _validate_output(raw.get("output_name"))
+    out_b = _validate_output(raw.get("compositor_output"))
+    if out_a == "" or out_b == "":
+        return None
+    if out_a is not None and out_b is not None and out_a != out_b:
+        return None
+    output_name = out_a if out_a is not None else out_b
+
+    raw_gdctl_scale = raw.get("gdctl_scale")
+    gdctl_scale: str | None = None
+    if raw_gdctl_scale is not None:
+        if not isinstance(raw_gdctl_scale, str) or not _SAFE_DECIMAL_RE.fullmatch(raw_gdctl_scale):
+            return None
+        scale_val = float(raw_gdctl_scale)
+        if not math.isfinite(scale_val) or not (0.5 <= scale_val <= 4.0):
+            return None
+        gdctl_scale = raw_gdctl_scale
+
+    raw_gdctl_vrr = raw.get("gdctl_vrr", False)
+    if not isinstance(raw_gdctl_vrr, bool):
+        return None
+
+    raw_hypr_pos = raw.get("hyprland_pos")
+    hyprland_pos: str | None = None
+    if raw_hypr_pos is not None:
+        if not isinstance(raw_hypr_pos, str):
+            return None
+        pos_m = _SAFE_HYPR_POS_RE.fullmatch(raw_hypr_pos)
+        if pos_m is None:
+            return None
+        if (
+            pos_m.group(1) is not None
+            and pos_m.group(2) is not None
+            and (abs(int(pos_m.group(1))) > _MAX_HYPR_POS or abs(int(pos_m.group(2))) > _MAX_HYPR_POS)
+        ):
+            return None
+        hyprland_pos = raw_hypr_pos
+
+    raw_hypr_scale = raw.get("hyprland_scale")
+    hyprland_scale: str | None = None
+    if raw_hypr_scale is not None:
+        if not isinstance(raw_hypr_scale, str):
+            return None
+        if raw_hypr_scale == "auto":
+            hyprland_scale = "auto"
+        elif _SAFE_DECIMAL_RE.fullmatch(raw_hypr_scale):
+            hscale_val = float(raw_hypr_scale)
+            if not math.isfinite(hscale_val) or not (0.1 <= hscale_val <= 10.0):
+                return None
+            hyprland_scale = raw_hypr_scale
+        else:
+            return None
+
+    raw_hypr_transform = raw.get("hyprland_transform")
+    hyprland_transform: int | None = None
+    if raw_hypr_transform is not None:
+        if isinstance(raw_hypr_transform, bool) or not isinstance(raw_hypr_transform, int):
+            return None
+        if not (0 <= raw_hypr_transform <= 7):
+            return None
+        hyprland_transform = raw_hypr_transform
+
+    raw_hypr_vrr = raw.get("hyprland_vrr")
+    hyprland_vrr: bool | None = None
+    if raw_hypr_vrr is not None:
+        if not isinstance(raw_hypr_vrr, bool):
+            return None
+        hyprland_vrr = raw_hypr_vrr
+
+    raw_hypr_bitdepth = raw.get("hyprland_bitdepth")
+    hyprland_bitdepth: int | None = None
+    if raw_hypr_bitdepth is not None:
+        if isinstance(raw_hypr_bitdepth, bool) or not isinstance(raw_hypr_bitdepth, int):
+            return None
+        if raw_hypr_bitdepth not in (8, 10):
+            return None
+        hyprland_bitdepth = raw_hypr_bitdepth
+
+    def _validate_hypr_token(val: Any) -> str | None:
+        if val is None:
+            return None
+        if isinstance(val, str) and _SAFE_HYPR_TOKEN_RE.fullmatch(val) and ".." not in val:
+            return val
+        return ""
+
+    hyprland_color_management = _validate_hypr_token(raw.get("hyprland_color_management"))
+    hyprland_current_format = _validate_hypr_token(raw.get("hyprland_current_format"))
+    hyprland_mirror_of = _validate_hypr_token(raw.get("hyprland_mirror_of"))
+    if "" in (hyprland_color_management, hyprland_current_format, hyprland_mirror_of):
+        return None
+
+    normalized: dict[str, Any] = {
+        "connector": connector,
+        "port": port,
+        "compositor": compositor,
+        "previous_mode": previous_mode,
+        "applied": applied,
+        "uncertain": uncertain,
+        "gdctl_vrr": raw_gdctl_vrr,
+    }
+    if output_name is not None:
+        normalized["output_name"] = output_name
+    if applied_mode is not None:
+        normalized["applied_mode"] = applied_mode
+    if gdctl_scale is not None:
+        normalized["gdctl_scale"] = gdctl_scale
+    if hyprland_pos is not None:
+        normalized["hyprland_pos"] = hyprland_pos
+    if hyprland_scale is not None:
+        normalized["hyprland_scale"] = hyprland_scale
+    if hyprland_transform is not None:
+        normalized["hyprland_transform"] = hyprland_transform
+    if hyprland_vrr is not None:
+        normalized["hyprland_vrr"] = hyprland_vrr
+    if hyprland_bitdepth is not None:
+        normalized["hyprland_bitdepth"] = hyprland_bitdepth
+    if hyprland_color_management is not None:
+        normalized["hyprland_color_management"] = hyprland_color_management
+    if hyprland_current_format is not None:
+        normalized["hyprland_current_format"] = hyprland_current_format
+    if hyprland_mirror_of is not None:
+        normalized["hyprland_mirror_of"] = hyprland_mirror_of
+    return normalized
+
+
+def merge_mode_switch_entries(
+    existing: Sequence[Mapping[str, Any]],
+    entry: Mapping[str, Any],
+) -> tuple[dict[str, Any], ...] | None:
+    """Validate and upsert a mode-switch entry, deduplicating by connector."""
+    validated = validate_mode_switch_entry(entry)
+    if validated is None:
+        return None
+    kept: list[dict[str, Any]] = []
+    for item in existing:
+        clean = validate_mode_switch_entry(item)
+        if clean is not None and clean["connector"] != validated["connector"]:
+            kept.append(clean)
+    if len(kept) >= _MAX_MODE_SWITCHES:
+        return None
+    kept.append(validated)
+    return tuple(kept)
+
+
+def _copy_mode_switch_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
+    copied = dict(entry)
+    for mode_key in ("previous_mode", "applied_mode"):
+        if isinstance(copied.get(mode_key), Mapping):
+            copied[mode_key] = dict(copied[mode_key])
+    return copied
 
 
 def _filter_session_env(raw_env: Mapping[str, Any] | None) -> dict[str, str]:
@@ -150,18 +439,43 @@ def _synthesize_runtime_env(uid: int, env: dict[str, str]) -> dict[str, str]:
     return result
 
 
+def resolve_authoritative_invoker_uid(
+    env: Mapping[str, str] | None = None,
+) -> tuple[int | None, bool]:
+    """Resolve invoking non-root UID from PKEXEC_UID / SUDO_UID.
+
+    Returns ``(uid, pkexec_blocked)``. When ``PKEXEC_UID`` is present in ``env``,
+    it is strictly authoritative and never falls back to ``SUDO_UID``: a positive
+    ASCII decimal UID returns ``(uid, False)``, while ``"0"``, empty, whitespace,
+    non-ASCII digits, or any malformed value returns ``(None, True)``.
+    """
+    source = os.environ if env is None else env
+    if "PKEXEC_UID" in source:
+        raw = source["PKEXEC_UID"]
+        if isinstance(raw, str) and 0 < len(raw) <= 20 and raw.isascii() and raw.isdigit():
+            uid = int(raw)
+            if uid > 0:
+                return uid, False
+        return None, True
+    if "SUDO_UID" in source:
+        raw = source["SUDO_UID"]
+        if isinstance(raw, str) and 0 < len(raw) <= 20 and raw.isascii() and raw.isdigit():
+            uid = int(raw)
+            if uid > 0:
+                return uid, False
+    return None, False
+
+
 def capture_session_context(raw: Mapping[str, Any] | None = None) -> SessionContext | None:
     """Resolve the desktop user's UID/GID, home, and allowlisted session environment."""
     if os.name != "posix":
         return None
     import pwd
 
+    auth_uid, pkexec_blocked = resolve_authoritative_invoker_uid()
+    if pkexec_blocked:
+        return None
     uid: int | None = None
-    auth_uid: int | None = None
-    for env_key in ("PKEXEC_UID", "SUDO_UID"):
-        auth_uid = _parse_uid(os.environ.get(env_key), allow_zero=False)
-        if auth_uid is not None:
-            break
     if auth_uid is not None:
         if isinstance(raw, Mapping) and "session_uid" in raw and raw["session_uid"] is not None:
             supplied = _parse_uid(raw.get("session_uid"), allow_zero=False)
@@ -176,6 +490,8 @@ def capture_session_context(raw: Mapping[str, Any] | None = None) -> SessionCont
         pw = pwd.getpwuid(uid)
     except KeyError:
         return None
+    if pw.pw_uid <= 0 or pw.pw_gid <= 0:
+        return None
     home = Path(pw.pw_dir)
     try:
         if home.is_symlink() or not home.is_dir():
@@ -187,8 +503,8 @@ def capture_session_context(raw: Mapping[str, Any] | None = None) -> SessionCont
         raw_env = raw["session_env"]
     else:
         raw_env = os.environ
-    env = _synthesize_runtime_env(uid, _filter_session_env(raw_env))
-    return SessionContext(uid=uid, gid=pw.pw_gid, home=home, env=env)
+    env = _synthesize_runtime_env(pw.pw_uid, _filter_session_env(raw_env))
+    return SessionContext(uid=pw.pw_uid, gid=pw.pw_gid, home=home, env=env)
 
 
 def _read_sysfs_text(path: Path) -> str | None:
@@ -226,27 +542,31 @@ def _discover_session_homes(
         return [Path(p) for p in session_homes]
     if os.path.abspath(drm_base) != "/sys/class/drm":
         return []
-    homes: list[Path] = []
     if session_context is not None:
+        if session_context.uid <= 0 or session_context.gid <= 0:
+            return []
         try:
             if session_context.home.is_dir() and not session_context.home.is_symlink():
-                homes.append(session_context.home)
+                return [session_context.home]
         except OSError:
             pass
+        return []
     if os.name == "posix":
         import pwd
 
-        for env_key in ("PKEXEC_UID", "SUDO_UID"):
-            uid = _parse_uid(os.environ.get(env_key), allow_zero=False)
-            if uid is None:
-                continue
-            try:
-                home = Path(pwd.getpwuid(uid).pw_dir)
-                if home.is_dir() and not home.is_symlink():
-                    homes.append(home)
-            except (KeyError, OSError):
-                pass
-    return list(dict.fromkeys(homes))
+        uid, pkexec_blocked = resolve_authoritative_invoker_uid()
+        if pkexec_blocked or uid is None:
+            return []
+        try:
+            pw = pwd.getpwuid(uid)
+            if pw.pw_uid <= 0 or pw.pw_gid <= 0:
+                return []
+            home = Path(pw.pw_dir)
+            if home.is_dir() and not home.is_symlink():
+                return [home]
+        except (KeyError, OSError):
+            pass
+    return []
 
 
 _LAYOUT_DIR_SUFFIXES = (
@@ -603,14 +923,15 @@ def serialize_pre_trial_state(state: PreTrialDisplayState) -> dict[str, Any]:
         "layout_dirs": list(state.layout_dirs),
         "captured_at": state.captured_at,
         "session_context": session_data,
+        "mode_switches": [_copy_mode_switch_entry(item) for item in state.mode_switches],
     }
 
 
 def _deserialize_session_context(raw: Any) -> SessionContext | None:
     if not isinstance(raw, dict):
         return None
-    uid = _parse_uid(raw.get("uid"), allow_zero=True)
-    gid = _parse_uid(raw.get("gid"), allow_zero=True)
+    uid = _parse_uid(raw.get("uid"), allow_zero=False)
+    gid = _parse_uid(raw.get("gid"), allow_zero=False)
     home_raw = raw.get("home")
     if uid is None or gid is None or not isinstance(home_raw, str) or not home_raw:
         return None
@@ -652,6 +973,17 @@ def deserialize_pre_trial_state(raw: Any) -> PreTrialDisplayState | None:
     except (TypeError, ValueError):
         return None
     session_context = _deserialize_session_context(raw.get("session_context"))
+    mode_switches_by_conn: dict[str, dict[str, Any]] = {}
+    raw_switches = raw.get("mode_switches")
+    if isinstance(raw_switches, list):
+        for item in raw_switches:
+            validated_ms = validate_mode_switch_entry(item)
+            if validated_ms is None:
+                continue
+            conn_key = validated_ms["connector"]
+            if conn_key not in mode_switches_by_conn and len(mode_switches_by_conn) >= _MAX_MODE_SWITCHES:
+                continue
+            mode_switches_by_conn[conn_key] = validated_ms
     return PreTrialDisplayState(
         kms=kms,
         layout_files=layout_files,
@@ -659,6 +991,7 @@ def deserialize_pre_trial_state(raw: Any) -> PreTrialDisplayState | None:
         captured_at=captured_at,
         session_context=session_context,
         layout_meta=layout_meta,
+        mode_switches=tuple(mode_switches_by_conn.values()),
     )
 
 
@@ -707,9 +1040,28 @@ def _restore_layout_configs(pre_state: PreTrialDisplayState) -> list[str]:
     return actions
 
 
+_SAFE_SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+_XRANDR_ERROR_SUBSTRINGS: tuple[str, ...] = (
+    "not found",
+    "cannot find output",
+    "cannot find mode",
+    "ignoring",
+)
+
+
 def _merged_session_env(ctx: SessionContext) -> dict[str, str]:
-    merged = dict(os.environ)
-    merged.update(ctx.env)
+    safe_keys = ("LANG", "LC_ALL", "LC_CTYPE", "TERM")
+    merged = {key: os.environ[key] for key in safe_keys if key in os.environ}
+    merged["PATH"] = _SAFE_SYSTEM_PATH
+    if os.name == "posix":
+        with suppress(ImportError, KeyError, AttributeError):
+            import pwd
+
+            pw_name = pwd.getpwuid(ctx.uid).pw_name
+            if pw_name:
+                merged["USER"] = pw_name
+                merged["LOGNAME"] = pw_name
+    merged.update(_filter_session_env(ctx.env))
     merged["HOME"] = str(ctx.home)
     return merged
 
@@ -719,24 +1071,36 @@ def _run_subprocess(
     timeout: float,
     *,
     drop_to: SessionContext | None = None,
+    allow_root: bool = False,
 ) -> subprocess.CompletedProcess[str]:
+    if drop_to is not None and (drop_to.uid <= 0 or drop_to.gid <= 0):
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            "",
+            "Refusing to run subprocess with non-positive target UID or GID.",
+        )
+    is_root = os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() == 0
+    if is_root and drop_to is None and not allow_root:
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            "",
+            "Refusing to run subprocess as root without a non-root session context.",
+        )
     kwargs: dict[str, Any] = {
         "capture_output": True,
         "text": True,
         "timeout": timeout,
         "check": False,
     }
-    if (
-        drop_to is not None
-        and os.name == "posix"
-        and hasattr(os, "geteuid")
-        and os.geteuid() == 0
-        and drop_to.uid != 0
-    ):
+    if is_root and drop_to is not None:
         kwargs["user"] = drop_to.uid
         kwargs["group"] = drop_to.gid
         kwargs["extra_groups"] = []
         kwargs["env"] = _merged_session_env(drop_to)
+    elif is_root and allow_root:
+        kwargs["env"] = {"PATH": _SAFE_SYSTEM_PATH, "LC_ALL": "C"}
     return subprocess.run(cmd, **kwargs)
 
 
@@ -749,10 +1113,11 @@ def _invoke_tool(
     *,
     runner: Runner | None,
     drop_to: SessionContext | None = None,
+    allow_root: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     if runner is not None:
         return runner(cmd, _CMD_TIMEOUT)
-    return _run_subprocess(cmd, _CMD_TIMEOUT, drop_to=drop_to)
+    return _run_subprocess(cmd, _CMD_TIMEOUT, drop_to=drop_to, allow_root=allow_root)
 
 
 def _try_tool(
@@ -769,7 +1134,13 @@ def _try_tool(
         completed = _invoke_tool(cmd, runner=runner, drop_to=drop_to)
     except (OSError, subprocess.SubprocessError):
         return None
-    return label if completed.returncode == 0 else None
+    if completed.returncode != 0:
+        return None
+    if cmd and os.path.basename(cmd[0]) == "xrandr":
+        stderr_low = (completed.stderr or "").lower()
+        if any(tok in stderr_low for tok in _XRANDR_ERROR_SUBSTRINGS):
+            return None
+    return label
 
 
 def _run_capture(
@@ -868,6 +1239,102 @@ def _try_gnome_relight(
     return hits
 
 
+def _build_mode_switch_result(modeset_mod: Any, entry: Mapping[str, Any]) -> Any:
+    converter = getattr(modeset_mod, "mode_switch_result_from_watchdog_dict", None)
+    if callable(converter):
+        return converter(entry)
+    cls = getattr(modeset_mod, "ModeSwitchResult", None)
+    if not isinstance(cls, type) or not dataclasses.is_dataclass(cls):
+        return None
+    field_names = {f.name for f in dataclasses.fields(cls)}
+    kwargs: dict[str, Any] = {
+        "applied": bool(entry.get("applied", True)),
+        "compositor": entry.get("compositor"),
+        "previous_mode": dict(entry["previous_mode"]) if isinstance(entry.get("previous_mode"), Mapping) else None,
+        "uncertain": bool(entry.get("uncertain", False)),
+    }
+    if isinstance(entry.get("applied_mode"), Mapping) and "applied_mode" in field_names:
+        kwargs["applied_mode"] = dict(entry["applied_mode"])
+    if "gdctl_scale" in field_names and entry.get("gdctl_scale") is not None:
+        kwargs["gdctl_scale"] = entry["gdctl_scale"]
+    if "gdctl_vrr" in field_names and "gdctl_vrr" in entry:
+        kwargs["gdctl_vrr"] = bool(entry["gdctl_vrr"])
+    output_val = entry.get("output_name") or entry.get("compositor_output")
+    if output_val is not None:
+        if "output_name" in field_names:
+            kwargs["output_name"] = output_val
+        if "compositor_output" in field_names:
+            kwargs["compositor_output"] = output_val
+    if "hyprland_pos" in field_names and entry.get("hyprland_pos") is not None:
+        kwargs["hyprland_pos"] = entry["hyprland_pos"]
+    if "hyprland_scale" in field_names and entry.get("hyprland_scale") is not None:
+        kwargs["hyprland_scale"] = entry["hyprland_scale"]
+    ctor: Callable[..., Any] = cls
+    return ctor(**kwargs)
+
+
+def _revert_recorded_mode_switches(
+    connector: str,
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    session_context: SessionContext | None,
+    runner: Runner | None,
+    which: Callable[[str], str | None],
+) -> list[str]:
+    if not entries:
+        return []
+    from . import _modeset
+
+    actions: list[str] = []
+    for entry in entries:
+        validated = validate_mode_switch_entry(entry)
+        if validated is None or validated["connector"] != connector:
+            continue
+        try:
+            switch_result = _build_mode_switch_result(_modeset, validated)
+            if switch_result is None:
+                continue
+            if runner is not None and which is not shutil.which:
+                ok = _modeset.revert_compositor_mode(
+                    connector,
+                    switch_result,
+                    session_context=session_context,
+                    runner=runner,
+                    which=which,
+                )
+            elif runner is not None:
+                ok = _modeset.revert_compositor_mode(
+                    connector,
+                    switch_result,
+                    session_context=session_context,
+                    runner=runner,
+                )
+            elif which is not shutil.which:
+                ok = _modeset.revert_compositor_mode(
+                    connector,
+                    switch_result,
+                    session_context=session_context,
+                    which=which,
+                )
+            else:
+                ok = _modeset.revert_compositor_mode(
+                    connector,
+                    switch_result,
+                    session_context=session_context,
+                )
+            if ok:
+                actions.append(f"reverted_mode_switch:{validated['compositor']}")
+            else:
+                logger.warning(
+                    "Post-rollback mode-switch revert did not succeed for %s (%s)",
+                    connector,
+                    validated["compositor"],
+                )
+        except BaseException as exc:
+            logger.warning("Post-rollback mode-switch revert failed for %s: %s", connector, exc)
+    return actions
+
+
 def recover_display_output(
     connector: str,
     pre_state: PreTrialDisplayState | None,
@@ -883,38 +1350,55 @@ def recover_display_output(
     if pre_state is not None:
         actions.extend(_restore_layout_configs(pre_state))
 
-    host_drm = os.path.abspath(drm_base) == "/sys/class/drm"
-    if not host_drm and runner is None:
-        return actions
-
     ctx = pre_state.session_context if (pre_state is not None and pre_state.session_context is not None) else None
     if ctx is None:
         ctx = capture_session_context()
-    session_env = ctx.env if ctx is not None else os.environ
-    has_display = bool(session_env.get("DISPLAY") or os.environ.get("DISPLAY")) or runner is not None
-    has_dbus = (
-        bool(session_env.get("DBUS_SESSION_BUS_ADDRESS") or os.environ.get("DBUS_SESSION_BUS_ADDRESS"))
-        or runner is not None
+    if ctx is not None and (ctx.uid <= 0 or ctx.gid <= 0):
+        ctx = None
+    is_root = os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() == 0
+    can_run_compositor = not is_root or (ctx is not None and ctx.uid > 0 and ctx.gid > 0)
+    matching_mode_switches = (
+        [entry for entry in pre_state.mode_switches if entry.get("connector") == connector]
+        if pre_state is not None and pre_state.mode_switches
+        else []
     )
-    port = extract_connector_suffix(connector)
 
-    # Part 10: Quiescent link-down PHY/TCON reset before re-enabling after bad link training.
-    if link_wedged:
-        quiescent_cmds: list[tuple[list[str], str]] = [
-            (["swaymsg", "output", port, "dpms", "off"], "quiescent_sway_dpms_off"),
-            (["kscreen-doctor", f"output.{port}.disable"], "quiescent_kscreen_disable"),
-        ]
-        if has_display:
-            quiescent_cmds.append((["xrandr", "--output", port, "--off"], "quiescent_xrandr_off"))
-        link_down_ran = False
-        for cmd, label in quiescent_cmds:
-            if hit := _try_tool(cmd, runner=runner, which=which, label=label, drop_to=ctx):
-                actions.append(hit)
-                link_down_ran = True
-                break
-        if link_down_ran and quiescent_seconds > 0:
-            time.sleep(quiescent_seconds)
-            actions.append("quiescent_link_down_wait")
+    host_drm = os.path.abspath(drm_base) == "/sys/class/drm"
+    if not host_drm and runner is None:
+        if matching_mode_switches and can_run_compositor:
+            actions.extend(
+                _revert_recorded_mode_switches(
+                    connector,
+                    matching_mode_switches,
+                    session_context=ctx,
+                    runner=runner,
+                    which=which,
+                )
+            )
+        return actions
+
+    if ctx is not None:
+        has_wayland = bool(ctx.env.get("WAYLAND_DISPLAY"))
+        has_display = bool(ctx.env.get("DISPLAY")) and not has_wayland
+        has_dbus = bool(ctx.env.get("DBUS_SESSION_BUS_ADDRESS"))
+    elif not is_root:
+        has_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+        has_display = (bool(os.environ.get("DISPLAY")) or runner is not None) and not has_wayland
+        has_dbus = bool(os.environ.get("DBUS_SESSION_BUS_ADDRESS")) or runner is not None
+    else:
+        has_display = False
+        has_dbus = False
+    port = extract_connector_suffix(connector)
+    xrandr_port = port
+    kscreen_port = port
+    for ms_entry in matching_mode_switches:
+        ms_out = ms_entry.get("output_name")
+        if not isinstance(ms_out, str) or not ms_out:
+            continue
+        if ms_entry.get("compositor") == "x11":
+            xrandr_port = ms_out
+        elif ms_entry.get("compositor") == "kde":
+            kscreen_port = ms_out
 
     prior_kms = pre_state.kms.get(connector) if pre_state is not None else None
     current_kms = read_kms_state(connector, drm_base=drm_base)
@@ -926,47 +1410,101 @@ def recover_display_output(
         or (was_dpms_on and current_kms.dpms is not None and current_kms.dpms.lower() != "on")
         or (current_kms.link_status is not None and current_kms.link_status.lower() == "bad")
     )
-    if not needs_relight:
-        return actions
+    if (link_wedged or needs_relight) and can_run_compositor:
+        if xrandr_port == port and has_display and which("xrandr") is not None:
+            raw_xrandr = _run_capture(["xrandr", "--query"], runner=runner, drop_to=ctx)
+            if raw_xrandr:
+                from . import _modeset
 
-    # Step 4: Compositor output re-enable and preferred-mode recovery (as the desktop user).
-    actions.extend(_try_gnome_relight(port, runner=runner, which=which, drop_to=ctx, has_dbus=has_dbus))
-    relight_cmds: list[tuple[list[str], str]] = [
-        (["kscreen-doctor", f"output.{port}.enable", f"output.{port}.mode.preferred"], "relight_kscreen"),
-        (["swaymsg", "output", port, "enable"], "relight_sway_enable"),
-        (["swaymsg", "output", port, "dpms", "on"], "relight_sway_dpms_on"),
-    ]
-    if which("hyprctl") is not None:
-        hypr_spec = _hyprland_monitor_spec(port, runner=runner, which=which, drop_to=ctx)
-        relight_cmds.append((["hyprctl", "keyword", "monitor", hypr_spec], "relight_hyprland"))
-    if has_display:
-        relight_cmds.append((["xrandr", "--output", port, "--auto"], "relight_xrandr"))
-    for cmd, label in relight_cmds:
-        if hit := _try_tool(cmd, runner=runner, which=which, label=label, drop_to=ctx):
-            actions.append(hit)
+                resolved_x11 = _modeset._extract_xrandr_output_name(raw_xrandr, connector)
+                if resolved_x11:
+                    xrandr_port = resolved_x11
+        if kscreen_port == port and which("kscreen-doctor") is not None:
+            raw_kscreen = _run_capture(["kscreen-doctor", "-o"], runner=runner, drop_to=ctx)
+            if raw_kscreen:
+                from . import _modeset
 
-    # Step 5: VT bounce fallback if sysfs still shows a dark or disabled display that was live pre-trial.
-    after_kms = read_kms_state(connector, drm_base=drm_base)
-    was_active = prior_kms is None or (prior_kms.enabled != "disabled" and prior_kms.dpms != "Off")
-    still_dark = (
-        (after_kms.enabled is not None and after_kms.enabled.lower() != "enabled")
-        or (after_kms.dpms is not None and after_kms.dpms.lower() != "on")
-        or (after_kms.link_status is not None and after_kms.link_status.lower() == "bad")
-    )
-    if was_active and still_dark and which("fgconsole") is not None and which("chvt") is not None:
-        try:
-            vt_res = _invoke_tool(["fgconsole"], runner=runner)
-            vt_text = vt_res.stdout.strip() if vt_res.returncode == 0 else ""
-            if vt_text.isdigit() and 1 <= int(vt_text) <= 63:
-                current_vt = int(vt_text)
-                helper_vt = 2 if current_vt == 1 else 1
-                if _invoke_tool(["chvt", str(helper_vt)], runner=runner).returncode == 0:
-                    if quiescent_seconds > 0:
-                        time.sleep(min(0.25, quiescent_seconds))
-                    if _invoke_tool(["chvt", str(current_vt)], runner=runner).returncode == 0:
-                        actions.append(f"vt_bounce:{current_vt}->{helper_vt}->{current_vt}")
-        except (OSError, subprocess.SubprocessError):
-            logger.debug("VT bounce fallback unavailable for %s", connector)
-    if still_dark and not any(a.startswith(("relight_", "vt_bounce:")) for a in actions):
-        logger.warning("Post-rollback relight could not re-enable %s (no compositor command succeeded)", connector)
+                resolved_kde, _ = _modeset._parse_kscreen_output_and_modes(raw_kscreen, connector)
+                if resolved_kde:
+                    kscreen_port = resolved_kde
+
+    # Part 10: Quiescent link-down PHY/TCON reset before re-enabling after bad link training.
+    if link_wedged and can_run_compositor:
+        quiescent_cmds: list[tuple[list[str], str]] = [
+            (["swaymsg", "output", port, "dpms", "off"], "quiescent_sway_dpms_off"),
+            (["kscreen-doctor", f"output.{kscreen_port}.disable"], "quiescent_kscreen_disable"),
+        ]
+        if has_display:
+            quiescent_cmds.append((["xrandr", "--output", xrandr_port, "--off"], "quiescent_xrandr_off"))
+        link_down_ran = False
+        for cmd, label in quiescent_cmds:
+            if hit := _try_tool(cmd, runner=runner, which=which, label=label, drop_to=ctx):
+                actions.append(hit)
+                link_down_ran = True
+                break
+        if link_down_ran and quiescent_seconds > 0:
+            time.sleep(quiescent_seconds)
+            actions.append("quiescent_link_down_wait")
+
+    if needs_relight:
+        # Step 4: Compositor output re-enable and preferred-mode recovery (as the desktop user).
+        if can_run_compositor:
+            actions.extend(_try_gnome_relight(port, runner=runner, which=which, drop_to=ctx, has_dbus=has_dbus))
+            relight_cmds: list[tuple[list[str], str]] = [
+                (
+                    ["kscreen-doctor", f"output.{kscreen_port}.enable", f"output.{kscreen_port}.mode.preferred"],
+                    "relight_kscreen",
+                ),
+                (["swaymsg", "output", port, "enable"], "relight_sway_enable"),
+                (["swaymsg", "output", port, "dpms", "on"], "relight_sway_dpms_on"),
+            ]
+            if which("hyprctl") is not None:
+                hypr_spec = _hyprland_monitor_spec(port, runner=runner, which=which, drop_to=ctx)
+                relight_cmds.append((["hyprctl", "keyword", "monitor", hypr_spec], "relight_hyprland"))
+            if has_display:
+                relight_cmds.append((["xrandr", "--output", xrandr_port, "--auto"], "relight_xrandr"))
+            for cmd, label in relight_cmds:
+                if hit := _try_tool(cmd, runner=runner, which=which, label=label, drop_to=ctx):
+                    actions.append(hit)
+
+        # Step 5: VT bounce fallback if sysfs still shows a dark or disabled display that was live pre-trial.
+        after_kms = read_kms_state(connector, drm_base=drm_base)
+        was_active = prior_kms is None or (prior_kms.enabled != "disabled" and prior_kms.dpms != "Off")
+        still_dark = (
+            (after_kms.enabled is not None and after_kms.enabled.lower() != "enabled")
+            or (after_kms.dpms is not None and after_kms.dpms.lower() != "on")
+            or (after_kms.link_status is not None and after_kms.link_status.lower() == "bad")
+        )
+        vt_which: Callable[[str], str | None] = (
+            (lambda name: shutil.which(name, path=_SAFE_SYSTEM_PATH))
+            if (is_root and which is shutil.which)
+            else which
+        )
+        if was_active and still_dark and vt_which("fgconsole") is not None and vt_which("chvt") is not None:
+            try:
+                vt_res = _invoke_tool(["fgconsole"], runner=runner, allow_root=True)
+                vt_text = vt_res.stdout.strip() if vt_res.returncode == 0 else ""
+                if vt_text.isascii() and vt_text.isdigit() and 1 <= int(vt_text) <= 63:
+                    current_vt = int(vt_text)
+                    helper_vt = 2 if current_vt == 1 else 1
+                    if _invoke_tool(["chvt", str(helper_vt)], runner=runner, allow_root=True).returncode == 0:
+                        if quiescent_seconds > 0:
+                            time.sleep(min(0.25, quiescent_seconds))
+                        if _invoke_tool(["chvt", str(current_vt)], runner=runner, allow_root=True).returncode == 0:
+                            actions.append(f"vt_bounce:{current_vt}->{helper_vt}->{current_vt}")
+            except (OSError, subprocess.SubprocessError):
+                logger.debug("VT bounce fallback unavailable for %s", connector)
+        if still_dark and not any(a.startswith(("relight_", "vt_bounce:")) for a in actions):
+            logger.warning("Post-rollback relight could not re-enable %s (no compositor command succeeded)", connector)
+
+    if matching_mode_switches and can_run_compositor:
+        actions.extend(
+            _revert_recorded_mode_switches(
+                connector,
+                matching_mode_switches,
+                session_context=ctx,
+                runner=runner,
+                which=which,
+            )
+        )
     return actions

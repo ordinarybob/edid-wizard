@@ -263,6 +263,23 @@ class TestModifierExports:
         assert hasattr(mod, "recalculate_checksum")
         assert callable(mod.recalculate_checksum)
 
+    def test_probe_modifier_catalog_enums_and_error_labels(self):
+        """Probing modifiers expose Literal enum choices in catalog and formatted error labels (B2.17)."""
+        from edid_wizard.editor import editor_catalog
+        from edid_wizard.modifier.dispatch import MODIFIER_REGISTRY
+
+        operations = editor_catalog()["operations"]
+
+        unlock_bpc = operations["unlock_color_depth"]["params"]["target_bpc"]
+        assert unlock_bpc["type"] == "enum"
+        assert unlock_bpc["choices"] == [8, 10, 12]
+
+        vendor_kind = operations["remove_hdr_vendor_block"]["params"]["kind"]
+        assert vendor_kind["type"] == "enum"
+        assert vendor_kind["choices"] == ["dolby_vision", "hdr10_plus"]
+
+        assert MODIFIER_REGISTRY["force_rgb_444"].error_label == "Force RGB 4:4:4"
+
 
 # ===========================================================================
 # 4. Web API response format contracts
@@ -393,7 +410,7 @@ class TestCliSubcommandContract:
 
         expected = {
             "inspect", "modify", "read", "write", "write-group", "restore", "list",
-            "read-all", "status", "signal", "diff", "validate", "gui", "catalog",
+            "read-all", "status", "signal", "diagnose", "diff", "validate", "gui", "catalog",
             "convert", "repair", "rehearse-recovery", "backups", "list-backups",
             "override-status", "clear-override", "restore-override", "reprobe",
             "persist", "persist-group", "unpersist", "unpersist-group", "reset-all", "persist-status",

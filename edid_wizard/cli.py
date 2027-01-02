@@ -41,6 +41,7 @@ from ._cli_files import (
 )
 from ._cli_linux import (
     cmd_clear_override,
+    cmd_diagnose,
     cmd_install_polkit,
     cmd_override_status,
     cmd_read,
@@ -945,6 +946,7 @@ def _run_cli(argv: list[str] | None) -> int:
         "read-all": cmd_read_all,
         "status": cmd_status,
         "signal": cmd_signal,
+        "diagnose": cmd_diagnose,
         "write": cmd_write,
         "write-group": cmd_write_group,
         "clear-override": cmd_clear_override,

@@ -31,46 +31,51 @@
         [600, "600 MHz"],
     ];
 
-    function scanHdmiBlocks(doc, ctaGroups) {
-        let legacy = null;
-        let legacyTarget = null;
-        let forum = null;
-        let forumTarget = null;
-        for (const group of ctaGroups(doc)) {
-            for (const row of group.rows) {
-                const d = row?.decoded;
-                if (!d) continue;
-                if (!forum && d.max_frl_rate !== undefined) {
-                    forum = d;
-                    forumTarget = {extension: group.extension, collection: group.collection};
-                }
-                if (!legacy && (d.physical_address !== undefined || d.max_tmds_clock_mhz !== undefined)) {
-                    legacy = d;
-                    legacyTarget = {extension: group.extension, collection: group.collection};
-                }
-            }
+    function isForumRow(row) {
+        const payload = typeof row?.payload === "string" ? row.payload.toLowerCase() : "";
+        return Boolean(row?.decoded && row.decoded.max_frl_rate !== undefined)
+            || (row?.tag === 3 && payload.startsWith("d85dc4"))
+            || (row?.tag === 7 && payload.startsWith("79"));
+    }
+
+    function resolveHdmiTarget(doc, ui) {
+        const vendors = ui.findVendorTargets(doc);
+        if (vendors.forum) {
+            return {forumMatch: vendors.forum, legacyMatch: vendors.legacy, forumTooNew: vendors.forumTooNew};
         }
-        return {legacy, legacyTarget, forum, forumTarget};
+        const groups = ui.ctaGroups(doc);
+        const legacyMatch = vendors.legacies.find(item => {
+            const grp = groups.find(g =>
+                g.extension === item.target.extension && g.collection === item.target.collection
+            );
+            return grp && !(grp.rows || []).some(isForumRow);
+        }) || null;
+        return {forumMatch: null, legacyMatch, forumTooNew: vendors.forumTooNew};
     }
 
-    function withCtaTarget(op, target) {
-        if (target?.extension !== undefined) op.extension = target.extension;
-        if (target?.collection !== undefined) op.collection = target.collection;
-        return op;
+    function isValidForumTmds(val) {
+        return Number.isInteger(val) && (val === 0 || (val >= 345 && val <= 600 && val % 5 === 0));
     }
 
-    function frlOptions(currentValue) {
-        const limit = Math.max(6, Number(currentValue || 0));
+    function frlOptions(ceiling) {
+        const limit = Math.max(6, Number(ceiling || 0));
         return FRL_LABELS.filter(([code]) => code <= limit);
     }
 
-    function tmdsOptions(currentValue) {
-        const val = Number(currentValue || 0);
+    function tmdsOptions(storedValue, selectedValue) {
         const list = BASE_TMDS_OPTIONS.slice();
-        if (val > 0 && !list.some(([code]) => code === val)) {
-            list.push([val, `${val} MHz (current)`]);
-            list.sort((a, b) => a[0] - b[0]);
+        const addOpt = (val, suffix) => {
+            if (val > 0 && !list.some(([code]) => code === val)) {
+                list.push([val, `${val} MHz${suffix}`]);
+            }
+        };
+        if (storedValue > 0) {
+            addOpt(storedValue, isValidForumTmds(storedValue) ? " (current)" : " (current — unassigned)");
         }
+        if (selectedValue > 0 && isValidForumTmds(selectedValue)) {
+            addOpt(selectedValue, "");
+        }
+        list.sort((a, b) => a[0] - b[0]);
         return list;
     }
 
@@ -89,29 +94,31 @@
         title: "HDMI link & DSC tuning",
         reviewTitle: "HDMI link and DSC settings",
         description: "Force DSC compression, cap FRL/TMDS bandwidth for flaky cables, or probe link rates.",
-        checkEligibility(doc) {
-            for (const ext of doc?.extensions || []) {
-                if (ext.error || !ext.decoded) continue;
-                const rows = ext.tag === 2 && ext.decoded.revision === 3
-                    ? (ext.decoded.records || [])
-                    : ext.tag === 0x70
-                        ? (ext.decoded.nested_cta_records || [])
-                        : [];
-                for (const row of rows) {
-                    const d = row?.decoded;
-                    if (!d) continue;
-                    if (d.max_frl_rate !== undefined || d.physical_address !== undefined || d.max_tmds_clock_mhz !== undefined) {
-                        return "";
-                    }
-                }
+        checkEligibility(doc, ui) {
+            const {forumMatch, legacyMatch, forumTooNew} = resolveHdmiTarget(doc, ui);
+            if (forumMatch || legacyMatch) return "";
+            if (forumTooNew) {
+                return "HDMI Forum v2+ cannot be edited in place. Inspect or replace it in Expert → Extensions.";
             }
-            return "Requires an HDMI VSDB or HDMI Forum block in an editable CTA extension.";
+            return "Requires an HDMI VSDB or editable HDMI Forum v1 block in an editable CTA extension.";
         },
-        build({root, doc, ui}) {
-            const {add, group, button, numeric, read, select, check, ctaGroups, visible} = ui;
-            const {legacy, legacyTarget, forum, forumTarget} = scanHdmiBlocks(doc, ctaGroups);
-            if (!legacy && !forum) {
-                add(root, "p", "No HDMI VSDB or HDMI Forum block was found in an editable CTA extension.", "wiz-warning");
+        build({root, doc, ui, prefill}) {
+            const {
+                add, group, button, numeric, read, select, check, visible,
+                findVendorTargets, withCtaTarget, defaultDscParams,
+            } = ui;
+            const p = prefill && typeof prefill === "object" ? prefill : {};
+            const {forumMatch, legacyMatch, forumTooNew} = resolveHdmiTarget(doc, ui);
+            const forum = forumMatch?.decoded || null;
+            if (!legacyMatch && !forumMatch) {
+                add(
+                    root,
+                    "p",
+                    forumTooNew
+                        ? "HDMI Forum v2+ cannot be edited in place. Inspect or replace it in Expert → Extensions."
+                        : "No HDMI VSDB or editable HDMI Forum v1 block was found in an editable CTA extension.",
+                    "wiz-warning",
+                );
                 if (ui.jumpToExpert) {
                     const row = add(root, "div", null, "wiz-chips");
                     button(row, "Open Expert → Extensions", () => ui.jumpToExpert("extensions"));
@@ -129,7 +136,7 @@
                     forum.dsc_1p2
                         ? `DSC 1.2: enabled · DSC FRL: ${frlName(forum.dsc_frl_rate)} · ` +
                           `Slices: ${sliceName(forum.dsc_max_slices_code || 0)} · ` +
-                          `Chunk: ${forum.dsc_max_chunk_kib != null ? forum.dsc_max_chunk_kib + " KiB" : "unspecified"}`
+                          `Chunk: ${forum.dsc_max_chunk_kib != null ? forum.dsc_max_chunk_kib + " KiB" : "unset (no chunk byte)"}`
                         : "DSC 1.2: disabled",
                     "wiz-help");
             } else {
@@ -140,36 +147,91 @@
                 "Cap FRL to force DSC compression on borderline cables or adapters, or fall back to HDMI 2.0 TMDS.");
             const presets = add(presetBox, "div", null, "wiz-chips");
 
+            const storedTmds = forum ? Number(forum.max_tmds_character_rate_mhz || 0) : 0;
+            const preFrlValid = p.max_frl_rate !== undefined && p.max_frl_rate !== null && p.max_frl_rate !== "" &&
+                Number.isInteger(Number(p.max_frl_rate)) &&
+                Number(p.max_frl_rate) >= 0 && Number(p.max_frl_rate) <= 9;
+            const preMaxFrl = preFrlValid ? Number(p.max_frl_rate) : (forum?.max_frl_rate ?? 0);
+            const hasPreTmds = p.max_tmds_character_rate_mhz !== undefined
+                && p.max_tmds_character_rate_mhz !== null
+                && p.max_tmds_character_rate_mhz !== "";
+            const rawPreTmds = hasPreTmds ? Number(p.max_tmds_character_rate_mhz) : NaN;
+            const preMaxTmds = isValidForumTmds(rawPreTmds) ? rawPreTmds : storedTmds;
+            const preScdc = typeof p.scdc_present === "boolean" ? p.scdc_present : Boolean(forum?.scdc_present);
+            const preDscEnable = typeof p.dsc_1p2 === "boolean"
+                ? p.dsc_1p2
+                : (p.preset === "frl48-dsc" ? true : Boolean(forum?.dsc_1p2));
+            const preDscDefaults = preDscEnable && !forum?.dsc_1p2;
+            const dscDefs = defaultDscParams(forum);
+            const preDscFrlValid = p.dsc_frl_rate !== undefined && p.dsc_frl_rate !== null && p.dsc_frl_rate !== "" &&
+                Number.isInteger(Number(p.dsc_frl_rate)) &&
+                Number(p.dsc_frl_rate) >= 0 && Number(p.dsc_frl_rate) <= 9;
+            const preDscFrl = preDscFrlValid
+                ? Number(p.dsc_frl_rate)
+                : (preDscDefaults && !(forum?.dsc_frl_rate) && preMaxFrl > 0
+                    ? preMaxFrl
+                    : (forum?.dsc_frl_rate ?? 0));
+
+            const frlCeiling = Math.max(
+                Number(forum?.max_frl_rate || 0),
+                Number(forum?.dsc_frl_rate || 0),
+                preMaxFrl,
+                preDscFrl,
+            );
+            const sharedFrlOptions = frlOptions(frlCeiling);
+
             const linkBox = group(root, "Link bandwidth");
             const linkGrid = add(linkBox, "div", null, "wiz-grid");
-            const maxFrl = select(linkGrid, "hdmi-max-frl", "Max FRL rate", frlOptions(forum?.max_frl_rate), {
-                value: forum?.max_frl_rate ?? 0,
+            const maxFrl = select(linkGrid, "hdmi-max-frl", "Max FRL rate", sharedFrlOptions, {
+                value: preMaxFrl,
             });
-            const maxTmds = select(linkGrid, "hdmi-max-tmds", "Max TMDS character rate", tmdsOptions(forum?.max_tmds_character_rate_mhz), {
-                value: forum?.max_tmds_character_rate_mhz ?? 0,
-            });
-            const scdc = check(linkBox, "hdmi-scdc", "SCDC present (required above 340 MHz TMDS)", Boolean(forum?.scdc_present));
+            const maxTmds = select(linkGrid, "hdmi-max-tmds", "Max TMDS character rate",
+                tmdsOptions(storedTmds, preMaxTmds), {
+                    value: preMaxTmds,
+                });
+            const scdc = check(linkBox, "hdmi-scdc", "SCDC present (required above 340 MHz TMDS)", preScdc);
 
             const dscBox = group(root, "Display Stream Compression (DSC 1.2)");
-            const dscEnable = check(dscBox, "hdmi-dsc-enable", "Enable DSC 1.2 compression", Boolean(forum?.dsc_1p2));
+            const dscEnable = check(dscBox, "hdmi-dsc-enable", "Enable DSC 1.2 compression", preDscEnable);
             const dscGrid = add(dscBox, "div", null, "wiz-grid");
-            const dscFrl = select(dscGrid, "hdmi-dsc-frl", "DSC FRL rate", frlOptions(forum?.dsc_frl_rate), {
-                value: forum?.dsc_frl_rate ?? 0,
+            const dscFrl = select(dscGrid, "hdmi-dsc-frl", "DSC FRL rate", sharedFrlOptions, {
+                value: preDscFrl,
             });
             const dscSlices = select(dscGrid, "hdmi-dsc-slices", "DSC max slices", DSC_SLICE_LABELS, {
-                value: forum?.dsc_max_slices_code ?? 0,
+                value: preDscDefaults ? dscDefs.dsc_max_slices : (forum?.dsc_max_slices_code ?? 0),
             });
-            const dscChunk = numeric(dscGrid, "hdmi-dsc-chunk", "DSC max chunk (KiB, 0 = unspecified)", {
+            const dscChunk = numeric(dscGrid, "hdmi-dsc-chunk", "DSC max chunk (KiB, 1–64)", {
                 min: 0,
                 max: 64,
-                value: forum?.dsc_max_chunk_kib ?? 0,
+                value: preDscDefaults ? dscDefs.dsc_max_chunk_kb : (forum?.dsc_max_chunk_kib ?? 0),
+                tip: "dsc_max_chunk",
+                note: "Enter 1–64 KiB. Entering 0 encodes 1 KiB on a 13-byte DSC-enabled HDMI Forum block and leaves an absent chunk byte unset.",
             });
             const dscFlags = add(dscBox, "div", null, "wiz-grid");
-            const dsc10 = check(dscFlags, "hdmi-dsc-10bpc", "DSC 10 bpc", Boolean(forum?.dsc_10bpc));
-            const dsc12 = check(dscFlags, "hdmi-dsc-12bpc", "DSC 12 bpc", Boolean(forum?.dsc_12bpc));
-            const dsc16 = check(dscFlags, "hdmi-dsc-16bpc", "DSC 16 bpc", Boolean(forum?.dsc_16bpc));
-            const dsc420 = check(dscFlags, "hdmi-dsc-420", "DSC Native 4:2:0", Boolean(forum?.dsc_native_420));
-            const dscAllBpp = check(dscFlags, "hdmi-dsc-all-bpp", "DSC All bpp", Boolean(forum?.dsc_all_bpp));
+            const dsc10 = check(dscFlags, "hdmi-dsc-10bpc", "DSC 10 bpc",
+                preDscDefaults ? dscDefs.dsc_10bpc : Boolean(forum?.dsc_10bpc));
+            const dsc12 = check(dscFlags, "hdmi-dsc-12bpc", "DSC 12 bpc",
+                preDscDefaults ? dscDefs.dsc_12bpc : Boolean(forum?.dsc_12bpc));
+            const dsc16 = check(dscFlags, "hdmi-dsc-16bpc", "DSC 16 bpc",
+                preDscDefaults ? dscDefs.dsc_16bpc : Boolean(forum?.dsc_16bpc));
+            const dsc420 = check(dscFlags, "hdmi-dsc-420", "DSC Native 4:2:0",
+                preDscDefaults ? dscDefs.dsc_native_420 : Boolean(forum?.dsc_native_420));
+            const dscAllBpp = check(dscFlags, "hdmi-dsc-all-bpp", "DSC All bpp",
+                preDscDefaults ? dscDefs.dsc_all_bpp : Boolean(forum?.dsc_all_bpp));
+
+            function ensureDscDefaults() {
+                if (Number(dscSlices.value) === 0) dscSlices.value = String(dscDefs.dsc_max_slices);
+                const chunkText = dscChunk.value.trim();
+                const chunkNum = chunkText === "" ? 0 : Number(chunkText);
+                if (!Number.isFinite(chunkNum) || chunkNum === 0) {
+                    dscChunk.value = String(dscDefs.dsc_max_chunk_kb);
+                }
+                if (!dsc10.checked && !dsc12.checked && !dsc16.checked) {
+                    dsc10.checked = dscDefs.dsc_10bpc;
+                    dsc12.checked = dscDefs.dsc_12bpc;
+                    dsc16.checked = dscDefs.dsc_16bpc;
+                }
+            }
 
             function syncDscVisibility() {
                 const on = dscEnable.checked;
@@ -178,32 +240,47 @@
                 }
             }
 
+            let matchDscBtn = null;
+            function syncMatchDscState() {
+                if (!matchDscBtn) return;
+                const noFrl = !(Number(maxFrl.value) > 0);
+                matchDscBtn.disabled = noFrl;
+                matchDscBtn.title = noFrl
+                    ? "Select a nonzero Max FRL rate first — DSC 1.2 over HDMI requires FRL."
+                    : "";
+            }
+
             function triggerPreview() {
                 syncDscVisibility();
+                syncMatchDscState();
                 maxFrl.dispatchEvent(new Event("change", {bubbles: true}));
                 ui.requestLivePreview?.();
             }
 
             function applyForceDsc(frlCode) {
                 maxFrl.value = String(frlCode);
+                maxTmds.value = "600";
                 dscEnable.checked = true;
                 dscFrl.value = String(frlCode);
                 scdc.checked = true;
-                if (!dsc10.checked && !dsc12.checked && !dsc16.checked) {
-                    dsc10.checked = true;
-                    dsc12.checked = true;
-                }
-                dsc420.checked = true;
-                if (Number(dscSlices.value) === 0) dscSlices.value = "4";
-                if (Number(dscChunk.value) === 0) dscChunk.value = "8";
+                ensureDscDefaults();
                 triggerPreview();
             }
 
             button(presets, "Force DSC 24 Gbit/s (FRL 3)", () => applyForceDsc(3));
             button(presets, "Force DSC 18 Gbit/s (FRL 2)", () => applyForceDsc(2));
-            button(presets, "Match DSC rate to Max FRL", () => {
+            matchDscBtn = button(presets, "Match DSC rate to Max FRL", () => {
+                const currentFrl = Number(maxFrl.value);
+                if (!(currentFrl > 0)) return;
                 dscEnable.checked = true;
-                dscFrl.value = maxFrl.value;
+                dscFrl.value = String(currentFrl);
+                scdc.checked = true;
+                if (currentFrl >= 2 && Number(maxTmds.value) < 600) {
+                    maxTmds.value = "600";
+                } else if (currentFrl === 1 && Number(maxTmds.value) < 345) {
+                    maxTmds.value = "345";
+                }
+                ensureDscDefaults();
                 triggerPreview();
             });
             button(presets, "HDMI 2.0 TMDS only (600 MHz)", () => {
@@ -214,17 +291,30 @@
                 triggerPreview();
             });
 
-            dscEnable.addEventListener("change", syncDscVisibility);
+            maxFrl.addEventListener("change", syncMatchDscState);
+            dscEnable.addEventListener("change", () => {
+                if (dscEnable.checked) {
+                    ensureDscDefaults();
+                    if (Number(dscFrl.value) === 0 && Number(maxFrl.value) > 0) {
+                        dscFrl.value = maxFrl.value;
+                    }
+                }
+                syncDscVisibility();
+            });
             syncDscVisibility();
+            syncMatchDscState();
 
             return {
                 collect() {
                     const params = {
                         max_frl_rate: Number(maxFrl.value),
-                        max_tmds_character_rate_mhz: Number(maxTmds.value),
                         scdc_present: scdc.checked,
                         dsc_1p2: dscEnable.checked,
                     };
+                    const selectedTmds = Number(maxTmds.value);
+                    if (selectedTmds !== storedTmds && isValidForumTmds(selectedTmds)) {
+                        params.max_tmds_character_rate_mhz = selectedTmds;
+                    }
                     if (dscEnable.checked) {
                         params.dsc_frl_rate = Number(dscFrl.value);
                         params.dsc_max_slices = Number(dscSlices.value);
@@ -235,14 +325,26 @@
                         params.dsc_native_420 = dsc420.checked;
                         params.dsc_all_bpp = dscAllBpp.checked;
                     }
-                    const target = forumTarget || legacyTarget;
                     const steps = [];
-                    if (!forum) steps.push(withCtaTarget({type: "add_hdmi_forum", params: {cru_defaults: false}}, target));
-                    steps.push(withCtaTarget({type: "set_hdmi_forum_features", params}, target));
+                    if (!forumMatch) {
+                        steps.push(withCtaTarget({type: "add_hdmi_forum", params: {cru_defaults: false}}, legacyMatch.target));
+                        steps.push(withCtaTarget({type: "set_hdmi_forum_features", params}, legacyMatch.target));
+                    } else {
+                        steps.push(withCtaTarget({type: "set_hdmi_forum_features", params}, forumMatch));
+                    }
                     return steps;
                 },
                 summarize(parent, result) {
-                    const after = scanHdmiBlocks(result, ctaGroups).forum;
+                    const afterVendors = findVendorTargets(result);
+                    const afterMatch = forumMatch
+                        ? afterVendors.forums.find(m =>
+                            m.target.extension === forumMatch.target.extension
+                            && m.target.collection === forumMatch.target.collection
+                            && m.record_index === forumMatch.record_index) || afterVendors.forum
+                        : afterVendors.forums.find(m =>
+                            m.target.extension === legacyMatch.target.extension
+                            && m.target.collection === legacyMatch.target.collection) || afterVendors.forum;
+                    const after = afterMatch?.decoded || null;
                     if (!after) {
                         add(parent, "p", "HDMI Forum block could not be verified in the review.", "wiz-warning");
                         return;
@@ -261,7 +363,7 @@
                         add(parent, "p",
                             `DSC 1.2 enabled · DSC FRL: ${frlName(after.dsc_frl_rate)} · ` +
                             `Slices: ${sliceName(after.dsc_max_slices_code || 0)} · ` +
-                            `Chunk: ${after.dsc_max_chunk_kib != null ? after.dsc_max_chunk_kib + " KiB" : "unspecified"}` +
+                            `Chunk: ${after.dsc_max_chunk_kib != null ? after.dsc_max_chunk_kib + " KiB" : "unset (no chunk byte)"}` +
                             (flags.length ? ` · ${flags.join(", ")}` : ""));
                     } else {
                         add(parent, "p", "DSC 1.2 disabled.");

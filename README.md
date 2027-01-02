@@ -5,7 +5,7 @@
   CLI + local web editor · CRU-compatible · reversible live tests &amp; boot recovery · never touches monitor EEPROM</p>
 
   <p>
-    <a href="https://github.com/ordinarybob/edid-wizard/releases/latest"><img src="https://img.shields.io/badge/release-v0.7.1-6cb6ff" alt="Release v0.7.1"></a>
+    <a href="https://github.com/ordinarybob/edid-wizard/releases/latest"><img src="https://img.shields.io/badge/release-v0.8.0-6cb6ff" alt="Release v0.8.0"></a>
     <img src="https://img.shields.io/badge/platform-Linux-3b82f6" alt="Platform Linux">
     <img src="https://img.shields.io/badge/python-3.10%2B-3776ab" alt="Python 3.10+">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="MIT License"></a>
@@ -14,11 +14,13 @@
 
 ---
 
-EDID Wizard reads, edits, validates, and tests the EDID data Linux uses to discover a display’s resolutions, refresh rates, VRR, HDR, audio, and link capabilities. Save edited EDID files offline, try a temporary override on a live screen, inspect what your GPU and TV actually negotiated, or configure Linux to load an override automatically on startup — while keeping your monitor’s hardware EEPROM completely untouched.
+EDID Wizard reads, edits, validates, and tests the EDID data Linux uses to discover a display’s resolutions, refresh rates, variable refresh rate (VRR), HDR, audio, and link capabilities. Save edited EDID files offline, try a temporary override on a live screen, inspect what your GPU and TV actually negotiated, or configure Linux to load an override automatically on startup — while keeping your monitor’s hardware EEPROM completely untouched.
 
 ### Quick Fix — guided changes for common display problems
 
-![EDID Wizard Quick Fix view loaded with a demo display](docs/screenshots/quick-fix.png)
+![EDID Wizard Quick Fix view from an earlier 6-card release loaded with a demo display](docs/screenshots/quick-fix.png)
+
+*Earlier 6-card Quick Fix screenshot. The current Quick Fix view expands to all 11 guided tasks listed below (including **Color depth & RGB** and **HDR & colorimetry**), plus **Diagnose limits** and **Probe log**.*
 
 ### Expert Mode — full inspector, CRU-style organizer, and toggleable hex dump
 
@@ -43,11 +45,16 @@ See [Safety principles](PRINCIPLES.md) and [Troubleshooting](TROUBLESHOOTING.md)
 
 ## What it does
 
-- **Two modes, one engine:** **Quick fix** guides seven common adjustments (refresh rate cap, push higher refresh rate, VRR range, custom resolution, HDMI link & DSC tuning, color depth, HDR), with opt-in experimental confirmation when testing beyond a display's advertised limits. **Expert** exposes resolution lists, extensions, data blocks, individual fields, and byte-level diffs. The CLI and local web editor share the same parser, editor, and validator.
+- **Two modes, one engine:** **Quick fix** guides 11 common display tasks without forcing you to edit raw bytes:
+  - *Refresh, VRR & timing:* **Limit refresh rate**, **Push higher refresh rate** (with reduced blanking such as Coordinated Video Timings Reduced Blanking v2, CVT-RB2), **Adjust variable refresh** (narrow, widen, or turn off VRR and toggle HDMI gaming flags), **Add or replace a resolution**, and **Blanking & idle power** (vertical blanking tweaks for lower idle GPU power, less flicker, or Quick Frame Transport, QFT).
+  - *Color, HDR & audio:* **Color depth & RGB** (limit or unlock 10/12-bit color, or force full RGB 4:4:4), **HDR & colorimetry** (edit HDR10/HLG and BT.2020/DCI-P3 color spaces, or remove Dolby Vision/HDR10+), and **Audio & passthrough** (strip unused audio to save HDMI bandwidth or unlock surround/Atmos).
+  - *Links & step-by-step probing:* **HDMI link & DSC tuning** (Fixed Rate Link / FRL and legacy TMDS clock caps plus Display Stream Compression / DSC), **DisplayPort & DisplayID**, and **Guided limit ladder** (step through refresh-rate, VRR floor, or HDMI speed trials one at a time).
+  **Expert** exposes resolution lists, extensions, data blocks, individual fields, and byte-level diffs. The CLI and local web editor share the same parser, editor, and validator.
+- **Diagnostics, live trials & Probe log:** Run **Diagnose limits** (`edid-wizard diagnose`) on a connected display or an offline EDID file to spot link-bandwidth bottlenecks and modes dropped (pruned) by the Linux graphics driver (live cable and DSC checks require Linux debugfs read permissions via **Read hardware link details** or `sudo edid-wizard diagnose`). During live trials, you can opt in to automatic desktop mode switching, monitor live negotiated signal updates, open quick visual sanity checks (1:1 chroma clarity, motion/flicker, and an 8-bit gradient banding check; real 10/12-bit wire depth is verified in hardware signal telemetry), and track outcomes in the in-session **Probe log** (JSON export saves metadata and SHA-256 hashes only, stripping raw EDID bytes and serial numbers). Testing beyond a display's advertised limits requires explicit experimental confirmation under the same timed rollback and next-boot recovery failsafes.
 - **Friendly CLI workflows:** Plain-English `status` and `inspect` summaries, interactive terminal confirmation for persistence and recovery commands (optional `--yes` alias for `--confirm`), structured `--json` output across data and action CLI subcommands (excluding `gui`, `grace-revert`, and internal hooks), quick-fix flags (`--cap-refresh` with nominal ±0.5 Hz matching or `--cap-refresh-strict` for exact Hz, `--vrr-goal`, `--limit-color-depth`), automatic placement and timing formula selection (`--target auto`, `--method auto`), and dedicated `convert`, `repair`, `backups`, and `rehearse-recovery` commands.
 - **Live negotiated signal readout:** Inspect active resolution, refresh rate, bit depth, color format, HDR, VRR, DSC, and link status in the web editor or with `edid-wizard signal`.
 - **One-click desktop workflow:** Launches straight into your browser from the desktop icon, stops automatically a few seconds after you close the last tab (once any active trial or installation finishes), and provides **More → Stop server** plus optional Polkit authentication (falling back cleanly to terminal `sudo` commands when unconfigured).
-- **Broad display support:** EDID 1.3/1.4, CTA-861, HDMI 2.1 (FRL, VRR, QMS, DSC), HDR10 / HDR10+ / Dolby Vision / HDR Vivid, DisplayID 1.3 & 2.x (including tiled displays), VTB-EXT, and CVT / CVT-RB / CVT-RB2 / CVT-RB3 / GTF timing calculators.
+- **Broad display support:** EDID 1.3/1.4, CTA-861, HDMI 2.1 (FRL, VRR, Quick Media Switching / QMS, DSC), HDR10 / HDR10+ / Dolby Vision / HDR Vivid, DisplayID 1.3 & 2.x (including tiled displays), VTB-EXT, and CVT / CVT-RB / CVT-RB2 / CVT-RB3 / GTF timing calculators.
 - **CRU compatibility:** Import, inspect, repair, and export `.bin`, `.dat`, `.inf`, and CRU 1.5.3 clipboard/extension formats while preserving unknown blocks where safe.
 - **Flexible Linux overrides:** Test live on one or several displays at once, or install startup overrides through `udev`, `systemd`, or early-boot firmware across GRUB, `systemd-boot`, Unified Kernel Images (with Secure Boot awareness), Limine, rEFInd, `rpm-ostree` (Fedora Silverblue, Kinoite, Bazzite), `update-initramfs`, `dracut`, `mkinitcpio`, and `booster`, plus SteamOS safe mode without unlocking the root filesystem.
 - **Lightweight:** Pure Python standard library for the CLI; optional Flask for the local web editor (bound to `127.0.0.1` with a private per-launch link).
@@ -64,25 +71,25 @@ Prebuilt native packages (with CLI, desktop icon, and one-click Polkit authentic
 
 - **Debian / Ubuntu:**
   ```bash
-  sudo apt install ./edid-wizard_0.7.1-1_all.deb
+  sudo apt install ./edid-wizard_0.8.0-1_all.deb
   ```
 - **Fedora / RHEL:**
   ```bash
-  sudo dnf install ./edid-wizard-0.7.1-1.fc42.noarch.rpm
+  sudo dnf install ./edid-wizard-0.8.0-1.fc42.noarch.rpm
   ```
 - **openSUSE:**
   ```bash
-  sudo zypper install ./edid-wizard-0.7.1-1.fc42.noarch.rpm
+  sudo zypper install ./edid-wizard-0.8.0-1.fc42.noarch.rpm
   ```
 - **Fedora Silverblue / Kinoite / Bazzite (`rpm-ostree`):**
   ```bash
-  rpm-ostree install ./edid-wizard-0.7.1-1.fc42.noarch.rpm
+  rpm-ostree install ./edid-wizard-0.8.0-1.fc42.noarch.rpm
   ```
 - **Arch Linux:** download the pre-sealed `PKGBUILD` from [GitHub Releases](https://github.com/ordinarybob/edid-wizard/releases/latest) and run `makepkg -si` (from a repository checkout, seal checksums with `packaging/seal-arch.py` first).
 - **SteamOS / Steam Deck:** install into `/var/opt/edid-wizard` using `--method systemd` or `--method udev` so overrides survive OS updates without disabling `steamos-readonly` — see [SteamOS safe mode](INSTALL.md#steamos-and-steam-deck-safe-mode).
 - **From source or Python wheel:**
   ```bash
-  python -m pip install "./edid_wizard-0.7.1-py3-none-any.whl[gui]"
+  python -m pip install "./edid_wizard-0.8.0-py3-none-any.whl[gui]"
   ```
 
 Omit `[gui]` if you only want the command-line tool. For manual root-owned `/opt/edid-wizard` installation or Polkit setup from a wheel, see [Installation](INSTALL.md).

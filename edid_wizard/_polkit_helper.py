@@ -19,11 +19,12 @@ import select
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
 from . import persist, system
 from ._errors import (
@@ -44,6 +45,12 @@ from ._polkit_contract import (
     MAX_HELPER_REQUEST_BYTES,
     PERSIST_OPERATIONS,
     PolkitScope,
+    validate_record_mode_switch_command,
+)
+from ._relight import (
+    SESSION_ENV_ALLOWLIST,
+    resolve_authoritative_invoker_uid,
+    valid_session_env_value,
 )
 from ._signal_contract import SignalDiff, SignalReading
 from .layout import MAX_EDID
@@ -60,21 +67,16 @@ _MAX_DECISION_LINE_BYTES = 4096
 _MAX_ERROR_DETAIL_CHARS = 360
 _MAX_SESSION_ENV_VALUE_CHARS = 4096
 _DECISION_GRACE_SECONDS = 1.5
+_REFRESH_MIN_REMAINING_SECONDS = 1.0
+_REFRESH_COOLDOWN_SECONDS = 0.5
+_MAX_REFRESHES_PER_TRIAL = 64
+_SIGNAL_WRITE_WAIT_SECONDS = 0.25
+_FINAL_EVENT_WRITE_TIMEOUT_SECONDS = 0.5
 _CANONICAL_BACKUP_DIR = "/var/lib/edid-wizard/backups"
 _HEX_32_RE = re.compile(r"\A[0-9a-f]{32}\Z")
 _HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _HEX_BYTES_RE = re.compile(r"\A[0-9a-fA-F]+\Z")
-_ALLOWED_SESSION_ENV: frozenset[str] = frozenset({
-    "XDG_RUNTIME_DIR",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "WAYLAND_DISPLAY",
-    "DISPLAY",
-    "SWAYSOCK",
-    "HYPRLAND_INSTANCE_SIGNATURE",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CURRENT_DESKTOP",
-})
+_ALLOWED_SESSION_ENV: frozenset[str] = frozenset(SESSION_ENV_ALLOWLIST)
 
 
 class _HelperStatusError(Exception):
@@ -1451,31 +1453,20 @@ def _handle_bypass_override(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _authoritative_invoker_uid() -> int | None:
-    for env_key in ("PKEXEC_UID", "SUDO_UID"):
-        raw = os.environ.get(env_key)
-        if not raw:
-            continue
-        try:
-            uid = int(raw.strip())
-        except ValueError:
-            continue
-        if uid > 0:
-            return uid
-    return None
+    uid, _ = resolve_authoritative_invoker_uid()
+    return uid
 
 
 def _parse_trial_options(data: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
-    auth_uid = _authoritative_invoker_uid()
-    session_uid: int | None = None
+    auth_uid, pkexec_blocked = resolve_authoritative_invoker_uid()
+    clear_quarantine = _flag(data, "clear_quarantine", default=False)
+
+    raw_session_uid: int | None = None
     if "session_uid" in data and data["session_uid"] is not None:
         raw_uid = data["session_uid"]
         if type(raw_uid) is not int or raw_uid <= 0:
             raise ValueError("session_uid must be a positive integer.")
-        if auth_uid is not None and raw_uid != auth_uid:
-            raise ValueError("session_uid must match the invoking user.")
-        session_uid = raw_uid
-    if auth_uid is not None:
-        session_uid = auth_uid
+        raw_session_uid = raw_uid
 
     filtered_env: dict[str, str] | None = None
     if "session_env" in data and data["session_env"] is not None:
@@ -1488,8 +1479,17 @@ def _parse_trial_options(data: dict[str, Any]) -> tuple[dict[str, Any] | None, b
                 raise ValueError("session_env keys and values must be strings.")
             if "\x00" in value or len(value) > _MAX_SESSION_ENV_VALUE_CHARS:
                 raise ValueError(f"Invalid value for session_env key {key!r}.")
-            if key in _ALLOWED_SESSION_ENV:
+            if key in _ALLOWED_SESSION_ENV and valid_session_env_value(key, value):
                 filtered_env[key] = value
+
+    if pkexec_blocked:
+        return None, clear_quarantine
+
+    session_uid: int | None = raw_session_uid
+    if auth_uid is not None:
+        if raw_session_uid is not None and raw_session_uid != auth_uid:
+            raise ValueError("session_uid must match the invoking user.")
+        session_uid = auth_uid
 
     session_context: dict[str, Any] | None = None
     if session_uid is not None or filtered_env is not None:
@@ -1499,7 +1499,6 @@ def _parse_trial_options(data: dict[str, Any]) -> tuple[dict[str, Any] | None, b
         if filtered_env is not None:
             session_context["session_env"] = filtered_env
 
-    clear_quarantine = _flag(data, "clear_quarantine", default=False)
     return session_context, clear_quarantine
 
 
@@ -1642,42 +1641,550 @@ def _decision_grace_seconds(timeout_seconds: int) -> float:
     return min(_DECISION_GRACE_SECONDS, float(timeout_seconds) * 0.2)
 
 
-def _wait_for_trial_decision(stdin_stream: TextIO, timeout_seconds: int, *, grace_seconds: float = 0.0) -> str:
-    """Wait bounded by timeout_seconds + grace_seconds for {'command': 'keep'|'undo'}; else revert."""
-    deadline = time.monotonic() + float(timeout_seconds) + grace_seconds
+def _stream_fd_or_none(stream: TextIO | None) -> int | None:
+    if stream is None or os.name != "posix":
+        return None
     try:
-        fd: int | None = stdin_stream.fileno() if os.name == "posix" else None
+        fd = stream.fileno()
     except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
-        fd = None
+        return None
+    return fd if isinstance(fd, int) else None
 
-    raw_text: str | None
-    if fd is not None:
+
+def _emit_bounded(
+    stream: TextIO,
+    message: dict[str, Any],
+    *,
+    deadline: float,
+    allow_drop: bool = False,
+    stdin_fd: int | None = None,
+) -> Literal["ok", "dropped", "broken"]:
+    """Emit one JSON line without blocking past deadline on a full POSIX pipe."""
+    out_fd = _stream_fd_or_none(stream)
+    if out_fd is None:
         try:
-            raw_bytes = _read_fd_line(fd, max_bytes=_MAX_DECISION_LINE_BYTES, deadline=deadline)
-        except (OSError, _HelperStatusError):
-            return "undo"
-        if raw_bytes is None:
-            return "undo"
-        try:
-            raw_text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            return "undo"
-    else:
-        try:
-            line = stdin_stream.readline(_MAX_DECISION_LINE_BYTES + 1)
+            _emit(stream, message)
         except OSError:
+            return "broken"
+        return "ok"
+
+    raw = (json.dumps(message, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    view = memoryview(raw)
+    sent = 0
+    orig_blocking: bool | None = None
+    with suppress(OSError):
+        orig_blocking = os.get_blocking(out_fd)
+        if orig_blocking:
+            os.set_blocking(out_fd, False)
+    drop_deadline = min(deadline, time.monotonic() + _SIGNAL_WRITE_WAIT_SECONDS) if allow_drop else deadline
+    try:
+        while sent < len(raw):
+            try:
+                written = os.write(out_fd, view[sent:])
+            except BlockingIOError:
+                written = 0
+            except InterruptedError:
+                continue
+            except OSError:
+                return "broken"
+            if written > 0:
+                sent += written
+                continue
+            now = time.monotonic()
+            limit = drop_deadline if (allow_drop and sent == 0) else deadline
+            remaining = limit - now
+            if remaining <= 0:
+                return "dropped" if (allow_drop and sent == 0) else "broken"
+            r_watch = [stdin_fd] if (allow_drop and sent == 0 and stdin_fd is not None) else []
+            try:
+                ready_r, ready_w, _ = select.select(r_watch, [out_fd], [], remaining)
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                return "broken"
+            if ready_r and allow_drop and sent == 0:
+                return "dropped"
+            if not ready_w:
+                return "dropped" if (allow_drop and sent == 0) else "broken"
+        return "ok"
+    finally:
+        if orig_blocking:
+            with suppress(OSError):
+                os.set_blocking(out_fd, True)
+
+
+def _invoke_refresh_callback(
+    callback: Callable[..., dict[str, Any]],
+    stop_at: float,
+    should_stop: Callable[[], bool],
+) -> dict[str, Any]:
+    sig = inspect.signature(callback)
+    positional = [
+        param
+        for param in sig.parameters.values()
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(param.kind is inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
+    if has_varargs or len(positional) >= 2:
+        result = callback(stop_at, should_stop)
+    elif len(positional) == 1:
+        result = callback(stop_at)
+    else:
+        result = callback()
+    return result if isinstance(result, dict) else {}
+
+
+def _build_signal_event(refreshed: dict[str, Any], req_id: int | None) -> dict[str, Any]:
+    data: dict[str, Any] = {"signals": refreshed}
+    if req_id is not None:
+        data["req_id"] = req_id
+    return {"ok": True, "event": "signal", "data": data}
+
+
+def _drain_fd(fd: int) -> None:
+    while True:
+        try:
+            chunk = os.read(fd, 64)
+        except InterruptedError:
+            continue
+        except OSError:
+            break
+        if not chunk:
+            break
+
+
+def _wait_for_trial_decision(
+    stdin_stream: TextIO,
+    timeout_seconds: int,
+    *,
+    grace_seconds: float = 0.0,
+    emitted_monotonic: float | None = None,
+    on_refresh_signal: Callable[..., dict[str, Any]] | None = None,
+    on_record_mode_switch: Callable[[str, dict[str, Any]], tuple[bool, str | None]] | None = None,
+    on_clear_mode_switch: Callable[[str], tuple[bool, str | None]] | None = None,
+    stdout_stream: TextIO | None = None,
+) -> str:
+    """Wait until deadline for keep/undo (serving optional refresh/mode-switch); else revert."""
+    base_monotonic = time.monotonic() if emitted_monotonic is None else float(emitted_monotonic)
+    deadline = base_monotonic + float(timeout_seconds) + grace_seconds
+    min_rem = min(_REFRESH_MIN_REMAINING_SECONDS, float(timeout_seconds) * 0.25)
+    fd = _stream_fd_or_none(stdin_stream)
+
+    last_refresh_started: float | None = None
+    refresh_count = 0
+
+    def _handle_mode_switch(parsed: dict[str, Any]) -> bool:
+        if stdout_stream is None or time.monotonic() >= deadline:
+            return False
+        if on_record_mode_switch is None:
+            status = _emit_bounded(
+                stdout_stream,
+                {
+                    "ok": False,
+                    "event": "mode_switch_recorded",
+                    "error": "Mode switch recording is not supported for this session.",
+                },
+                deadline=deadline,
+            )
+            return status == "ok"
+        try:
+            validated = validate_record_mode_switch_command(parsed)
+        except ValueError as exc:
+            status = _emit_bounded(
+                stdout_stream,
+                {
+                    "ok": False,
+                    "event": "mode_switch_recorded",
+                    "error": _clean_error_detail(exc),
+                },
+                deadline=deadline,
+            )
+            return status == "ok"
+        try:
+            ok, err_msg = on_record_mode_switch(validated["connector"], validated["mode_switch"])
+        except Exception as exc:
+            ok = False
+            err_msg = _clean_error_detail(exc)
+        reply: dict[str, Any] = {"ok": True, "event": "mode_switch_recorded"} if ok else {
+            "ok": False,
+            "event": "mode_switch_recorded",
+            "error": err_msg or "Failed to record mode switch.",
+        }
+        return _emit_bounded(stdout_stream, reply, deadline=deadline) == "ok"
+
+    def _handle_clear_mode_switch(parsed: dict[str, Any]) -> bool:
+        if stdout_stream is None or time.monotonic() >= deadline:
+            return False
+        if on_clear_mode_switch is None:
+            status = _emit_bounded(
+                stdout_stream,
+                {
+                    "ok": False,
+                    "event": "mode_switch_cleared",
+                    "error": "Mode switch clear is not supported for this session.",
+                },
+                deadline=deadline,
+            )
+            return status == "ok"
+        try:
+            cmd_obj = _fields(parsed, ("command", "connector"))
+            conn = cmd_obj["connector"]
+            if not isinstance(conn, str):
+                raise ValueError("connector must be a string")
+            validate_connector(conn)
+        except ValueError as exc:
+            status = _emit_bounded(
+                stdout_stream,
+                {
+                    "ok": False,
+                    "event": "mode_switch_cleared",
+                    "error": _clean_error_detail(exc),
+                },
+                deadline=deadline,
+            )
+            return status == "ok"
+        try:
+            ok, err_msg = on_clear_mode_switch(conn)
+        except Exception as exc:
+            ok = False
+            err_msg = _clean_error_detail(exc)
+        reply: dict[str, Any] = {"ok": True, "event": "mode_switch_cleared"} if ok else {
+            "ok": False,
+            "event": "mode_switch_cleared",
+            "error": err_msg or "Failed to clear mode switch.",
+        }
+        return _emit_bounded(stdout_stream, reply, deadline=deadline) == "ok"
+
+    def _parse_refresh_req_id(parsed: dict[str, Any]) -> tuple[bool, int | None]:
+        try:
+            cmd_obj = _fields(parsed, ("command",), ("req_id",))
+        except ValueError:
+            return False, None
+        if "req_id" not in cmd_obj or cmd_obj["req_id"] is None:
+            return True, None
+        raw_id = cmd_obj["req_id"]
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or not 0 < raw_id <= 1_000_000_000:
+            return False, None
+        return True, raw_id
+
+    if fd is None:
+        while True:
+            if time.monotonic() >= deadline:
+                return "undo"
+            try:
+                line = stdin_stream.readline(_MAX_DECISION_LINE_BYTES + 1)
+            except OSError:
+                return "undo"
+            if not line or len(line.encode("utf-8")) > _MAX_DECISION_LINE_BYTES or time.monotonic() >= deadline:
+                return "undo"
+            try:
+                parsed = _strict_json(line, max_bytes=_MAX_DECISION_LINE_BYTES)
+            except (ValueError, _HelperStatusError):
+                return "undo"
+            if not isinstance(parsed, dict) or not all(isinstance(k, str) for k in parsed):
+                return "undo"
+            command = parsed.get("command")
+            if command == "record_mode_switch":
+                if not _handle_mode_switch(parsed):
+                    return "undo"
+                continue
+            if command == "clear_mode_switch":
+                if not _handle_clear_mode_switch(parsed):
+                    return "undo"
+                continue
+            if command in ("keep", "undo"):
+                try:
+                    _fields(parsed, ("command",))
+                except ValueError:
+                    return "undo"
+                if command == "keep":
+                    return "keep" if time.monotonic() < deadline else "undo"
+                return "undo"
+            if command == "refresh_signal" and on_refresh_signal is not None and stdout_stream is not None:
+                valid_req, req_id = _parse_refresh_req_id(parsed)
+                if not valid_req:
+                    return "undo"
+                now = time.monotonic()
+                in_cooldown = (
+                    last_refresh_started is not None
+                    and (now - last_refresh_started) < _REFRESH_COOLDOWN_SECONDS
+                )
+                if deadline - now <= min_rem or refresh_count >= _MAX_REFRESHES_PER_TRIAL or in_cooldown:
+                    refreshed: dict[str, Any] = {}
+                else:
+                    last_refresh_started = now
+                    refresh_count += 1
+                    stop_at = deadline - min_rem
+                    try:
+                        refreshed = _invoke_refresh_callback(on_refresh_signal, stop_at, lambda: False)
+                    except Exception:
+                        refreshed = {}
+                if _emit_bounded(stdout_stream, _build_signal_event(refreshed, req_id), deadline=deadline) == "broken":
+                    return "undo"
+                continue
             return "undo"
-        if not line or len(line.encode("utf-8")) > _MAX_DECISION_LINE_BYTES or time.monotonic() >= deadline:
-            return "undo"
-        raw_text = line
+
+    # POSIX path: run debugfs refreshes in a bounded background worker so stdin keep/undo
+    # and the fixed rollback deadline are never delayed by slow kernel debugfs reads.
+    notify_r: int | None = None
+    notify_w: int | None = None
+    try:
+        notify_r, notify_w = os.pipe()
+        os.set_blocking(notify_r, False)
+        os.set_blocking(notify_w, False)
+    except OSError:
+        if notify_r is not None:
+            with suppress(OSError):
+                os.close(notify_r)
+            notify_r = None
+        if notify_w is not None:
+            with suppress(OSError):
+                os.close(notify_w)
+            notify_w = None
+
+    refresh_lock = threading.Lock()
+    refresh_busy = False
+    active_token = 0
+    active_cancel: threading.Event | None = None
+    pending_refresh: tuple[int, int | None, float] | None = None
+    completed_result: tuple[int, int | None, dict[str, Any]] | None = None
+    notify_w_box: list[int | None] = [notify_w]
+    stdin_fd_box: list[int | None] = [fd]
+
+    orig_stdin_blocking: bool | None = None
+    with suppress(OSError):
+        orig_stdin_blocking = os.get_blocking(fd)
+        if orig_stdin_blocking:
+            os.set_blocking(fd, False)
+
+    stdin_buf = bytearray()
+    stdin_eof = False
+
+    def _emit_signal_reply(refreshed: dict[str, Any], req_id: int | None) -> bool:
+        if stdout_stream is None:
+            return False
+        status = _emit_bounded(
+            stdout_stream,
+            _build_signal_event(refreshed, req_id),
+            deadline=deadline,
+            allow_drop=True,
+            stdin_fd=fd,
+        )
+        return status != "broken"
+
+    def _cancel_active_refresh() -> None:
+        nonlocal active_cancel, pending_refresh, completed_result
+        if active_cancel is not None:
+            active_cancel.set()
+            active_cancel = None
+        with refresh_lock:
+            pending_refresh = None
+            completed_result = None
+
+    def _flush_completed_refresh() -> bool:
+        nonlocal pending_refresh, completed_result
+        with refresh_lock:
+            result_item = completed_result
+            completed_result = None
+            if result_item is not None and pending_refresh is not None and result_item[0] == pending_refresh[0]:
+                pending_refresh = None
+            else:
+                result_item = None
+        if result_item is None:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        return _emit_signal_reply(result_item[2], result_item[1])
+
+    def _spawn_refresh(callback: Callable[..., dict[str, Any]], req_id: int | None, stop_at: float) -> None:
+        nonlocal refresh_busy, active_token, active_cancel, pending_refresh, completed_result
+        cancel_ev = threading.Event()
+        with refresh_lock:
+            active_token += 1
+            my_token = active_token
+            refresh_busy = True
+            active_cancel = cancel_ev
+            pending_refresh = (my_token, req_id, stop_at)
+            completed_result = None
+
+        def _should_stop() -> bool:
+            if cancel_ev.is_set():
+                return True
+            with refresh_lock:
+                sfd = stdin_fd_box[0]
+                if sfd is None:
+                    return True
+                try:
+                    ready, _, _ = select.select([sfd], [], [], 0)
+                    return bool(ready)
+                except (OSError, ValueError):
+                    return True
+
+        def _worker() -> None:
+            nonlocal refresh_busy, completed_result
+            try:
+                refreshed = _invoke_refresh_callback(callback, stop_at, _should_stop)
+            except Exception:
+                refreshed = {}
+            with refresh_lock:
+                refresh_busy = False
+                if pending_refresh is not None and pending_refresh[0] == my_token and not cancel_ev.is_set():
+                    completed_result = (my_token, req_id, refreshed)
+                wfd = notify_w_box[0]
+                if wfd is not None:
+                    with suppress(OSError):
+                        os.write(wfd, b"\x01")
+
+        thread = threading.Thread(target=_worker, name="edid-polkit-signal-refresh", daemon=True)
+        thread.start()
 
     try:
-        parsed = _strict_json(raw_text, max_bytes=_MAX_DECISION_LINE_BYTES)
-        cmd_obj = _fields(parsed, ("command",))
-    except (ValueError, _HelperStatusError):
-        return "undo"
-    command = cmd_obj["command"]
-    return "keep" if command == "keep" and time.monotonic() < deadline else "undo"
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                return "undo"
+
+            newline_idx = stdin_buf.find(b"\n")
+            has_line = newline_idx != -1 or (stdin_eof and bool(stdin_buf))
+
+            if not has_line:
+                if not _flush_completed_refresh():
+                    return "undo"
+                if pending_refresh is not None and time.monotonic() >= pending_refresh[2]:
+                    expired_req_id = pending_refresh[1]
+                    _cancel_active_refresh()
+                    if time.monotonic() >= deadline or not _emit_signal_reply({}, expired_req_id):
+                        return "undo"
+                    continue
+                if stdin_eof:
+                    return "undo"
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return "undo"
+                wait_timeout = (
+                    max(0.0, min(remaining, pending_refresh[2] - time.monotonic()))
+                    if pending_refresh is not None
+                    else remaining
+                )
+                r_watch = [fd, notify_r] if notify_r is not None else [fd]
+                try:
+                    ready_r, _, _ = select.select(r_watch, [], [], wait_timeout)
+                except InterruptedError:
+                    continue
+                except (OSError, ValueError):
+                    return "undo"
+                if not ready_r:
+                    had_pending = pending_refresh is not None
+                    if not _flush_completed_refresh():
+                        return "undo"
+                    if pending_refresh is not None and time.monotonic() < deadline:
+                        expired_req_id = pending_refresh[1]
+                        _cancel_active_refresh()
+                        if not _emit_signal_reply({}, expired_req_id):
+                            return "undo"
+                        continue
+                    if had_pending and time.monotonic() < deadline:
+                        continue
+                    return "undo"
+                if notify_r is not None and notify_r in ready_r:
+                    _drain_fd(notify_r)
+                if fd in ready_r:
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    except OSError:
+                        return "undo"
+                    if not chunk:
+                        stdin_eof = True
+                        if not stdin_buf:
+                            return "undo"
+                    else:
+                        stdin_buf.extend(chunk)
+                        if b"\n" not in stdin_buf and len(stdin_buf) > _MAX_DECISION_LINE_BYTES:
+                            return "undo"
+                continue
+
+            if newline_idx != -1:
+                if newline_idx > _MAX_DECISION_LINE_BYTES:
+                    return "undo"
+                raw_bytes = bytes(stdin_buf[:newline_idx])
+                del stdin_buf[: newline_idx + 1]
+            else:
+                if len(stdin_buf) > _MAX_DECISION_LINE_BYTES:
+                    return "undo"
+                raw_bytes = bytes(stdin_buf)
+                stdin_buf.clear()
+
+            try:
+                raw_text = raw_bytes.decode("utf-8")
+                parsed = _strict_json(raw_text, max_bytes=_MAX_DECISION_LINE_BYTES)
+            except (UnicodeDecodeError, ValueError, _HelperStatusError):
+                return "undo"
+            if not isinstance(parsed, dict) or not all(isinstance(k, str) for k in parsed):
+                return "undo"
+            command = parsed.get("command")
+            if command in ("keep", "undo"):
+                try:
+                    _fields(parsed, ("command",))
+                except ValueError:
+                    return "undo"
+                _cancel_active_refresh()
+                if command == "keep":
+                    return "keep" if time.monotonic() < deadline else "undo"
+                return "undo"
+            if command == "record_mode_switch":
+                if not _handle_mode_switch(parsed):
+                    return "undo"
+                continue
+            if command == "clear_mode_switch":
+                if not _handle_clear_mode_switch(parsed):
+                    return "undo"
+                continue
+            if command == "refresh_signal" and on_refresh_signal is not None and stdout_stream is not None:
+                valid_req, req_id = _parse_refresh_req_id(parsed)
+                if not valid_req:
+                    return "undo"
+                if not _flush_completed_refresh():
+                    return "undo"
+                now = time.monotonic()
+                with refresh_lock:
+                    busy = refresh_busy
+                in_cooldown = (
+                    last_refresh_started is not None
+                    and (now - last_refresh_started) < _REFRESH_COOLDOWN_SECONDS
+                )
+                if (
+                    busy
+                    or notify_r is None
+                    or deadline - now <= min_rem
+                    or refresh_count >= _MAX_REFRESHES_PER_TRIAL
+                    or in_cooldown
+                ):
+                    if not _emit_signal_reply({}, req_id):
+                        return "undo"
+                else:
+                    last_refresh_started = now
+                    refresh_count += 1
+                    _spawn_refresh(on_refresh_signal, req_id, deadline - min_rem)
+                continue
+            return "undo"
+    finally:
+        if active_cancel is not None:
+            active_cancel.set()
+        with refresh_lock:
+            stdin_fd_box[0] = None
+            wfd = notify_w_box[0]
+            notify_w_box[0] = None
+            if wfd is not None:
+                with suppress(OSError):
+                    os.close(wfd)
+        if notify_r is not None:
+            with suppress(OSError):
+                os.close(notify_r)
+        if orig_stdin_blocking:
+            with suppress(OSError):
+                os.set_blocking(fd, True)
 
 
 def handle_live_session(
@@ -1780,19 +2287,58 @@ def handle_live_session(
             clear_quarantine=clear_quarantine,
             **trial_kw,
         ) as (snapshots, keep):
-            signals_payload: dict[str, dict[str, Any]] = {}
-            for edit in edits:
-                before = signals_before.get(edit.connector)
-                after = _safe_read_live_signal(edit.connector)
-                diff = _safe_diff_signals(before, after) if before is not None and after is not None else None
-                signals_payload[edit.connector] = {
-                    "before": before.to_dict() if before is not None else None,
-                    "after": after.to_dict() if after is not None else None,
-                    "diff": diff.to_dict() if diff is not None else None,
-                }
+            active_connectors = frozenset(edit.connector for edit in edits)
+
+            def _initial_signals() -> dict[str, Any]:
+                initial: dict[str, Any] = {}
+                for edit in edits:
+                    before = signals_before.get(edit.connector)
+                    after = _safe_read_live_signal(edit.connector)
+                    diff = _safe_diff_signals(before, after) if before is not None and after is not None else None
+                    initial[edit.connector] = {
+                        "before": before.to_dict(include_kernel_modes=False) if before is not None else None,
+                        "after": after.to_dict(include_kernel_modes=False) if after is not None else None,
+                        "diff": diff.to_dict() if diff is not None else None,
+                    }
+                return initial
+
+            def refresh_signals(
+                stop_at: float,
+                should_stop: Callable[[], bool] | None = None,
+            ) -> dict[str, Any]:
+                refreshed: dict[str, Any] = {}
+                for edit in edits:
+                    if time.monotonic() >= stop_at or (should_stop is not None and should_stop()):
+                        break
+                    before = signals_before.get(edit.connector)
+                    after = _safe_read_live_signal(edit.connector)
+                    diff = _safe_diff_signals(before, after) if before is not None and after is not None else None
+                    refreshed[edit.connector] = {
+                        "after": after.to_dict(include_kernel_modes=False) if after is not None else None,
+                        "diff": diff.to_dict() if diff is not None else None,
+                    }
+                    if time.monotonic() >= stop_at or (should_stop is not None and should_stop()):
+                        break
+                return refreshed
+
+            def record_mode_switch(connector: str, mode_switch: dict[str, Any]) -> tuple[bool, str | None]:
+                if connector not in active_connectors:
+                    return False, f"Connector {connector!r} is not part of this active trial."
+                if not system.record_trial_mode_switch(keep, mode_switch):
+                    return False, f"Could not record mode switch for {connector}."
+                return True, None
+
+            def clear_mode_switch(connector: str) -> tuple[bool, str | None]:
+                if connector not in active_connectors:
+                    return False, f"Connector {connector!r} is not part of this active trial."
+                system.clear_trial_mode_switch(keep, connector)
+                return True, None
+
+            signals_payload = _initial_signals()
             grace_seconds = _decision_grace_seconds(timeout_seconds)
             emitted_monotonic = time.monotonic()
-            _emit(
+            pending_deadline = emitted_monotonic + float(timeout_seconds) + grace_seconds
+            pending_status = _emit_bounded(
                 stdout_stream,
                 {
                     "ok": True,
@@ -1806,8 +2352,21 @@ def handle_live_session(
                         "deadline_monotonic": emitted_monotonic + float(timeout_seconds),
                     },
                 },
+                deadline=pending_deadline,
             )
-            if _wait_for_trial_decision(stdin_stream, timeout_seconds, grace_seconds=grace_seconds) == "keep":
+            if pending_status == "ok" and (
+                _wait_for_trial_decision(
+                    stdin_stream,
+                    timeout_seconds,
+                    grace_seconds=grace_seconds,
+                    emitted_monotonic=emitted_monotonic,
+                    on_refresh_signal=refresh_signals,
+                    on_record_mode_switch=record_mode_switch,
+                    on_clear_mode_switch=clear_mode_switch,
+                    stdout_stream=stdout_stream,
+                )
+                == "keep"
+            ):
                 keep()
                 retain = True
 
@@ -1815,20 +2374,42 @@ def handle_live_session(
             for edit in edits:
                 if edit.original is not None:
                     persist.record_live_trial_witness(edit.connector, edit.original, edit.candidate)
-            with suppress(BrokenPipeError):
-                _emit(stdout_stream, {"ok": True, "event": "finished", "data": {"state": "kept"}})
+            _emit_bounded(
+                stdout_stream,
+                {"ok": True, "event": "finished", "data": {"state": "kept"}},
+                deadline=time.monotonic() + _FINAL_EVENT_WRITE_TIMEOUT_SECONDS,
+            )
         else:
             replayed = [snap.connector for snap in snapshots if getattr(snap, "emergency_baseline_replayed", False)]
             finished_data: dict[str, Any] = {"state": "reverted"}
+            reverted_ms = sorted(
+                conn for conn in getattr(keep, "reverted_mode_switches", ()) if isinstance(conn, str)
+            )
+            if reverted_ms:
+                finished_data["reverted_mode_switches"] = reverted_ms
             if replayed:
                 finished_data["emergency_baseline_replayed"] = replayed
                 finished_data["warning"] = system.format_baseline_replay_warning(replayed)
-            with suppress(BrokenPipeError):
-                _emit(stdout_stream, {"ok": True, "event": "finished", "data": finished_data})
+            _emit_bounded(
+                stdout_stream,
+                {"ok": True, "event": "finished", "data": finished_data},
+                deadline=time.monotonic() + _FINAL_EVENT_WRITE_TIMEOUT_SECONDS,
+            )
         return 0
     except BaseException as exc:
-        with suppress(BrokenPipeError):
-            _emit_error(stdout_stream, exc)
+        status_code, code, message, extra = _failure_details(exc)
+        _emit_bounded(
+            stdout_stream,
+            {
+                "ok": False,
+                "event": "error",
+                "status_code": status_code,
+                "code": code,
+                "error": message,
+                "data": extra,
+            },
+            deadline=time.monotonic() + _FINAL_EVENT_WRITE_TIMEOUT_SECONDS,
+        )
         return 1
 
 

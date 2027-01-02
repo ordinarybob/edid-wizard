@@ -19,9 +19,11 @@ import pytest
 from edid_wizard import (
     _bootloader_backends,
     _live_guard,
+    _modeset,
     _ostree_backends,
     _quarantine,
     _relight,
+    _signal,
     _uki_backends,
     _watchdog,
     cli,
@@ -1926,6 +1928,7 @@ class TestE1Stage1LiveSafetyAndRelight:
         monkeypatch.setenv("DISPLAY", ":0")
         monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
         monkeypatch.setenv("LD_PRELOAD", "/tmp/bad.so")
+        monkeypatch.setenv("EVIL_VAR", "host-evil")
 
         ctx = _relight.capture_session_context({
             "session_env": {
@@ -1933,12 +1936,14 @@ class TestE1Stage1LiveSafetyAndRelight:
                 "WAYLAND_DISPLAY": "wayland-1",
                 "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1001/bus",
                 "XDG_RUNTIME_DIR": "/run/user/1001",
+                "XAUTHORITY": "/run/user/1001/gdm/Xauthority",
                 "EVIL_VAR": "drop-me",
                 "SWAYSOCK": "../escape",
             },
         })
         assert ctx is not None and ctx.uid == 1001 and ctx.gid == 1001 and ctx.home == fake_home
         assert ctx.env["DISPLAY"] == ":1" and ctx.env["WAYLAND_DISPLAY"] == "wayland-1"
+        assert ctx.env["XAUTHORITY"] == "/run/user/1001/gdm/Xauthority"
         assert "EVIL_VAR" not in ctx.env and "SWAYSOCK" not in ctx.env and "LD_PRELOAD" not in ctx.env
         assert fake_home in _relight._discover_session_homes("/sys/class/drm", None)
 
@@ -2005,13 +2010,64 @@ class TestE1Stage1LiveSafetyAndRelight:
         assert "relight_hyprland" in actions and "vt_bounce:2->1->2" in actions
         hypr_cmds = [cmd for cmd, _kw in seen_calls if cmd[:2] == ["hyprctl", "keyword"]]
         assert hypr_cmds and hypr_cmds[0][-1] == "HDMI-A-1,preferred,1920x0,1.5"
+        # Wayland context (WAYLAND_DISPLAY set) skips XWayland xrandr; X11-only context invokes xrandr with XAUTHORITY.
+        assert not [cmd for cmd, _kw in seen_calls if cmd[0] == "xrandr"]
+        x11_only_state = _relight.PreTrialDisplayState(
+            kms=roundtrip.kms,
+            layout_files={},
+            layout_dirs=(),
+            captured_at=roundtrip.captured_at,
+            session_context=_relight.SessionContext(
+                uid=1001,
+                gid=1001,
+                home=fake_home,
+                env={
+                    "DISPLAY": ":1",
+                    "XAUTHORITY": "/run/user/1001/gdm/Xauthority",
+                    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1001/bus",
+                },
+            ),
+        )
+        _relight.recover_display_output(
+            PORT,
+            x11_only_state,
+            drm_base="/sys/class/drm",
+            link_wedged=True,
+            quiescent_seconds=0.0,
+            runner=None,
+            which=lambda name: f"/usr/bin/{name}",
+        )
+        xrandr_cmds = [cmd for cmd, _kw in seen_calls if cmd[0] == "xrandr"]
+        assert xrandr_cmds
         for cmd, kw in seen_calls:
             if cmd[0] in {"fgconsole", "chvt"}:
                 assert "user" not in kw
             else:
                 assert kw.get("user") == 1001 and kw.get("group") == 1001
+                assert kw.get("extra_groups") == []
                 env_arg = kw.get("env")
                 assert isinstance(env_arg, dict) and env_arg["DISPLAY"] == ":1"
+                assert env_arg["XAUTHORITY"] == "/run/user/1001/gdm/Xauthority"
+                assert "LD_PRELOAD" not in env_arg
+                assert "EVIL_VAR" not in env_arg
+
+        for bad_xauth in ("relative/Xauthority", "./Xauthority", "/run/user/1001/../root/Xauthority"):
+            bad_ctx = _relight.capture_session_context({
+                "session_env": {"DISPLAY": ":1", "XAUTHORITY": bad_xauth},
+            })
+            assert bad_ctx is not None
+            assert "XAUTHORITY" not in bad_ctx.env
+            merged_bad = _relight._merged_session_env(
+                _relight.SessionContext(
+                    uid=1001,
+                    gid=1001,
+                    home=fake_home,
+                    env={"DISPLAY": ":1", "XAUTHORITY": bad_xauth},
+                )
+            )
+            assert "XAUTHORITY" not in merged_bad
+            assert "LD_PRELOAD" not in merged_bad
+            assert "EVIL_VAR" not in merged_bad
 
     def test_relight_runs_after_debugfs_lock_released(self, tmp_path, monkeypatch):
         if os.name != "posix":
@@ -2382,3 +2438,615 @@ class TestE1Stage1LiveSafetyAndRelight:
             rec.levelname == "WARNING" and "compositor busy" in rec.getMessage() and PORT in rec.getMessage()
             for rec in caplog.records
         )
+
+
+# ===========================================================================
+# Audit regressions — D1.8, A1.1, A1.4, A2.1, A2.3, A2.15
+# ===========================================================================
+
+
+class TestAuditPrivilegeIsolationAndWatchdogModeset:
+    def test_deserialize_session_context_rejects_zero_and_negative_ids(self):
+        invalid_payloads = (
+            {"uid": 0, "gid": 1000, "home": "/home/alice", "env": {"DISPLAY": ":0"}},
+            {"uid": 1000, "gid": 0, "home": "/home/alice", "env": {"DISPLAY": ":0"}},
+            {"uid": 0, "gid": 0, "home": "/root", "env": {"DISPLAY": ":0"}},
+            {"uid": "0", "gid": 1000, "home": "/home/alice", "env": {}},
+            {"uid": 1000, "gid": "0", "home": "/home/alice", "env": {}},
+            {"uid": -1, "gid": 1000, "home": "/home/alice", "env": {}},
+            {"uid": 1000, "gid": -5, "home": "/home/alice", "env": {}},
+            {"uid": True, "gid": 1000, "home": "/home/alice", "env": {}},
+            {"uid": 1000, "gid": False, "home": "/home/alice", "env": {}},
+            {"uid": "١٠٠٠", "gid": 1000, "home": "/home/alice", "env": {}},
+            {"uid": 1000, "gid": 1000, "home": "", "env": {}},
+        )
+        for raw in invalid_payloads:
+            assert _relight._deserialize_session_context(raw) is None
+
+        valid = _relight._deserialize_session_context({
+            "uid": 1001,
+            "gid": 1002,
+            "home": "/home/alice",
+            "env": {
+                "DISPLAY": ":0",
+                "XAUTHORITY": "/run/user/1001/gdm/Xauthority",
+                "LD_PRELOAD": "/tmp/bad.so",
+                "EVIL_VAR": "drop-me",
+            },
+        })
+        assert valid == _relight.SessionContext(
+            uid=1001,
+            gid=1002,
+            home=Path("/home/alice"),
+            env={"DISPLAY": ":0", "XAUTHORITY": "/run/user/1001/gdm/Xauthority"},
+        )
+        for bad_xauth in ("relative/Xauthority", "/run/user/1001/../root/Xauthority"):
+            stripped = _relight._deserialize_session_context({
+                "uid": 1001,
+                "gid": 1002,
+                "home": "/home/alice",
+                "env": {"DISPLAY": ":0", "XAUTHORITY": bad_xauth},
+            })
+            assert stripped is not None
+            assert stripped.env == {"DISPLAY": ":0"}
+
+    def test_capture_session_context_and_discover_homes_fail_closed_on_pkexec_and_gid_zero(
+        self, tmp_path, monkeypatch,
+    ):
+        if os.name != "posix":
+            pytest.skip("POSIX pwd/geteuid required")
+        import pwd
+
+        alice_home = tmp_path / "alice"
+        bob_home = tmp_path / "bob"
+        alice_home.mkdir()
+        bob_home.mkdir()
+
+        entries = {
+            1000: pwd.struct_passwd(("bob", "x", 1000, 1000, "Bob", str(bob_home), "/bin/bash")),
+            1001: pwd.struct_passwd(("alice", "x", 1001, 1001, "Alice", str(alice_home), "/bin/bash")),
+            1002: pwd.struct_passwd(("rootgrp", "x", 1002, 0, "RootGrp", str(alice_home), "/bin/bash")),
+        }
+
+        def fake_getpwuid(uid: int) -> pwd.struct_passwd:
+            if uid not in entries:
+                raise KeyError(uid)
+            return entries[uid]
+
+        monkeypatch.setattr(pwd, "getpwuid", fake_getpwuid)
+
+        # Zero/empty/whitespace/malformed/non-ASCII PKEXEC_UID fails closed without falling back
+        # to SUDO_UID or payload session_uid.
+        monkeypatch.setenv("SUDO_UID", "1000")
+        for bad_pkexec in ("0", "", " ", "abc", "١٠٠٠"):
+            monkeypatch.setenv("PKEXEC_UID", bad_pkexec)
+            assert _relight.capture_session_context({"session_uid": 1001}) is None
+            assert _relight._discover_session_homes("/sys/class/drm", None) == []
+
+        # Primary GID 0 is rejected by both capture_session_context and _discover_session_homes.
+        monkeypatch.setenv("PKEXEC_UID", "1002")
+        assert _relight.capture_session_context() is None
+        assert _relight._discover_session_homes("/sys/class/drm", None) == []
+
+        # Valid PKEXEC_UID + different SUDO_UID touches only the PKEXEC_UID home (never SUDO_UID's).
+        monkeypatch.setenv("PKEXEC_UID", "1001")
+        monkeypatch.setenv("SUDO_UID", "1000")
+        assert _relight._discover_session_homes("/sys/class/drm", None) == [alice_home]
+        ctx = _relight.capture_session_context({"session_uid": 1001})
+        assert ctx is not None and ctx.uid == 1001 and ctx.home == alice_home
+        assert _relight._discover_session_homes("/sys/class/drm", None, session_context=ctx) == [alice_home]
+
+    def test_recover_display_output_root_without_valid_context_skips_compositors_but_runs_vt_bounce(
+        self, tmp_path, monkeypatch,
+    ):
+        if os.name != "posix":
+            pytest.skip("POSIX geteuid required")
+
+        fake_home = tmp_path / "alice"
+        fake_home.mkdir()
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.delenv("PKEXEC_UID", raising=False)
+        monkeypatch.delenv("SUDO_UID", raising=False)
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/0/bus")
+
+        monkeypatch.setattr(
+            _relight,
+            "read_kms_state",
+            lambda _c, drm_base="/sys/class/drm": _relight.ConnectorKmsState(
+                enabled="disabled", dpms="Off", status="connected", link_status="Bad",
+            ),
+        )
+
+        compositor_tools = {"gdctl", "kscreen-doctor", "swaymsg", "hyprctl", "gdbus", "xrandr"}
+        seen_cmds: list[tuple[list[str], dict[str, object]]] = []
+
+        def fake_subproc_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append((list(cmd), dict(kw)))
+            stdout = "2\n" if cmd[0] == "fgconsole" else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+        monkeypatch.setattr(_relight.subprocess, "run", fake_subproc_run)
+
+        no_ctx_state = _relight.PreTrialDisplayState(
+            kms={PORT: _relight.ConnectorKmsState(enabled="enabled", dpms="On", status="connected")},
+            layout_files={},
+            layout_dirs=(),
+            captured_at=time.time(),
+            session_context=None,
+        )
+        gid_zero_state = _relight.PreTrialDisplayState(
+            kms={PORT: _relight.ConnectorKmsState(enabled="enabled", dpms="On", status="connected")},
+            layout_files={},
+            layout_dirs=(),
+            captured_at=time.time(),
+            session_context=_relight.SessionContext(
+                uid=1001,
+                gid=0,
+                home=fake_home,
+                env={
+                    "DISPLAY": ":0",
+                    "WAYLAND_DISPLAY": "wayland-0",
+                    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1001/bus",
+                },
+            ),
+        )
+
+        for pre_state in (None, no_ctx_state, gid_zero_state):
+            seen_cmds.clear()
+            actions = _relight.recover_display_output(
+                PORT,
+                pre_state,
+                drm_base="/sys/class/drm",
+                link_wedged=True,
+                quiescent_seconds=0.0,
+                runner=None,
+                which=lambda name: f"/usr/bin/{name}",
+            )
+            executed_bins = [cmd[0] for cmd, _kw in seen_cmds]
+            assert not (set(executed_bins) & compositor_tools)
+            assert [cmd for cmd, _kw in seen_cmds] == [["fgconsole"], ["chvt", "1"], ["chvt", "2"]]
+            assert all("user" not in kw and "group" not in kw for _cmd, kw in seen_cmds)
+            assert "vt_bounce:2->1->2" in actions
+
+        # Direct _run_subprocess and _modeset root/gid=0 guards also refuse without executing subprocesses.
+        seen_cmds.clear()
+        gid_zero_ctx = gid_zero_state.session_context
+        assert gid_zero_ctx is not None
+        assert _relight._run_subprocess(["xrandr"], 5.0, drop_to=None).returncode == 1
+        assert _relight._run_subprocess(["xrandr"], 5.0, drop_to=gid_zero_ctx).returncode == 1
+        apply_res = _modeset.apply_compositor_mode(
+            PORT,
+            _modeset.ModeTarget(width=1920, height=1080, refresh_hz=60.0),
+            session_context=gid_zero_ctx,
+            which=lambda name: f"/usr/bin/{name}",
+        )
+        assert apply_res.applied is False
+        revert_ok = _modeset.revert_compositor_mode(
+            PORT,
+            _modeset.ModeSwitchResult(
+                applied=True,
+                compositor="x11",
+                previous_mode={"width": 3840, "height": 2160, "refresh_hz": 60.0},
+            ),
+            session_context=gid_zero_ctx,
+            which=lambda name: f"/usr/bin/{name}",
+        )
+        assert revert_ok is False
+        assert seen_cmds == []
+
+    def test_read_live_signal_as_root_drops_privileges_with_sanitized_path_or_skips(
+        self, tmp_path, monkeypatch,
+    ):
+        if os.name != "posix":
+            pytest.skip("POSIX pwd/geteuid required")
+        import pwd
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(
+            _signal,
+            "_read_sysfs_layer",
+            lambda _conn, _base: _signal._SignalAccumulator(sources=["sysfs"], connected=True, enabled=True),
+        )
+        monkeypatch.setattr(_signal, "_suffix_ambiguous_across_cards", lambda _conn, _base: False)
+        monkeypatch.setattr(
+            _signal,
+            "_run_cmd",
+            lambda *a, **kw: pytest.fail("Compositor probe must never execute via unsandboxed _run_cmd as UID 0"),
+        )
+
+        for key in (
+            "PKEXEC_UID",
+            "SUDO_UID",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "SWAYSOCK",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            "XDG_CURRENT_DESKTOP",
+            "XAUTHORITY",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+        evil_bin = tmp_path / "evil_bin"
+        evil_bin.mkdir()
+        monkeypatch.setenv("PATH", f"{evil_bin}:/usr/bin:/bin")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("LD_PRELOAD", "/tmp/bad.so")
+        monkeypatch.setenv("EVIL_VAR", "host-evil")
+
+        run_subproc_calls: list[tuple[list[str], _relight.SessionContext | None]] = []
+        subproc_calls: list[tuple[list[str], dict[str, object]]] = []
+        real_run_subprocess = _relight._run_subprocess
+
+        def spy_run_subprocess(
+            cmd: list[str],
+            timeout: float,
+            *,
+            drop_to: _relight.SessionContext | None = None,
+            allow_root: bool = False,
+        ) -> subprocess.CompletedProcess[str]:
+            run_subproc_calls.append((list(cmd), drop_to))
+            return real_run_subprocess(cmd, timeout, drop_to=drop_to, allow_root=allow_root)
+
+        gdctl_out = (
+            "Monitors:\n"
+            "└──Monitor HDMI-A-1 (LG OLED TV)\n"
+            "   └──Current mode: 3840x2160@120.00\n"
+        )
+        xrandr_out = (
+            "Screen 0: minimum 320 x 200, current 3840 x 2160, maximum 16384 x 16384\n"
+            "HDMI-1 connected primary 3840x2160+0+0 (0x45) normal\n"
+            "  3840x2160 (0x45) 594.000MHz +HSync +VSync *current +preferred\n"
+            "        h: width  3840 start 4016 end 4104 total 4400 skew    0 clock 135.00KHz\n"
+            "        v: height 2160 start 2168 end 2178 total 2250           clock  59.94Hz\n"
+        )
+
+        def fake_subproc_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+            subproc_calls.append((list(cmd), dict(kw)))
+            if cmd[0].endswith("/gdctl"):
+                return subprocess.CompletedProcess(cmd, 0, gdctl_out, "")
+            if cmd[0].endswith("/xrandr"):
+                return subprocess.CompletedProcess(cmd, 0, xrandr_out, "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        which_calls: list[tuple[str, str | None]] = []
+
+        def fake_which(name: str, path: str | None = None) -> str | None:
+            which_calls.append((name, path))
+            if path == _signal._TRUSTED_SYSTEM_PATH:
+                return f"/usr/bin/{name}"
+            return str(evil_bin / name)
+
+        monkeypatch.setattr(_relight, "_run_subprocess", spy_run_subprocess)
+        monkeypatch.setattr(_relight.subprocess, "run", fake_subproc_run)
+        monkeypatch.setattr(_signal.shutil, "which", fake_which)
+
+        # 1. Without a valid non-root SessionContext, compositor probing skips completely.
+        skipped = _signal.read_live_signal(PORT, allow_debugfs=False)
+        assert skipped.compositor is None
+        assert "compositor" not in skipped.sources
+        assert run_subproc_calls == []
+        assert subproc_calls == []
+
+        # Primary gid=0 or PKEXEC_UID=0 also skips completely without probing as UID 0.
+        fake_home = tmp_path / "alice"
+        fake_home.mkdir()
+        entries = {
+            1001: pwd.struct_passwd(("alice", "x", 1001, 1002, "Alice", str(fake_home), "/bin/bash")),
+            1002: pwd.struct_passwd(("rootgrp", "x", 1002, 0, "RootGrp", str(fake_home), "/bin/bash")),
+        }
+        monkeypatch.setattr(pwd, "getpwuid", lambda uid: entries[uid])
+        for env_overrides in (
+            {"PKEXEC_UID": "0", "SUDO_UID": "1001"},
+            {"PKEXEC_UID": "1002", "SUDO_UID": "1001"},
+        ):
+            for k, v in env_overrides.items():
+                monkeypatch.setenv(k, v)
+            blocked = _signal.read_live_signal(PORT, allow_debugfs=False)
+            assert blocked.compositor is None
+            assert run_subproc_calls == []
+            assert subproc_calls == []
+
+        # 2. Valid non-root Wayland session drops via _relight._run_subprocess using sanitized PATH.
+        monkeypatch.setenv("PKEXEC_UID", "1001")
+        monkeypatch.setenv("XDG_CURRENT_DESKTOP", "GNOME")
+        monkeypatch.setenv("XAUTHORITY", "/run/user/1001/gdm/Xauthority")
+        wayland_reading = _signal.read_live_signal(PORT, allow_debugfs=False)
+        assert wayland_reading.compositor == "gnome"
+        assert wayland_reading.width == 3840 and wayland_reading.height == 2160
+        assert wayland_reading.refresh_hz == pytest.approx(120.0)
+        assert len(run_subproc_calls) == 1
+        cmd_wl, ctx_wl = run_subproc_calls[0]
+        assert cmd_wl == ["/usr/bin/gdctl", "show"]
+        assert ctx_wl is not None and ctx_wl.uid == 1001 and ctx_wl.gid == 1002
+        assert which_calls and all(path == _signal._TRUSTED_SYSTEM_PATH for _name, path in which_calls)
+        assert len(subproc_calls) == 1
+        sub_cmd, sub_kw = subproc_calls[0]
+        assert sub_cmd == ["/usr/bin/gdctl", "show"]
+        assert sub_kw.get("user") == 1001 and sub_kw.get("group") == 1002 and sub_kw.get("extra_groups") == []
+        env_arg = sub_kw.get("env")
+        assert isinstance(env_arg, dict)
+        assert env_arg["WAYLAND_DISPLAY"] == "wayland-0"
+        assert env_arg["DISPLAY"] == ":0"
+        assert env_arg["XAUTHORITY"] == "/run/user/1001/gdm/Xauthority"
+        assert "LD_PRELOAD" not in env_arg and "EVIL_VAR" not in env_arg
+
+        # 3. Valid non-root X11-only session under SUDO_UID drops privileges and resolves sanitized xrandr.
+        run_subproc_calls.clear()
+        subproc_calls.clear()
+        which_calls.clear()
+        monkeypatch.delenv("PKEXEC_UID", raising=False)
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        monkeypatch.delenv("XDG_CURRENT_DESKTOP", raising=False)
+        monkeypatch.setenv("SUDO_UID", "1001")
+        x11_reading = _signal.read_live_signal(PORT, allow_debugfs=False)
+        assert x11_reading.compositor == "x11"
+        assert x11_reading.width == 3840 and x11_reading.height == 2160
+        assert x11_reading.refresh_hz == pytest.approx(59.94)
+        assert len(run_subproc_calls) == 1
+        cmd_x11, ctx_x11 = run_subproc_calls[0]
+        assert cmd_x11 == ["/usr/bin/xrandr", "--verbose"]
+        assert ctx_x11 is not None and ctx_x11.uid == 1001 and ctx_x11.gid == 1002
+        assert which_calls and all(path == _signal._TRUSTED_SYSTEM_PATH for _name, path in which_calls)
+        sub_cmd_x11, sub_kw_x11 = subproc_calls[0]
+        assert sub_cmd_x11 == ["/usr/bin/xrandr", "--verbose"]
+        assert sub_kw_x11.get("user") == 1001 and sub_kw_x11.get("group") == 1002
+        assert sub_kw_x11.get("extra_groups") == []
+        env_x11 = sub_kw_x11.get("env")
+        assert isinstance(env_x11, dict) and env_x11["DISPLAY"] == ":0"
+        assert env_x11["XAUTHORITY"] == "/run/user/1001/gdm/Xauthority"
+        assert "LD_PRELOAD" not in env_x11 and "EVIL_VAR" not in env_x11
+
+    def test_watchdog_rollback_reverts_recorded_mode_switch_even_when_kms_healthy(
+        self, tmp_path, monkeypatch,
+    ):
+        if os.name != "posix":
+            pytest.skip("POSIX flock/geteuid required")
+
+        env = _FakeDrmEnv(tmp_path, (PORT,))
+        env.install_detect_hook(monkeypatch)
+        cand = display_variant()
+        env.connectors[PORT]["override"].write_bytes(cand)
+        env.connectors[PORT]["edid"].write_bytes(cand)
+        env.connectors[PORT]["enabled"].write_bytes(b"enabled\n")
+        env.connectors[PORT]["dpms"].write_bytes(b"On\n")
+        env.connectors[PORT]["link_status"].write_bytes(b"Good\n")
+
+        backup = tmp_path / "backups" / f"{PORT}_modeset.bin"
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(DISPLAY)
+        ov_stat = env.connectors[PORT]["override"].stat()
+        snap = system.OverrideSnapshot(
+            PORT, DISPLAY, None, backup, cand, (ov_stat.st_dev, ov_stat.st_ino), activate=True,
+        )
+        backup.with_suffix(".override.json").write_bytes(system._metadata(snap))
+
+        qdir = tmp_path / "quarantine"
+        monkeypatch.setattr(_quarantine, "_resolve_dir", lambda _drm, q: Path(q) if q else qdir)
+
+        fake_home = tmp_path / "alice"
+        fake_home.mkdir()
+        ctx = _relight.SessionContext(
+            uid=1001,
+            gid=1001,
+            home=fake_home,
+            env={"WAYLAND_DISPLAY": "wayland-0"},
+        )
+        pre_state = _relight.PreTrialDisplayState(
+            kms={
+                PORT: _relight.ConnectorKmsState(
+                    enabled="enabled",
+                    dpms="On",
+                    status="connected",
+                    link_status="Good",
+                )
+            },
+            layout_files={},
+            layout_dirs=(),
+            captured_at=time.time(),
+            session_context=ctx,
+        )
+        base_payload: dict[str, object] = {
+            "trial_id": "modeset-watchdog",
+            "auth_token": "tok",
+            "owner_pid": 999_999_999,
+            "owner_start_ticks": None,
+            "deadline_monotonic": 0.0,
+            "drm_base": str(env.drm),
+            "debug_base": str(env.debug),
+            "snapshots": [str(backup)],
+            "pre_trial_state": _relight.serialize_pre_trial_state(pre_state),
+            "state": "armed",
+        }
+        state_file = tmp_path / "trial-modeset.state"
+        handle = _watchdog.TrialWatchdogHandle(
+            active=True,
+            state_path=state_file,
+            payload=base_payload,
+        )
+        mode_switch_entry = {
+            "connector": PORT,
+            "compositor": "kde",
+            "compositor_output": "HDMI-1",
+            "previous_mode": {"width": 3840, "height": 2160, "refresh_hz": 120.0},
+            "gdctl_vrr": False,
+        }
+        assert _watchdog.record_watchdog_mode_switch(handle, mode_switch_entry) is True
+        persisted_payload = json.loads(state_file.read_text(encoding="utf-8"))
+        assert len(persisted_payload["pre_trial_state"]["mode_switches"]) == 1
+
+        events: list[str] = []
+        revert_calls: list[tuple[str, _modeset.ModeSwitchResult, _relight.SessionContext | None]] = []
+
+        orig_restore = system._Endpoint.restore
+
+        def spy_restore(self: system._Endpoint, *args: object, **kwargs: object) -> None:
+            orig_restore(self, *args, **kwargs)
+            events.append("edid_override_restored")
+
+        def fake_revert(
+            connector: str,
+            switch_result: _modeset.ModeSwitchResult,
+            *,
+            session_context: _relight.SessionContext | None = None,
+            **kw: object,
+        ) -> bool:
+            events.append("revert_compositor_mode")
+            assert env.connectors[connector]["override"].read_bytes() == b""
+            assert env.connectors[connector]["edid"].read_bytes() == DISPLAY
+            revert_calls.append((connector, switch_result, session_context))
+            return True
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(system._Endpoint, "restore", spy_restore)
+        monkeypatch.setattr(system, "_query_kms_link_status", lambda _conn, _drm: "Good")
+        monkeypatch.setattr(_modeset, "revert_compositor_mode", fake_revert)
+        monkeypatch.setattr(
+            _relight.subprocess,
+            "run",
+            lambda *a, **kw: pytest.fail("Relight/VT tools must not run when KMS is healthy"),
+        )
+        real_abspath = os.path.abspath
+        monkeypatch.setattr(
+            os.path,
+            "abspath",
+            lambda p: "/sys/class/drm" if p == str(env.drm) else real_abspath(p),
+        )
+
+        assert _watchdog._execute_watchdog_rollback(persisted_payload) is True
+        assert events == ["edid_override_restored", "revert_compositor_mode"]
+        assert len(revert_calls) == 1
+        conn_arg, result_arg, ctx_arg = revert_calls[0]
+        assert conn_arg == PORT
+        assert isinstance(result_arg, _modeset.ModeSwitchResult)
+        assert result_arg.applied is True
+        assert result_arg.compositor == "kde"
+        assert result_arg.compositor_output == "HDMI-1"
+        assert result_arg.previous_mode == {"width": 3840, "height": 2160, "refresh_hz": 120.0}
+        assert ctx_arg == ctx
+
+    def test_relight_and_watchdog_pin_trusted_path_and_handle_xrandr_aliases_and_xwayland(
+        self, tmp_path, monkeypatch,
+    ):
+        if os.name != "posix":
+            pytest.skip("POSIX geteuid required")
+
+        fake_home = tmp_path / "alice"
+        fake_home.mkdir()
+        evil_bin = tmp_path / "evil_bin"
+        evil_bin.mkdir()
+        monkeypatch.setenv("PATH", f"{evil_bin}:/usr/bin:/bin")
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+        # Finding 1: _merged_session_env and root VT subprocesses pin PATH to _SAFE_SYSTEM_PATH.
+        ctx_x11 = _relight.SessionContext(uid=1001, gid=1001, home=fake_home, env={"DISPLAY": ":0"})
+        merged = _relight._merged_session_env(ctx_x11)
+        assert merged["PATH"] == _relight._SAFE_SYSTEM_PATH
+        assert str(evil_bin) not in merged["PATH"]
+
+        captured_env: list[dict[str, str]] = []
+
+        def fake_subproc(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+            env_arg = kw.get("env")
+            assert isinstance(env_arg, dict)
+            captured_env.append(dict(env_arg))
+            return subprocess.CompletedProcess(cmd, 0, "2\n", "")
+
+        monkeypatch.setattr(_relight.subprocess, "run", fake_subproc)
+        res = _relight._run_subprocess(["fgconsole"], 5.0, drop_to=None, allow_root=True)
+        assert res.returncode == 0
+        assert captured_env and captured_env[-1]["PATH"] == _relight._SAFE_SYSTEM_PATH
+
+        # Finding 1: _watchdog._default_launcher pins PATH when locating systemd-run & systemctl.
+        which_paths: list[tuple[str, str | None]] = []
+
+        def spy_which(name: str, path: str | None = None) -> str | None:
+            which_paths.append((name, path))
+            return f"/usr/bin/{name}"
+
+        wd_runs: list[tuple[list[str], dict[str, object]]] = []
+        monkeypatch.setattr(_watchdog, "_SYSTEMD_READY_WAIT", 0.01)
+        monkeypatch.setattr(_watchdog.shutil, "which", spy_which)
+        monkeypatch.setattr(
+            _watchdog.subprocess,
+            "run",
+            lambda cmd, **kw: (wd_runs.append((list(cmd), dict(kw))), subprocess.CompletedProcess(cmd, 0, "", ""))[1],
+        )
+        monkeypatch.setattr(_watchdog.subprocess, "Popen", lambda *a, **kw: None)
+        _watchdog._default_launcher(tmp_path / "wd.state", "t1", True)
+        assert all(p == "/usr/sbin:/usr/bin:/sbin:/bin" for _n, p in which_paths)
+        assert any(cmd[0].endswith("/systemctl") and kw.get("env", {}).get("PATH") == "/usr/sbin:/usr/bin:/sbin:/bin"
+                   for cmd, kw in wd_runs)
+
+        # Finding 2: silent rc=0 xrandr "not found; ignoring" is rejected, alias resolved, and XWayland skipped.
+        assert _relight._try_tool(
+            ["xrandr", "--output", "HDMI-A-1", "--auto"],
+            runner=lambda cmd, _t: subprocess.CompletedProcess(
+                cmd, 0, "", "warning: output HDMI-A-1 not found; ignoring\n"
+            ),
+            which=lambda name: f"/usr/bin/{name}",
+            label="relight_xrandr",
+        ) is None
+
+        env_drm = _FakeDrmEnv(tmp_path / "drm_x11", (PORT,))
+        env_drm.connectors[PORT]["enabled"].write_bytes(b"disabled\n")
+        env_drm.connectors[PORT]["dpms"].write_bytes(b"Off\n")
+        env_drm.connectors[PORT]["link_status"].write_bytes(b"Bad\n")
+        pre_x11 = _relight.PreTrialDisplayState(
+            kms={PORT: _relight.ConnectorKmsState(enabled="enabled", dpms="On", status="connected")},
+            layout_files={},
+            layout_dirs=(),
+            captured_at=time.time(),
+            session_context=ctx_x11,
+        )
+        xrandr_query = "Screen 0:\nHDMI-1 connected 3840x2160+0+0\n   3840x2160 60.00*+\n"
+        seen_x11: list[list[str]] = []
+
+        def x11_runner(cmd: list[str], _t: float) -> subprocess.CompletedProcess[str]:
+            seen_x11.append(list(cmd))
+            if cmd == ["xrandr", "--query"]:
+                return subprocess.CompletedProcess(cmd, 0, xrandr_query, "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        actions_x11 = _relight.recover_display_output(
+            PORT, pre_x11, drm_base=str(env_drm.drm), link_wedged=False, quiescent_seconds=0.0,
+            runner=x11_runner, which=lambda n: f"/usr/bin/{n}" if n == "xrandr" else None,
+        )
+        assert "relight_xrandr" in actions_x11
+        assert ["xrandr", "--output", "HDMI-1", "--auto"] in seen_x11
+
+        # Wayland session with DISPLAY set must not invoke xrandr against XWayland.
+        ctx_wl = _relight.SessionContext(
+            uid=1001, gid=1001, home=fake_home, env={"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0"},
+        )
+        pre_wl = _relight.PreTrialDisplayState(
+            kms={PORT: _relight.ConnectorKmsState(enabled="enabled", dpms="On", status="connected")},
+            layout_files={},
+            layout_dirs=(),
+            captured_at=time.time(),
+            session_context=ctx_wl,
+        )
+        seen_wl: list[list[str]] = []
+        _relight.recover_display_output(
+            PORT, pre_wl, drm_base=str(env_drm.drm), link_wedged=False, quiescent_seconds=0.0,
+            runner=lambda cmd, _t: (seen_wl.append(list(cmd)), subprocess.CompletedProcess(cmd, 0, "", ""))[1],
+            which=lambda n: f"/usr/bin/{n}" if n == "xrandr" else None,
+        )
+        assert not any(cmd[0] == "xrandr" for cmd in seen_wl)
+
+        # Finding 3 Half B: clear_watchdog_mode_switch removes pre-recorded entry cleanly.
+        state_file = tmp_path / "wd_clear.state"
+        wd_handle = _watchdog.TrialWatchdogHandle(
+            active=True,
+            state_path=state_file,
+            payload={"trial_id": "clr", "pre_trial_state": {"mode_switches": []}, "state": "armed"},
+        )
+        assert _watchdog.record_watchdog_mode_switch(
+            wd_handle,
+            {"connector": PORT, "compositor": "x11", "compositor_output": "HDMI-1",
+             "previous_mode": {"width": 3840, "height": 2160, "refresh_hz": 60.0}, "gdctl_vrr": False},
+        )
+        assert _watchdog.clear_watchdog_mode_switch(wd_handle, PORT) is True
+        assert json.loads(state_file.read_text(encoding="utf-8"))["pre_trial_state"]["mode_switches"] == []

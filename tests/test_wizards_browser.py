@@ -52,7 +52,7 @@ def test_picker_focus_escape_and_true_rate_cap(display_page):  # noqa: F811
     assert p.locator("#wizards-btn").is_disabled()
     model.read()
     open_header_menu_item(p, "#wizards-btn")
-    assert p.locator(".wiz-choice").count() == 7
+    assert p.locator(".wiz-choice").count() == 11
     p.locator(".wiz-choice").filter(has_text="Limit refresh rate").click()
     assert p.locator("#wiz-title").evaluate("node => node === document.activeElement")
     assert p.locator("#wiz-max-hz").get_attribute("data-tooltip-key") == "refresh_cap"
@@ -153,8 +153,10 @@ def test_disable_hdmi_feature_without_numeric_range(display_page, feature):  # n
     label = "CinemaVRR" if feature == "cinema_vrr" else "Quick Media Switching (QMS)"
     assert label in p.locator("#wiz-settings").inner_text()
     assert "HDMI VRR ·" not in p.locator("#wiz-settings").inner_text()
-    assert p.locator("#wiz-vrr-action option").count() == 1
-    assert p.locator("#wiz-vrr-action").input_value() == "off"
+    assert p.locator("#wiz-vrr-action option").count() == 2
+    assert p.locator("#wiz-vrr-action").input_value() == "expand"
+    assert not p.locator("#wiz-vrr-target-hdmi").is_checked()
+    p.locator("#wiz-vrr-action").select_option("off")
     assert p.locator("#wiz-vrr-min").is_hidden() and p.locator("#wiz-vrr-max").is_hidden()
     assert _review(model) == [{"type": "set_vrr_goal", "params": {"min_hz": 0, "max_hz": 0}}]
     summary = p.locator("#wiz-review .wiz-summary").inner_text()
@@ -163,7 +165,9 @@ def test_disable_hdmi_feature_without_numeric_range(display_page, feature):  # n
     assert "M Delta and FVA stay unchanged" in summary
     _commit(model)
     _launch(model, "fix-vrr-range")
-    assert p.locator("#wiz-next").is_hidden()
+    assert p.locator("#wiz-vrr-action option").count() == 1
+    assert p.locator("#wiz-vrr-action").input_value() == "expand"
+    assert p.locator("#wiz-next").is_visible()
     assert label not in p.locator("#wiz-settings").inner_text()
 
 
@@ -309,8 +313,10 @@ def test_depth_requires_dolby_consent_and_vrr_can_be_disabled(display_page):  # 
     assert _review(model) == [{"type": "set_vrr_goal", "params": {"min_hz": 0, "max_hz": 0}}]
     _commit(model)
     _launch(model, "fix-vrr-range")
-    assert p.locator("#wiz-next").is_hidden()
-    assert "no enabled" in p.locator("#wiz-settings").inner_text()
+    assert p.locator("#wiz-vrr-action option").count() == 1
+    assert p.locator("#wiz-vrr-action").input_value() == "expand"
+    assert p.locator("#wiz-next").is_visible()
+    assert "No variable refresh range is currently enabled" in p.locator("#wiz-settings").inner_text()
 
 
 def test_saved_displayid_vrr_checks_even_an_unchanged_maximum(display_page, lg_g4):  # noqa: F811
@@ -465,7 +471,7 @@ def test_late_response_cannot_reopen_or_commit_cancelled_session(display_page): 
     _launch(model, "fix-hdr")
     with p.expect_response("**/api/modify"):
         model.release()
-    assert p.locator("#wiz-title").inner_text() == "Edit static HDR metadata"
+    assert p.locator("#wiz-title").inner_text() == "HDR & colorimetry"
     assert p.locator("#wiz-review").is_hidden()
     assert not p.evaluate("EDIDWIZ.workspace.snapshot().data.review.changed")
     assert len(model.bodies("/api/modify")) == 1

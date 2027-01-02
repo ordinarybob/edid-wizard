@@ -5,7 +5,11 @@
     const byId = id => document.getElementById(id);
 
     const lastReadings = new Map();
+    const trialReadings = new Map();
+    const activeTrialConnectors = new Set();
     let activeConnector = null;
+    let activeOriginToken = null;
+    let renderedStripKey = "";
     let requestSeq = 0;
     let inFlight = null;
     let hardwareInFlight = false;
@@ -141,6 +145,10 @@
         "DRM colorspace": "Colorimetry metadata sent over the link; separate from chroma subsampling or RGB/YCbCr format.",
         "Framebuffer format": "Pixel layout of the GPU scanout buffer; may differ from the cable signal format.",
         "Advertised preferred mode": "The display's EDID preferred timing, which may differ from the mode currently active.",
+        "DisplayPort link": "Active DisplayPort lane count and per-lane link rate reported by DPCD or the driver.",
+        "DP FEC capable": "Whether the DisplayPort sink reports Forward Error Correction (FEC) capability.",
+        "DP DSC sink capable": "Whether the DisplayPort sink reports Display Stream Compression (DSC) capability.",
+        "DisplayPort MST": "Whether Multi-Stream Transport (MST) is active on this DisplayPort connection.",
     };
 
     function node(tag, text, className) {
@@ -292,6 +300,36 @@
         if (reading.preferred_mode) {
             entries.push(["Advertised preferred mode", String(reading.preferred_mode) + " (EDID preferred, not active)", ""]);
         }
+        if (reading.dp_lanes != null || reading.dp_rate) {
+            const dpParts = [];
+            if (reading.dp_lanes != null) dpParts.push(reading.dp_lanes + " lanes");
+            if (reading.dp_rate) dpParts.push(String(reading.dp_rate));
+            entries.push(["DisplayPort link", dpParts.join(" \u00b7 "), ""]);
+        }
+        if (reading.dp_fec_capable != null) {
+            const fecText = reading.dp_fec_capable === true
+                ? "Yes"
+                : reading.dp_fec_capable === false
+                    ? "No"
+                    : String(reading.dp_fec_capable);
+            entries.push(["DP FEC capable", fecText, ""]);
+        }
+        if (reading.dp_dsc_capable != null) {
+            const dscCapText = reading.dp_dsc_capable === true
+                ? "Yes"
+                : reading.dp_dsc_capable === false
+                    ? "No"
+                    : String(reading.dp_dsc_capable);
+            entries.push(["DP DSC sink capable", dscCapText, ""]);
+        }
+        if (reading.dp_mst != null) {
+            const mstText = reading.dp_mst === true
+                ? "Active"
+                : reading.dp_mst === false
+                    ? "Off"
+                    : String(reading.dp_mst);
+            entries.push(["DisplayPort MST", mstText, ""]);
+        }
         const list = node("dl", null, "signal-details-grid");
         for (const [label, value, valueTitle] of entries) {
             const item = node("div", null, "signal-detail-item");
@@ -324,6 +362,7 @@
         const strip = byId("signal-strip");
         const panel = byId("signal-details-panel");
         const summary = byId("signal-summary-text");
+        renderedStripKey = "";
         if (strip) strip.hidden = true;
         setDetailsExpanded(false);
         setHardwareButton(null);
@@ -339,6 +378,27 @@
             : (typeof ws.readyForDevice === "function" ? ws.readyForDevice() : false);
         const snap = ws.snapshot();
         return snap && bound ? snap.origin?.connector || null : null;
+    }
+
+    function tabConnectorForTrial() {
+        const bound = boundConnector();
+        if (bound) return bound;
+        const ws = api.workspace;
+        if (!ws || typeof ws.snapshot !== "function") return activeConnector;
+        const snap = ws.snapshot();
+        if (snap) return snap.origin?.connector || null;
+        if (typeof ws.readyReason === "function" && ws.readyReason() === "loading" && activeConnector) {
+            return activeConnector;
+        }
+        return null;
+    }
+
+    function readingRenderKey(connector, reading, prefix) {
+        try {
+            return JSON.stringify(["reading", connector || "", prefix || "", reading || null]);
+        } catch (_) {
+            return "";
+        }
     }
 
     async function fetchJson(path, options = {}) {
@@ -385,19 +445,30 @@
         return firstSentence.length > 96 ? firstSentence.slice(0, 95).trimEnd() + "\u2026" : firstSentence;
     }
 
-    function renderReading(reading) {
+    function renderReading(reading, connector = activeConnector) {
         const strip = byId("signal-strip");
         const summary = byId("signal-summary-text");
         const panel = byId("signal-details-panel");
         const baseSummary = reading.summary || "Not reported";
         const prefix = trialActive && !appliedDuringTrial ? "Pre-trial signal \u00b7 " : "";
+        const nextKey = readingRenderKey(connector, reading, prefix);
+        if (nextKey && nextKey === renderedStripKey && strip && !strip.hidden && panel && panel.childElementCount > 0) {
+            setHardwareButton(reading);
+            return false;
+        }
+        renderedStripKey = nextKey;
         if (summary) summary.textContent = prefix + baseSummary;
         if (panel) panel.replaceChildren(buildDetails(reading));
         setHardwareButton(reading);
         if (strip) strip.hidden = false;
+        return true;
     }
 
-    function renderUnavailable(message) {
+    function renderUnavailable(message, connector = activeConnector) {
+        if (connector && typeof connector === "string") {
+            lastReadings.delete(connector);
+        }
+        renderedStripKey = "";
         const strip = byId("signal-strip");
         const summary = byId("signal-summary-text");
         const panel = byId("signal-details-panel");
@@ -415,20 +486,47 @@
             return null;
         }
         const isTrial = Boolean(options?.trialActive);
+        const tabConnector = tabConnectorForTrial();
         if (isTrial) {
+            if (!tabConnector || tabConnector !== connector) {
+                return null;
+            }
             trialActive = true;
             appliedDuringTrial = true;
-        } else if (options && "trialActive" in options) {
-            appliedDuringTrial = false;
+            trialReadings.set(connector, reading);
+        } else {
+            if (api.workspace && typeof api.workspace.snapshot === "function" && tabConnector !== connector) {
+                return null;
+            }
+            if (options && "trialActive" in options) {
+                appliedDuringTrial = false;
+            }
+            lastReadings.set(connector, reading);
         }
         activeConnector = connector;
-        requestSeq++;
-        inFlight = null;
+        const prefix = trialActive && !appliedDuringTrial ? "Pre-trial signal \u00b7 " : "";
+        const strip = byId("signal-strip");
+        const panel = byId("signal-details-panel");
+        const nextKey = readingRenderKey(connector, reading, prefix);
+        const unchanged = Boolean(
+            nextKey && nextKey === renderedStripKey && strip && !strip.hidden && panel && panel.childElementCount > 0
+        );
+        if (inFlight || !unchanged) {
+            requestSeq++;
+            inFlight = null;
+        }
         const refreshBtn = byId("signal-refresh-btn");
         if (refreshBtn && !stopped) refreshBtn.disabled = false;
-        lastReadings.set(connector, reading);
-        renderReading(reading);
+        if (unchanged) {
+            setHardwareButton(reading);
+        } else {
+            renderReading(reading, connector);
+        }
         return reading;
+    }
+
+    function pushTrialSignal(connector, reading) {
+        return applyReading(connector, reading, {trialActive: true});
     }
 
     async function readHardwareDetails(connector) {
@@ -448,8 +546,13 @@
                 api.workspace?.notify?.("The server returned an unexpected hardware signal reading.", "error");
                 return null;
             }
-            lastReadings.set(target, reading);
-            renderReading(reading);
+            if (trialActive) {
+                trialReadings.set(target, reading);
+                appliedDuringTrial = true;
+            } else {
+                lastReadings.set(target, reading);
+            }
+            renderReading(reading, target);
             if (reading.debugfs_enriched === true) {
                 api.workspace?.notify?.("Hardware link details updated for " + target + ".");
             }
@@ -479,22 +582,26 @@
             return null;
         } finally {
             hardwareInFlight = false;
-            const current = lastReadings.get(activeConnector) || null;
+            const current = (trialActive && appliedDuringTrial ? trialReadings.get(activeConnector) : null) ||
+                lastReadings.get(activeConnector) || null;
             setHardwareButton(current);
         }
     }
 
-    function refresh(connector) {
+    function refresh(connector, options = {}) {
         if (stopped) return Promise.resolve(null);
+        const force = Boolean(options?.force);
+        const clearCached = Boolean(options?.clearCached);
         if (!connector || typeof connector !== "string") {
             activeConnector = null;
+            activeOriginToken = null;
             appliedDuringTrial = false;
             requestSeq++;
             inFlight = null;
             hideStrip();
             return Promise.resolve(null);
         }
-        if (inFlight && inFlight.connector === connector) {
+        if (!force && inFlight && inFlight.connector === connector) {
             return inFlight.promise;
         }
         const refreshBtn = byId("signal-refresh-btn");
@@ -503,7 +610,15 @@
         const panel = byId("signal-details-panel");
         const switching = connector !== activeConnector || Boolean(strip && strip.hidden);
         activeConnector = connector;
+        const snap = api.workspace?.snapshot?.() || null;
+        if (snap?.origin?.connector === connector && snap.origin?.token) {
+            activeOriginToken = snap.origin.token;
+        }
+        if (switching || clearCached) {
+            lastReadings.delete(connector);
+        }
         if (switching) {
+            renderedStripKey = "";
             appliedDuringTrial = false;
             if (summary) summary.textContent = "Checking active signal for " + connector + "\u2026";
             if (panel) panel.replaceChildren();
@@ -519,15 +634,15 @@
                 const reading = await fetchJson("/api/signal/" + encodeURIComponent(connector));
                 if (seq !== requestSeq || stopped) return null;
                 if (!reading || typeof reading !== "object") {
-                    renderUnavailable("The server returned an unexpected signal reading.");
+                    renderUnavailable("The server returned an unexpected signal reading.", connector);
                     return null;
                 }
                 lastReadings.set(connector, reading);
-                renderReading(reading);
+                renderReading(reading, connector);
                 return reading;
             } catch (error) {
                 if (seq !== requestSeq || stopped) return null;
-                renderUnavailable(error?.message);
+                renderUnavailable(error?.message, connector);
                 return null;
             } finally {
                 if (inFlight && inFlight.seq === seq) inFlight = null;
@@ -742,6 +857,9 @@
         stopSessionKeepalive();
         requestSeq++;
         inFlight = null;
+        renderedStripKey = "";
+        trialReadings.clear();
+        activeTrialConnectors.clear();
         document.removeEventListener("edid-workspace-change", onWorkspaceChange);
         document.removeEventListener("edid-trial-change", onTrialChange);
         document.removeEventListener("edid-capabilities-change", onCapabilitiesChange);
@@ -826,15 +944,19 @@
 
     function onWorkspaceChange() {
         if (stopped) return;
-        const snapConnector = api.workspace?.snapshot?.()?.origin?.connector || null;
+        const snap = api.workspace?.snapshot?.() || null;
+        const snapConnector = snap?.origin?.connector || null;
+        const originToken = snap?.origin?.token || null;
         if (snapConnector !== lastTrialConnector) lastTrialConnector = null;
         const connector = boundConnector();
         if (!connector) {
             if (snapConnector && snapConnector === activeConnector &&
-                (trialBusy || trialActive || lastTrialConnector === snapConnector)) {
+                (trialActive || lastTrialConnector === snapConnector ||
+                    (trialBusy && activeTrialConnectors.has(snapConnector)))) {
                 return;
             }
             activeConnector = null;
+            activeOriginToken = null;
             appliedDuringTrial = false;
             requestSeq++;
             inFlight = null;
@@ -842,7 +964,11 @@
             return;
         }
         if (connector !== activeConnector) {
-            refresh(connector);
+            activeOriginToken = originToken;
+            refresh(connector, {clearCached: true});
+        } else if (originToken && originToken !== activeOriginToken) {
+            activeOriginToken = originToken;
+            refresh(connector, {force: true, clearCached: true});
         }
     }
 
@@ -850,19 +976,32 @@
         if (stopped) return;
         const detail = event?.detail || {};
         const prevActive = trialActive;
+        const wasAppliedDuringTrial = appliedDuringTrial;
         trialBusy = Boolean(detail.busy);
         const hasExplicitActive = detail.active !== undefined || detail.unknown !== undefined;
-        trialActive = hasExplicitActive ? Boolean(detail.active) : trialBusy;
-        const snapConnector = api.workspace?.snapshot?.()?.origin?.connector || null;
-        const activeList = Array.isArray(detail.active_connectors) ? detail.active_connectors : [];
+        const anyTrialActive = hasExplicitActive ? Boolean(detail.active) : trialBusy;
+        const snap = api.workspace?.snapshot?.() || null;
+        const snapConnector = snap?.origin?.connector || null;
+        const hasActiveList = Array.isArray(detail.active_connectors);
+        const activeList = hasActiveList ? detail.active_connectors : [];
         const keptList = Array.isArray(detail.kept_connectors) ? detail.kept_connectors : [];
+        activeTrialConnectors.clear();
+        for (const name of activeList) {
+            if (typeof name === "string" && name) activeTrialConnectors.add(name);
+        }
         if (snapConnector && (activeList.includes(snapConnector) || keptList.includes(snapConnector))) {
             lastTrialConnector = snapConnector;
         } else if (snapConnector !== lastTrialConnector) {
             lastTrialConnector = null;
         }
-        if (!trialActive) appliedDuringTrial = false;
         const target = boundConnector() || snapConnector;
+        trialActive = Boolean(
+            anyTrialActive && target && (!hasActiveList || activeList.includes(target))
+        );
+        if (!trialActive) {
+            appliedDuringTrial = false;
+            trialReadings.clear();
+        }
         const pendingSignals = detail.pending_signals && typeof detail.pending_signals === "object"
             ? detail.pending_signals
             : null;
@@ -874,12 +1013,21 @@
         }
         if (prevActive !== trialActive && activeConnector) {
             const cached = lastReadings.get(activeConnector);
-            if (cached) renderReading(cached);
+            if (cached) {
+                renderReading(cached, activeConnector);
+            } else if (!trialActive && wasAppliedDuringTrial) {
+                renderedStripKey = "";
+                if (!trialBusy) {
+                    refresh(activeConnector);
+                    return;
+                }
+            }
         }
         if (trialBusy) return;
         const connector = boundConnector();
         if (connector && connector !== activeConnector) {
-            refresh(connector);
+            activeOriginToken = snap?.origin?.token || null;
+            refresh(connector, {clearCached: true});
         }
     }
 
@@ -934,8 +1082,16 @@
             refreshBtn.addEventListener("click", () => {
                 if (stopped) return;
                 const connector = activeConnector || boundConnector();
-                if (connector) refresh(connector);
+                if (connector) refresh(connector, {force: true, clearCached: true});
                 else hideStrip();
+            });
+        }
+
+        const diagnoseBtn = byId("signal-diagnose-btn");
+        if (diagnoseBtn) {
+            diagnoseBtn.addEventListener("click", () => {
+                if (stopped) return;
+                window.EDIDWIZ?.diagnose?.open?.();
             });
         }
 
@@ -961,6 +1117,12 @@
         document.addEventListener("edid-capabilities-change", onCapabilitiesChange);
         document.addEventListener("keydown", onDocumentKeydown);
         document.addEventListener("click", onDocumentClick);
+
+        const initialConnector = boundConnector();
+        if (initialConnector && initialConnector !== activeConnector) {
+            activeOriginToken = api.workspace?.snapshot?.()?.origin?.token || null;
+            refresh(initialConnector, {clearCached: true});
+        }
     }
 
     api.signal = Object.freeze({
@@ -969,6 +1131,7 @@
         getLast,
         renderTrialDiff,
         applyReading,
+        pushTrialSignal,
         isStopped: () => stopped,
     });
 

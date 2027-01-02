@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import shlex
 import stat
-from collections.abc import Sequence
+import threading
+import time
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from flask import Flask, Response, g, jsonify, render_template, request, session
 
 from .. import _extra_bootloaders, _immutable, _polkit, _signal, backup, editor, interchange, persist, system
+from .._diagnose import analyze_connector_bottlenecks
 from .._errors import PersistError, format_empty_edid_error
 from .._logging import get_logger
+from .._modeset import ModeTarget, validate_mode_target
 from .._naming import validate_connector
 from ..diff import compare_documents
 from ..format import hex_dump
@@ -746,13 +752,141 @@ def _empty_edid_message(connector: str) -> str:
     return format_empty_edid_error(connector, connected=connected)
 
 
+_HARDWARE_SIGNAL_CACHE_TTL = 60.0
+_LIVE_SIGNAL_CACHE_TTL = 3.0
+_MAX_SIGNAL_CACHE_ENTRIES = 32
+_CacheValue = TypeVar("_CacheValue")
+
+
+class _SignalCache:
+    """Thread-safe, bounded per-app caches for privileged and short-TTL live signal telemetry."""
+
+    def __init__(
+        self,
+        *,
+        hardware_ttl: float | None = None,
+        live_ttl: float | None = None,
+        max_entries: int = _MAX_SIGNAL_CACHE_ENTRIES,
+    ) -> None:
+        self._hardware_ttl = hardware_ttl
+        self._live_ttl = live_ttl
+        self._max_entries = max(1, max_entries)
+        self._lock = threading.Lock()
+        self._hardware: dict[tuple[str, str], tuple[float, _signal.SignalReading]] = {}
+        self._live: dict[tuple[str, str], tuple[float, tuple[_signal.SignalReading, object]]] = {}
+
+    def _effective_hardware_ttl(self) -> float:
+        return _HARDWARE_SIGNAL_CACHE_TTL if self._hardware_ttl is None else self._hardware_ttl
+
+    def _effective_live_ttl(self) -> float:
+        return _LIVE_SIGNAL_CACHE_TTL if self._live_ttl is None else self._live_ttl
+
+    @staticmethod
+    def _is_fresh(now: float, stored_at: float, ttl: float) -> bool:
+        return 0.0 <= now - stored_at < ttl
+
+    def _prune_locked(
+        self,
+        store: dict[tuple[str, str], tuple[float, _CacheValue]],
+        now: float,
+        ttl: float,
+    ) -> None:
+        expired = [key for key, (stored_at, _) in store.items() if not self._is_fresh(now, stored_at, ttl)]
+        for key in expired:
+            del store[key]
+
+    def _put_bounded_locked(
+        self,
+        store: dict[tuple[str, str], tuple[float, _CacheValue]],
+        key: tuple[str, str],
+        value: _CacheValue,
+        now: float,
+        ttl: float,
+    ) -> None:
+        self._prune_locked(store, now, ttl)
+        store.pop(key, None)
+        while len(store) >= self._max_entries:
+            del store[next(iter(store))]
+        store[key] = (now, value)
+
+    @staticmethod
+    def _evict_connectors_locked(
+        store: dict[tuple[str, str], _CacheValue],
+        targets: set[str],
+    ) -> None:
+        stale = [key for key in store if key[1] in targets]
+        for key in stale:
+            del store[key]
+
+    def get_hardware(self, user: str, connector: str) -> _signal.SignalReading | None:
+        key = (user, connector)
+        now = time.monotonic()
+        ttl = self._effective_hardware_ttl()
+        with self._lock:
+            entry = self._hardware.get(key)
+            if entry is None:
+                return None
+            stored_at, reading = entry
+            if not self._is_fresh(now, stored_at, ttl) or reading.debugfs_access_limited:
+                self._hardware.pop(key, None)
+                return None
+            return reading
+
+    def put_hardware(self, user: str, connector: str, reading: _signal.SignalReading) -> None:
+        if reading.debugfs_access_limited:
+            return
+        key = (user, connector)
+        now = time.monotonic()
+        ttl = self._effective_hardware_ttl()
+        with self._lock:
+            self._put_bounded_locked(self._hardware, key, reading, now, ttl)
+            self._live.pop(key, None)
+
+    def get_live(self, user: str, connector: str, reader: object) -> _signal.SignalReading | None:
+        key = (user, connector)
+        now = time.monotonic()
+        ttl = self._effective_live_ttl()
+        with self._lock:
+            entry = self._live.get(key)
+            if entry is None:
+                return None
+            stored_at, (reading, cached_reader) = entry
+            if cached_reader is not reader or not self._is_fresh(now, stored_at, ttl):
+                self._live.pop(key, None)
+                return None
+            return reading
+
+    def put_live(self, user: str, connector: str, reading: _signal.SignalReading, reader: object) -> None:
+        key = (user, connector)
+        now = time.monotonic()
+        ttl = self._effective_live_ttl()
+        with self._lock:
+            self._put_bounded_locked(self._live, key, (reading, reader), now, ttl)
+
+    def invalidate_session(self, user: str, connector: str) -> None:
+        key = (user, connector)
+        with self._lock:
+            self._hardware.pop(key, None)
+            self._live.pop(key, None)
+
+    def invalidate_connectors(self, connectors: Iterable[str]) -> None:
+        targets = set(connectors)
+        if not targets:
+            return
+        with self._lock:
+            self._evict_connectors_locked(self._hardware, targets)
+            self._evict_connectors_locked(self._live, targets)
+
+
 def create_app() -> Flask:
     """Create a new authenticated editor with its own review and trial state."""
     app = Flask(__name__)
     protect(app)
     reviews = Reviews()
     trials = Trials()
+    signal_cache = _SignalCache()
     app.extensions["edid_wizard_trials"] = trials
+    app.extensions["edid_wizard_signal_cache"] = signal_cache
     register_persistence(app, reviews, trials)
 
     def document(
@@ -892,14 +1026,41 @@ def create_app() -> Flask:
         validate_connector(connector)
         return jsonify(_signal.read_live_signal(connector).to_dict())
 
+    def _diagnose_signal(
+        user: str,
+        connector: str,
+        *,
+        refresh: bool = False,
+    ) -> _signal.SignalReading | None:
+        if refresh:
+            signal_cache.invalidate_session(user, connector)
+        else:
+            cached_hw = signal_cache.get_hardware(user, connector)
+            if cached_hw is not None:
+                return cached_hw
+            reader = _signal.read_live_signal
+            cached_live = signal_cache.get_live(user, connector, reader)
+            if cached_live is not None:
+                return cached_live
+        reader = _signal.read_live_signal
+        try:
+            sig = reader(connector)
+        except Exception:
+            return None
+        signal_cache.put_live(user, connector, sig, reader)
+        return sig
+
     @app.post("/api/signal/<connector>/hardware")
     def api_signal_hardware(connector: str) -> tuple[Response, int]:
         validate_connector(connector)
         if request.content_length or request.get_data():
             body()
+        user = owner()
         reading = _signal.read_live_signal(connector)
         is_root = bool(hasattr(os, "geteuid") and os.geteuid() == 0)
         if reading.debugfs_enriched or is_root:
+            if not reading.debugfs_access_limited:
+                signal_cache.put_hardware(user, connector, reading)
             return jsonify(reading.to_dict()), 200
         if use_polkit():
             helper_data = _polkit.invoke_signal_helper(connector)
@@ -913,6 +1074,10 @@ def create_app() -> Flask:
                 ) from exc
             local_reading = read_local_compositor_signal(connector) or reading
             merged = merge_signal_readings_safe(root_reading, local_reading)
+            if not root_reading.debugfs_access_limited and merged.debugfs_access_limited:
+                merged = replace(merged, debugfs_access_limited=False)
+            if not merged.debugfs_access_limited:
+                signal_cache.put_hardware(user, connector, merged)
             return jsonify(merged.to_dict()), 200
         cmd = f"sudo {admin_cli()} status {connector}"
         g.needs_sudo = True
@@ -926,6 +1091,79 @@ def create_app() -> Flask:
             request_id=getattr(g, "request_id", None),
             **remediation,
         ), 403
+
+    @app.post("/api/diagnose")
+    def api_diagnose() -> tuple[Response, int]:
+        data = body(
+            "edid_hex",
+            optional=(
+                "connector",
+                "target_width",
+                "target_height",
+                "target_hz",
+                "target_bpc",
+                "refresh_signal",
+            ),
+        )
+        edid = parse_edid(hex_data(data, "edid_hex"))
+        raw_connector = data.get("connector")
+        connector: str | None = None
+        if raw_connector is not None:
+            if not isinstance(raw_connector, str):
+                raise ValueError("connector must be a string")
+            validate_connector(raw_connector)
+            connector = raw_connector
+
+        def _opt_dim(name: str) -> int | None:
+            value = data.get(name)
+            if value is None:
+                return None
+            if type(value) is not int or not 1 <= value <= 16384:
+                raise ValueError(f"{name} must be an integer from 1 through 16384")
+            return int(value)
+
+        target_width = _opt_dim("target_width")
+        target_height = _opt_dim("target_height")
+        raw_hz = data.get("target_hz")
+        target_hz: float | None = None
+        if raw_hz is not None:
+            if type(raw_hz) not in (int, float):
+                raise ValueError("target_hz must be a finite number from 1 through 1000")
+            try:
+                hz_val = float(raw_hz)
+            except OverflowError as exc:
+                raise ValueError("target_hz must be a finite number from 1 through 1000") from exc
+            if not math.isfinite(hz_val) or not 1.0 <= hz_val <= 1000.0:
+                raise ValueError("target_hz must be a finite number from 1 through 1000")
+            target_hz = hz_val
+        provided_targets = (target_width is not None, target_height is not None, target_hz is not None)
+        if any(provided_targets) and not all(provided_targets):
+            raise ValueError("Provide target_width, target_height, and target_hz together, or omit all three.")
+        raw_bpc = data.get("target_bpc")
+        target_bpc = 8
+        if raw_bpc is not None:
+            if type(raw_bpc) is not int or raw_bpc not in (8, 10, 12):
+                raise ValueError("target_bpc must be one of 8, 10, or 12")
+            target_bpc = int(raw_bpc)
+        refresh_signal = flag(data, "refresh_signal")
+
+        sig = _diagnose_signal(owner(), connector, refresh=refresh_signal) if connector is not None else None
+        kernel_modes = (
+            sig.kernel_modes
+            if sig is not None and (sig.kernel_modes or sig.kernel_modes_present)
+            else None
+        )
+        report = analyze_connector_bottlenecks(
+            edid,
+            connector=connector,
+            signal=sig,
+            kernel_modes=kernel_modes,
+            target_width=target_width,
+            target_height=target_height,
+            target_hz=target_hz,
+            target_bpc=target_bpc,
+        )
+        return jsonify(report.to_dict()), 200
 
     @app.get("/api/capabilities")
     def api_capabilities() -> Response:
@@ -1448,44 +1686,58 @@ def create_app() -> Flask:
                         headers={"Content-Disposition": f"attachment; filename={filename}"})
 
     def start_trial(
-        entries: list[dict[str, Any]], timeout: int, *, allow_experimental: bool = False,
+        entries: list[dict[str, Any]],
+        timeout: int,
+        *,
+        allow_experimental: bool = False,
+        target_mode: ModeTarget | None = None,
     ) -> tuple[Response, int]:
         if type(timeout) is not int or not 1 <= timeout <= 120:
             raise ValueError("timeout_seconds must be an integer from 1 through 120")
-        edits = (
-            reviews.device_edits(entries, allow_experimental=True)
-            if allow_experimental
-            else reviews.device_edits(entries)
-        )
+        edits = reviews.device_edits(entries, allow_experimental=allow_experimental)
         via_polkit = privilege_or_polkit("write_trial" if len(edits) == 1 else "write_group_trial")
-        trial_kw: dict[str, Any] = {"allow_experimental": True} if allow_experimental else {}
         trial = trials.start(
             owner(),
             edits,
             timeout,
             authorize=lambda: reviews.check_many(entries, consume=True),
             via_polkit=via_polkit,
-            **trial_kw,
+            allow_experimental=allow_experimental,
+            target_mode=target_mode,
         )
-        return _trial_response(trial, wait=True)
+        signal_cache.invalidate_connectors(trial.connectors)
+        try:
+            return _trial_response(trial, wait=True)
+        finally:
+            signal_cache.invalidate_connectors(trial.connectors)
 
     @app.post("/api/write")
     def api_write() -> tuple[Response, int]:
-        data = body(*DELIVERY, "connector", "confirm", optional=("timeout_seconds", "allow_experimental"))
+        data = body(
+            *DELIVERY,
+            "connector",
+            "confirm",
+            optional=("timeout_seconds", "allow_experimental", "target_mode"),
+        )
         confirmed(data)
-        if flag(data, "allow_experimental"):
-            return start_trial([data], data.get("timeout_seconds", 15), allow_experimental=True)
-        return start_trial([data], data.get("timeout_seconds", 15))
+        raw_target_mode = data.get("target_mode")
+        target_mode = validate_mode_target(raw_target_mode) if raw_target_mode is not None else None
+        return start_trial(
+            [data],
+            data.get("timeout_seconds", 15),
+            allow_experimental=flag(data, "allow_experimental"),
+            target_mode=target_mode,
+        )
 
     @app.post("/api/write-group")
     def api_write_group() -> tuple[Response, int]:
         data = body("displays", "confirm", optional=("timeout_seconds", "allow_experimental"))
         confirmed(data)
-        if flag(data, "allow_experimental"):
-            return start_trial(
-                group_entries(data["displays"]), data.get("timeout_seconds", 30), allow_experimental=True,
-            )
-        return start_trial(group_entries(data["displays"]), data.get("timeout_seconds", 30))
+        return start_trial(
+            group_entries(data["displays"]),
+            data.get("timeout_seconds", 30),
+            allow_experimental=flag(data, "allow_experimental"),
+        )
 
     @app.get("/api/trials")
     def api_trials() -> Response:
@@ -1495,28 +1747,45 @@ def create_app() -> Flask:
     def api_trial_recovery() -> Response:
         data = body("trial_id", "connector", "action", optional=("dry_run", "confirm", "review_sha256"))
         validate_connector(data["connector"])
+        connector = str(data["connector"])
         if not isinstance(data["trial_id"], str) or data["action"] not in ("restore", "bypass"):
             raise ValueError("Specify the trial and choose restore or bypass")
         supplied = data.get("review_sha256")
         if flag(data, "dry_run"):
             if "confirm" in data or "review_sha256" in data:
                 raise ValueError("Review recovery separately before confirming")
-        else:
-            confirmed(data)
-            if not isinstance(supplied, str) or len(supplied) != 64:
-                raise ValueError("Supply the recovery review_sha256 from the preview")
-        return jsonify(trials.recover(owner(), data["trial_id"], data["connector"], data["action"], reviews, supplied))
+            return jsonify(trials.recover(owner(), data["trial_id"], connector, data["action"], reviews, supplied))
+        confirmed(data)
+        if not isinstance(supplied, str) or len(supplied) != 64:
+            raise ValueError("Supply the recovery review_sha256 from the preview")
+        try:
+            return jsonify(trials.recover(owner(), data["trial_id"], connector, data["action"], reviews, supplied))
+        finally:
+            signal_cache.invalidate_connectors((connector,))
 
     @app.post("/api/trial")
     def api_trial() -> tuple[Response, int]:
         data = body("trial_id", "decision", optional=("shortcut",))
-        if not isinstance(data["trial_id"], str) or data["decision"] not in ("keep", "undo", "status", "observe"):
-            raise ValueError("Specify the trial_id and a decision of keep, undo, status or observe")
+        allowed = ("keep", "undo", "status", "observe", "refresh_signal")
+        if not isinstance(data["trial_id"], str) or data["decision"] not in allowed:
+            raise ValueError(
+                "Specify the trial_id and a decision of keep, undo, status, observe or refresh_signal"
+            )
+        user = owner()
+        decision = str(data["decision"])
         if "shortcut" in data:
-            if data["shortcut"] != "F8" or data["decision"] != "undo":
+            if data["shortcut"] != "F8" or decision != "undo":
                 raise ValueError("F8 can only undo a pending trial")
-            return _trial_response(trials.undo_shortcut(owner(), data["trial_id"]))
-        return _trial_response(trials.lookup(owner(), data["trial_id"]), data["decision"])
+            trial = trials.undo_shortcut(user, data["trial_id"])
+            signal_cache.invalidate_connectors(trial.connectors)
+            return _trial_response(trial)
+        trial = trials.lookup(user, data["trial_id"])
+        if decision in ("keep", "undo"):
+            try:
+                return _trial_response(trial, decision)
+            finally:
+                signal_cache.invalidate_connectors(trial.connectors)
+        return _trial_response(trial, decision)
 
     return app
 

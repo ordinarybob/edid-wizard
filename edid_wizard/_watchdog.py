@@ -9,10 +9,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,8 +23,10 @@ from ._quarantine import record_quarantine
 from ._relight import (
     PreTrialDisplayState,
     deserialize_pre_trial_state,
+    merge_mode_switch_entries,
     recover_display_output,
     serialize_pre_trial_state,
+    validate_mode_switch_entry,
 )
 
 if TYPE_CHECKING:
@@ -80,17 +83,20 @@ class TrialWatchdogHandle:
     state_path: Path | None = None
     ready_path: Path | None = None
     payload: dict[str, Any] | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     def _finish(self, final_state: str) -> None:
-        if not self.active or self.state_path is None or self.payload is None:
-            return
-        updated = {**self.payload, "state": final_state}
-        with suppress(OSError):
-            _write_state(self.state_path, updated)
-        if self.ready_path is not None:
+        with self._lock:
+            if not self.active or self.state_path is None or self.payload is None:
+                return
+            updated = {**self.payload, "state": final_state}
             with suppress(OSError):
-                self.ready_path.unlink(missing_ok=True)
-        self.active = False
+                _write_state(self.state_path, updated)
+            if self.ready_path is not None:
+                with suppress(OSError):
+                    self.ready_path.unlink(missing_ok=True)
+            self.payload = updated
+            self.active = False
 
     def commit(self) -> None:
         """Mark the trial kept so the watchdog exits without rolling back."""
@@ -101,7 +107,94 @@ class TrialWatchdogHandle:
         self._finish("reverted")
 
 
+def record_watchdog_mode_switch(
+    handle: TrialWatchdogHandle | None,
+    entry: Mapping[str, Any],
+) -> bool:
+    """Atomically persist a validated compositor mode switch into the active watchdog state file."""
+    if handle is None:
+        return False
+    validated = validate_mode_switch_entry(entry)
+    if validated is None:
+        return False
+    with handle._lock:
+        if not handle.active or handle.state_path is None or handle.payload is None:
+            return False
+        raw_pre = handle.payload.get("pre_trial_state")
+        if isinstance(raw_pre, Mapping):
+            pre_dict: dict[str, Any] = dict(raw_pre)
+        else:
+            pre_dict = {
+                "kms": {},
+                "layout_files": {},
+                "layout_meta": {},
+                "layout_dirs": [],
+                "captured_at": time.time(),
+                "session_context": None,
+                "mode_switches": [],
+            }
+        raw_existing = pre_dict.get("mode_switches")
+        existing: list[Mapping[str, Any]] = (
+            [item for item in raw_existing if isinstance(item, Mapping)]
+            if isinstance(raw_existing, list)
+            else []
+        )
+        merged = merge_mode_switch_entries(existing, validated)
+        if merged is None:
+            return False
+        pre_dict["mode_switches"] = list(merged)
+        updated_payload = {**handle.payload, "pre_trial_state": pre_dict}
+        try:
+            _write_state(handle.state_path, updated_payload)
+        except OSError as exc:
+            logger.warning("Failed to persist watchdog mode-switch state: %s", exc)
+            return False
+        handle.payload = updated_payload
+        return True
+
+
+def clear_watchdog_mode_switch(
+    handle: TrialWatchdogHandle | None,
+    connector: str,
+) -> bool:
+    """Atomically remove any recorded mode-switch rollback entry for connector from watchdog state."""
+    if handle is None or not isinstance(connector, str) or not connector:
+        return False
+    with handle._lock:
+        if not handle.active or handle.state_path is None or handle.payload is None:
+            return False
+        raw_pre = handle.payload.get("pre_trial_state")
+        if not isinstance(raw_pre, Mapping):
+            return False
+        raw_existing = raw_pre.get("mode_switches")
+        if not isinstance(raw_existing, list) or not raw_existing:
+            return False
+        remaining = [
+            item for item in raw_existing
+            if isinstance(item, Mapping) and item.get("connector") != connector
+        ]
+        if len(remaining) == len(raw_existing):
+            return False
+        pre_dict: dict[str, Any] = dict(raw_pre)
+        pre_dict["mode_switches"] = remaining
+        updated_payload = {**handle.payload, "pre_trial_state": pre_dict}
+        try:
+            _write_state(handle.state_path, updated_payload)
+        except OSError as exc:
+            logger.warning("Failed to clear watchdog mode-switch state: %s", exc)
+            return False
+        handle.payload = updated_payload
+        return True
+
+
 Launcher = Callable[[Path, str, bool], None]
+
+
+def _which_trusted(name: str, trusted_path: str) -> str | None:
+    try:
+        return shutil.which(name, path=trusted_path)
+    except TypeError:
+        return shutil.which(name)
 
 
 def _default_launcher(state_path: Path, trial_id: str, use_systemd: bool) -> None:
@@ -118,7 +211,7 @@ def _default_launcher(state_path: Path, trial_id: str, use_systemd: bool) -> Non
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     if use_systemd:
-        systemd_run = shutil.which("systemd-run")
+        systemd_run = _which_trusted("systemd-run", env["PATH"])
         if systemd_run is not None:
             try:
                 res = subprocess.run(
@@ -157,13 +250,16 @@ def _default_launcher(state_path: Path, trial_id: str, use_systemd: bool) -> Non
                         trial_id,
                         _SYSTEMD_READY_WAIT,
                     )
-                    with suppress(OSError, subprocess.SubprocessError):
-                        subprocess.run(
-                            ["systemctl", "stop", f"edid-wizard-watchdog-{trial_id}"],
-                            capture_output=True,
-                            timeout=5.0,
-                            check=False,
-                        )
+                    systemctl = _which_trusted("systemctl", env["PATH"])
+                    if systemctl is not None:
+                        with suppress(OSError, subprocess.SubprocessError):
+                            subprocess.run(
+                                [systemctl, "stop", f"edid-wizard-watchdog-{trial_id}"],
+                                capture_output=True,
+                                env=env,
+                                timeout=5.0,
+                                check=False,
+                            )
                 else:
                     stderr_raw: Any = res.stderr
                     if isinstance(stderr_raw, bytes):

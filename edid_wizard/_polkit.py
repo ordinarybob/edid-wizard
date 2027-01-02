@@ -13,8 +13,10 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from types import TracebackType
@@ -43,6 +45,7 @@ from ._polkit_contract import (
     PolkitResponse,
     PolkitScope,
     PolkitStatus,
+    validate_record_mode_switch_command,
 )
 from .persist._state import _trusted_paths, boot_python, checked_path
 
@@ -1272,6 +1275,10 @@ def invoke_reset_all_helper(
     )
 
 
+class _SessionWakeupAbort(Exception):
+    """Internal control-flow signal raised when begin_decide() or close() preempts _pump_line()."""
+
+
 class PolkitLiveTrialSession:
     """Interactive pkexec session keeping a single root helper alive across a timed display trial."""
 
@@ -1283,18 +1290,120 @@ class PolkitLiveTrialSession:
         start_timeout: float = 120.0,
         decide_timeout: float = 60.0,
         close_timeout: float = 15.0,
+        on_helper_exit: Callable[[], None] | None = None,
     ) -> None:
         self._helper_path = helper_path
         self._pkexec_path = pkexec_path
         self._start_timeout = _validate_timeout(start_timeout)
         self._decide_timeout = _validate_timeout(decide_timeout)
         self._close_timeout = _validate_timeout(close_timeout)
+        self._on_helper_exit = on_helper_exit
         self._proc: subprocess.Popen[bytes] | None = None
         self._stdout_buf = bytearray()
+        self._write_buf = bytearray()
+        self._unread_lines: list[str] = []
         self._pending = False
+        self._refresh_disabled = False
+        self._deciding = False
+        self._closing = False
+        self._helper_exited = False
         self._started = False
+        self._refresh_req_seq = 0
         self._auth_prompt_may_be_open = False
         self._helper_path_resolved: str | None = None
+        self._io_lock = threading.RLock()
+        self._wakeup_lock = threading.Lock()
+        self._wakeup_r: int | None = None
+        self._wakeup_w: int | None = None
+
+    @property
+    def refresh_supported(self) -> bool:
+        """Return True while live signal refreshes remain permitted on this session."""
+        return (
+            self._pending
+            and not self._deciding
+            and not self._refresh_disabled
+            and not self._helper_exited
+            and not self._closing
+        )
+
+    @property
+    def helper_exited(self) -> bool:
+        """Return True once EOF or an early terminal event from the helper was observed."""
+        return self._helper_exited
+
+    def set_exit_callback(self, callback: Callable[[], None] | None) -> None:
+        """Register or clear a callback invoked once if the helper exits early during polling."""
+        self._on_helper_exit = callback
+
+    def _fire_exit_callback(self) -> None:
+        callback = self._on_helper_exit
+        if callback is not None:
+            with suppress(Exception):
+                callback()
+
+    def _ensure_wakeup_pipe_locked(self) -> int | None:
+        if os.name != "posix" or self._closing:
+            return None
+        with self._wakeup_lock:
+            if self._wakeup_r is not None:
+                return self._wakeup_r
+            try:
+                r_fd, w_fd = os.pipe()
+            except OSError:
+                return None
+            try:
+                os.set_blocking(r_fd, False)
+                os.set_blocking(w_fd, False)
+            except OSError:
+                with suppress(OSError):
+                    os.close(r_fd)
+                with suppress(OSError):
+                    os.close(w_fd)
+                return None
+            self._wakeup_r = r_fd
+            self._wakeup_w = w_fd
+            return r_fd
+
+    def _signal_wakeup(self) -> None:
+        with self._wakeup_lock:
+            w_fd = self._wakeup_w
+            if w_fd is not None:
+                with suppress(OSError):
+                    os.write(w_fd, b"\x01")
+
+    def _drain_wakeup_locked(self) -> None:
+        with self._wakeup_lock:
+            r_fd = self._wakeup_r
+        if r_fd is None:
+            return
+        while True:
+            try:
+                chunk = os.read(r_fd, 64)
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+
+    def _close_wakeup_pipes_locked(self) -> None:
+        with self._wakeup_lock:
+            r_fd, w_fd = self._wakeup_r, self._wakeup_w
+            self._wakeup_r = None
+            self._wakeup_w = None
+            if r_fd is not None:
+                with suppress(OSError):
+                    os.close(r_fd)
+            if w_fd is not None:
+                with suppress(OSError):
+                    os.close(w_fd)
+
+    def begin_decide(self) -> None:
+        """Disable live refreshes and preempt any blocked poll before acquiring _io_lock."""
+        self._deciding = True
+        self._refresh_disabled = True
+        self._signal_wakeup()
 
     def __enter__(self) -> PolkitLiveTrialSession:
         return self
@@ -1316,6 +1425,11 @@ class PolkitLiveTrialSession:
             return None
         return fd if isinstance(fd, int) else None
 
+    def _rollback_unsent_command_locked(self, prior_len: int, bytes_written: int) -> None:
+        if bytes_written <= prior_len:
+            keep_len = prior_len - bytes_written
+            del self._write_buf[keep_len:]
+
     def _pump_line(
         self,
         write_buf: bytearray,
@@ -1323,7 +1437,13 @@ class PolkitLiveTrialSession:
         deadline: float,
         close_stdin_after_write: bool,
         timeout_message: str,
+        abort_on_deciding: bool = False,
+        written_ref: list[int] | None = None,
     ) -> str | None:
+        if self._closing or (abort_on_deciding and self._deciding):
+            raise _SessionWakeupAbort()
+        if self._unread_lines:
+            return self._unread_lines.pop(0)
         proc = self._proc
         if proc is None or proc.stdout is None:
             return None
@@ -1334,14 +1454,27 @@ class PolkitLiveTrialSession:
 
         if stdout_fd is None:
             if write_buf and stdin_stream is not None and not stdin_stream.closed:
+                payload = bytes(write_buf)
                 with suppress(BrokenPipeError, OSError):
-                    stdin_stream.write(bytes(write_buf))
+                    stdin_stream.write(payload)
                     stdin_stream.flush()
+                    if written_ref is not None:
+                        written_ref[0] += len(payload)
                 write_buf.clear()
                 if close_stdin_after_write:
                     with suppress(OSError):
                         stdin_stream.close()
             raw_line: bytes | str = stdout_stream.readline(MAX_HELPER_REQUEST_BYTES + 1)
+            if self._closing or (abort_on_deciding and self._deciding):
+                if raw_line:
+                    text = (
+                        raw_line.decode("utf-8", errors="replace").strip()
+                        if isinstance(raw_line, bytes)
+                        else raw_line.strip()
+                    )
+                    if text:
+                        self._unread_lines.append(text)
+                raise _SessionWakeupAbort()
             if not raw_line:
                 return None
             if isinstance(raw_line, bytes):
@@ -1360,6 +1493,7 @@ class PolkitLiveTrialSession:
                 )
             return raw_line.strip()
 
+        wakeup_fd = self._ensure_wakeup_pipe_locked()
         orig_stdin_fd = stdin_fd
         stdin_was_blocking = False
         if stdin_fd is not None and write_buf:
@@ -1369,6 +1503,8 @@ class PolkitLiveTrialSession:
                     os.set_blocking(stdin_fd, False)
         try:
             while True:
+                if self._closing or (abort_on_deciding and self._deciding):
+                    raise _SessionWakeupAbort()
                 newline_idx = self._stdout_buf.find(b"\n")
                 if newline_idx != -1:
                     line_bytes = bytes(self._stdout_buf[:newline_idx])
@@ -1383,14 +1519,30 @@ class PolkitLiveTrialSession:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise PolkitHelperError(timeout_message, status_code=504, code="polkit_timeout")
+                r_watch = [stdout_fd, wakeup_fd] if wakeup_fd is not None else [stdout_fd]
                 wlist = [stdin_fd] if (stdin_fd is not None and write_buf) else []
-                rlist, ready_w, _ = select.select([stdout_fd], wlist, [], remaining)
+                try:
+                    rlist, ready_w, _ = select.select(r_watch, wlist, [], remaining)
+                except InterruptedError:
+                    continue
+                except (OSError, ValueError) as exc:
+                    if self._closing or (abort_on_deciding and self._deciding):
+                        raise _SessionWakeupAbort() from None
+                    raise PolkitHelperError(
+                        "Lost communication with the live Polkit helper.",
+                        status_code=502,
+                        code="polkit_protocol_error",
+                    ) from exc
                 if not rlist and not ready_w:
                     raise PolkitHelperError(timeout_message, status_code=504, code="polkit_timeout")
+                if wakeup_fd is not None and wakeup_fd in rlist:
+                    self._drain_wakeup_locked()
+                    if self._closing or (abort_on_deciding and self._deciding):
+                        raise _SessionWakeupAbort()
                 if ready_w and stdin_fd is not None and write_buf:
                     try:
                         written = os.write(stdin_fd, write_buf)
-                    except BlockingIOError:
+                    except (BlockingIOError, InterruptedError):
                         written = 0
                     except OSError:
                         write_buf.clear()
@@ -1398,15 +1550,17 @@ class PolkitLiveTrialSession:
                         written = 0
                     if written > 0:
                         del write_buf[:written]
+                        if written_ref is not None:
+                            written_ref[0] += written
                     if not write_buf and close_stdin_after_write:
                         if stdin_stream is not None and not stdin_stream.closed:
                             with suppress(OSError):
                                 stdin_stream.close()
                         stdin_fd = None
-                if rlist:
+                if stdout_fd in rlist:
                     try:
                         chunk = os.read(stdout_fd, 4096)
-                    except BlockingIOError:
+                    except (BlockingIOError, InterruptedError):
                         continue
                     except OSError as exc:
                         raise PolkitHelperError(
@@ -1432,20 +1586,82 @@ class PolkitLiveTrialSession:
                 with suppress(OSError):
                     os.set_blocking(orig_stdin_fd, True)
 
-    def _finish_and_check_exit(self, *, expect_zero: bool, after_pending: bool = False) -> int | None:
+    def _close_locked(self) -> tuple[subprocess.Popen[bytes] | None, bool]:
         proc = self._proc
+        self._proc = None
+        was_pending = self._pending
+        self._pending = False
+        self._closing = True
+        self._refresh_disabled = True
+        self._deciding = True
+        self._stdout_buf.clear()
+        self._write_buf.clear()
+        self._unread_lines.clear()
+        self._close_wakeup_pipes_locked()
+        if proc is not None:
+            # Close stdout/stderr before waiting so a full signal pipe cannot deadlock pkexec.
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None and not pipe.closed:
+                    with suppress(OSError):
+                        pipe.close()
+        return proc, was_pending
+
+    def _reap_proc(self, proc: subprocess.Popen[bytes] | None, *, was_pending: bool) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                wait_limit = self._close_timeout if was_pending else min(5.0, self._close_timeout)
+                try:
+                    proc.wait(timeout=wait_limit)
+                except subprocess.TimeoutExpired:
+                    kill_denied = False
+                    try:
+                        proc.terminate()
+                    except PermissionError:
+                        kill_denied = True
+                    except OSError:
+                        pass
+                    if not kill_denied:
+                        try:
+                            proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                proc.kill()
+                            except PermissionError:
+                                kill_denied = True
+                            except OSError:
+                                pass
+                            if not kill_denied:
+                                with suppress(subprocess.TimeoutExpired, OSError):
+                                    proc.wait(timeout=5.0)
+                    if kill_denied:
+                        self._auth_prompt_may_be_open = True
+        finally:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None and not pipe.closed:
+                    with suppress(OSError):
+                        pipe.close()
+
+    def _wait_and_check_exit(
+        self,
+        proc: subprocess.Popen[bytes] | None,
+        *,
+        was_pending: bool,
+        expect_zero: bool,
+        after_pending: bool = False,
+    ) -> int | None:
         if proc is None:
             return None
         try:
             returncode = proc.wait(timeout=min(5.0, self._close_timeout))
         except subprocess.TimeoutExpired:
-            self.close()
+            self._reap_proc(proc, was_pending=was_pending)
             raise PolkitHelperError(
                 "Live Polkit helper did not exit cleanly.",
                 status_code=504,
                 code="polkit_timeout",
             ) from None
-        self.close()
         if returncode in PKEXEC_CANCELLED_EXIT_CODES:
             if after_pending:
                 raise PolkitHelperError(
@@ -1508,78 +1724,104 @@ class PolkitLiveTrialSession:
         encoded = _encode_request(op, payload)
         pkexec = _resolve_pkexec(self._pkexec_path)
         helper = self._helper_path if self._helper_path is not None else str(default_libexec_dir() / LIVE_HELPER_NAME)
-        self._helper_path_resolved = helper
 
-        self._started = True
-        try:
-            self._proc = subprocess.Popen(
-                [pkexec, helper],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=0,
-            )
-        except OSError as exc:
-            self._proc = None
-            raise PolkitHelperError(
-                "Could not launch the live Polkit helper. "
-                "Verify pkexec and Polkit helpers (sudo edid-wizard install-polkit --dry-run), "
-                "or run the command with sudo in a terminal.",
-                status_code=503,
-                code="polkit_unavailable",
-                payload={"launched": False},
-            ) from exc
+        eof_proc: subprocess.Popen[bytes] | None = None
+        error_event: dict[str, Any] | None = None
+        finished_early_proc: subprocess.Popen[bytes] | None = None
+        proc_to_reap: subprocess.Popen[bytes] | None = None
+        was_pending = False
 
         try:
-            write_buf = bytearray(encoded)
-            deadline = time.monotonic() + self._start_timeout
-            while True:
-                line = self._pump_line(
-                    write_buf,
-                    deadline=deadline,
-                    close_stdin_after_write=False,
-                    timeout_message=(
-                        "Timed out waiting for authentication or for the live trial to apply. "
-                        "Cancel any open authentication prompt and check override-status before retrying."
-                    ),
-                )
-                if line is None:
-                    returncode = self._finish_and_check_exit(expect_zero=False)
-                    if returncode == 127:
-                        raise _auth_failed_error(helper, "")
+            with self._io_lock:
+                if self._started:
                     raise PolkitHelperError(
-                        f"Live Polkit helper exited before entering trial state (exit {returncode}). "
-                        "Check Polkit setup (sudo edid-wizard install-polkit --dry-run) and "
-                        "override-status before retrying.",
-                        status_code=500,
-                        code="polkit_helper_failed",
-                        payload={"exit_code": returncode},
+                        "This Polkit live trial session has already been started.",
+                        status_code=409,
+                        code="session_already_started",
                     )
-                if not line:
-                    continue
-                event = _parse_response_line(line)
-                if event.get("ok") is False:
-                    self.close()
-                    _raise_for_helper_error(event)
-                if event.get("ok") is True and event.get("event") == "pending":
-                    data = event.get("data")
-                    if not isinstance(data, dict):
-                        raise PolkitHelperError(
-                            "Live Polkit helper pending event is missing data.",
-                            status_code=502,
-                            code="polkit_protocol_error",
-                        )
-                    self._pending = True
-                    return data
-                if event.get("event") == "finished":
-                    self._finish_and_check_exit(expect_zero=False)
+                if self._closing:
                     raise PolkitHelperError(
-                        "Live Polkit helper finished before entering confirmation state.",
+                        "Polkit live trial session was closed before entering confirmation state.",
                         status_code=502,
                         code="polkit_protocol_error",
                     )
+                self._helper_path_resolved = helper
+                self._started = True
+                try:
+                    self._proc = subprocess.Popen(
+                        [pkexec, helper],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        bufsize=0,
+                    )
+                except OSError as exc:
+                    self._proc = None
+                    raise PolkitHelperError(
+                        "Could not launch the live Polkit helper. "
+                        "Verify pkexec and Polkit helpers (sudo edid-wizard install-polkit --dry-run), "
+                        "or run the command with sudo in a terminal.",
+                        status_code=503,
+                        code="polkit_unavailable",
+                        payload={"launched": False},
+                    ) from exc
+
+                self._ensure_wakeup_pipe_locked()
+                write_buf = bytearray(encoded)
+                deadline = time.monotonic() + self._start_timeout
+                try:
+                    while True:
+                        line = self._pump_line(
+                            write_buf,
+                            deadline=deadline,
+                            close_stdin_after_write=False,
+                            timeout_message=(
+                                "Timed out waiting for authentication or for the live trial to apply. "
+                                "Cancel any open authentication prompt and check override-status before retrying."
+                            ),
+                            abort_on_deciding=False,
+                        )
+                        if line is None:
+                            eof_proc, _ = self._close_locked()
+                            break
+                        if not line:
+                            continue
+                        event = _parse_response_line(line)
+                        if event.get("ok") is False:
+                            proc_to_reap, was_pending = self._close_locked()
+                            error_event = event
+                            break
+                        if event.get("ok") is True and event.get("event") == "pending":
+                            data = event.get("data")
+                            if not isinstance(data, dict):
+                                raise PolkitHelperError(
+                                    "Live Polkit helper pending event is missing data.",
+                                    status_code=502,
+                                    code="polkit_protocol_error",
+                                )
+                            if self._proc is None or self._closing:
+                                raise PolkitHelperError(
+                                    "Polkit live trial session was closed before entering confirmation state.",
+                                    status_code=502,
+                                    code="polkit_protocol_error",
+                                )
+                            self._pending = True
+                            return data
+                        if event.get("event") == "finished":
+                            finished_early_proc, _ = self._close_locked()
+                            break
+                except _SessionWakeupAbort:
+                    proc_to_reap, was_pending = self._close_locked()
+                    raise PolkitHelperError(
+                        "Polkit live trial session was closed before entering confirmation state.",
+                        status_code=502,
+                        code="polkit_protocol_error",
+                    ) from None
+                except BaseException:
+                    proc_to_reap, was_pending = self._close_locked()
+                    raise
         except PolkitHelperError as exc:
-            self.close()
+            self._reap_proc(proc_to_reap, was_pending=was_pending)
             if exc.code == "polkit_timeout" and self._auth_prompt_may_be_open:
                 raise PolkitHelperError(
                     str(exc),
@@ -1589,102 +1831,423 @@ class PolkitLiveTrialSession:
                 ) from exc
             raise
         except BaseException:
-            self.close()
+            self._reap_proc(proc_to_reap, was_pending=was_pending)
             raise
+
+        if error_event is not None:
+            self._reap_proc(proc_to_reap, was_pending=was_pending)
+            _raise_for_helper_error(error_event)
+        if finished_early_proc is not None:
+            self._wait_and_check_exit(finished_early_proc, was_pending=False, expect_zero=False)
+            raise PolkitHelperError(
+                "Live Polkit helper finished before entering confirmation state.",
+                status_code=502,
+                code="polkit_protocol_error",
+            )
+        returncode = self._wait_and_check_exit(eof_proc, was_pending=False, expect_zero=False)
+        if returncode == 127:
+            raise _auth_failed_error(helper, "")
+        raise PolkitHelperError(
+            f"Live Polkit helper exited before entering trial state (exit {returncode}). "
+            "Check Polkit setup (sudo edid-wizard install-polkit --dry-run) and "
+            "override-status before retrying.",
+            status_code=500,
+            code="polkit_helper_failed",
+            payload={"exit_code": returncode},
+        )
+
+    def refresh_signals(self, *, timeout: float = 5.0) -> dict[str, Any]:
+        """Request fresh live signal telemetry from the pending helper without extending the deadline."""
+        if self._deciding or self._refresh_disabled or self._helper_exited or self._closing:
+            return {}
+        limit = min(_validate_timeout(timeout), 15.0)
+        if not self._io_lock.acquire(blocking=False):
+            return {}
+        notify_exit = False
+        try:
+            if (
+                self._proc is None
+                or not self._pending
+                or self._deciding
+                or self._refresh_disabled
+                or self._helper_exited
+                or self._closing
+                or self._unread_lines
+            ):
+                return {}
+            self._refresh_req_seq += 1
+            req_id = self._refresh_req_seq
+            command_bytes = (
+                json.dumps({"command": "refresh_signal", "req_id": req_id}, separators=(",", ":")) + "\n"
+            ).encode("utf-8")
+            prior_len = len(self._write_buf)
+            self._write_buf.extend(command_bytes)
+            written_ref = [0]
+            deadline = time.monotonic() + limit
+            while True:
+                try:
+                    line = self._pump_line(
+                        self._write_buf,
+                        deadline=deadline,
+                        close_stdin_after_write=False,
+                        timeout_message="Timed out waiting for refreshed live signal telemetry.",
+                        abort_on_deciding=True,
+                        written_ref=written_ref,
+                    )
+                except _SessionWakeupAbort:
+                    self._rollback_unsent_command_locked(prior_len, written_ref[0])
+                    return {}
+                except PolkitHelperError as exc:
+                    self._rollback_unsent_command_locked(prior_len, written_ref[0])
+                    if exc.code != "polkit_timeout":
+                        self._refresh_disabled = True
+                        if exc.code == "polkit_protocol_error" and not self._helper_exited:
+                            self._helper_exited = True
+                            notify_exit = True
+                    return {}
+                except (OSError, ValueError):
+                    self._rollback_unsent_command_locked(prior_len, written_ref[0])
+                    self._refresh_disabled = True
+                    if not self._helper_exited:
+                        self._helper_exited = True
+                        notify_exit = True
+                    return {}
+                if line is None:
+                    self._refresh_disabled = True
+                    if not self._helper_exited:
+                        self._helper_exited = True
+                        notify_exit = True
+                    return {}
+                if not line:
+                    continue
+                try:
+                    event = _parse_response_line(line)
+                except PolkitHelperError:
+                    self._refresh_disabled = True
+                    self._unread_lines.append(line)
+                    if not self._helper_exited:
+                        self._helper_exited = True
+                        notify_exit = True
+                    return {}
+                event_name = event.get("event")
+                if event_name == "mode_switch_recorded":
+                    continue
+                if event_name == "finished" or event.get("ok") is False:
+                    self._refresh_disabled = True
+                    self._unread_lines.append(line)
+                    if not self._helper_exited:
+                        self._helper_exited = True
+                        notify_exit = True
+                    return {}
+                if event.get("ok") is True and event_name == "signal":
+                    data = event.get("data")
+                    if not isinstance(data, dict):
+                        return {}
+                    resp_req_id = data.get("req_id")
+                    if resp_req_id is not None and resp_req_id != req_id:
+                        continue
+                    signals = data.get("signals")
+                    return signals if isinstance(signals, dict) else {}
+        finally:
+            self._io_lock.release()
+            if notify_exit:
+                self._fire_exit_callback()
+
+    def record_mode_switch(
+        self,
+        connector: str,
+        mode_switch: Mapping[str, Any],
+        *,
+        timeout: float = 1.5,
+    ) -> bool:
+        """Persist validated mode-switch rollback metadata in the pending helper and watchdog."""
+        limit = min(_validate_timeout(timeout), 15.0)
+        if not isinstance(connector, str) or not isinstance(mode_switch, Mapping):
+            raise ValueError("record_mode_switch requires a connector string and mode_switch mapping.")
+        envelope = validate_record_mode_switch_command({
+            "command": "record_mode_switch",
+            "connector": connector,
+            "mode_switch": dict(mode_switch),
+        })
+        command_bytes = (json.dumps(envelope, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+        if self._deciding or self._helper_exited or self._closing:
+            return False
+        deadline = time.monotonic() + limit
+        if not self._io_lock.acquire(timeout=limit):
+            return False
+        notify_exit = False
+        try:
+            if (
+                self._proc is None
+                or not self._pending
+                or self._deciding
+                or self._helper_exited
+                or self._closing
+                or self._unread_lines
+                or time.monotonic() >= deadline
+            ):
+                return False
+            prior_len = len(self._write_buf)
+            self._write_buf.extend(command_bytes)
+            written_ref = [0]
+            while True:
+                try:
+                    line = self._pump_line(
+                        self._write_buf,
+                        deadline=deadline,
+                        close_stdin_after_write=False,
+                        timeout_message="Timed out waiting for mode switch registration.",
+                        abort_on_deciding=True,
+                        written_ref=written_ref,
+                    )
+                except _SessionWakeupAbort:
+                    self._rollback_unsent_command_locked(prior_len, written_ref[0])
+                    return False
+                except PolkitHelperError as exc:
+                    self._rollback_unsent_command_locked(prior_len, written_ref[0])
+                    if exc.code != "polkit_timeout":
+                        self._refresh_disabled = True
+                        if exc.code == "polkit_protocol_error" and not self._helper_exited:
+                            self._helper_exited = True
+                            notify_exit = True
+                    return False
+                except (OSError, ValueError):
+                    self._rollback_unsent_command_locked(prior_len, written_ref[0])
+                    self._refresh_disabled = True
+                    if not self._helper_exited:
+                        self._helper_exited = True
+                        notify_exit = True
+                    return False
+                if line is None:
+                    self._refresh_disabled = True
+                    if not self._helper_exited:
+                        self._helper_exited = True
+                        notify_exit = True
+                    return False
+                if not line:
+                    continue
+                try:
+                    event = _parse_response_line(line)
+                except PolkitHelperError:
+                    self._refresh_disabled = True
+                    self._unread_lines.append(line)
+                    if not self._helper_exited:
+                        self._helper_exited = True
+                        notify_exit = True
+                    return False
+                event_name = event.get("event")
+                if event_name == "mode_switch_recorded":
+                    return event.get("ok") is True
+                if event_name == "signal":
+                    continue
+                if event_name == "finished" or event.get("ok") is False:
+                    self._refresh_disabled = True
+                    self._unread_lines.append(line)
+                    if not self._helper_exited:
+                        self._helper_exited = True
+                        notify_exit = True
+                    return False
+        finally:
+            self._io_lock.release()
+            if notify_exit:
+                self._fire_exit_callback()
+
+    def clear_mode_switch(
+        self,
+        connector: str,
+        *,
+        timeout: float = 1.0,
+    ) -> bool:
+        """Clear pre-recorded mode-switch rollback metadata after a clean non-timeout switch failure."""
+        limit = min(_validate_timeout(timeout), 15.0)
+        if not isinstance(connector, str):
+            raise ValueError("clear_mode_switch requires a connector string.")
+        validate_connector(connector)
+        command_bytes = (
+            json.dumps({"command": "clear_mode_switch", "connector": connector}, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        if self._deciding or self._helper_exited or self._closing:
+            return False
+        deadline = time.monotonic() + limit
+        if not self._io_lock.acquire(timeout=limit):
+            return False
+        notify_exit = False
+        try:
+            if (
+                self._proc is None
+                or not self._pending
+                or self._deciding
+                or self._helper_exited
+                or self._closing
+                or self._unread_lines
+                or time.monotonic() >= deadline
+            ):
+                return False
+            prior_len = len(self._write_buf)
+            self._write_buf.extend(command_bytes)
+            written_ref = [0]
+            while True:
+                try:
+                    line = self._pump_line(
+                        self._write_buf,
+                        deadline=deadline,
+                        close_stdin_after_write=False,
+                        timeout_message="Timed out waiting for mode switch clear.",
+                        abort_on_deciding=True,
+                        written_ref=written_ref,
+                    )
+                except _SessionWakeupAbort:
+                    self._rollback_unsent_command_locked(prior_len, written_ref[0])
+                    return False
+                except PolkitHelperError as exc:
+                    self._rollback_unsent_command_locked(prior_len, written_ref[0])
+                    if exc.code != "polkit_timeout":
+                        self._refresh_disabled = True
+                        if exc.code == "polkit_protocol_error" and not self._helper_exited:
+                            self._helper_exited = True
+                            notify_exit = True
+                    return False
+                except (OSError, ValueError):
+                    self._rollback_unsent_command_locked(prior_len, written_ref[0])
+                    self._refresh_disabled = True
+                    if not self._helper_exited:
+                        self._helper_exited = True
+                        notify_exit = True
+                    return False
+                if line is None:
+                    self._refresh_disabled = True
+                    if not self._helper_exited:
+                        self._helper_exited = True
+                        notify_exit = True
+                    return False
+                if not line:
+                    continue
+                try:
+                    event = _parse_response_line(line)
+                except PolkitHelperError:
+                    self._refresh_disabled = True
+                    self._unread_lines.append(line)
+                    if not self._helper_exited:
+                        self._helper_exited = True
+                        notify_exit = True
+                    return False
+                event_name = event.get("event")
+                if event_name == "mode_switch_cleared":
+                    return event.get("ok") is True
+                if event_name == "signal":
+                    continue
+                if event_name == "finished" or event.get("ok") is False:
+                    self._refresh_disabled = True
+                    self._unread_lines.append(line)
+                    if not self._helper_exited:
+                        self._helper_exited = True
+                        notify_exit = True
+                    return False
+        finally:
+            self._io_lock.release()
+            if notify_exit:
+                self._fire_exit_callback()
 
     def decide(self, decision: Literal["keep", "undo"]) -> dict[str, Any]:
         """Send 'keep' or 'undo' to the pending helper and wait for final verification."""
         if decision not in ("keep", "undo"):
             raise ValueError(f"Decision must be 'keep' or 'undo', got {decision!r}")
-        if self._proc is None or not self._pending:
-            raise PolkitHelperError(
-                "No pending Polkit trial is awaiting a decision.",
-                status_code=409,
-                code="trial_not_pending",
-            )
-
         command_bytes = (json.dumps({"command": decision}, separators=(",", ":")) + "\n").encode("utf-8")
+        self.begin_decide()
+
+        finished_data: dict[str, Any] | None = None
+        error_event: dict[str, Any] | None = None
+        eof_reached = False
+        proc_to_reap: subprocess.Popen[bytes] | None = None
+        was_pending = False
+
         try:
-            write_buf = bytearray(command_bytes)
-            deadline = time.monotonic() + self._decide_timeout
-            while True:
-                line = self._pump_line(
-                    write_buf,
-                    deadline=deadline,
-                    close_stdin_after_write=True,
-                    timeout_message="Timed out waiting for the live trial decision to complete.",
-                )
-                if line is None:
-                    returncode = self._finish_and_check_exit(expect_zero=False, after_pending=True)
+            with self._io_lock:
+                if self._proc is None or not self._pending:
                     raise PolkitHelperError(
-                        f"Live Polkit helper exited without confirming outcome (exit {returncode}). "
-                        "Check override-status before retrying.",
-                        status_code=500,
-                        code="polkit_helper_failed",
-                        payload={"exit_code": returncode},
+                        "No pending Polkit trial is awaiting a decision.",
+                        status_code=409,
+                        code="trial_not_pending",
                     )
-                if not line:
-                    continue
-                event = _parse_response_line(line)
-                if event.get("ok") is False:
-                    self.close()
-                    _raise_for_helper_error(event)
-                if event.get("ok") is True and event.get("event") == "finished":
-                    data = event.get("data")
-                    if not isinstance(data, dict):
-                        raise PolkitHelperError(
-                            "Live Polkit helper finished event is missing data.",
-                            status_code=502,
-                            code="polkit_protocol_error",
+                if not self._closing:
+                    self._drain_wakeup_locked()
+                try:
+                    self._write_buf.extend(command_bytes)
+                    deadline = time.monotonic() + self._decide_timeout
+                    while True:
+                        line = self._pump_line(
+                            self._write_buf,
+                            deadline=deadline,
+                            close_stdin_after_write=True,
+                            timeout_message="Timed out waiting for the live trial decision to complete.",
+                            abort_on_deciding=False,
                         )
-                    self._finish_and_check_exit(expect_zero=True, after_pending=True)
-                    return data
-        finally:
-            self._pending = False
-            self.close()
+                        if line is None:
+                            eof_reached = True
+                            break
+                        if not line:
+                            continue
+                        event = _parse_response_line(line)
+                        event_name = event.get("event")
+                        if event_name in ("signal", "mode_switch_recorded"):
+                            continue
+                        if event.get("ok") is False:
+                            error_event = event
+                            break
+                        if event.get("ok") is True and event_name == "finished":
+                            data = event.get("data")
+                            if not isinstance(data, dict):
+                                raise PolkitHelperError(
+                                    "Live Polkit helper finished event is missing data.",
+                                    status_code=502,
+                                    code="polkit_protocol_error",
+                                )
+                            finished_data = data
+                            break
+                except _SessionWakeupAbort:
+                    raise PolkitHelperError(
+                        "Polkit live trial session was closed before the decision completed.",
+                        status_code=502,
+                        code="polkit_protocol_error",
+                    ) from None
+                finally:
+                    proc_to_reap, was_pending = self._close_locked()
+        except BaseException:
+            self._reap_proc(proc_to_reap, was_pending=was_pending)
+            raise
+
+        if error_event is not None:
+            self._reap_proc(proc_to_reap, was_pending=was_pending)
+            _raise_for_helper_error(error_event)
+        if eof_reached:
+            returncode = self._wait_and_check_exit(
+                proc_to_reap,
+                was_pending=was_pending,
+                expect_zero=False,
+                after_pending=True,
+            )
+            raise PolkitHelperError(
+                f"Live Polkit helper exited without confirming outcome (exit {returncode}). "
+                "Check override-status before retrying.",
+                status_code=500,
+                code="polkit_helper_failed",
+                payload={"exit_code": returncode},
+            )
+        assert finished_data is not None
+        self._wait_and_check_exit(
+            proc_to_reap,
+            was_pending=was_pending,
+            expect_zero=True,
+            after_pending=True,
+        )
+        return finished_data
 
     def close(self) -> None:
-        """Close stdin (triggering rollback if still pending) and reap the subprocess cleanly."""
-        proc = self._proc
-        self._proc = None
-        was_pending = self._pending
-        self._pending = False
-        self._stdout_buf.clear()
-        if proc is None:
-            return
-        if proc.stdin is not None and not proc.stdin.closed:
-            with suppress(OSError):
-                proc.stdin.close()
-        try:
-            if proc.poll() is None:
-                wait_limit = self._close_timeout if was_pending else min(5.0, self._close_timeout)
-                try:
-                    proc.wait(timeout=wait_limit)
-                except subprocess.TimeoutExpired:
-                    kill_denied = False
-                    try:
-                        proc.terminate()
-                    except PermissionError:
-                        kill_denied = True
-                    except OSError:
-                        pass
-                    if not kill_denied:
-                        try:
-                            proc.wait(timeout=5.0)
-                        except subprocess.TimeoutExpired:
-                            try:
-                                proc.kill()
-                            except PermissionError:
-                                kill_denied = True
-                            except OSError:
-                                pass
-                            if not kill_denied:
-                                with suppress(subprocess.TimeoutExpired, OSError):
-                                    proc.wait(timeout=5.0)
-                    if kill_denied:
-                        self._auth_prompt_may_be_open = True
-        finally:
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None and not pipe.closed:
-                    with suppress(OSError):
-                        pipe.close()
+        """Close pipes (triggering rollback if still pending) and reap the subprocess cleanly."""
+        self._closing = True
+        self._deciding = True
+        self._refresh_disabled = True
+        self._signal_wakeup()
+        with self._io_lock:
+            proc, was_pending = self._close_locked()
+        self._reap_proc(proc, was_pending=was_pending)

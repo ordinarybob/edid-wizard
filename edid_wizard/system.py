@@ -17,6 +17,7 @@ import secrets
 import select
 import stat
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
@@ -67,6 +68,7 @@ __all__ = [
     "read_all_edids",
     "read_connector_link_status",
     "read_edid_from_drm",
+    "record_trial_mode_switch",
     "release_disconnected_override",
     "reprobe_empty",
     "reprobe_group",
@@ -1743,18 +1745,24 @@ def _watchdog_timeout_seconds(trial_timeout: float | None) -> float:
     return max(float(trial_timeout) + 45.0, 90.0)
 
 
-def _run_relight_queue(queue: list[_RelightEntry]) -> None:
+def _run_relight_queue(queue: list[_RelightEntry]) -> set[str]:
+    reverted_mode_switches: set[str] = set()
     for connector, pre_state, drm_base, wedged in queue:
         try:
-            _relight.recover_display_output(
+            actions = _relight.recover_display_output(
                 connector,
                 pre_state,
                 drm_base=drm_base,
                 link_wedged=wedged,
                 quiescent_seconds=3.0 if (os.path.abspath(drm_base) == "/sys/class/drm" and wedged) else 0.0,
             )
+            if isinstance(actions, list) and any(
+                isinstance(act, str) and act.startswith("reverted_mode_switch:") for act in actions
+            ):
+                reverted_mode_switches.add(connector)
         except BaseException as exc:
             logger.warning("Post-rollback relight failed for %s: %s", connector, exc)
+    return reverted_mode_switches
 
 
 def _warn_guard_unarmed(connector: str) -> None:
@@ -1763,6 +1771,54 @@ def _warn_guard_unarmed(connector: str) -> None:
         "automatically clear this temporary override.",
         connector,
     )
+
+
+class _TrialKeep:
+    """Callable keep() handle that also records compositor mode switches for rollback/watchdog."""
+
+    def __init__(
+        self,
+        keep_fn: Callable[[], None],
+        record_mode_switch_fn: Callable[[Mapping[str, Any]], bool],
+        *,
+        clear_mode_switch_fn: Callable[[str], bool] | None = None,
+        reverted_mode_switches: set[str] | None = None,
+    ) -> None:
+        self._keep_fn = keep_fn
+        self._record_mode_switch_fn = record_mode_switch_fn
+        self._clear_mode_switch_fn = clear_mode_switch_fn
+        self.reverted_mode_switches: set[str] = (
+            reverted_mode_switches if reverted_mode_switches is not None else set()
+        )
+
+    def __call__(self) -> None:
+        self._keep_fn()
+
+    def record_mode_switch(self, entry: Mapping[str, Any]) -> bool:
+        """Persist validated compositor mode-switch rollback metadata on the active trial and watchdog."""
+        return self._record_mode_switch_fn(entry)
+
+    def clear_mode_switch(self, connector: str) -> bool:
+        """Clear pre-recorded compositor mode-switch metadata after a definitive non-timeout failure."""
+        if self._clear_mode_switch_fn is None:
+            return False
+        return self._clear_mode_switch_fn(connector)
+
+
+def record_trial_mode_switch(keep: Callable[[], None], entry: Mapping[str, Any]) -> bool:
+    """Record a compositor mode switch on an active trial's keep handle if supported."""
+    recorder = getattr(keep, "record_mode_switch", None)
+    if callable(recorder):
+        return bool(recorder(entry))
+    return False
+
+
+def clear_trial_mode_switch(keep: Callable[[], None], connector: str) -> bool:
+    """Clear pre-recorded compositor mode-switch metadata on an active trial's keep handle if supported."""
+    cleaner = getattr(keep, "clear_mode_switch", None)
+    if callable(cleaner):
+        return bool(cleaner(connector))
+    return False
 
 
 @contextmanager
@@ -1779,6 +1835,7 @@ def _protected(
     session_context: Mapping[str, Any] | None = None,
     clear_quarantine: bool = False,
     relight_queue: list[_RelightEntry] | None = None,
+    reverted_mode_switches: set[str] | None = None,
 ) -> Iterator[Callable[[], None]]:
     """Arm compensation before the first command and retain it through trial I/O."""
     # A prepared snapshot alone never authorizes undo. Track slot commands
@@ -1792,8 +1849,11 @@ def _protected(
     }
     pending: tuple[OverrideSnapshot, bytes] | None = None
     committed = False
+    exited = False
     retained = not trial
+    pre_trial_lock = threading.Lock()
     pre_trial_state: _relight.PreTrialDisplayState | None = None
+    trial_connectors = frozenset(s.connector for s in snapshots)
     watchdog = _watchdog.TrialWatchdogHandle(active=False)
     active_trial = trial and any(s.activate for s in snapshots)
     if active_trial and snapshots:
@@ -1838,6 +1898,46 @@ def _protected(
         verify(require_active=True)
         retained = True
 
+    def record_mode_switch(entry: Mapping[str, Any]) -> bool:
+        nonlocal pre_trial_state
+        if not active_trial:
+            return False
+        validated = _relight.validate_mode_switch_entry(entry)
+        if validated is None or validated["connector"] not in trial_connectors:
+            return False
+        with pre_trial_lock:
+            if committed or exited:
+                return False
+            updated_pre = False
+            if pre_trial_state is not None:
+                merged = _relight.merge_mode_switch_entries(pre_trial_state.mode_switches, validated)
+                if merged is None:
+                    return False
+                pre_trial_state = replace(pre_trial_state, mode_switches=merged)
+                updated_pre = True
+            wd_recorded = _watchdog.record_watchdog_mode_switch(watchdog, validated)
+            return wd_recorded or updated_pre
+
+    def clear_mode_switch(connector: str) -> bool:
+        nonlocal pre_trial_state
+        if not active_trial or connector not in trial_connectors:
+            return False
+        with pre_trial_lock:
+            if committed or exited:
+                return False
+            cleared_pre = False
+            if pre_trial_state is not None and pre_trial_state.mode_switches:
+                remaining = tuple(
+                    item for item in pre_trial_state.mode_switches if item.get("connector") != connector
+                )
+                if len(remaining) != len(pre_trial_state.mode_switches):
+                    pre_trial_state = replace(pre_trial_state, mode_switches=remaining)
+                    cleared_pre = True
+            wd_cleared = _watchdog.clear_watchdog_mode_switch(watchdog, connector)
+            return wd_cleared or cleared_pre
+
+    reverted_ms_target = reverted_mode_switches if reverted_mode_switches is not None else set()
+
     try:
         if scan is not None:
             scan()
@@ -1871,13 +1971,22 @@ def _protected(
                         snapshot.applied, prior=visible, override=snapshot.applied, detect_if_equal=True,
                     )
         verify()
-        yield keep
+        yield _TrialKeep(
+            keep,
+            record_mode_switch,
+            clear_mode_switch_fn=clear_mode_switch,
+            reverted_mode_switches=reverted_ms_target,
+        )
         if trial and retained:
             verify(require_active=True)
-        committed = retained
+        with pre_trial_lock:
+            committed = retained
         if committed:
             watchdog.commit()
     finally:
+        with pre_trial_lock:
+            exited = True
+            final_pre_trial_state = pre_trial_state
         # A shared scan can activate a staged peer only on the same DRM card.
         scanned_cards = {extract_card_number(name) for name, target in devices.items() if target.detect_attempted}
         if not committed and (changed or scanned_cards or not any(s.activate for s in snapshots)):
@@ -1932,11 +2041,11 @@ def _protected(
                     drm_base = getattr(target, "drm_base", None)
                     if isinstance(drm_base, str):
                         wedged = getattr(target, "link_wedged", False) is True
-                        pending_relight.append((prior.connector, pre_trial_state, drm_base, wedged))
+                        pending_relight.append((prior.connector, final_pre_trial_state, drm_base, wedged))
                 if relight_queue is not None:
                     relight_queue.extend(pending_relight)
                 else:
-                    _run_relight_queue(pending_relight)
+                    reverted_ms_target.update(_run_relight_queue(pending_relight))
             # A single compensated target was verified by restore(). A scan can
             # affect other connectors, even when every override already matched.
             restored: set[str] = set()
@@ -1995,6 +2104,7 @@ def _operation(
     for edit in edits:
         validate_driver_capacity(edit.connector, edit.candidate, drm_base=drm_base)
     relight_queue: list[_RelightEntry] = []
+    reverted_mode_switches: set[str] = set()
     try:
         with ExitStack() as locks:
             devices = {
@@ -2031,10 +2141,11 @@ def _operation(
                 session_context=session_context,
                 clear_quarantine=clear_quarantine,
                 relight_queue=relight_queue,
+                reverted_mode_switches=reverted_mode_switches,
             ) as keep:
                 yield snapshots, keep
     finally:
-        _run_relight_queue(relight_queue)
+        reverted_mode_switches.update(_run_relight_queue(relight_queue))
 
 
 def _validate_input(data: bytes) -> None:
@@ -2151,7 +2262,12 @@ def write_trial(
             keep()
             kept = True
 
-        yield snapshot, keep_and_record
+        yield snapshot, _TrialKeep(
+            keep_and_record,
+            lambda entry: record_trial_mode_switch(keep, entry),
+            clear_mode_switch_fn=lambda conn: clear_trial_mode_switch(keep, conn),
+            reverted_mode_switches=getattr(keep, "reverted_mode_switches", None),
+        )
     if kept and not _live_guard.arm_live_override_guard(
         connector, snapshot.original, data, drm_base=drm_base, debug_base=debug_base,
     ):
@@ -2792,7 +2908,12 @@ def write_group_trial(
             keep()
             kept = True
 
-        yield saved, keep_and_record
+        yield saved, _TrialKeep(
+            keep_and_record,
+            lambda entry: record_trial_mode_switch(keep, entry),
+            clear_mode_switch_fn=lambda conn: clear_trial_mode_switch(keep, conn),
+            reverted_mode_switches=getattr(keep, "reverted_mode_switches", None),
+        )
     if kept:
         armed_any = False
         for snapshot in saved:

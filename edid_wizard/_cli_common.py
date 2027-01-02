@@ -97,23 +97,37 @@ def _format_lockdown_diagnostic(
     return lockdown_diagnostic_text(hint)
 
 
-def read_drm_edid(connector: str, *, raw: bool = False) -> bytes:
+def read_drm_edid(connector: str, *, raw: bool = False, drm_base: str | None = None) -> bytes:
     """Read a connector's EDID via DRM, formatting empty-EDID errors in plain English."""
     from . import system
 
     try:
+        if drm_base is not None:
+            return (
+                system.read_edid_from_drm(connector, drm_base=drm_base, raw=True)
+                if raw
+                else system.read_edid_from_drm(connector, drm_base=drm_base)
+            )
         return system.read_edid_from_drm(connector, raw=True) if raw else system.read_edid_from_drm(connector)
     except system._EmptyEdid as exc:
         if "EDID file is empty" not in str(exc):
             raise
         connected: bool | None = None
         try:
-            connected = system.connector_connected(connector)
+            connected = (
+                system.connector_connected(connector, drm_base=drm_base)
+                if drm_base is not None
+                else system.connector_connected(connector)
+            )
         except (OSError, ValueError):
             connected = None
         driver: str | None = None
         try:
-            driver = system.inspect_connector_driver(connector).driver
+            driver = (
+                system.inspect_connector_driver(connector, drm_base=drm_base).driver
+                if drm_base is not None
+                else system.inspect_connector_driver(connector).driver
+            )
         except (OSError, ValueError):
             driver = None
         raise system._EmptyEdid(format_empty_edid_error(connector, connected=connected, driver=driver)) from exc

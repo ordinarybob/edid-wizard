@@ -19,6 +19,7 @@
                     title="Refresh connectors and read their display names">Identify displays</button>
             <button type="button" id="guided-sources-btn" class="mod-btn"
                     aria-haspopup="dialog" disabled>Display sources</button>
+            <button type="button" id="guided-diagnose-btn" class="mod-btn" aria-haspopup="dialog" disabled>Diagnose limits</button>
             <button type="button" id="guided-open-btn" class="mod-btn">Open file</button>
             <input type="file" id="guided-file-input" accept=".bin,.edid,.dat,.txt,.csv,.inf,.hex,.exe,.json" hidden>
         </div>
@@ -33,12 +34,16 @@
         </div>
         <div class="task-grid" role="group" aria-label="Display changes">
             <button type="button" data-wizard-id="cap_refresh"><strong>Limit refresh rate</strong><span class="task-card-desc">Remove higher refresh rates from timing lists and VRR.</span><small class="task-card-reason" hidden></small></button>
-            <button type="button" data-wizard-id="fix-vrr-range"><strong>Adjust variable refresh</strong><span class="task-card-desc">Narrow VRR and FreeSync ranges or turn VRR off.</span><small class="task-card-reason" hidden></small></button>
+            <button type="button" data-wizard-id="fix-vrr-range"><strong>Adjust variable refresh</strong><span class="task-card-desc">Narrow, expand, or add VRR / FreeSync / Adaptive-Sync and gaming flags.</span><small class="task-card-reason" hidden></small></button>
             <button type="button" data-wizard-id="custom-resolution"><strong>Add or replace a resolution</strong><span class="task-card-desc">Add or replace a timing using a formula or manual values.</span><small class="task-card-reason" hidden></small></button>
-            <button type="button" data-wizard-id="limit-color-depth"><strong>Limit color depth</strong><span class="task-card-desc">Restrict advertised 10, 12, or 16-bit input formats.</span><small class="task-card-reason" hidden></small></button>
-            <button type="button" data-wizard-id="fix-hdr"><strong>Edit static HDR metadata</strong><span class="task-card-desc">Change HDR10/HLG flags and static brightness.</span><small class="task-card-reason" hidden></small></button>
-            <button type="button" data-wizard-id="push-refresh"><strong>Push higher refresh rate</strong><span class="task-card-desc">Probe higher Hz modes with reduced blanking, 4:2:0, and expanded limits.</span><small class="task-card-reason" hidden></small></button>
-            <button type="button" data-wizard-id="hdmi-link-dsc"><strong>HDMI link &amp; DSC tuning</strong><span class="task-card-desc">Force DSC compression, cap FRL/TMDS bandwidth, or probe link rates.</span><small class="task-card-reason" hidden></small></button>
+            <button type="button" data-wizard-id="limit-color-depth"><strong>Color depth &amp; RGB</strong><span class="task-card-desc">Limit color depth, unlock 10 / 12-bit, or force full RGB 4:4:4.</span><small class="task-card-reason" hidden></small></button>
+            <button type="button" data-wizard-id="push-refresh"><strong>Push higher refresh rate</strong><span class="task-card-desc">Test higher refresh rates with reduced blanking, 4:2:0, and wider limits.</span><small class="task-card-reason" hidden></small></button>
+            <button type="button" data-wizard-id="hdmi-link-dsc"><strong>HDMI link &amp; DSC tuning</strong><span class="task-card-desc">Force DSC compression, cap HDMI link speed (FRL / TMDS), or test link rates.</span><small class="task-card-reason" hidden></small></button>
+            <button type="button" data-wizard-id="displayport-link"><strong>DisplayPort &amp; DisplayID</strong><span class="task-card-desc">Test DisplayID refresh range, Adaptive-Sync, and 4:2:0 limits.</span><small class="task-card-reason" hidden></small></button>
+            <button type="button" data-wizard-id="blanking-power"><strong>Blanking &amp; idle power</strong><span class="task-card-desc">Adjust vertical blanking for lower idle GPU power, less flicker, or Quick Frame Transport (QFT).</span><small class="task-card-reason" hidden></small></button>
+            <button type="button" data-wizard-id="fix-hdr"><strong>HDR &amp; colorimetry</strong><span class="task-card-desc">Edit HDR10 / HLG, BT.2020 / DCI-P3 color spaces, or remove Dolby Vision / HDR10+.</span><small class="task-card-reason" hidden></small></button>
+            <button type="button" data-wizard-id="audio-bandwidth"><strong>Audio &amp; passthrough</strong><span class="task-card-desc">Strip unused audio to save bandwidth or unlock 5.1 / 7.1 / Atmos.</span><small class="task-card-reason" hidden></small></button>
+            <button type="button" data-wizard-id="probe-ladder"><strong>Guided limit ladder</strong><span class="task-card-desc">Step through refresh rate, VRR floor, or HDMI speed &amp; DSC compression trials one at a time.</span><small class="task-card-reason" hidden></small></button>
             <button type="button" id="guided-expert-btn"><strong>Open expert editor</strong><span class="task-card-desc">Edit individual fields, timings, and extensions.</span></button>
         </div>
     </section>
@@ -81,6 +86,7 @@
             <button type="button" id="guided-export-btn" class="mod-btn" disabled>Export file</button>
             <button type="button" id="guided-preview-btn" class="mod-btn" disabled>Review changes</button>
             <button type="button" id="guided-reset-btn" class="mod-btn" disabled>Reset</button>
+            <button type="button" id="probe-log-btn" class="mod-btn" aria-haspopup="dialog">Probe log</button>
         </div>
         <p class="guided-hint guided-safety-note">Press F8 during a single live test (while this tab has focus) to undo immediately. An independent watchdog reverts automatically if the timer expires or the app stops. Installing changes how Linux loads this EDID at startup.</p>
     </section>

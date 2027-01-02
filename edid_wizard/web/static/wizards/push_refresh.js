@@ -10,97 +10,52 @@
         ["cvt-rb", "VESA CVT-RB"],
     ];
 
-    function preferredMode(doc) {
-        const dtd = doc?.base?.detailed_timings?.[0];
-        if (dtd) {
-            return {
-                width: dtd.h_active,
-                height: dtd.frame_v_active ?? dtd.v_active,
-                hz: dtd.refresh_rate,
-            };
-        }
-        const first = doc?.modes?.[0]?.signal;
-        if (first) {
-            return {
-                width: first.width,
-                height: first.height,
-                hz: first.rate ?? first.hz,
-            };
-        }
-        return {width: 1920, height: 1080, hz: 60};
-    }
-
-    function peakRefresh(doc) {
-        const modes = Array.isArray(doc?.modes) ? doc.modes : [];
-        return modes.reduce((max, row) => Math.max(max, Number(row?.signal?.ceiling_hz || 0)), 0);
-    }
-
-    function findAdaptiveBlocks(doc, ctaGroups) {
-        let hf = null;
-        let hfTarget = null;
-        let freesync = null;
-        let freesyncTarget = null;
-        for (const group of ctaGroups(doc)) {
-            for (const row of group.rows) {
-                const d = row?.decoded;
-                if (!d) continue;
-                if (!hf && d.max_frl_rate !== undefined && d.vrr_enabled) {
-                    hf = d;
-                    hfTarget = {extension: group.extension, collection: group.collection};
-                }
-                if (!freesync && d.freesync_supported && d.min_refresh_rate_hz > 0 && d.max_refresh_rate_hz > 0) {
-                    freesync = d;
-                    freesyncTarget = {extension: group.extension, collection: group.collection};
-                }
-            }
-        }
-        return {hf, hfTarget, freesync, freesyncTarget};
-    }
-
-    function withCtaTarget(op, target) {
-        if (target?.extension !== undefined) op.extension = target.extension;
-        if (target?.collection !== undefined) op.collection = target.collection;
-        return op;
-    }
-
-    function estimateRangeUpdates(range, revision, width, height, targetHz) {
-        if (!range) return null;
-        const cap = revision === 4 ? 510 : 255;
-        const updates = {};
-        const wantedV = Math.min(cap, Math.ceil(targetHz));
-        if (wantedV > range.max_v_rate_hz) updates.max_v_rate_hz = wantedV;
-
-        const estH = Math.min(cap, Math.ceil((height * targetHz * 1.08) / 1000));
-        if (estH > range.max_h_rate_khz) updates.max_h_rate_khz = estH;
-
-        const estClockMhz = Math.min(2550, Math.ceil(((width + 160) * height * targetHz * 1.08) / 1e7) * 10);
-        if (estClockMhz > range.max_pixel_clock_mhz) updates.max_pixel_clock_mhz = estClockMhz;
-
-        return Object.keys(updates).length ? updates : null;
-    }
-
     window.registerWizard({
         id: "push-refresh",
         title: "Push higher refresh rate",
         reviewTitle: "the higher refresh timing",
         description: "Test a higher Hz mode with reduced blanking and optional range or VRR expansion.",
+        autoPreview: true,
         checkEligibility() {
             return "";
         },
-        build({root, doc, ui}) {
-            const {add, group, button, numeric, read, select, check, ctaGroups, invalid} = ui;
-            const pref = preferredMode(doc);
+        build({root, doc, ui, prefill}) {
+            const {
+                add, group, button, numeric, read, select, check, invalid,
+                findVendorTargets, withCtaTarget, preferredTiming, peakRefresh, estimateRangeUpdates,
+            } = ui;
+            const p = prefill && typeof prefill === "object" ? prefill : {};
+            const pref = preferredTiming(doc);
             const currentPeak = peakRefresh(doc);
             const defaultTarget = REFRESH_CHIPS.find(hz => hz > Math.round(currentPeak) + 1)
                 || Math.min(510, Math.max(144, Math.ceil(currentPeak + 24)));
             const range = doc.base?.display_range_limits || null;
             const revision = doc.base?.edid_revision ?? 3;
-            const {hf, hfTarget, freesync, freesyncTarget} = findAdaptiveBlocks(doc, ctaGroups);
+            const vendors = findVendorTargets(doc);
+            const hfMatch = vendors.forums.find(m => m.decoded.vrr_enabled) || null;
+            const hf = hfMatch?.decoded || null;
+            const freesyncMatch = vendors.freesyncs.find(m =>
+                m.decoded.freesync_supported
+                && m.decoded.min_refresh_rate_hz > 0
+                && m.decoded.max_refresh_rate_hz > 0
+            ) || null;
+            const freesync = freesyncMatch?.decoded || null;
             const hasExpandableVrr = Boolean((hf && hf.vrr_max_hz > 0) || freesync);
+
+            const preWidth = Number.isInteger(Number(p.width)) && Number(p.width) > 0 ? Number(p.width) : pref.width;
+            const preHeight = Number.isInteger(Number(p.height)) && Number(p.height) > 0 ? Number(p.height) : pref.height;
+            const preHz = Number.isFinite(Number(p.refresh_hz)) && Number(p.refresh_hz) > 0
+                ? Number(p.refresh_hz)
+                : defaultTarget;
+            const validMethods = new Set(TIMING_PROFILES.map(([key]) => key));
+            const preMethod = validMethods.has(p.method) ? p.method : "cvt-rb2";
+            const preY420 = typeof p.ycbcr420 === "boolean" ? p.ycbcr420 : false;
+            const preExpandRange = typeof p.expand_range === "boolean" ? p.expand_range : Boolean(range);
+            const preExpandVrr = typeof p.expand_vrr === "boolean" ? p.expand_vrr : hasExpandableVrr;
 
             const current = group(root, "Current display");
             add(current, "p",
-                `Preferred: ${pref.width} × ${pref.height} · ${Number(pref.hz.toFixed(2))} Hz` +
+                `Preferred: ${pref.width} × ${pref.height} · ${Number(Number(pref.hz || 60).toFixed(2))} Hz` +
                 (currentPeak ? ` · Highest listed: ${Number(currentPeak.toFixed(2))} Hz` : ""),
                 "wiz-value");
             if (range) {
@@ -123,13 +78,13 @@
             const targetBox = group(root, "Target refresh mode",
                 "Adds a new timing automatically (uses DisplayID 2.0 when needed). If the mode exceeds normal EDID limits, you can still confirm and test it with the 15-second auto-revert watchdog.");
             const dims = add(targetBox, "div", null, "wiz-grid");
-            const width = numeric(dims, "push-width", "Width (pixels)", {min: 1, value: pref.width});
-            const height = numeric(dims, "push-height", "Height (lines)", {min: 1, value: pref.height});
+            const width = numeric(dims, "push-width", "Width (pixels)", {min: 1, value: preWidth});
+            const height = numeric(dims, "push-height", "Height (lines)", {min: 1, value: preHeight});
             const targetHz = numeric(dims, "push-hz", "Target refresh (Hz)", {
                 exclusiveMin: 0,
                 max: 1000,
                 decimal: true,
-                value: defaultTarget,
+                value: preHz,
             });
             const chips = add(targetBox, "div", null, "wiz-chips");
             for (const hz of REFRESH_CHIPS) {
@@ -141,9 +96,11 @@
                 });
             }
 
-            const profile = select(targetBox, "push-method", "Timing profile", TIMING_PROFILES, {value: "cvt-rb2"});
-            const y420 = check(targetBox, "push-y420", "Use YCbCr 4:2:0 (DisplayID 2.0)", false, {
-                note: "Cuts link bandwidth roughly in half so higher refresh rates can fit over limited cables or adapters.",
+            const profile = select(targetBox, "push-method", "Timing profile", TIMING_PROFILES, {value: preMethod});
+            const y420 = check(targetBox, "push-y420", "Allow optional YCbCr 4:2:0 alongside RGB (DisplayID 2.0)", preY420, {
+                note: "DisplayID 2.0 ycbcr420 marks optional 4:2:0 alongside full-rate RGB rather than 4:2:0-only. "
+                    + "Experimental confirmation is still required if full-rate RGB exceeds HDMI TMDS/FRL limits, "
+                    + "and a DisplayID 2.x 4:2:0 interface declaration (0x26) is required.",
             });
 
             const extras = group(root, "Optional limit expansion");
@@ -151,7 +108,7 @@
                 extras,
                 "push-expand-range",
                 "Also expand Display Range Limits",
-                Boolean(range),
+                Boolean(range) && preExpandRange,
                 {
                     note: range
                         ? `Raises max vertical, horizontal, and pixel clock limits only where needed (up to ${revision === 4 ? 510 : 255} Hz for EDID 1.${revision} and 2550 MHz).`
@@ -163,18 +120,25 @@
                 expandRange.disabled = true;
             }
 
+            const skippedNotes = [];
+            if (vendors.forumTooNew) skippedNotes.push("HDMI Forum v2+");
+            if (vendors.freesyncTooNew) skippedNotes.push("AMD FreeSync v4+");
+            const vrrNote = hasExpandableVrr
+                ? "Raises explicit HDMI VRR (100+ Hz) and AMD FreeSync maximums so variable refresh covers the new rate "
+                    + "(upgrades FreeSync v1/v2 to v3 above 255 Hz)."
+                    + (skippedNotes.length ? ` Unsupported ${skippedNotes.join(" and ")} blocks are skipped.` : "")
+                : skippedNotes.length
+                    ? `${skippedNotes.join(" and ")} blocks cannot be edited in place and are skipped.`
+                    : hf
+                        ? "HDMI VRR already tracks the active mode refresh rate (no explicit cap to raise)."
+                        : "No explicit HDMI VRR or FreeSync maximum is listed in this EDID.";
+
             const expandVrr = check(
                 extras,
                 "push-expand-vrr",
                 "Also raise HDMI VRR / FreeSync max to match",
-                hasExpandableVrr,
-                {
-                    note: hasExpandableVrr
-                        ? "Raises explicit HDMI VRR (100+ Hz) and AMD FreeSync maximums so variable refresh covers the new rate."
-                        : hf
-                            ? "HDMI VRR already tracks the active mode refresh rate (no explicit cap to raise)."
-                            : "No explicit HDMI VRR or FreeSync maximum is listed in this EDID.",
-                },
+                hasExpandableVrr && preExpandVrr,
+                {note: vrrNote},
             );
             if (!hasExpandableVrr) {
                 expandVrr.checked = false;
@@ -208,16 +172,22 @@
                             steps.push(withCtaTarget({
                                 type: "set_hdmi_forum_features",
                                 params: {vrr_max_hz: Math.min(1023, targetInt)},
-                            }, hfTarget));
+                            }, hfMatch));
                         }
-                        if (freesync && targetInt > freesync.max_refresh_rate_hz) {
+                        if (freesync && targetInt > freesync.max_refresh_rate_hz && targetInt >= freesync.min_refresh_rate_hz) {
+                            const maxHz = Math.min(4095, targetInt);
+                            const fsParams = {
+                                min_hz: freesync.min_refresh_rate_hz,
+                                max_hz: maxHz,
+                            };
+                            if (maxHz > 255 && (freesync.version ?? 1) < 3) {
+                                fsParams.version = 3;
+                                fsParams.upgrade_version = true;
+                            }
                             steps.push(withCtaTarget({
                                 type: "set_freesync_range",
-                                params: {
-                                    min_hz: freesync.min_refresh_rate_hz,
-                                    max_hz: Math.min(4095, targetInt),
-                                },
-                            }, freesyncTarget));
+                                params: fsParams,
+                            }, freesyncMatch));
                         }
                     }
                     return steps;
@@ -226,7 +196,7 @@
                     const timing = steps[0].params;
                     add(parent, "strong",
                         `Add ${timing.width} × ${timing.height} @ ${Number(timing.refresh_hz.toFixed(2))} Hz (${timing.method}` +
-                        (timing.ycbcr420 ? ", YCbCr 4:2:0" : "") + ")");
+                        (timing.ycbcr420 ? ", optional YCbCr 4:2:0" : "") + ")");
                     const notes = [];
                     const rangeStep = steps.find(s => s.type === "set_display_range_limits");
                     if (rangeStep) {
@@ -243,7 +213,10 @@
                     }
                     const fsStep = steps.find(s => s.type === "set_freesync_range");
                     if (fsStep?.params?.max_hz != null) {
-                        notes.push(`FreeSync max raised to ${fsStep.params.max_hz} Hz`);
+                        notes.push(
+                            `FreeSync max raised to ${fsStep.params.max_hz} Hz` +
+                            (fsStep.params.upgrade_version ? " (upgraded to FreeSync v3)" : ""),
+                        );
                     }
                     if (notes.length) {
                         for (const line of notes) add(parent, "p", line);

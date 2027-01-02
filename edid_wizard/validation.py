@@ -82,7 +82,7 @@ from .parser.displayid import (
 )
 from .parser.displayinfo import DIGITAL_ZERO_CROSSOVER, check_displayinfo_timing, digital_zero_crossover
 from .parser.localized import localized_issues
-from .parser.models import AmdVsdb, DisplayIdCtaRecord, HdmiVsdb
+from .parser.models import AmdVsdb, DisplayIdCtaRecord, HdmiVsdb, HfVsdb
 from .signals import (
     HDMI_VICS,
     Inventory,
@@ -217,12 +217,19 @@ def _range_records_located(document: EdidData) -> list[tuple[bytes, str]]:
     return rows
 
 
-def link_limits(edid: EdidData, *, strict: bool = False) -> LinkLimits:
+def link_limits(
+    edid: EdidData,
+    *,
+    strict: bool = False,
+    tolerate_malformed: bool = False,
+) -> LinkLimits:
     """Read every CTA occurrence including HDMI Forum SCDB as well as VSDB.
 
     AMD FreeSync VSDBs are keyed by version (matching _capabilities.py). Conflicting
-    factory blocks and unmodeled selectors are recorded in conflicts/selector_issues
-    with conservative fallbacks instead of crashing, unless strict=True.
+    factory blocks, unreadable extensions, and unmodeled selectors are recorded in
+    conflicts/selector_issues with conservative fallbacks instead of crashing when
+    strict=False. When tolerate_malformed=True (and strict=False), truncated or
+    non-v1 HDMI Forum blocks are also recorded in conflicts instead of raising.
     """
     vendor: dict[str, bytes] = {}
     vendor_all: dict[str, list[bytes]] = {}
@@ -230,7 +237,19 @@ def link_limits(edid: EdidData, *, strict: bool = False) -> LinkLimits:
     amd_by_version: dict[int, AmdVsdb] = {}
     conflicts: list[str] = []
     for ext in edid.extensions:
-        for records in record_groups(ext.raw):
+        if ext.error:
+            if strict:
+                raise ValueError(f"Extension {ext.index} (0x{ext.tag:02X}): {ext.error}")
+            conflicts.append(f"Extension {ext.index} (0x{ext.tag:02X}) skipped: {ext.error}")
+            continue
+        try:
+            groups = list(record_groups(ext.raw))
+        except ValueError as exc:
+            if strict:
+                raise
+            conflicts.append(f"Extension {ext.index} (0x{ext.tag:02X}) skipped: {exc}")
+            continue
+        for records in groups:
             for r in records:
                 data = r.payload
                 loc = f"extension {ext.index} byte {r.offset}"
@@ -273,13 +292,23 @@ def link_limits(edid: EdidData, *, strict: bool = False) -> LinkLimits:
                     amd_by_version[parsed_amd.version] = parsed_amd
 
     hdmi = vendor.get("hdmi", b"").ljust(8, b"\0")
-    forum = vendor.get("forum", b"").ljust(13, b"\0")
     amd = None
     if amd_by_version:
         supported = [ver for ver, obj in amd_by_version.items() if obj.freesync_supported]
         chosen_ver = max(supported) if supported else max(amd_by_version)
         amd = amd_by_version[chosen_ver]
-    hf = _parse_hf_vsdb(vendor["forum"], require_v1=True) if "forum" in vendor else None
+    valid_forums: list[tuple[bytes, HfVsdb]] = []
+    if "forum" in vendor:
+        for idx, payload in enumerate(vendor_all["forum"]):
+            try:
+                valid_forums.append((payload, _parse_hf_vsdb(payload, require_v1=True)))
+            except ValueError as exc:
+                if strict or not tolerate_malformed:
+                    raise
+                loc_note = f" ({locations['forum']})" if idx == 0 and "forum" in locations else ""
+                conflicts.append(f"Unusable HDMI Forum capability block{loc_note}: {exc}")
+    hf: HfVsdb | None = valid_forums[0][1] if valid_forums else None
+    forum = valid_forums[0][0].ljust(13, b"\0") if valid_forums else bytes(13)
     selector_issues = tuple(forum_selector_issues(hf)) if hf else ()
     raw_frl = hf.max_frl_rate if hf else 0
     raw_dsc_frl = hf.dsc_frl_rate if hf else 0
@@ -289,11 +318,10 @@ def link_limits(edid: EdidData, *, strict: bool = False) -> LinkLimits:
     forum_mhz = forum[4] * 5
     if len(vendor_all.get("hdmi", ())) > 1:
         tmds_mhz = min(b.ljust(8, b"\0")[6] * 5 for b in vendor_all["hdmi"])
-    if len(vendor_all.get("forum", ())) > 1:
-        parsed_forums = [_parse_hf_vsdb(b, require_v1=True) for b in vendor_all["forum"]]
-        forum_mhz = min(b.ljust(13, b"\0")[4] * 5 for b in vendor_all["forum"])
-        frl = min(f.max_frl_rate if f.max_frl_rate < len(FRL_GBPS) else 0 for f in parsed_forums)
-        dsc_frl = min(f.dsc_frl_rate if f.dsc_frl_rate < len(FRL_GBPS) else 0 for f in parsed_forums)
+    if len(valid_forums) > 1:
+        forum_mhz = min(b.ljust(13, b"\0")[4] * 5 for b, _ in valid_forums)
+        frl = min(f.max_frl_rate if f.max_frl_rate < len(FRL_GBPS) else 0 for _, f in valid_forums)
+        dsc_frl = min(f.dsc_frl_rate if f.dsc_frl_rate < len(FRL_GBPS) else 0 for _, f in valid_forums)
     if strict and (conflicts or selector_issues):
         raise ValueError("; ".join((*conflicts, *selector_issues)))
     return LinkLimits(

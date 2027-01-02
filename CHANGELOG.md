@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0
+
+### Bottleneck diagnostics, full hardware-probing toolkit, guided limit ladder and live trial upgrades
+
+- **Bottleneck diagnostics (`Diagnose limits` and `edid-wizard diagnose`).** Inspect a connected display or an offline EDID file to see why a resolution, refresh rate, or color depth is blocked or pruned by Linux — checking range limits, HDMI TMDS and FRL link speeds, DSC 1.2 sink capacity, DisplayPort bandwidth, and HDMI audio blanking overhead, with one-click jumps to prefilled Quick Fix tasks.
+- **Expanded Quick Fix probing cards (11 guided tasks).** Added **DisplayPort & DisplayID**, **Blanking & idle power** (vertical blanking tweaks for lower idle GPU power, reduced flicker, or QFT, plus wider CVT-RB blanking), **Audio & passthrough** (strip unused audio to save HDMI bandwidth or unlock surround/Atmos), and **Guided limit ladder** (step through refresh-rate, VRR floor, or HDMI FRL/DSC trials one reversible step at a time). Upgraded **Adjust variable refresh**, **Color depth & RGB**, and **HDR & colorimetry** into two-way tools (expand VRR/FreeSync/DisplayID Adaptive-Sync and toggle HDMI gaming flags; unlock 10/12-bit color or force RGB 4:4:4; edit BT.2020/DCI-P3 colorimetry and remove Dolby Vision or HDR10+).
+- **Upgraded live trials, visual checks and Probe log.** Live trials now offer opt-in automatic desktop mode switching (with full rollback across GNOME, KDE, Sway, Hyprland, and X11, including watchdog recovery), live negotiated signal refresh during the trial countdown, collapsible in-dialog visual sanity checks (1:1 chroma clarity, motion/flicker, and an 8-bit gradient banding check), and an in-session **Probe log** for reloading candidates or exporting redacted JSON metadata without raw EDID bytes or serial numbers.
+- **Hardened safety, privilege isolation and CLI parity.** Tightened Polkit and root privilege boundaries (including unprivileged compositor execution and non-blocking trial rollback/F8 undo), fixed HDMI/DisplayPort telemetry and audio/color-depth edge cases, and enabled `--allow-experimental` for CLI `--plan` exports alongside bounded offline `edid-wizard diagnose` file loading.
+
 ## 0.7.1
 
 ### Automatic server shutdown when the browser window closes

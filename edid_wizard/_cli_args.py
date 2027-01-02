@@ -560,7 +560,7 @@ def _legacy_flags(modify_p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "Commands by task:\n"
-        "  Inspect & compare:  list, status, signal, inspect, diff, validate, catalog, backups\n"
+        "  Inspect & compare:  list, status, signal, diagnose, inspect, diff, validate, catalog, backups\n"
         "  Read & edit files:  read, read-all, modify, convert, repair, restore\n"
         "  Live DRM overrides: write, write-group, clear-override, reprobe, restore-override, override-status\n"
         "  Boot persistence:   persist, persist-group, unpersist, unpersist-group, reset-all, confirm,\n"
@@ -694,6 +694,21 @@ def build_parser() -> argparse.ArgumentParser:
     live_signal = sub.add_parser("signal", help="Show live negotiated display signal telemetry")
     live_signal.add_argument("connector", nargs="?", default=None, help="Optional DRM connector name")
     _json(live_signal)
+    diagnose = sub.add_parser("diagnose", help="Analyze EDID, kernel mode pruning, and active link bottlenecks")
+    diagnose.add_argument(
+        "target", nargs="?", default=None,
+        help="DRM connector name or EDID file path (auto-selects connected display when omitted)",
+    )
+    diagnose.add_argument(
+        "--mode", metavar="WxH@HZ", default=None,
+        help="Target mode to check against limits, e.g. 3840x2160@144",
+    )
+    diagnose.add_argument(
+        "--bpc", type=int, choices=(8, 10, 12), default=8,
+        help="Target color depth in bits per component (default 8)",
+    )
+    _input(diagnose)
+    _json(diagnose)
     read = sub.add_parser("read", help="Save one connected display's EDID to a new file")
     read.add_argument("connector")
     read.add_argument("--raw", action="store_true", help="Save exact binary bytes for inspection, even on EDID errors")

@@ -21,7 +21,7 @@ DOCUMENT = {
     "/api/import/copy-extensions", "/api/import/replace-extensions", "/api/import/inf-extension",
     "/api/import/cru-file-copy", "/api/import/cru-extension-copy", "/api/import/cru-indexed-copy",
     "/api/export", "/api/vic-table", "/api/hw-limits", "/api/read/" + PORT, "/api/read/" + ALT,
-    "/api/signal", "/api/signal/" + PORT, "/api/signal/" + ALT,
+    "/api/signal", "/api/signal/" + PORT, "/api/signal/" + ALT, "/api/diagnose",
     "/api/capabilities", "/api/shutdown", "/api/status",
 }
 
@@ -261,9 +261,14 @@ class DisplayPage:
             route.fulfill(json=trial)
         elif path == "/api/trial":
             trial = next(t for t in self.trials if t["trial_id"] == body["trial_id"])
-            state = {"keep": "kept", "undo": "reverted"}[body["decision"]]
-            trial.update(state=state, apply_verified=state == "kept", pending_confirmation=False, seconds_remaining=0)
-            route.fulfill(json=trial)
+            if body.get("decision") == "refresh_signal":
+                route.fulfill(json=trial)
+            else:
+                state = {"keep": "kept", "undo": "reverted"}[body["decision"]]
+                trial.update(
+                    state=state, apply_verified=state == "kept", pending_confirmation=False, seconds_remaining=0,
+                )
+                route.fulfill(json=trial)
         elif path in DOCUMENT or path in ("/", "/favicon.ico") or path.startswith(("/static/", "/api/signal/")):
             self._dispatch(path, route)
         else:

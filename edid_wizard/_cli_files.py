@@ -364,6 +364,8 @@ def _exclusive_edit(args: argparse.Namespace, option: str) -> None:
         "command", "file", "output", "input_format", "output_format", option, "draft", "backup", "backup_dir",
         "debug", "verbose", "quiet", "log_format", "dry_run", "confirm", "json",
     }
+    if option not in ("repair_checksums", "repair_speakers", "recover_copy"):
+        transport.add("allow_experimental")
     if option == "cru_file_layout":
         transport.add("replace_extensions" if getattr(args, "replace_extensions", None) else "copy_resolutions")
     elif option not in ("resolve_defaults", "repair_checksums", "repair_speakers", "recover_copy"):

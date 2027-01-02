@@ -7,8 +7,6 @@
     const workspace = () => window.EDIDWIZ.workspace;
     const WHOLE_DOC_LIMITS = Object.freeze({
         cap_refresh: "cap_refresh",
-        "fix-vrr-range": "set_vrr_goal",
-        "limit-color-depth": "limit_color_depth",
     });
     const LIVE_DEBOUNCE_MS = 350;
     let active = null;
@@ -138,22 +136,259 @@
         return ul;
     }
 
+    function makeCtaTarget(section) {
+        const target = {extension: section.extension};
+        if (section.collection !== undefined) target.collection = section.collection;
+        return target;
+    }
+
     function ctaGroups(doc) {
         const groups = [];
-        for (const ext of doc.extensions) {
+        for (const ext of doc?.extensions || []) {
             if (ext.error || !ext.decoded) continue;
             const {index, decoded} = ext;
             if (ext.tag === 2 && decoded.revision === 3) {
-                groups.push({extension: index, label: "CTA block " + index, rows: decoded.records, free: ext.free});
-            } else if (ext.tag === 0x70) {
-                for (const row of ext.records.filter(r => r.tag === 0x81)) {
-                    const rows = decoded.nested_cta_records.filter(r => r.record_index === row.index);
+                groups.push({
+                    extension: index,
+                    label: "CTA block " + index,
+                    rows: decoded.records || [],
+                    free: ext.free,
+                });
+            } else if (ext.tag === 0x70 && !ext.version_issue) {
+                for (const row of (ext.records || []).filter(r => r.tag === 0x81 && r.revision === 0)) {
+                    const rows = (decoded.nested_cta_records || []).filter(r => r.record_index === row.index);
                     const label = "DisplayID block " + index + " · CTA collection " + (row.index + 1);
                     groups.push({extension: index, collection: row.index, label, rows, free: ext.free});
                 }
             }
         }
         return groups;
+    }
+
+    function displayIdMajor(ext) {
+        if (ext?.decoded?.version_major != null) return ext.decoded.version_major;
+        if (typeof ext?.raw === "string" && ext.raw.length >= 4) {
+            const ver = parseInt(ext.raw.slice(2, 4), 16);
+            if (Number.isFinite(ver)) return ver >> 4;
+        }
+        return null;
+    }
+
+    function displayIdExtensions(doc, opts = null) {
+        const major = opts?.major;
+        const results = [];
+        for (const ext of doc?.extensions || []) {
+            if (ext.tag !== 0x70 || ext.error || ext.version_issue || !ext.decoded) continue;
+            if (major != null && displayIdMajor(ext) !== major) continue;
+            results.push(ext);
+        }
+        return results;
+    }
+
+    function displayIdInterfaces(decoded) {
+        if (!decoded) return [];
+        if (Array.isArray(decoded.interfaces) && decoded.interfaces.length) return decoded.interfaces;
+        return decoded.interface_features ? [decoded.interface_features] : [];
+    }
+
+    function scanCtaBlocks(doc) {
+        const entries = [];
+        for (const section of ctaGroups(doc)) {
+            const target = makeCtaTarget(section);
+            const rows = section.rows || [];
+            for (let index = 0; index < rows.length; index++) {
+                const row = rows[index];
+                entries.push({
+                    section,
+                    row,
+                    decoded: row?.decoded ?? null,
+                    record_index: index,
+                    target,
+                });
+            }
+        }
+        return entries;
+    }
+
+    function findVendorTargets(doc) {
+        const groups = ctaGroups(doc);
+        const firstCta = groups.length ? makeCtaTarget(groups[0]) : null;
+        const forums = [];
+        const legacies = [];
+        const freesyncs = [];
+        let forumTooNew = false;
+        let freesyncTooNew = false;
+
+        for (const section of groups) {
+            const target = makeCtaTarget(section);
+            const rows = section.rows || [];
+            const secForumEditable = [];
+            const secLegacyEditable = [];
+            const secFreesyncEditable = [];
+            let secForumCount = 0;
+            let secLegacyCount = 0;
+            let secFreesyncCount = 0;
+
+            for (let index = 0; index < rows.length; index++) {
+                const row = rows[index];
+                const d = row?.decoded;
+                const payload = typeof row?.payload === "string" ? row.payload.toLowerCase() : "";
+
+                const isForumDecoded = Boolean(d && d.max_frl_rate !== undefined);
+                const isForumRaw = (row?.tag === 3 && payload.startsWith("d85dc4"))
+                    || (row?.tag === 7 && payload.startsWith("79"));
+                if (isForumDecoded || isForumRaw) {
+                    secForumCount++;
+                    if (isForumDecoded) {
+                        if (d.version == null || d.version === 1) {
+                            secForumEditable.push({decoded: d, target, record_index: index, ambiguous: false});
+                        } else {
+                            forumTooNew = true;
+                        }
+                    }
+                }
+
+                const isLegacyDecoded = Boolean(d && (
+                    d.source_physical_address !== undefined
+                    || d.physical_address !== undefined
+                    || d.max_tmds_clock_mhz !== undefined
+                ));
+                const isLegacyRaw = row?.tag === 3 && payload.startsWith("030c00");
+                if (isLegacyDecoded || isLegacyRaw) {
+                    secLegacyCount++;
+                    if (isLegacyDecoded) {
+                        secLegacyEditable.push({decoded: d, target, record_index: index, ambiguous: false});
+                    }
+                }
+
+                const isFsDecoded = Boolean(d && (
+                    d.freesync_supported !== undefined || d.min_refresh_rate_hz !== undefined
+                ));
+                const isFsRaw = row?.tag === 3 && payload.startsWith("1a0000");
+                if (isFsDecoded || isFsRaw) {
+                    secFreesyncCount++;
+                    if (isFsDecoded) {
+                        const bytes = payload.length / 2;
+                        if (d.version == null || d.version <= 3) {
+                            secFreesyncEditable.push({
+                                decoded: d,
+                                target,
+                                record_index: index,
+                                ambiguous: false,
+                                oversized: Boolean(d.freesync_supported && bytes > 21),
+                            });
+                        } else {
+                            freesyncTooNew = true;
+                        }
+                    }
+                }
+            }
+
+            if (secForumCount > 1) {
+                for (const item of secForumEditable) item.ambiguous = true;
+            }
+            if (secLegacyCount > 1) {
+                for (const item of secLegacyEditable) item.ambiguous = true;
+            }
+            if (secFreesyncCount > 1) {
+                for (const item of secFreesyncEditable) item.ambiguous = true;
+            }
+            forums.push(...secForumEditable);
+            legacies.push(...secLegacyEditable);
+            freesyncs.push(...secFreesyncEditable);
+        }
+
+        return {
+            forum: forums[0] || null,
+            forums,
+            forumTooNew,
+            legacy: legacies[0] || null,
+            legacies,
+            freesync: freesyncs[0] || null,
+            freesyncs,
+            freesyncTooNew,
+            firstCta,
+        };
+    }
+
+    function withCtaTarget(op, target, recordIndex) {
+        const loc = target?.extension !== undefined ? target : target?.target;
+        if (loc?.extension !== undefined) op.extension = loc.extension;
+        if (loc?.collection !== undefined) op.collection = loc.collection;
+        const resolvedIndex = recordIndex !== undefined
+            ? recordIndex
+            : (target?.ambiguous && Number.isInteger(target?.record_index) ? target.record_index : undefined);
+        if (Number.isInteger(resolvedIndex)) {
+            if (!op.params || typeof op.params !== "object") op.params = {};
+            op.params.record_index = resolvedIndex;
+        }
+        return op;
+    }
+
+    function preferredTiming(doc) {
+        const dtd = doc?.base?.detailed_timings?.[0];
+        if (dtd) {
+            return {
+                width: dtd.h_active,
+                height: dtd.frame_v_active ?? dtd.v_active,
+                hz: dtd.refresh_rate,
+                dtd,
+            };
+        }
+        const first = doc?.modes?.[0]?.signal;
+        if (first) {
+            return {
+                width: first.width,
+                height: first.height,
+                hz: first.rate ?? first.hz ?? 60,
+                dtd: null,
+            };
+        }
+        return {width: 1920, height: 1080, hz: 60, dtd: null};
+    }
+
+    function peakRefresh(doc) {
+        const modes = Array.isArray(doc?.modes) ? doc.modes : [];
+        return modes.reduce((max, row) => Math.max(max, Number(row?.signal?.ceiling_hz || 0)), 0);
+    }
+
+    function estimateRangeUpdates(range, revision, width, height, targetHz) {
+        if (!range) return null;
+        const cap = revision === 4 ? 510 : 255;
+        const updates = {};
+        const wantedV = Math.min(cap, Math.ceil(targetHz));
+        if (wantedV > range.max_v_rate_hz) updates.max_v_rate_hz = wantedV;
+
+        const estH = Math.min(cap, Math.ceil((height * targetHz * 1.08) / 1000));
+        if (estH > range.max_h_rate_khz) updates.max_h_rate_khz = estH;
+
+        const estClockMhz = Math.min(2550, Math.ceil(((width + 160) * height * targetHz * 1.08) / 1e7) * 10);
+        if (estClockMhz > range.max_pixel_clock_mhz) updates.max_pixel_clock_mhz = estClockMhz;
+
+        return Object.keys(updates).length ? updates : null;
+    }
+
+    function defaultDscParams(forum) {
+        const hasAnyBpc = Boolean(forum?.dsc_10bpc || forum?.dsc_12bpc || forum?.dsc_16bpc);
+        const currentSlices = Number(forum?.dsc_max_slices_code || 0);
+        const currentChunk = forum?.dsc_max_chunk_kib != null ? Number(forum.dsc_max_chunk_kib) : 0;
+        return {
+            dsc_max_slices: currentSlices > 0 ? currentSlices : 4,
+            dsc_max_chunk_kb: currentChunk > 0 ? currentChunk : 8,
+            dsc_10bpc: hasAnyBpc ? Boolean(forum?.dsc_10bpc) : true,
+            dsc_12bpc: hasAnyBpc ? Boolean(forum?.dsc_12bpc) : true,
+            dsc_16bpc: Boolean(forum?.dsc_16bpc),
+            dsc_native_420: Boolean(forum?.dsc_native_420),
+            dsc_all_bpp: Boolean(forum?.dsc_all_bpp),
+        };
+    }
+
+    function limitRestrictions(doc) {
+        return window.EDIDWIZ?.limitRestrictions?.(doc) || {
+            cap_refresh: "",
+            set_vrr_goal: "",
+            limit_color_depth: "",
+        };
     }
 
     function adaptiveRefresh(data) {
@@ -202,32 +437,66 @@
         launchWizard(id);
     }
 
-    function requestLivePreview() {
+    function requestLivePreview(opts = {}) {
         const session = active;
         if (!session || session.committing || session.stale) return;
+        const allowModal = Boolean(opts?.modal);
         if (!session.ready) {
-            session.pendingLivePreview = true;
+            if (session.mode === "inline" || allowModal) {
+                session.pendingLivePreview = true;
+            }
             return;
         }
         if (!session.form) return;
-        if (session.mode === "modal") return;
+        if (session.mode === "modal") {
+            if (session.inReviewStage) return;
+            session.dirty = true;
+            session.form?.probe?.clear();
+            setError(session);
+            session.liveError = null;
+            if (!allowModal) {
+                const wizLive = byId("wiz-live");
+                if (wizLive) {
+                    wizLive.replaceChildren();
+                    wizLive.hidden = true;
+                }
+                return;
+            }
+            runLivePreview(session);
+            return;
+        }
         session.dirty = true;
         session.form?.probe?.clear();
         setError(session);
-        if (session.mode === "inline") {
-            session.preview = null;
-            session.previewKey = null;
-            session.consent = null;
-            session.blocked = false;
-            syncActions(session);
-        }
+        session.preview = null;
+        session.previewKey = null;
+        session.consent = null;
+        session.blocked = false;
+        syncActions(session);
         runLivePreview(session);
     }
 
     const tools = Object.freeze({
         node, add, group, button, visible, numeric, invalid, read, select, check, list,
-        ctaGroups, adaptiveRefresh, jumpToExpert, switchWizard, requestLivePreview,
+        ctaGroups, displayIdExtensions, displayIdInterfaces, scanCtaBlocks, findVendorTargets,
+        withCtaTarget, preferredTiming, peakRefresh, estimateRangeUpdates, defaultDscParams,
+        limitRestrictions, unresolvedReason, adaptiveRefresh, jumpToExpert, switchWizard,
+        requestLivePreview,
+        get isModal() {
+            return Boolean(active && active.mode === "modal");
+        },
     });
+
+    function sessionTools(session) {
+        return Object.freeze({
+            node, add, group, button, visible, numeric, invalid, read, select, check, list,
+            ctaGroups, displayIdExtensions, displayIdInterfaces, scanCtaBlocks, findVendorTargets,
+            withCtaTarget, preferredTiming, peakRefresh, estimateRangeUpdates, defaultDscParams,
+            limitRestrictions, unresolvedReason, adaptiveRefresh, jumpToExpert, switchWizard,
+            requestLivePreview,
+            isModal: session.mode === "modal",
+        });
+    }
 
     function registerWizard(spec) {
         if (!spec?.id || !spec.title || typeof spec.build !== "function" || registry[spec.id]) {
@@ -255,7 +524,8 @@
         }));
     }
 
-    function unresolvedReason(doc, hasEdits = false) {
+    function unresolvedReason(doc, hasEdits = undefined) {
+        const edited = hasEdits === undefined ? Boolean(workspace()?.hasEdits?.()) : Boolean(hasEdits);
         const unresolved = Array.isArray(doc?.unresolved) ? doc.unresolved : [];
         const modes = Array.isArray(doc?.modes) ? doc.modes : [];
         if (!unresolved.length && modes.length) return "";
@@ -264,7 +534,7 @@
             : !modes.length
                 ? "No video modes were found in this EDID."
                 : "Some timings in this EDID could not be decoded.";
-        const next = hasEdits
+        const next = edited
             ? "Use Reset to restore the original copy, or repair the timings in Expert → Extensions."
             : "Repair or remove the affected records in Expert → Extensions.";
         return lead + " " + next;
@@ -276,7 +546,7 @@
         if (limit) {
             const unresolvedMsg = unresolvedReason(doc, Boolean(workspace()?.hasEdits?.()));
             if (unresolvedMsg) return unresolvedMsg;
-            const restricted = window.EDIDWIZ.limitRestrictions?.(doc)?.[limit];
+            const restricted = limitRestrictions(doc)[limit];
             if (restricted) return restricted;
         }
         const custom = registry[id]?.checkEligibility?.(doc, tools);
@@ -292,6 +562,71 @@
 
     function sameRevision(session) {
         return active === session && workspace().snapshot()?.revision === session.revision;
+    }
+
+    function allowsLiveTrials(spec) {
+        return Boolean(
+            spec?.allowLiveTrials
+            || spec?.preserveOnTrialRefresh
+            || spec?.id === "probe-ladder",
+        );
+    }
+
+    function isTransientRebindLoading(session) {
+        return Boolean(
+            session
+            && active === session
+            && allowsLiveTrials(session.spec)
+            && !workspace().snapshot()
+            && workspace().readyReason?.() === "loading",
+        );
+    }
+
+    function canPreserveOnRevisionBump(session, snapshot) {
+        if (!session || active !== session || !session.ready || session.stale
+            || session.committing || session.waiting || session.inReviewStage) {
+            return false;
+        }
+        if (!allowsLiveTrials(session.spec)) return false;
+        if (!snapshot || !snapshot.data) return false;
+        if (snapshot.data.edid_hex !== session.baseline) return false;
+        if (snapshot.original_hex !== session.originalHex) return false;
+        const currentConnector = snapshot.origin?.connector || null;
+        if (currentConnector !== session.originConnector) return false;
+        const selector = byId("connector-select");
+        if (session.originConnector && selector && selector.value !== session.originConnector) {
+            return false;
+        }
+        if (workspace().hasPending()) return false;
+        return true;
+    }
+
+    function syncPreservableRevision(session, snapshot) {
+        if (!canPreserveOnRevisionBump(session, snapshot)) return false;
+        session.revision = snapshot.revision;
+        if (session.preview && session.preview.revision !== snapshot.revision) {
+            session.preview = null;
+            session.previewKey = null;
+            session.consent = null;
+            session.blocked = false;
+        }
+        return true;
+    }
+
+    function resyncSessionRevision(session, snapshot) {
+        const hadPreview = Boolean(session.preview);
+        const hadLivePending = Boolean(session.livePending);
+        if (!syncPreservableRevision(session, snapshot)) return false;
+        clearLiveTimer(session);
+        session.liveSeq++;
+        session.livePending = false;
+        session.livePendingKey = null;
+        syncActions(session);
+        if (session.form && (hadPreview || hadLivePending)
+            && (session.mode === "inline" || !session.inReviewStage)) {
+            scheduleLivePreview(session, {immediate: true});
+        }
+        return true;
     }
 
     function formatError(error) {
@@ -320,6 +655,7 @@
     function syncActions(session) {
         if (!session || active !== session) return;
         const recoveryBusy = isRecoveryBusy();
+        const reloading = isTransientRebindLoading(session);
         if (session.mode === "inline") {
             const panel = byId("guided-inline-panel");
             if (panel) panel.setAttribute("aria-busy", String(session.waiting || session.livePending));
@@ -340,10 +676,11 @@
                 applyBtn.hidden = !session.form;
                 applyBtn.textContent = session.consent ? "Keep draft" : "Apply to browser copy";
                 const disabled = !session.form || session.waiting || session.stale || session.committing
-                    || session.livePending || !session.preview || !!session.blocked || recoveryBusy;
+                    || session.livePending || !session.preview || !!session.blocked || recoveryBusy || reloading;
                 applyBtn.disabled = disabled;
                 if (!session.form) applyBtn.title = "";
                 else if (session.stale) applyBtn.title = "The document changed. Cancel and reopen this task to review the latest copy.";
+                else if (reloading) applyBtn.title = "Re-verifying display connection…";
                 else if (session.waiting || session.committing) applyBtn.title = "Wait for the current check to finish.";
                 else if (session.livePending || session.liveTimer != null) applyBtn.title = "Checking proposed changes…";
                 else if (recoveryBusy) applyBtn.title = "Finish the current action before applying edits.";
@@ -358,9 +695,10 @@
                 const showDownload = Boolean(review && !review.valid_export && review.can_draft);
                 dlBtn.hidden = !showDownload;
                 dlBtn.disabled = !showDownload || session.waiting || session.stale || session.committing
-                    || session.livePending || recoveryBusy || Boolean(session.consent && !session.consent.checked);
+                    || session.livePending || recoveryBusy || reloading || Boolean(session.consent && !session.consent.checked);
                 if (!showDownload) dlBtn.title = "";
                 else if (session.stale) dlBtn.title = "The document changed. Cancel and reopen this task to review the latest copy.";
+                else if (reloading) dlBtn.title = "Re-verifying display connection…";
                 else if (session.waiting || session.committing || session.livePending) dlBtn.title = "Wait for the current check to finish.";
                 else if (recoveryBusy) dlBtn.title = "Finish the current action before downloading a draft.";
                 else if (session.consent && !session.consent.checked) dlBtn.title = "Check the draft-only box above to enable Download offline draft.";
@@ -381,15 +719,18 @@
         }
         const backBtn = byId("wiz-back");
         if (backBtn) {
-            backBtn.disabled = session.waiting || session.stale || !!session.committing;
+            backBtn.disabled = session.waiting || session.stale || !!session.committing || reloading;
             if (session.stale) backBtn.title = "The document changed. Cancel and reopen this task to review the latest copy.";
+            else if (reloading) backBtn.title = "Re-verifying display connection…";
             else if (session.waiting || session.committing) backBtn.title = "Wait for the current check to finish.";
             else backBtn.title = "";
         }
         const nextBtn = byId("wiz-next");
         if (nextBtn) {
-            nextBtn.disabled = session.waiting || session.stale || !!session.blocked || !!session.committing || recoveryBusy;
+            nextBtn.disabled = session.waiting || session.stale || !!session.blocked || !!session.committing
+                || recoveryBusy || reloading;
             if (session.stale) nextBtn.title = "The document changed. Cancel and reopen this task to review the latest copy.";
+            else if (reloading) nextBtn.title = "Re-verifying display connection…";
             else if (session.waiting || session.committing) nextBtn.title = "Wait for the current check to finish.";
             else if (recoveryBusy) nextBtn.title = "Finish the current action before applying edits.";
             else if (session.consent && !session.consent.checked) nextBtn.title = "Check the draft-only box above to enable Keep draft.";
@@ -402,9 +743,10 @@
             const showDownload = Boolean(review && !review.valid_export && review.can_draft);
             dlBtn.hidden = !showDownload;
             dlBtn.disabled = !showDownload || session.waiting || session.stale || !!session.committing
-                || recoveryBusy || Boolean(session.consent && !session.consent.checked);
+                || recoveryBusy || reloading || Boolean(session.consent && !session.consent.checked);
             if (!showDownload) dlBtn.title = "";
             else if (session.stale) dlBtn.title = "The document changed. Cancel and reopen this task to review the latest copy.";
+            else if (reloading) dlBtn.title = "Re-verifying display connection…";
             else if (session.waiting || session.committing) dlBtn.title = "Wait for the current check to finish.";
             else if (recoveryBusy) dlBtn.title = "Finish the current action before downloading a draft.";
             else if (session.consent && !session.consent.checked) dlBtn.title = "Check the draft-only box above to enable Download offline draft.";
@@ -427,6 +769,7 @@
         clearLiveTimer(session);
         session.liveSeq++;
         session.livePending = false;
+        session.livePendingKey = null;
         session.committing = false;
         let control = error?.control;
         let message;
@@ -577,7 +920,13 @@
         return closeSession(active, {force});
     }
 
-    function mountGuardOrBuild(session, root, id, spec, doc, catalog, ws) {
+    function isPlainObject(value) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+        const proto = Object.getPrototypeOf(value);
+        return proto === Object.prototype || proto === null;
+    }
+
+    function mountGuardOrBuild(session, root, id, spec, doc, catalog, ws, prefill = null) {
         const limit = WHOLE_DOC_LIMITS[id];
         if (limit) {
             const unresolvedMsg = unresolvedReason(doc, ws.hasEdits());
@@ -588,7 +937,7 @@
                 button(actions, "Open Expert → Extensions", () => jumpToExpert("extensions"));
                 return null;
             }
-            const restricted = window.EDIDWIZ.limitRestrictions(doc)[limit];
+            const restricted = limitRestrictions(doc)[limit];
             if (restricted) {
                 add(root, "p", restricted, "wiz-warning");
                 const actions = add(root, "div", null, "wiz-chips");
@@ -596,11 +945,12 @@
                 return null;
             }
         }
-        return spec.build({root, doc, catalog, ui: tools});
+        return spec.build({root, doc, catalog, ui: sessionTools(session), prefill});
     }
 
-    async function launchWizard(id) {
+    async function launchWizard(id, prefill = null) {
         if (active?.committing || active?.confirmingDiscard) return;
+        const normalizedPrefill = isPlainObject(prefill) ? prefill : null;
         const ws = workspace();
         const spec = id ? registry[id] : null;
         if (id && !spec) {
@@ -612,7 +962,7 @@
             return;
         }
         const mode = wantsInline(id) ? "inline" : "modal";
-        if (active && active.spec?.id === id && active.mode === mode && !active.stale && id) {
+        if (active && active.spec?.id === id && active.mode === mode && !active.stale && id && !normalizedPrefill) {
             const titleEl = byId(mode === "inline" ? "guided-inline-title" : "wiz-title");
             titleEl?.focus({preventScroll: true});
             return;
@@ -663,6 +1013,8 @@
             committing: false,
             confirmingDiscard: false,
             baseline: null,
+            originalHex: snapshot.original_hex ?? null,
+            originConnector: snapshot.origin?.connector || null,
             form: null,
             preview: null,
             previewKey: null,
@@ -670,6 +1022,7 @@
             liveTimer: null,
             liveSeq: 0,
             livePending: false,
+            livePendingKey: null,
             liveError: null,
             pendingLivePreview: false,
             inReviewStage: false,
@@ -718,14 +1071,15 @@
             if (!sameRevision(session)) return fail(session, new Error());
             session.baseline = data.edid_hex;
             if (pending) add(root, "p", "The review will include your pending field edits.", "wiz-warning");
-            session.form = mountGuardOrBuild(session, root, id, spec, data.document, catalog, ws);
+            session.form = mountGuardOrBuild(session, root, id, spec, data.document, catalog, ws, normalizedPrefill);
             session.form?.probe?.trigger.addEventListener("click", changeTiming);
             session.blocked = !session.form;
             session.ready = true;
+            const hasPrefill = Boolean(normalizedPrefill && Object.keys(normalizedPrefill).length > 0);
             if (mode === "inline") {
                 busy(session);
                 if (session.form) {
-                    if (session.pendingLivePreview || spec.autoPreview) {
+                    if (session.pendingLivePreview || spec.autoPreview || hasPrefill) {
                         runLivePreview(session, {initial: !session.pendingLivePreview});
                     } else {
                         renderLiveHint(session, "Adjust a setting above to preview changes.");
@@ -908,6 +1262,12 @@
             return;
         }
         if (session.mode === "modal" && session.inReviewStage) return;
+        if (!sameRevision(session)) {
+            if (isTransientRebindLoading(session)) return;
+            if (!syncPreservableRevision(session, workspace().snapshot())) {
+                return fail(session, new Error());
+            }
+        }
         const seq = ++session.liveSeq;
         let steps;
         try {
@@ -915,6 +1275,7 @@
         } catch (err) {
             if (active !== session || seq !== session.liveSeq) return;
             session.livePending = false;
+            session.livePendingKey = null;
             session.preview = null;
             session.previewKey = null;
             session.consent = null;
@@ -925,6 +1286,7 @@
         }
         if (!steps.length) {
             session.livePending = false;
+            session.livePendingKey = null;
             session.preview = null;
             session.previewKey = null;
             session.consent = null;
@@ -946,11 +1308,33 @@
                 statusEl.hidden = false;
             }
             syncActions(session);
+        } else {
+            const wizLive = byId("wiz-live");
+            if (wizLive) {
+                wizLive.replaceChildren();
+                add(wizLive, "p", "Checking proposed changes…", "wiz-help");
+                wizLive.hidden = false;
+            }
         }
         try {
             const preview = await workspace().prepare(steps);
             if (active !== session || seq !== session.liveSeq) return;
-            if (!sameRevision(session)) return fail(session, new Error());
+            if (!sameRevision(session)) {
+                session.livePending = false;
+                session.livePendingKey = null;
+                if (isTransientRebindLoading(session)) {
+                    syncActions(session);
+                    return;
+                }
+                if (syncPreservableRevision(session, workspace().snapshot())) {
+                    syncActions(session);
+                    if (session.form && (session.mode === "inline" || !session.inReviewStage)) {
+                        scheduleLivePreview(session, {immediate: true});
+                    }
+                    return;
+                }
+                return fail(session, new Error());
+            }
             checkPreview(session, preview);
             session.livePending = false;
             session.livePendingKey = null;
@@ -963,7 +1347,20 @@
             if (active !== session || seq !== session.liveSeq) return;
             session.livePending = false;
             session.livePendingKey = null;
-            if (!sameRevision(session)) return fail(session, new Error());
+            if (!sameRevision(session)) {
+                if (isTransientRebindLoading(session)) {
+                    syncActions(session);
+                    return;
+                }
+                if (syncPreservableRevision(session, workspace().snapshot())) {
+                    syncActions(session);
+                    if (session.form && (session.mode === "inline" || !session.inReviewStage)) {
+                        scheduleLivePreview(session, {immediate: true});
+                    }
+                    return;
+                }
+                return fail(session, new Error());
+            }
             session.preview = null;
             session.previewKey = null;
             session.consent = null;
@@ -1032,6 +1429,7 @@
             clearLiveTimer(session);
             session.liveSeq++;
             session.livePending = false;
+            session.livePendingKey = null;
             setError(session);
             const [step] = session.form.collect({preview: true});
             busy(session, "Calculating the current timing…");
@@ -1058,10 +1456,16 @@
         const session = active;
         if (!session || session.mode !== "modal" || !session.form
             || session.waiting || session.stale || session.blocked || session.committing || isRecoveryBusy()) return;
-        if (!sameRevision(session)) return fail(session, new Error());
+        if (!sameRevision(session)) {
+            if (isTransientRebindLoading(session)) return;
+            if (!syncPreservableRevision(session, workspace().snapshot())) {
+                return fail(session, new Error());
+            }
+        }
         clearLiveTimer(session);
         session.liveSeq++;
         session.livePending = false;
+        session.livePendingKey = null;
         setError(session);
         try {
             if (!session.preview) {
@@ -1093,7 +1497,12 @@
         const session = active;
         if (!session || session.mode !== "inline" || !session.form
             || session.waiting || session.stale || session.committing || isRecoveryBusy()) return;
-        if (!sameRevision(session)) return fail(session, new Error());
+        if (!sameRevision(session)) {
+            if (isTransientRebindLoading(session)) return;
+            if (!syncPreservableRevision(session, workspace().snapshot())) {
+                return fail(session, new Error());
+            }
+        }
         clearLiveTimer(session);
         setError(session);
         try {
@@ -1104,6 +1513,7 @@
             if (!preview || session.previewKey !== stepsKey) {
                 session.liveSeq++;
                 session.livePending = false;
+                session.livePendingKey = null;
                 busy(session, "Checking the proposed EDID…");
                 preview = await workspace().prepare(steps);
                 if (!sameRevision(session)) return fail(session, new Error());
@@ -1182,6 +1592,7 @@
         clearLiveTimer(session);
         session.liveSeq++;
         session.livePending = false;
+        session.livePendingKey = null;
         session.form?.probe?.clear();
         session.dirty = true;
         if (!focusingError) setError(session);
@@ -1196,14 +1607,19 @@
                 statusEl.textContent = "";
                 statusEl.hidden = true;
             }
-        }
-        if (mode === "inline") {
             scheduleLivePreview(session);
             syncActions(session);
+        } else {
+            session.liveError = null;
+            const wizLive = byId("wiz-live");
+            if (wizLive) {
+                wizLive.replaceChildren();
+                wizLive.hidden = true;
+            }
         }
     }
 
-    function update() {
+    function update(event) {
         const snapshot = workspace().snapshot();
         const recoveryBusy = isRecoveryBusy();
         const btn = byId("wizards-btn");
@@ -1216,9 +1632,18 @@
                     : "Open guided edits";
         }
         if (active && !active.committing) {
-            if (!snapshot && active.mode === "inline") {
-                finishClose(active, {restoreFocus: false});
+            if (!snapshot) {
+                if (isTransientRebindLoading(active)) {
+                    syncActions(active);
+                } else if (active.mode === "inline") {
+                    finishClose(active, {restoreFocus: false});
+                } else if (!sameRevision(active)) {
+                    fail(active, new Error());
+                }
             } else if (!sameRevision(active)) {
+                if (event?.type !== "edid-workspace-input" && resyncSessionRevision(active, snapshot)) {
+                    return;
+                }
                 fail(active, new Error());
             } else {
                 syncActions(active);
@@ -1290,6 +1715,8 @@
     window.WIZARDS = registry;
     window.WIZARD_ELIGIBILITY = wizardEligibility;
     window.launchWizard = launchWizard;
+    window.EDIDWIZ = window.EDIDWIZ || {};
+    window.EDIDWIZ.launchWizard = launchWizard;
     window.registerWizard = registerWizard;
     window.exitWizard = exitWizard;
     window.closeInlineWizard = closeInlineWizard;

@@ -369,7 +369,9 @@ def test_displayport_wizard_reviews_firmware_range_and_inference(display_page, l
     assert "Linux infers" in page.locator("#wiz-review").inner_text()
     _commit(model)
     _launch(model, "fix-vrr-range")
-    assert page.locator("#wiz-next").is_hidden()
+    assert "No variable refresh range is currently enabled" in page.locator("#wiz-settings").inner_text()
+    assert page.locator("#wiz-vrr-action option").evaluate_all("opts => opts.map(o => o.value)") == ["expand"]
+    assert page.locator("#wiz-next").is_visible()
 
 
 @pytest.mark.parametrize("extension", ["CTA", "VTB"])

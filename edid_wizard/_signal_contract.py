@@ -36,13 +36,20 @@ class SignalReading:
     scale: float | None = None
     preferred_mode: str | None = None
     compositor: str | None = None
+    dp_lanes: int | None = None
+    dp_rate: str | None = None
+    dp_fec_capable: bool | None = None
+    dp_dsc_capable: bool | None = None
+    dp_mst: bool | None = None
+    kernel_modes: tuple[str, ...] = ()
+    kernel_modes_present: bool = False
     sources: tuple[str, ...] = ()
     debugfs_enriched: bool = False
     debugfs_access_limited: bool = False
     summary: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self, *, include_kernel_modes: bool = True) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "connector": self.connector,
             "connected": self.connected,
             "enabled": self.enabled,
@@ -67,16 +74,29 @@ class SignalReading:
             "scale": self.scale,
             "preferred_mode": self.preferred_mode,
             "compositor": self.compositor,
-            "sources": list(self.sources),
-            "debugfs_enriched": self.debugfs_enriched,
-            "debugfs_access_limited": self.debugfs_access_limited,
-            "summary": self.summary,
+            "dp_lanes": self.dp_lanes,
+            "dp_rate": self.dp_rate,
+            "dp_fec_capable": self.dp_fec_capable,
+            "dp_dsc_capable": self.dp_dsc_capable,
+            "dp_mst": self.dp_mst,
         }
+        if include_kernel_modes:
+            payload["kernel_modes"] = list(self.kernel_modes)
+        payload["kernel_modes_present"] = bool(self.kernel_modes_present)
+        payload["sources"] = list(self.sources)
+        payload["debugfs_enriched"] = self.debugfs_enriched
+        payload["debugfs_access_limited"] = self.debugfs_access_limited
+        payload["summary"] = self.summary
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SignalReading:
         raw_sources = data.get("sources") or ()
         sources = tuple(str(item) for item in raw_sources)
+        raw_modes = data.get("kernel_modes") or ()
+        kernel_modes = tuple(str(item) for item in raw_modes)
+        raw_modes_present = data.get("kernel_modes_present")
+        kernel_modes_present = bool(kernel_modes) if raw_modes_present is None else bool(raw_modes_present)
         return cls(
             connector=str(data["connector"]),
             connected=data.get("connected"),
@@ -102,6 +122,13 @@ class SignalReading:
             scale=data.get("scale"),
             preferred_mode=data.get("preferred_mode"),
             compositor=data.get("compositor"),
+            dp_lanes=data.get("dp_lanes"),
+            dp_rate=data.get("dp_rate"),
+            dp_fec_capable=data.get("dp_fec_capable"),
+            dp_dsc_capable=data.get("dp_dsc_capable"),
+            dp_mst=data.get("dp_mst"),
+            kernel_modes=kernel_modes,
+            kernel_modes_present=kernel_modes_present,
             sources=sources,
             debugfs_enriched=bool(data.get("debugfs_enriched", False)),
             debugfs_access_limited=bool(data.get("debugfs_access_limited", False)),

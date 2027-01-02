@@ -259,6 +259,7 @@
         blocked("guided-read-btn", loading || (!selector.value ? "Select a display connector first." : ""));
         blocked("guided-refresh-btn", loading);
         blocked("guided-open-btn", loading);
+        blocked("guided-diagnose-btn", loading || (!w().snapshot() ? "Read a display or open a file first." : ""));
         const hint = get("guided-source-hint");
         if (hint) {
             hint.textContent = names.length ?
@@ -329,6 +330,7 @@
         exportBtn?.classList.toggle("mod-btn-primary", !liveConnector);
 
         blocked("guided-expert-btn", loading);
+        blocked("guided-diagnose-btn", loading || (!snapshot ? "Read a display or open a file first." : ""));
         blocked("guided-preview-btn", loading || (!snapshot ? "Read a display or open a file first." : ""));
         blocked("guided-reset-btn", loading || (!snapshot ? "Read a display or open a file first." : !edited ? "No edits to reset." : ""));
         blocked("guided-export-btn", loading || (!snapshot ? "Read a display or open a file first." : ""));
@@ -2350,6 +2352,8 @@
             button.addEventListener("click", () => window.launchWizard(button.dataset.wizardId));
         }
         get("guided-expert-btn")?.addEventListener("click", () => w().setMode("expert"));
+        get("guided-diagnose-btn")?.addEventListener("click", () => window.EDIDWIZ?.diagnose?.open?.());
+        get("probe-log-btn")?.addEventListener("click", () => window.EDIDWIZ?.probeLog?.open?.());
         click("guided-preview-btn", "Reviewing changes…", preview);
         click("guided-reset-btn", "Resetting the browser copy…", () => w().reset());
         click("guided-export-btn", "Preparing an export…", () => localReview(w().snapshot(), w().exportFile()));

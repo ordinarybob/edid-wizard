@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import inspect
 import io
+import math
 import os
+import re
 import shlex
 import sys
 from collections.abc import Collection
 from contextlib import redirect_stdout
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, TextIO
 
 from . import _polkit, _quarantine, _signal, persist, system
@@ -30,9 +34,10 @@ from ._cli_common import (
     review_hint,
     review_request,
 )
-from ._cli_files import backup_location, save_copy
+from ._cli_files import backup_location, load_document, save_copy
+from ._diagnose import analyze_connector_bottlenecks, format_bottleneck_report
 from ._invariants import validate_complete_edid
-from ._naming import validate_connector
+from ._naming import _CONNECTOR_RE, extract_connector_suffix, validate_connector
 from .diagnostics import assess_signal_stress
 from .format import format_frl_summary, format_mode_line, format_model_code
 from .interchange import load_edid
@@ -1254,6 +1259,234 @@ def cmd_signal(args: argparse.Namespace) -> int:
         })
     else:
         print(_signal.format_signal_table(readings))
+    return EX_OK
+
+
+_DIAGNOSE_MIN_DIM = 1
+_DIAGNOSE_MAX_DIM = 16384
+_DIAGNOSE_MIN_HZ = 1.0
+_DIAGNOSE_MAX_HZ = 1000.0
+_DIAGNOSE_MODE_RE = re.compile(r"\A(\d{1,5})x(\d{1,5})@(\d{1,4}(?:\.\d{1,6})?)\Z", re.ASCII)
+
+
+def _parse_diagnose_mode(spec: str | None) -> tuple[int | None, int | None, float | None]:
+    if spec is None:
+        return None, None, None
+    match = _DIAGNOSE_MODE_RE.fullmatch(spec)
+    if match is None:
+        raise UsageError(f"Invalid --mode {spec!r}. Expected WxH@HZ, for example 3840x2160@144.")
+    try:
+        width = int(match.group(1))
+        height = int(match.group(2))
+        refresh_hz = float(match.group(3))
+    except ValueError as exc:
+        raise UsageError(f"Invalid --mode {spec!r}. Expected WxH@HZ, for example 3840x2160@144.") from exc
+    if (
+        not (_DIAGNOSE_MIN_DIM <= width <= _DIAGNOSE_MAX_DIM)
+        or not (_DIAGNOSE_MIN_DIM <= height <= _DIAGNOSE_MAX_DIM)
+        or not math.isfinite(refresh_hz)
+        or not (_DIAGNOSE_MIN_HZ <= refresh_hz <= _DIAGNOSE_MAX_HZ)
+    ):
+        raise UsageError(
+            f"Invalid --mode {spec!r}. Width and height must be between {_DIAGNOSE_MIN_DIM} and "
+            f"{_DIAGNOSE_MAX_DIM}, and refresh rate must be between {_DIAGNOSE_MIN_HZ:g} and "
+            f"{_DIAGNOSE_MAX_HZ:g} Hz."
+        )
+    return width, height, refresh_hz
+
+
+def _safe_read_live_signal(
+    connector: str,
+    signal_kwargs: dict[str, Any],
+) -> _signal.SignalReading | None:
+    try:
+        return _signal.read_live_signal(connector, **signal_kwargs)
+    except Exception:
+        logger.debug("Live signal telemetry unavailable for %s", connector, exc_info=True)
+        return None
+
+
+def _is_drm_connector_name(value: str) -> bool:
+    """Return True when value is a bare DRM connector name rather than a filesystem path."""
+    if not value or "/" in value or "\\" in value or value.startswith("."):
+        return False
+    try:
+        validate_connector(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _connector_sort_key(name: str) -> tuple[int, int, str, int, str]:
+    match = _CONNECTOR_RE.match(name)
+    if match is None:
+        return (1, 0, name, 0, name)
+    return (0, int(match.group(1)), str(match.group(2)), int(match.group(3)), name)
+
+
+def _connector_enabled_state(connector: str, *, drm_base: str | None = None) -> bool | None:
+    """Best-effort read of sysfs enabled state: True ('enabled'), False ('disabled'), or None."""
+    path = Path(system._DRM if drm_base is None else drm_base) / connector / "enabled"
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(64)
+    except OSError:
+        return None
+    value = raw.decode("ascii", errors="replace").strip().lower()
+    if value == "enabled":
+        return True
+    if value == "disabled":
+        return False
+    return None
+
+
+def _select_diagnose_connector(
+    *,
+    drm_base: str | None = None,
+    quiet: bool = False,
+) -> tuple[str, bytes]:
+    connectors = (
+        system.list_drm_connectors(drm_base=drm_base)
+        if drm_base is not None
+        else system.list_drm_connectors()
+    )
+    candidates: list[tuple[int, str, bytes]] = []
+    connected_errors: list[tuple[str, Exception]] = []
+    status_errors: list[tuple[str, Exception]] = []
+
+    for name in sorted(connectors, key=_connector_sort_key):
+        if extract_connector_suffix(name).startswith("Writeback-"):
+            continue
+        try:
+            connected = (
+                system.connector_connected(name, drm_base=drm_base)
+                if drm_base is not None
+                else system.connector_connected(name)
+            )
+        except (OSError, ValueError) as exc:
+            status_errors.append((name, exc))
+            continue
+        if not connected:
+            continue
+        try:
+            raw = (
+                read_drm_edid(name, drm_base=drm_base)
+                if drm_base is not None
+                else read_drm_edid(name)
+            )
+            parse_edid(raw)
+        except (OSError, ValueError) as exc:
+            connected_errors.append((name, exc))
+            continue
+        enabled = _connector_enabled_state(name, drm_base=drm_base)
+        rank = 0 if enabled is True else (1 if enabled is None else 2)
+        candidates.append((rank, name, raw))
+
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], _connector_sort_key(item[1])))
+        best_rank, chosen, chosen_raw = candidates[0]
+        skipped = [name for rank, name, _ in candidates[1:] if rank == best_rank]
+        if skipped and not quiet and sys.stderr is not None:
+            print(
+                f"Note: Multiple connected displays found; diagnosing {chosen} "
+                f"(skipped: {', '.join(skipped)}). Pass a connector name to diagnose another display.",
+                file=sys.stderr,
+            )
+        return chosen, chosen_raw
+
+    errors = connected_errors or status_errors
+    if errors:
+        details = "; ".join(
+            f"{name}: {' '.join(str(exc).split()) or type(exc).__name__}"
+            for name, exc in errors
+        )
+        msg = f"No connected display with a readable EDID found ({details}). Pass a connector name or EDID file path."
+        if any(isinstance(exc, PermissionError) for _, exc in errors):
+            raise PermissionError(msg)
+        if any(isinstance(exc, ValueError) for _, exc in errors):
+            raise ValueError(msg)
+        if all(isinstance(exc, FileNotFoundError) for _, exc in errors):
+            raise FileNotFoundError(msg)
+        raise OSError(msg)
+
+    raise FileNotFoundError("No connected display with a readable EDID found. Pass a connector name or EDID file path.")
+
+
+@command
+def cmd_diagnose(args: argparse.Namespace) -> int:
+    """Analyze EDID, kernel mode pruning, and active link bottlenecks."""
+    tw, th, thz = _parse_diagnose_mode(getattr(args, "mode", None))
+    raw_bpc = getattr(args, "bpc", 8)
+    target_bpc = 8 if raw_bpc is None else int(raw_bpc)
+    input_format = str(getattr(args, "input_format", None) or "auto")
+    signal_kwargs: dict[str, Any] = {}
+    raw_drm_base = getattr(args, "drm_base", None)
+    drm_base: str | None = None if raw_drm_base is None else str(raw_drm_base)
+    if drm_base is not None:
+        signal_kwargs["drm_base"] = drm_base
+    if getattr(args, "debug_base", None) is not None:
+        signal_kwargs["debug_base"] = args.debug_base
+
+    raw_target = getattr(args, "target", None)
+    target: str | None = None if raw_target is None else str(raw_target)
+    connector: str | None = None
+    signal: _signal.SignalReading | None = None
+    if target is None:
+        if input_format != "auto":
+            raise UsageError("--input-format applies only to offline EDID files, not live DRM connectors.")
+        connector, raw = _select_diagnose_connector(drm_base=drm_base, quiet=json_requested(args))
+        edid = parse_edid(raw)
+        signal = _safe_read_live_signal(connector, signal_kwargs)
+    elif not target:
+        raise UsageError("Target must be a DRM connector name or EDID file path.")
+    elif _is_drm_connector_name(target):
+        if input_format != "auto":
+            raise UsageError(
+                f"--input-format applies only to offline EDID files, not live DRM connector {target!r}. "
+                f"Use './{target}' to read a local file."
+            )
+        connector = target
+        raw = read_drm_edid(target, drm_base=drm_base) if drm_base is not None else read_drm_edid(target)
+        edid = parse_edid(raw)
+        signal = _safe_read_live_signal(target, signal_kwargs)
+    else:
+        try:
+            edid = load_document(target, input_format, profiles={})
+        except FileNotFoundError as exc:
+            if (
+                input_format == "auto"
+                and "/" not in target
+                and "\\" not in target
+                and not target.startswith(".")
+                and "." not in target
+            ):
+                raise FileNotFoundError(
+                    errno.ENOENT,
+                    f"EDID file not found and {target!r} is not a valid DRM connector name "
+                    "(expected format like 'card0-HDMI-A-1'; run 'edid-wizard list' to see connectors)",
+                    target,
+                ) from exc
+            raise
+
+    kernel_modes = (
+        signal.kernel_modes
+        if signal is not None and (signal.kernel_modes or signal.kernel_modes_present)
+        else None
+    )
+    report = analyze_connector_bottlenecks(
+        edid,
+        connector=connector,
+        signal=signal,
+        kernel_modes=kernel_modes,
+        target_width=tw,
+        target_height=th,
+        target_hz=thz,
+        target_bpc=target_bpc,
+    )
+    if json_requested(args):
+        emit(report.to_dict())
+    else:
+        print(format_bottleneck_report(report))
     return EX_OK
 
 

@@ -74,15 +74,16 @@ def preceding_groups(edid: EdidData, index: int) -> Iterator[tuple[Record, ...]]
 
 
 def enable_basic_audio(edid: EdidData) -> EdidData:
-    """Embedded CTA has no header, so mirror audio across physical CTA headers if present."""
+    """Embedded CTA has no header, so mirror audio across all physical CTA headers if present."""
+    result = edid
     for ext in edid.extensions:
         if ext.tag == 2 and ext.raw[1] >= 2 and not ext.raw[3] & 64:
             if ext.error:
                 raise ValueError("Cannot update a damaged CTA audio header")
-            patched = bytearray(ext.raw)
+            patched = bytearray(result.extension(ext.index).raw)
             patched[3] |= 64
-            return replace_extension(edid, ext.index, checksum_block(patched))
-    return edid
+            result = replace_extension(result, ext.index, checksum_block(patched))
+    return result
 
 
 def _pack_embedded(child: Record, before: Sequence[Record], rows: Sequence[bytes]) -> bytes:
@@ -273,11 +274,28 @@ def move_item(
     return write_records(edid, [bytes(r) for r in records])
 
 
-def rewrite_collections(
-    edid: EdidData, transform: Callable[[Record], bytes | None], *, blocks: frozenset[int] | None = None,
+def indexed_records(edid: EdidData) -> Iterator[tuple[tuple[int, int | None, int], Record]]:
+    """Yield ((ext_index, collection_index, record_index), record) across CTA collections."""
+    for ext in edid.extensions:
+        if ext.tag == 2:
+            for rec_idx, record in enumerate(cta_records(ext.raw)):
+                yield (ext.index, None, rec_idx), record
+        elif ext.tag == 0x70:
+            for col_idx, child in enumerate(displayid_records(ext.raw)):
+                if child.tag != 0x81:
+                    continue
+                for rec_idx, record in enumerate(cta_collection(child.payload, 0, len(child.payload))):
+                    yield (ext.index, col_idx, rec_idx), record
+
+
+def rewrite_indexed_collections(
+    edid: EdidData,
+    transform: Callable[[tuple[int, int | None, int], Record], bytes | None],
+    *,
+    blocks: frozenset[int] | None = None,
     supplied: tuple[int, int] | None = None,
 ) -> EdidData:
-    """Apply a positional-reference change to direct and embedded CTA collections."""
+    """Apply a location-aware record transform across direct and embedded CTA collections."""
     result = edid
     for ext in edid.extensions:
         if blocks is not None and ext.index not in blocks:
@@ -285,7 +303,11 @@ def rewrite_collections(
         raw = ext.raw
         if ext.tag == 2:
             records = cta_records(raw)
-            rows = [wire for r in records if (wire := transform(r)) is not None]
+            rows = [
+                wire
+                for rec_idx, r in enumerate(records)
+                if (wire := transform((ext.index, None, rec_idx), r)) is not None
+            ]
             if rows != [r.wire for r in records]:
                 result = replace_extension(result, ext.index, pack_cta(raw, rows))
         elif ext.tag == 0x70:
@@ -295,7 +317,11 @@ def rewrite_collections(
                 if child.tag != 0x81 or supplied == (ext.index, n):
                     continue
                 group = tuple(cta_collection(child.payload, 0, len(child.payload)))
-                changed = [wire for r in group if (wire := transform(r)) is not None]
+                changed = [
+                    wire
+                    for rec_idx, r in enumerate(group)
+                    if (wire := transform((ext.index, n, rec_idx), r)) is not None
+                ]
                 if changed != [r.wire for r in group]:
                     _check_collection_edit(raw, child)
                     rows[n] = _pack_embedded(child, group, changed) if changed else b""
@@ -304,3 +330,13 @@ def rewrite_collections(
                 block = pack_displayid(raw, (rows[i] for i in kept))
                 result = replace_extension(result, ext.index, block, record_order=kept)
     return result
+
+
+def rewrite_collections(
+    edid: EdidData, transform: Callable[[Record], bytes | None], *, blocks: frozenset[int] | None = None,
+    supplied: tuple[int, int] | None = None,
+) -> EdidData:
+    """Apply a positional-reference change to direct and embedded CTA collections."""
+    return rewrite_indexed_collections(
+        edid, lambda _loc, r: transform(r), blocks=blocks, supplied=supplied,
+    )

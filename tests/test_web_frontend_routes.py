@@ -23,6 +23,7 @@ def client():
 class Page(HTMLParser):
     def __init__(self, html):
         super().__init__()
+        self.html = html
         self.elements = {}
         self.assets = []
         self.tags = []
@@ -70,9 +71,36 @@ def test_authenticated_page_serves_each_local_resource_once(page, client):
         assert reply.mimetype in ("application/javascript", "text/javascript", "text/css")
     for name in ("workspace_ui", "workspace_trials", "session_recorder", "tooltips"):
         assert page.assets.index("/static/" + name + ".js") < page.assets.index("/static/app.js")
+    scripts = {node["src"]: node for tag, node in page.tags if tag == "script"}
+    for name in ("signal", "test_patterns", "probe_log", "diagnose"):
+        url = f"/static/{name}.js"
+        assert url in scripts
+        assert "defer" not in scripts[url] and "async" not in scripts[url]
+        assert page.assets.index(url) < page.assets.index("/static/app.js")
     assert "/static/workspace_fields.js" not in page.assets
     for name in ("status_bar", "guided_flow"):
         assert page.assets.index("/static/app.js") < page.assets.index("/static/" + name + ".js")
+
+
+def test_more_menu_includes_diagnose_and_probe_log_before_danger_section(page):
+    html = page.html
+    menu_start = html.index('id="header-more-menu"')
+    menu_end = html.index("</details>", menu_start)
+    menu_html = html[menu_start:menu_end]
+
+    assert 'id="more-diagnose-btn"' in menu_html
+    assert 'id="more-probe-log-btn"' in menu_html
+    assert ("button", page.elements["more-diagnose-btn"]) in page.tags
+    assert ("button", page.elements["more-probe-log-btn"]) in page.tags
+    assert "disabled" in page.elements["more-diagnose-btn"]
+    assert "menu-item-danger" not in page.elements["more-probe-log-btn"].get("class", "").split()
+
+    diagnose_pos = menu_html.index('id="more-diagnose-btn"')
+    probe_pos = menu_html.index('id="more-probe-log-btn"')
+    danger_pos = menu_html.index("menu-item-danger")
+    assert diagnose_pos < danger_pos
+    assert probe_pos < danger_pos
+    assert "<hr" in menu_html[probe_pos:danger_pos]
 
 
 def test_page_distinguishes_editor_actions_and_device_operations(page):
@@ -162,7 +190,8 @@ def test_quick_fix_and_expert_mode_controls(page):
         assert ("button", control) in page.tags
     assert {attrs["data-wizard-id"] for tag, attrs in page.tags if tag == "button" and "data-wizard-id" in attrs} == {
         "cap_refresh", "fix-vrr-range", "custom-resolution", "limit-color-depth", "fix-hdr",
-        "push-refresh", "hdmi-link-dsc",
+        "push-refresh", "hdmi-link-dsc", "displayport-link", "blanking-power", "audio-bandwidth",
+        "probe-ladder",
     }
 
 

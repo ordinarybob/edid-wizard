@@ -750,7 +750,7 @@
             return optionsFrom(pictureAspects);
         if (name === "method" && op==="set_displayid_formula")
             return ["cvt","cvt-rb","cvt-rb2","cvt-rb3"].slice(0,({3:2,9:3,10:4})[fixed.timing_type]).map(v=>[v,v.toUpperCase()]);
-        if (name === "kind") return Object.entries(catalog.extensions);
+        if (name === "kind" && op === "add_extension") return Object.entries(catalog.extensions);
         if (name === "family") return [["dmt","VESA DMT"],["cta","CTA VIC"],["hdmi","HDMI VIC"]];
         if (name === "max_bpc") return [6,8,10,12,14,16].map(n => [n,n+" bpc"]);
         if (name === "native_color_depth" && ext?.decoded?.version_major === 2)

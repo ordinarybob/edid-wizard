@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from edid_wizard import _cli_linux, _polkit, _polkit_helper, cli, persist, system
+from edid_wizard import _cli_linux, _polkit, _polkit_contract, _polkit_helper, cli, persist, system
 from edid_wizard._errors import (
     BootloaderInvocationError,
     ConfirmGateError,
@@ -2463,3 +2463,225 @@ def test_helper_pending_deadline_metadata_and_baseline_replay_warning(tmp_path, 
     assert finished["data"]["emergency_baseline_replayed"] == [PORT]
     assert "clear-override" in finished["data"]["warning"]
     assert _polkit_helper._decision_grace_seconds(1) == pytest.approx(0.2)
+
+
+# ---------------------------------------------------------------------------
+# Audit regressions — D1.8, A1.4, A2.1, A2.15
+# ---------------------------------------------------------------------------
+
+
+def test_authoritative_invoker_uid_rejects_root_non_ascii_and_malformed_pkexec(monkeypatch):
+    monkeypatch.delenv("PKEXEC_UID", raising=False)
+    monkeypatch.delenv("SUDO_UID", raising=False)
+    assert _polkit_helper._authoritative_invoker_uid() is None
+
+    # PKEXEC_UID=0, non-ASCII digits, or empty/whitespace/malformed values must never fall back to SUDO_UID.
+    monkeypatch.setenv("SUDO_UID", "1001")
+    for bad_pkexec in ("0", "١٠٠٠", "", " ", "abc", "-1", " 1000"):
+        monkeypatch.setenv("PKEXEC_UID", bad_pkexec)
+        assert _polkit_helper._authoritative_invoker_uid() is None
+
+    # Absent PKEXEC_UID with valid SUDO_UID resolves SUDO_UID; invalid SUDO_UID returns None.
+    monkeypatch.delenv("PKEXEC_UID", raising=False)
+    assert _polkit_helper._authoritative_invoker_uid() == 1001
+    for bad_sudo in ("0", "١٠٠٠", "", " ", "abc"):
+        monkeypatch.setenv("SUDO_UID", bad_sudo)
+        assert _polkit_helper._authoritative_invoker_uid() is None
+
+    # Valid PKEXEC_UID resolves directly and takes precedence over SUDO_UID.
+    monkeypatch.setenv("SUDO_UID", "1001")
+    monkeypatch.setenv("PKEXEC_UID", "1000")
+    assert _polkit_helper._authoritative_invoker_uid() == 1000
+
+
+def test_parse_trial_options_fails_closed_on_blocked_pkexec_uid(monkeypatch):
+    payload = {
+        "session_uid": 1001,
+        "session_env": {"DISPLAY": ":0", "XAUTHORITY": "/run/user/1001/gdm/Xauthority"},
+        "clear_quarantine": True,
+    }
+    for sudo_val in (None, "1001"):
+        if sudo_val is None:
+            monkeypatch.delenv("SUDO_UID", raising=False)
+        else:
+            monkeypatch.setenv("SUDO_UID", sudo_val)
+        for bad_pkexec in ("0", "abc", "", " ", "١٠٠٠"):
+            monkeypatch.setenv("PKEXEC_UID", bad_pkexec)
+            ctx, clear_q = _polkit_helper._parse_trial_options(payload)
+            assert ctx is None
+            assert clear_q is True
+
+    # Valid PKEXEC_UID pins session_uid and rejects mismatched payload session_uid.
+    monkeypatch.setenv("PKEXEC_UID", "1001")
+    monkeypatch.setenv("SUDO_UID", "1000")
+    with pytest.raises(ValueError, match="session_uid"):
+        _polkit_helper._parse_trial_options({"session_uid": 1000})
+    ctx_ok, clear_ok = _polkit_helper._parse_trial_options({"session_uid": 1001})
+    assert ctx_ok == {"session_uid": 1001}
+    assert clear_ok is False
+
+
+def test_parse_trial_options_preserves_valid_xauthority_and_rejects_unsafe(monkeypatch):
+    monkeypatch.delenv("SUDO_UID", raising=False)
+    monkeypatch.setenv("PKEXEC_UID", "1000")
+
+    ctx, clear_q = _polkit_helper._parse_trial_options({
+        "session_env": {
+            "DISPLAY": ":0",
+            "XAUTHORITY": "/run/user/1000/gdm/Xauthority",
+        },
+    })
+    assert clear_q is False
+    assert ctx == {
+        "session_uid": 1000,
+        "session_env": {
+            "DISPLAY": ":0",
+            "XAUTHORITY": "/run/user/1000/gdm/Xauthority",
+        },
+    }
+
+    for bad_xauth in (
+        "run/user/1000/gdm/Xauthority",
+        "./Xauthority",
+        "/run/user/1000/../root/Xauthority",
+        "/../Xauthority",
+        "/run/user/1000/gdm/Xauthority\n",
+    ):
+        filtered_ctx, _ = _polkit_helper._parse_trial_options({
+            "session_env": {"DISPLAY": ":0", "XAUTHORITY": bad_xauth},
+        })
+        assert filtered_ctx is not None
+        assert filtered_ctx["session_env"] == {"DISPLAY": ":0"}
+
+    with pytest.raises(ValueError, match="session_env"):
+        _polkit_helper._parse_trial_options({
+            "session_env": {"XAUTHORITY": "/run/user/1000/gdm/Xauthority\x00"},
+        })
+
+
+def test_validate_record_mode_switch_command_accepts_valid_and_rejects_unsafe():
+    base_prev = {"width": 3840, "height": 2160, "refresh_hz": 120.0}
+
+    # Accepts minimal valid record across all supported compositors.
+    for comp in ("kde", "sway", "hyprland", "x11", "gnome"):
+        validated = _polkit_contract.validate_record_mode_switch_command({
+            "command": "record_mode_switch",
+            "connector": PORT,
+            "mode_switch": {
+                "compositor": comp,
+                "previous_mode": base_prev,
+            },
+        })
+        assert validated == {
+            "command": "record_mode_switch",
+            "connector": PORT,
+            "mode_switch": {
+                "connector": PORT,
+                "compositor": comp,
+                "previous_mode": base_prev,
+                "gdctl_vrr": False,
+            },
+        }
+
+    # Accepts full valid record with optional output token, GNOME, and Hyprland fields.
+    full = _polkit_contract.validate_record_mode_switch_command({
+        "command": "record_mode_switch",
+        "connector": PORT,
+        "mode_switch": {
+            "connector": PORT,
+            "compositor": "hyprland",
+            "compositor_output": "HDMI-1",
+            "previous_mode": {"width": 2560, "height": 1440, "refresh_hz": 144},
+            "gdctl_scale": "1.5",
+            "gdctl_vrr": True,
+            "hyprland_pos": "1920x0",
+            "hyprland_scale": "1.25",
+            "hyprland_transform": 0,
+            "hyprland_vrr": False,
+            "hyprland_bitdepth": 10,
+            "hyprland_color_management": "srgb",
+            "hyprland_current_format": "XRGB2101010",
+            "hyprland_mirror_of": "DP-1",
+        },
+    })
+    assert full["connector"] == PORT
+    assert full["mode_switch"]["compositor_output"] == "HDMI-1"
+    assert full["mode_switch"]["previous_mode"]["refresh_hz"] == 144.0
+    assert full["mode_switch"]["hyprland_bitdepth"] == 10
+
+    # Rejects unknown keys in the envelope, mode_switch record, and previous_mode.
+    with pytest.raises(ValueError, match="Unexpected record_mode_switch"):
+        _polkit_contract.validate_record_mode_switch_command({
+            "command": "record_mode_switch",
+            "connector": PORT,
+            "mode_switch": {"compositor": "kde", "previous_mode": base_prev},
+            "extra_key": True,
+        })
+    with pytest.raises(ValueError, match="Unexpected mode switch record"):
+        _polkit_contract.validate_record_mode_switch_command({
+            "command": "record_mode_switch",
+            "connector": PORT,
+            "mode_switch": {
+                "compositor": "kde",
+                "previous_mode": base_prev,
+                "unknown_field": "nope",
+            },
+        })
+    with pytest.raises(ValueError, match="Unexpected previous_mode"):
+        _polkit_contract.validate_record_mode_switch_command({
+            "command": "record_mode_switch",
+            "connector": PORT,
+            "mode_switch": {
+                "compositor": "kde",
+                "previous_mode": {**base_prev, "interlaced": False},
+            },
+        })
+
+    # Rejects invalid compositors.
+    for bad_comp in ("wayland", "unknown", "", "KDE", "kde\n", 123):
+        with pytest.raises(ValueError, match="Unsupported mode switch compositor"):
+            _polkit_contract.validate_record_mode_switch_command({
+                "command": "record_mode_switch",
+                "connector": PORT,
+                "mode_switch": {"compositor": bad_comp, "previous_mode": base_prev},
+            })
+
+    # Rejects unsafe output tokens.
+    for bad_token in (
+        "../HDMI-1",
+        "HDMI..1",
+        "HDMI-1;id",
+        "HDMI 1",
+        "-HDMI-1",
+        "HDMI-1\n",
+        "",
+        "a" * 65,
+    ):
+        with pytest.raises(ValueError, match="compositor_output"):
+            _polkit_contract.validate_record_mode_switch_command({
+                "command": "record_mode_switch",
+                "connector": PORT,
+                "mode_switch": {
+                    "compositor": "x11",
+                    "compositor_output": bad_token,
+                    "previous_mode": base_prev,
+                },
+            })
+
+    # Rejects wrong command and mismatched inner/outer connector.
+    with pytest.raises(ValueError, match="record_mode_switch"):
+        _polkit_contract.validate_record_mode_switch_command({
+            "command": "keep",
+            "connector": PORT,
+            "mode_switch": {"compositor": "kde", "previous_mode": base_prev},
+        })
+    with pytest.raises(ValueError, match="connector mismatch"):
+        _polkit_contract.validate_record_mode_switch_command({
+            "command": "record_mode_switch",
+            "connector": PORT,
+            "mode_switch": {
+                "connector": "card0-DP-1",
+                "compositor": "kde",
+                "previous_mode": base_prev,
+            },
+        })

@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
-from . import system
+from . import _relight, system
 from ._logging import get_logger
 from ._naming import extract_card_number, extract_connector_suffix, validate_connector
 from ._signal_contract import SignalChange, SignalDiff, SignalReading, SignalSeverity
@@ -37,6 +38,8 @@ __all__ = [
     "parse_xrandr_output",
     "read_all_live_signals",
     "read_live_signal",
+    "read_local_compositor_signal",
+    "read_local_compositor_signals",
 ]
 
 logger = get_logger(__name__)
@@ -59,31 +62,66 @@ _CompositorProbe = tuple[str, tuple[str, ...], _CompositorParser]
 
 _DEFAULT_DRM_BASE = "/sys/class/drm"
 _DEFAULT_DEBUG_BASE = "/sys/kernel/debug/dri"
+_TRUSTED_SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
+_SESSION_DISPLAY_ENV_KEYS = ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE")
 _COMPOSITOR_TIMEOUT = 3.0
 _MAX_SYSFS_BYTES = 64 * 1024
 _MAX_DEBUGFS_BYTES = 2 * 1024 * 1024
+_MAX_KERNEL_MODES = 256
 _REFRESH_TOLERANCE_HZ = 0.15
 _REFRESH_DOWNGRADE_HZ = 0.5
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _TREE_PREFIX_RE = re.compile(r"^(?:[\s│├└─|]|\\--|\+--|--)+")
-_CARD_PREFIX_RE = re.compile(r"\Acard\d+-", re.ASCII | re.IGNORECASE)
-_CARD_PREFIX_CAPTURE_RE = re.compile(r"\Acard(\d+)-", re.ASCII | re.IGNORECASE)
-_CONNECTOR_PARTS_RE = re.compile(r"\A([A-Za-z]+(?:-[A-Za-z]+)*)-?(\d+)\Z", re.ASCII)
+_CARD_PREFIX_RE = re.compile(r"\Acard\d{1,6}-", re.ASCII | re.IGNORECASE)
+_CARD_PREFIX_CAPTURE_RE = re.compile(r"\Acard(\d{1,6})-", re.ASCII | re.IGNORECASE)
+_CONNECTOR_PARTS_RE = re.compile(r"\A([A-Za-z]+(?:-[A-Za-z]+)*)-?(\d{1,6})\Z", re.ASCII)
+_DP_CONNECTOR_RE = re.compile(r"\A(?:e?dp|displayport)(?:-|\d|\Z)", re.ASCII | re.IGNORECASE)
 _SYSFS_MODE_RE = re.compile(r"\A(\d{2,5})[xX](\d{2,5})[ip]?\Z", re.ASCII)
 
-_MODE_AT_HZ_RE = re.compile(r"(\d{2,5})[x×](\d{2,5})@(\d+(?:\.\d+)?)(\+vrr)?", re.IGNORECASE)
-_KSCREEN_CURRENT_MODE_RE = re.compile(r"(?:\d+:)?(\d{2,5})[x×](\d{2,5})@(\d+(?:\.\d+)?)(?:!\*|\*!?)")
+_MODE_AT_HZ_RE = re.compile(
+    r"(?<!\d)(\d{2,5})[x×](\d{2,5})@(\d{1,4}(?:\.\d{1,6})?)(?!\d)(\+vrr)?",
+    re.ASCII | re.IGNORECASE,
+)
+_KSCREEN_CURRENT_MODE_RE = re.compile(
+    r"(?<!\d)(?:\d{1,6}:)?(\d{2,5})[x×](\d{2,5})@(\d{1,4}(?:\.\d{1,6})?)(?:!\*|\*!?)",
+    re.ASCII,
+)
 _XRANDR_HEADER_RE = re.compile(r"^(\S+)\s+(connected|disconnected|unknown connection)\b(.*)$")
-_XRANDR_COMPACT_MODE_RE = re.compile(r"^\s+(\d{2,5})x(\d{2,5})i?\s+(.*)$")
+_XRANDR_COMPACT_MODE_RE = re.compile(r"^\s+(\d{2,5})x(\d{2,5})i?\s+(.*)$", re.ASCII)
 _XRANDR_HEX_LINE_RE = re.compile(r"^\s+([0-9a-fA-F]{2}(?:\s*[0-9a-fA-F]{2})*)\s*$")
 _DRM_STATE_MODE_RE = re.compile(
-    r'mode\s*[:=]\s*(?:\d+:)?\s*"([^"]*)"\s*:?\s*'
-    r"(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+"
-    r"(\d+)\s+(\d+)\s+(\d+)\s+(\d+)"
-    r"(?:\s+(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+))?"
+    r'mode\s*[:=]\s*(?:\d{1,6}:)?\s*"([^"]*)"\s*:?\s*'
+    r"(\d{1,6})\s+(\d{1,10})\s+(\d{1,6})\s+(\d{1,6})\s+(\d{1,6})\s+(\d{1,6})\s+"
+    r"(\d{1,6})\s+(\d{1,6})\s+(\d{1,6})\s+(\d{1,6})"
+    r"(?:\s+(0x[0-9a-fA-F]{1,16})\s+(0x[0-9a-fA-F]{1,16}))?",
+    re.ASCII,
 )
 _DRM_INTERLACE_FLAG = 0x10
+
+_HDMI_FRL_CODE_GBPS: dict[int, int] = {
+    1: 9,
+    2: 18,
+    3: 24,
+    4: 32,
+    5: 40,
+    6: 48,
+    7: 64,
+    8: 80,
+    9: 96,
+}
+
+_HDMI_FRL_RATE_LANES_MAP: dict[tuple[float, int], int] = {
+    (3.0, 3): 1,
+    (6.0, 3): 2,
+    (6.0, 4): 3,
+    (8.0, 4): 4,
+    (10.0, 4): 5,
+    (12.0, 4): 6,
+    (16.0, 4): 7,
+    (20.0, 4): 8,
+    (24.0, 4): 9,
+}
 
 _DP_HEX_RATE_NAMES: dict[int, str] = {
     0x06: "RBR",
@@ -114,6 +152,60 @@ _DP_LANE_RATE_GBPS: dict[str, float] = {
     "UHBR13.5": 13.5,
     "UHBR20": 20.0,
 }
+
+_DP_GBPS_RATE_NAMES: dict[float, str] = {gbps: name for name, gbps in _DP_LANE_RATE_GBPS.items()}
+
+_NON_DP_LINK_TOKEN_RE = re.compile(
+    r"\b(?:\d{1,3}(?:\.\d{1,3})?G\d{1,2}L|FRL(?:\s*\d{1,2})?|TMDS)\b",
+    re.ASCII | re.IGNORECASE,
+)
+
+_SUPPORT_TRUTHY_RE = re.compile(r"^(?:supported|capable)\b", re.ASCII)
+_SUPPORT_FALSY_RE = re.compile(r"^(?:unsupported|not\s+supported|incapable|not\s+capable)\b", re.ASCII)
+_DP_FEC_CAP_KV_RE = re.compile(
+    r"\bFEC(?:[_\s-]+|:\s*)"
+    r"(?:sink(?:[_\s-]+(?:support(?:ed)?|capable|cap))?|support(?:ed)?|capable|cap)"
+    r"\s*[:=]\s*([^,\r\n;]+)",
+    re.ASCII | re.IGNORECASE,
+)
+_DP_FEC_CAP_PHRASE_RE = re.compile(
+    r"\bFEC(?:[_\s-]+|:\s*)(?:sink(?:[_\s-]+(?:support|capable))?|support|capable)\s+"
+    r"(not\s+supported|unsupported|supported|yes|no|true|false|1|0)\b",
+    re.ASCII | re.IGNORECASE,
+)
+_DP_FEC_STATE_KV_RE = re.compile(
+    r"\bFEC(?:[_\s-]+(?:enabled|active|state|status))?\s*[:=]\s*([^,\r\n;]+)",
+    re.ASCII | re.IGNORECASE,
+)
+_DP_FEC_STATE_PHRASE_RE = re.compile(
+    r"\bFEC\s+(not\s+supported|unsupported|incapable|not\s+capable|supported|capable|enabled|active)\b",
+    re.ASCII | re.IGNORECASE,
+)
+_DP_DSC_CAP_KV_RE = re.compile(
+    r"\bDSC(?:[_\s-]+|:\s*)"
+    r"(?:sink(?:[_\s-]+(?:support(?:ed)?|capable|cap))?|support(?:ed)?|capable|cap)"
+    r"\s*[:=]\s*([^,\r\n;]+)",
+    re.ASCII | re.IGNORECASE,
+)
+_DP_DSC_CAP_PHRASE_RE = re.compile(
+    r"\bDSC(?:[_\s-]+|:\s*)(?:sink(?:[_\s-]+(?:support|capable))?|support|capable)\s+"
+    r"(not\s+supported|unsupported|supported|yes|no|true|false|1|0)\b",
+    re.ASCII | re.IGNORECASE,
+)
+_DP_MST_KV_RE = re.compile(
+    r"\b(?:(?:dp|is)[_\s-]+)?MST(?:[_\s-]+(?:enabled|active|mode|stream))?"
+    r"\s*[:=]\s*([^,\r\n;]+)",
+    re.ASCII | re.IGNORECASE,
+)
+_DP_MST_PHRASE_RE = re.compile(
+    r"\b(?:(?:dp|is)[_\s-]+)?MST(?:[_\s-]+(?:mode|stream))?\s+"
+    r"(enabled|disabled|active|inactive|on|off)\b",
+    re.ASCII | re.IGNORECASE,
+)
+_DP_MST_ACTIVE_TOKEN_RE = re.compile(
+    r"\bDP-MST\b(?!\s*(?:[:=]|capable|support|cap|disabled|inactive|off|no|false|0))",
+    re.ASCII | re.IGNORECASE,
+)
 
 _FULL_CHROMA_FORMATS = frozenset({"rgb", "ycbcr 4:4:4", "ycbcr444"})
 _SUBSAMPLED_FORMATS = frozenset({"ycbcr 4:2:2", "ycbcr422", "ycbcr 4:2:0", "ycbcr420"})
@@ -151,6 +243,30 @@ def _split_card_prefix(name: str) -> tuple[str | None, str]:
     if match:
         return match.group(1), stripped[match.end():].lower()
     return None, stripped.lower()
+
+
+def _is_dp_connector_name(name: str | None) -> bool:
+    if not name:
+        return False
+    _, clean = _split_card_prefix(name)
+    return bool(_DP_CONNECTOR_RE.match(clean))
+
+
+def _is_hdmi_connector_name(name: str | None) -> bool:
+    if not name:
+        return False
+    _, clean = _split_card_prefix(name)
+    return "hdmi" in clean
+
+
+def _parse_positive_float(value: Any) -> float | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except OverflowError:
+        return None
+    return num if math.isfinite(num) and num > 0 else None
 
 
 def _connector_match_rank(candidate: str, target: str, *, require_card_match: bool = False) -> int | None:
@@ -192,6 +308,38 @@ def _parse_bool_token(value: str) -> bool | None:
         return True
     if token in _FALSY_TOKENS:
         return False
+    return None
+
+
+def _parse_support_bool(value: str) -> bool | None:
+    token = value.strip().lower().rstrip(",;.")
+    if not token:
+        return None
+    if _SUPPORT_FALSY_RE.match(token):
+        return False
+    if _SUPPORT_TRUTHY_RE.match(token):
+        return True
+    return _parse_bool_token(token.split()[0])
+
+
+def _parse_active_bool(value: str) -> bool | None:
+    token = value.strip().lower().rstrip(",;.")
+    if not token:
+        return None
+    return _parse_bool_token(token.split()[0])
+
+
+def _parse_fec_state_as_capability(value: str) -> bool | None:
+    token = value.strip().lower().rstrip(",;.")
+    if not token:
+        return None
+    if _SUPPORT_FALSY_RE.match(token):
+        return False
+    if _SUPPORT_TRUTHY_RE.match(token):
+        return True
+    first = token.split()[0]
+    if first in _TRUTHY_TOKENS:
+        return True
     return None
 
 
@@ -290,7 +438,8 @@ def _parse_drm_mode_line(line: str) -> dict[str, Any]:
         hz = (clock_khz * 1000.0) / (htotal * vtotal)
         if flags & _DRM_INTERLACE_FLAG:
             hz *= 2.0
-        result["refresh_hz"] = round(hz, 3)
+        if math.isfinite(hz) and hz > 0:
+            result["refresh_hz"] = round(hz, 3)
     elif vrefresh > 0:
         result["refresh_hz"] = float(vrefresh)
     return result
@@ -380,6 +529,20 @@ def _parse_sysfs_first_mode(modes_text: str | None) -> tuple[int, int] | None:
     return None
 
 
+def _parse_sysfs_modes(modes_text: str | None) -> tuple[str, ...]:
+    if not modes_text:
+        return ()
+    seen: dict[str, None] = {}
+    for line in modes_text.splitlines():
+        token = line.strip()
+        if not token or token in seen:
+            continue
+        seen[token] = None
+        if len(seen) >= _MAX_KERNEL_MODES:
+            break
+    return tuple(seen)
+
+
 def parse_gdctl_output(
     text: str,
     connector_suffix: str,
@@ -455,7 +618,7 @@ def parse_gdctl_output(
                 mode_match = _MODE_AT_HZ_RE.search(line)
                 if mode_match:
                     w, h, hz = int(mode_match.group(1)), int(mode_match.group(2)), float(mode_match.group(3))
-                    if _valid_dim(w, h) and hz > 0:
+                    if _valid_dim(w, h) and math.isfinite(hz) and hz > 0:
                         result["width"] = w
                         result["height"] = h
                         result["refresh_hz"] = round(hz, 3)
@@ -472,7 +635,7 @@ def parse_gdctl_output(
                 expect_current_mode = False
                 if mode_match:
                     w, h, hz = int(mode_match.group(1)), int(mode_match.group(2)), float(mode_match.group(3))
-                    if _valid_dim(w, h) and hz > 0:
+                    if _valid_dim(w, h) and math.isfinite(hz) and hz > 0:
                         result["width"] = w
                         result["height"] = h
                         result["refresh_hz"] = round(hz, 3)
@@ -485,7 +648,7 @@ def parse_gdctl_output(
             if mode_line:
                 w, h, hz = int(mode_line.group(1)), int(mode_line.group(2)), float(mode_line.group(3))
                 has_vrr = bool(mode_line.group(4))
-                if _valid_dim(w, h) and hz > 0:
+                if _valid_dim(w, h) and math.isfinite(hz) and hz > 0:
                     last_mode = (w, h, round(hz, 3), has_vrr)
                     tail = line[mode_line.end():].lower()
                     if ("current" in tail or "*" in tail) and "width" not in result:
@@ -508,10 +671,10 @@ def parse_gdctl_output(
                     result["vrr_capable"] = True
                 continue
 
-            scale_match = re.match(r"^scale\s*[:=]\s*(\d+(?:\.\d+)?)\b", low)
+            scale_match = re.match(r"^scale\s*[:=]\s*(\d{1,3}(?:\.\d{1,6})?)\b", low, re.ASCII)
             if scale_match:
                 scale_val = float(scale_match.group(1))
-                if scale_val > 0:
+                if math.isfinite(scale_val) and scale_val > 0:
                     result["scale"] = scale_val
                 continue
 
@@ -562,7 +725,7 @@ def parse_gdctl_output(
                     result["hdr_format"] = "HDR10"
                 continue
 
-            bpc_match = re.match(r"^(max\s+)?(?:bpc|bit depth|color depth)\s*[:=]\s*(\d+)", low)
+            bpc_match = re.match(r"^(max\s+)?(?:bpc|bit depth|color depth)\s*[:=]\s*(\d{1,3})\b", low, re.ASCII)
             if bpc_match and (bpc := _valid_bpc(int(bpc_match.group(2)))) is not None:
                 if bpc_match.group(1):
                     result["max_bpc"] = bpc
@@ -574,10 +737,10 @@ def parse_gdctl_output(
         block_scale: float | None = None
         block_rank: int | None = None
         for line in block:
-            scale_m = re.search(r"\bscale\s*[:=]\s*(\d+(?:\.\d+)?)\b", line, re.IGNORECASE)
+            scale_m = re.search(r"\bscale\s*[:=]\s*(\d{1,3}(?:\.\d{1,6})?)\b", line, re.ASCII | re.IGNORECASE)
             if scale_m:
                 s_val = float(scale_m.group(1))
-                if s_val > 0:
+                if math.isfinite(s_val) and s_val > 0:
                     block_scale = s_val
             tokens = line.split()
             mon_tok = tokens[0] if tokens else ""
@@ -614,7 +777,7 @@ def parse_kscreen_output(
     current_lines: list[str] = []
 
     for raw_line in plain.splitlines():
-        header = re.match(r"^\s*Output:\s*\d+\s+(\S+)", raw_line)
+        header = re.match(r"^\s*Output:\s*\d{1,6}\s+(\S+)", raw_line, re.ASCII)
         if header:
             if current_rank is not None:
                 sections.append((current_rank, current_lines))
@@ -663,7 +826,7 @@ def parse_kscreen_output(
             mode_match = _KSCREEN_CURRENT_MODE_RE.search(line[6:])
             if mode_match:
                 w, h, hz = int(mode_match.group(1)), int(mode_match.group(2)), float(mode_match.group(3))
-                if _valid_dim(w, h) and hz > 0:
+                if _valid_dim(w, h) and math.isfinite(hz) and hz > 0:
                     result["width"] = w
                     result["height"] = h
                     result["refresh_hz"] = round(hz, 3)
@@ -673,18 +836,18 @@ def parse_kscreen_output(
             mode_match = _KSCREEN_CURRENT_MODE_RE.search(line)
             if mode_match and "width" not in result:
                 w, h, hz = int(mode_match.group(1)), int(mode_match.group(2)), float(mode_match.group(3))
-                if _valid_dim(w, h) and hz > 0:
+                if _valid_dim(w, h) and math.isfinite(hz) and hz > 0:
                     result["width"] = w
                     result["height"] = h
                     result["refresh_hz"] = round(hz, 3)
                 continue
-            if ":" in line and not re.match(r"^\d+:\d+x\d+@", line):
+            if ":" in line and not re.match(r"^\d{1,6}:\d{2,5}x\d{2,5}@", line, re.ASCII):
                 in_modes = False
 
-        scale_m = re.match(r"^scale\s*:\s*(\d+(?:\.\d+)?)\b", low)
+        scale_m = re.match(r"^scale\s*:\s*(\d{1,3}(?:\.\d{1,6})?)\b", low, re.ASCII)
         if scale_m:
             scale_val = float(scale_m.group(1))
-            if scale_val > 0:
+            if math.isfinite(scale_val) and scale_val > 0:
                 result["scale"] = scale_val
             continue
 
@@ -718,14 +881,14 @@ def parse_kscreen_output(
                     result["vrr_mode"] = "always"
             continue
 
-        bpc_m = re.match(r"^color resolution\s*:\s*(?:automatic\s*\((\d+)\)|(\d+))", low)
+        bpc_m = re.match(r"^color resolution\s*:\s*(?:automatic\s*\((\d{1,3})\)|(\d{1,3})\b)", low, re.ASCII)
         if bpc_m:
             raw_bpc = int(bpc_m.group(1) or bpc_m.group(2))
             if (bpc := _valid_bpc(raw_bpc)) is not None:
                 result["max_bpc"] = bpc
             continue
 
-        bpc_alt = re.match(r"^(?:max\s+)?bpc\s*:\s*(\d+)", low)
+        bpc_alt = re.match(r"^(?:max\s+)?bpc\s*:\s*(\d{1,3})\b", low, re.ASCII)
         if bpc_alt and (bpc := _valid_bpc(int(bpc_alt.group(1)))) is not None:
             result["max_bpc"] = bpc
             continue
@@ -784,17 +947,23 @@ def parse_sway_outputs(
     if isinstance(mode, dict):
         w = mode.get("width")
         h = mode.get("height")
-        refresh = mode.get("refresh")
-        if isinstance(w, int) and isinstance(h, int) and _valid_dim(w, h):
+        if (
+            isinstance(w, int)
+            and not isinstance(w, bool)
+            and isinstance(h, int)
+            and not isinstance(h, bool)
+            and _valid_dim(w, h)
+        ):
             result["width"] = w
             result["height"] = h
-        if isinstance(refresh, (int, float)) and not isinstance(refresh, bool) and refresh > 0:
-            hz = float(refresh) / 1000.0 if refresh >= 1000 else float(refresh)
+        refresh_val = _parse_positive_float(mode.get("refresh"))
+        if refresh_val is not None:
+            hz = refresh_val / 1000.0 if refresh_val >= 1000 else refresh_val
             result["refresh_hz"] = round(hz, 3)
 
-    scale = entry.get("scale")
-    if isinstance(scale, (int, float)) and not isinstance(scale, bool) and scale > 0:
-        result["scale"] = float(scale)
+    scale_val = _parse_positive_float(entry.get("scale"))
+    if scale_val is not None:
+        result["scale"] = scale_val
 
     vrr = entry.get("adaptive_sync_status")
     if isinstance(vrr, str):
@@ -857,17 +1026,23 @@ def parse_hyprctl_monitors(
 
     w = entry.get("width")
     h = entry.get("height")
-    if isinstance(w, int) and isinstance(h, int) and _valid_dim(w, h):
+    if (
+        isinstance(w, int)
+        and not isinstance(w, bool)
+        and isinstance(h, int)
+        and not isinstance(h, bool)
+        and _valid_dim(w, h)
+    ):
         result["width"] = w
         result["height"] = h
 
-    refresh = entry.get("refreshRate")
-    if isinstance(refresh, (int, float)) and not isinstance(refresh, bool) and refresh > 0:
-        result["refresh_hz"] = round(float(refresh), 3)
+    refresh_val = _parse_positive_float(entry.get("refreshRate"))
+    if refresh_val is not None:
+        result["refresh_hz"] = round(refresh_val, 3)
 
-    scale = entry.get("scale")
-    if isinstance(scale, (int, float)) and not isinstance(scale, bool) and scale > 0:
-        result["scale"] = float(scale)
+    scale_val = _parse_positive_float(entry.get("scale"))
+    if scale_val is not None:
+        result["scale"] = scale_val
 
     vrr = entry.get("vrr")
     if isinstance(vrr, bool):
@@ -960,23 +1135,25 @@ def parse_xrandr_output(
                 hdr_hex_parts = []
 
         if in_current_mode:
-            h_match = re.match(r"^\s+h:\s*width\s+(\d+)\b", line)
+            h_match = re.match(r"^\s+h:\s*width\s+(\d{1,6})\b", line, re.ASCII)
             if h_match:
                 w = int(h_match.group(1))
                 if 64 <= w <= 32768:
                     result["width"] = w
                 continue
             v_match = re.match(
-                r"^\s+v:\s*height\s+(\d+)\b(?:.*?\bclock\s+(\d+(?:\.\d+)?)\s*Hz)?",
+                r"^\s+v:\s*height\s+(\d{1,6})\b(?:.*?\bclock\s+(\d{1,4}(?:\.\d{1,6})?)\s*Hz)?",
                 line,
-                re.IGNORECASE,
+                re.ASCII | re.IGNORECASE,
             )
             if v_match:
                 h = int(v_match.group(1))
                 if 64 <= h <= 32768:
                     result["height"] = h
                 if v_match.group(2):
-                    result["refresh_hz"] = round(float(v_match.group(2)), 3)
+                    v_hz = float(v_match.group(2))
+                    if math.isfinite(v_hz) and v_hz > 0:
+                        result["refresh_hz"] = round(v_hz, 3)
                 in_current_mode = False
                 continue
             in_current_mode = False
@@ -984,7 +1161,7 @@ def parse_xrandr_output(
         if "*current" in line:
             in_current_mode = True
             result["enabled"] = True
-            dim_m = re.search(r"\b(\d{2,5})x(\d{2,5})\b", line)
+            dim_m = re.search(r"\b(\d{2,5})x(\d{2,5})\b", line, re.ASCII)
             if dim_m:
                 w, h = int(dim_m.group(1)), int(dim_m.group(2))
                 if _valid_dim(w, h):
@@ -995,10 +1172,10 @@ def parse_xrandr_output(
         if "refresh_hz" not in result:
             compact_m = _XRANDR_COMPACT_MODE_RE.match(line)
             if compact_m:
-                rate_m = re.search(r"(\d+(?:\.\d+)?)\*", compact_m.group(3))
+                rate_m = re.search(r"(?<![\d.])(\d{1,4}(?:\.\d{1,6})?)\*", compact_m.group(3), re.ASCII)
                 if rate_m:
                     w, h, hz = int(compact_m.group(1)), int(compact_m.group(2)), float(rate_m.group(1))
-                    if _valid_dim(w, h) and hz > 0:
+                    if _valid_dim(w, h) and math.isfinite(hz) and hz > 0:
                         result["width"] = w
                         result["height"] = h
                         result["refresh_hz"] = round(hz, 3)
@@ -1006,12 +1183,12 @@ def parse_xrandr_output(
                 continue
 
         stripped = line.strip()
-        crtc_m = re.match(r"^CRTC:\s*(\d+)\s*$", stripped)
+        crtc_m = re.match(r"^CRTC:\s*(\d{1,6})\s*$", stripped, re.ASCII)
         if crtc_m:
             result["enabled"] = True
             continue
 
-        bpc_m = re.match(r"^max bpc:\s*(\d+)\b", stripped, re.IGNORECASE)
+        bpc_m = re.match(r"^max bpc:\s*(\d{1,3})\b", stripped, re.ASCII | re.IGNORECASE)
         if bpc_m and (bpc := _valid_bpc(int(bpc_m.group(1)))) is not None:
             result["max_bpc"] = bpc
             continue
@@ -1078,14 +1255,14 @@ def parse_drm_atomic_state(text: str, connector_suffix: str) -> dict[str, Any]:
     for line in text.splitlines():
         if line and not line[0].isspace():
             _flush()
-            crtc_m = re.match(r"^crtc\[(\d+)\]:\s*(.+?)\s*$", line)
+            crtc_m = re.match(r"^crtc\[(\d{1,6})\]:\s*(.+?)\s*$", line, re.ASCII)
             if crtc_m:
                 kind = "crtc"
                 cid, cname = crtc_m.group(1), crtc_m.group(2)
                 crtc_keys = (cname, cid, f"crtc[{cid}]")
                 current_lines = [line]
                 continue
-            conn_m = re.match(r"^connector\[(\d+)\]:\s*(\S+)", line)
+            conn_m = re.match(r"^connector\[(\d{1,6})\]:\s*(\S+)", line, re.ASCII)
             if conn_m:
                 kind = "connector"
                 conn_rank = _connector_match_rank(conn_m.group(2).rstrip(":,"), connector_suffix)
@@ -1136,7 +1313,7 @@ def parse_drm_atomic_state(text: str, connector_suffix: str) -> dict[str, Any]:
                 attached_crtc = ref
             continue
 
-        bpc_m = re.match(r"^(?:max_requested_bpc|max[_\s]+bpc)\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
+        bpc_m = re.match(r"^(?:max_requested_bpc|max[_\s]+bpc)\s*[:=]\s*(\d{1,3})\b", line, re.ASCII | re.IGNORECASE)
         if bpc_m and (bpc := _valid_bpc(int(bpc_m.group(1)))) is not None:
             result["max_bpc"] = bpc
             continue
@@ -1206,18 +1383,40 @@ def _parse_drm_crtc_block(lines: list[str]) -> dict[str, Any]:
 
 
 def _format_link_rate(rate_label: str, lanes: int | None) -> str:
-    if lanes is not None and lanes > 0 and not re.search(r"\b\d+G\d+L\b", rate_label, re.IGNORECASE):
+    if lanes is not None and lanes > 0 and not _NON_DP_LINK_TOKEN_RE.search(rate_label):
         return f"{rate_label} ({lanes} lanes)"
     return rate_label
 
 
-def _parse_link_rate_segment(segment: str) -> str | None:
+def _format_mhz(val_khz: int) -> str:
+    if val_khz % 1000 == 0:
+        return f"{val_khz // 1000} MHz"
+    mhz = val_khz / 1000.0
+    return f"{mhz:.3f}".rstrip("0").rstrip(".") + " MHz"
+
+
+def _format_hdmi_gbps_rate(gbps_text: str, gbps_val: float, lanes: int | None) -> str:
+    if lanes is not None:
+        frl_code = _HDMI_FRL_RATE_LANES_MAP.get((round(gbps_val, 2), lanes))
+        if frl_code is not None:
+            return f"FRL{frl_code} ({_HDMI_FRL_CODE_GBPS[frl_code]} Gbps)"
+        if gbps_val <= 24.0 and lanes in (3, 4):
+            return f"{gbps_text}G{lanes}L"
+    return f"{gbps_text} Gbps"
+
+
+def _parse_link_rate_segment(
+    segment: str,
+    *,
+    is_hdmi: bool = False,
+    lanes: int | None = None,
+) -> str | None:
     text = segment.strip()
     if not text or text.lower() in {"0", "none", "unknown", "n/a", "off"}:
         return None
 
     # Raw amdgpu dp_link_settings tuple: "<lanes> 0x<rate> <spread>"
-    raw_dp = re.match(r"^(\d+)\s+0x([0-9a-fA-F]+)\b", text)
+    raw_dp = re.match(r"^(\d{1,2})\s+0x([0-9a-fA-F]{1,8})\b", text, re.ASCII)
     if raw_dp:
         raw_lanes = int(raw_dp.group(1))
         code = int(raw_dp.group(2), 16)
@@ -1226,70 +1425,238 @@ def _parse_link_rate_segment(segment: str) -> str | None:
         rate_name = _DP_HEX_RATE_NAMES.get(code, f"0x{code:x}")
         return _format_link_rate(rate_name, raw_lanes)
 
-    # HDMI FRL rate+lanes token such as 12G4L, 10G4L, 6G4L, 3G3L
-    frl_m = re.search(r"\b(\d+G\d+L)\b", text, re.IGNORECASE)
-    if frl_m:
-        return frl_m.group(1).upper()
+    # HDMI FRL explicit level token such as FRL5, FRL 6 (not "FRL 12 Gbps")
+    frl_label_m = re.search(
+        r"\bFRL\s*(\d{1,2})\b(?!\s*(?:Gbps|Gbit/s|GT/s|MHz|kHz))",
+        text,
+        re.ASCII | re.IGNORECASE,
+    )
+    if frl_label_m:
+        frl_code = int(frl_label_m.group(1))
+        return f"FRL{frl_code}" if frl_code in _HDMI_FRL_CODE_GBPS else None
 
-    lanes: int | None = None
-    lanes_m = re.search(r"\b(\d+)\s*lanes?\b|\bx\s*(\d+)\b|\b(\d+)\s*x\b", text, re.IGNORECASE)
+    # HDMI FRL rate+lanes token such as 12G4L, 10G4L, 6G4L, 3G3L
+    frl_m = re.search(r"\b(\d{1,3}(?:\.\d{1,3})?)G(\d{1,2})L\b", text, re.ASCII | re.IGNORECASE)
+    if frl_m:
+        per_lane = float(frl_m.group(1))
+        frl_lanes = int(frl_m.group(2))
+        if math.isfinite(per_lane) and per_lane > 0 and 1 <= frl_lanes <= 8:
+            return f"{frl_m.group(1)}G{frl_lanes}L".upper()
+        return None
+
+    # HDMI TMDS clock in MHz (e.g. "TMDS 594 MHz", "594 MHz") or bare "TMDS"
+    mhz_m = re.search(
+        r"\b(TMDS(?:\s*[:=]?\s*))?(\d{1,6}(?:\.\d{1,4})?)\s*MHz\b",
+        text,
+        re.ASCII | re.IGNORECASE,
+    )
+    if mhz_m:
+        mhz_val = float(mhz_m.group(2))
+        if not math.isfinite(mhz_val) or mhz_val <= 0:
+            return None
+        prefix = "TMDS " if (mhz_m.group(1) or is_hdmi) else ""
+        return f"{prefix}{mhz_m.group(2)} MHz"
+
+    if re.search(r"\bTMDS\b", text, re.ASCII | re.IGNORECASE):
+        return "TMDS"
+
+    effective_lanes = lanes if (lanes is not None and 1 <= lanes <= 8) else None
+    lanes_m = re.search(
+        r"\b(\d{1,2})\s*lanes?\b|\bx\s*(\d{1,2})\b|\b(\d{1,2})\s*x\b",
+        text,
+        re.ASCII | re.IGNORECASE,
+    )
     if lanes_m:
         lane_val = int(lanes_m.group(1) or lanes_m.group(2) or lanes_m.group(3))
         if 1 <= lane_val <= 8:
-            lanes = lane_val
+            effective_lanes = lane_val
 
-    dp_named = re.search(r"\b(UHBR20|UHBR13\.5|UHBR10|HBR3|HBR2|HBR|RBR)\b", text, re.IGNORECASE)
+    dp_named = re.search(r"\b(UHBR20|UHBR13\.5|UHBR10|HBR3|HBR2|HBR|RBR)\b", text, re.ASCII | re.IGNORECASE)
     if dp_named:
-        return _format_link_rate(dp_named.group(1).upper(), lanes)
+        return _format_link_rate(dp_named.group(1).upper(), effective_lanes)
 
-    gbps_m = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:Gbps|Gbit/s|GT/s)\b", text, re.IGNORECASE)
+    gbps_m = re.search(
+        r"\b(\d{1,4}(?:\.\d{1,4})?)\s*(?:Gbps|Gbit/s|GT/s)\b",
+        text,
+        re.ASCII | re.IGNORECASE,
+    )
     if gbps_m:
-        return _format_link_rate(f"{gbps_m.group(1)} Gbps", lanes)
+        gbps_val = float(gbps_m.group(1))
+        if not math.isfinite(gbps_val) or gbps_val <= 0:
+            return None
+        if is_hdmi:
+            return _format_hdmi_gbps_rate(gbps_m.group(1), gbps_val, effective_lanes)
+        return _format_link_rate(f"{gbps_m.group(1)} Gbps", effective_lanes)
 
-    khz_m = re.fullmatch(r"(\d+)", text)
+    khz_m = re.fullmatch(r"(\d{1,9})", text, re.ASCII)
     if khz_m:
         val = int(khz_m.group(1))
         if val <= 0:
             return None
         if val in _DP_KHZ_RATE_NAMES:
-            return _format_link_rate(_DP_KHZ_RATE_NAMES[val], lanes)
+            return _format_link_rate(_DP_KHZ_RATE_NAMES[val], effective_lanes)
+        if is_hdmi:
+            return f"TMDS {_format_mhz(val)}" if val >= 1000 else f"{val} kHz"
         if val >= 100000:
-            return _format_link_rate(f"{val / 100000:.2f} Gbps", lanes)
-        return _format_link_rate(f"{val} kHz", lanes)
+            return _format_link_rate(f"{val / 100000:.2f} Gbps", effective_lanes)
+        return _format_link_rate(f"{val} kHz", effective_lanes)
 
     return None
+
+
+def _extract_amdgpu_current_link_segment(link_settings: str) -> str:
+    curr_m = re.search(
+        r"(?i)\bCurrent:\s*(.+?)(?=\s+(?:Verified|Reported|Preferred|Max(?:imum)?):|\r?\n|\Z)",
+        link_settings,
+    )
+    return curr_m.group(1) if curr_m else link_settings
+
+
+def _parse_dp_link_fields(segment: str) -> tuple[int | None, str | None]:
+    text = segment.strip()
+    if not text or text.lower() in {"0", "none", "unknown", "n/a", "off"}:
+        return None, None
+
+    raw_dp = re.match(r"^(\d{1,2})\s+0x([0-9a-fA-F]{1,8})\b", text, re.ASCII | re.IGNORECASE)
+    if raw_dp:
+        raw_lanes = int(raw_dp.group(1))
+        code = int(raw_dp.group(2), 16)
+        if raw_lanes <= 0 or code <= 0:
+            return None, None
+        dp_lanes = raw_lanes if 1 <= raw_lanes <= 4 else None
+        return dp_lanes, _DP_HEX_RATE_NAMES.get(code)
+
+    if _NON_DP_LINK_TOKEN_RE.search(text):
+        return None, None
+
+    lanes: int | None = None
+    lanes_m = re.search(
+        r"\b(\d{1,2})\s*lanes?\b|\bx\s*(\d{1,2})\b|\b(\d{1,2})\s*x\b",
+        text,
+        re.ASCII | re.IGNORECASE,
+    )
+    if lanes_m:
+        lane_val = int(lanes_m.group(1) or lanes_m.group(2) or lanes_m.group(3))
+        if 1 <= lane_val <= 4:
+            lanes = lane_val
+
+    dp_named = re.search(r"\b(UHBR20|UHBR13\.5|UHBR10|HBR3|HBR2|HBR|RBR)\b", text, re.ASCII | re.IGNORECASE)
+    if dp_named:
+        return lanes, dp_named.group(1).upper()
+
+    gbps_m = re.search(
+        r"\b(\d{1,4}(?:\.\d{1,4})?)\s*(?:Gbps|Gbit/s|GT/s)\b",
+        text,
+        re.ASCII | re.IGNORECASE,
+    )
+    if gbps_m:
+        gbps_raw = float(gbps_m.group(1))
+        if not math.isfinite(gbps_raw) or gbps_raw <= 0:
+            return lanes, None
+        gbps_val = round(gbps_raw, 2)
+        return lanes, _DP_GBPS_RATE_NAMES.get(gbps_val)
+
+    for num_m in re.finditer(r"\b(\d{1,9})\b", text, re.ASCII):
+        khz_name = _DP_KHZ_RATE_NAMES.get(int(num_m.group(1)))
+        if khz_name is not None:
+            return lanes, khz_name
+
+    return lanes, None
+
+
+def _parse_dp_capabilities(text: str) -> dict[str, bool]:
+    if not text:
+        return {}
+    caps: dict[str, bool] = {}
+
+    fec_parsed: bool | None = None
+    for match in _DP_FEC_CAP_KV_RE.finditer(text):
+        fec_parsed = _parse_support_bool(match.group(1))
+        if fec_parsed is not None:
+            break
+    if fec_parsed is None:
+        for match in _DP_FEC_CAP_PHRASE_RE.finditer(text):
+            fec_parsed = _parse_support_bool(match.group(1))
+            if fec_parsed is not None:
+                break
+    if fec_parsed is None:
+        for match in _DP_FEC_STATE_KV_RE.finditer(text):
+            fec_parsed = _parse_fec_state_as_capability(match.group(1))
+            if fec_parsed is not None:
+                break
+    if fec_parsed is None:
+        for match in _DP_FEC_STATE_PHRASE_RE.finditer(text):
+            fec_parsed = _parse_fec_state_as_capability(match.group(1))
+            if fec_parsed is not None:
+                break
+    if fec_parsed is not None:
+        caps["dp_fec_capable"] = fec_parsed
+
+    dsc_parsed: bool | None = None
+    for match in _DP_DSC_CAP_KV_RE.finditer(text):
+        dsc_parsed = _parse_support_bool(match.group(1))
+        if dsc_parsed is not None:
+            break
+    if dsc_parsed is None:
+        for match in _DP_DSC_CAP_PHRASE_RE.finditer(text):
+            dsc_parsed = _parse_support_bool(match.group(1))
+            if dsc_parsed is not None:
+                break
+    if dsc_parsed is not None:
+        caps["dp_dsc_capable"] = dsc_parsed
+
+    mst_parsed: bool | None = None
+    for match in _DP_MST_KV_RE.finditer(text):
+        mst_parsed = _parse_active_bool(match.group(1))
+        if mst_parsed is not None:
+            break
+    if mst_parsed is None:
+        for match in _DP_MST_PHRASE_RE.finditer(text):
+            mst_parsed = _parse_active_bool(match.group(1))
+            if mst_parsed is not None:
+                break
+    if mst_parsed is None and _DP_MST_ACTIVE_TOKEN_RE.search(text):
+        mst_parsed = True
+    if mst_parsed is not None:
+        caps["dp_mst"] = mst_parsed
+
+    return caps
 
 
 def parse_amdgpu_debugfs(
     output_bpc: str | None,
     link_settings: str | None,
     dsc_info: str | None,
+    *,
+    connector_type: str | None = None,
 ) -> dict[str, Any]:
     """Parse amdgpu per-connector debugfs files (`output_bpc`, `dp_link_settings`, `dsc_fec_support`)."""
     result: dict[str, Any] = {}
+    is_hdmi = _is_hdmi_connector_name(connector_type)
 
     if output_bpc:
-        bpc_m = re.search(r"(?im)^\s*Current:\s*(\d+)\b", output_bpc)
+        bpc_m = re.search(r"^\s*Current:\s*(\d{1,3})\b", output_bpc, re.ASCII | re.IGNORECASE | re.MULTILINE)
         if bpc_m and (bpc := _valid_bpc(int(bpc_m.group(1)))) is not None:
             result["bpc"] = bpc
 
     if link_settings:
-        curr_m = re.search(
-            r"(?i)\bCurrent:\s*(.+?)(?=\s+(?:Verified|Reported|Preferred|Max(?:imum)?):|\r?\n|\Z)",
-            link_settings,
-        )
-        segment = curr_m.group(1) if curr_m else link_settings
-        parsed_rate = _parse_link_rate_segment(segment)
+        segment = _extract_amdgpu_current_link_segment(link_settings)
+        parsed_rate = _parse_link_rate_segment(segment, is_hdmi=is_hdmi)
         if parsed_rate is not None:
             result["link_rate"] = parsed_rate
 
     if dsc_info:
         stripped = dsc_info.strip()
         dsc_en_m = re.search(
-            r"(?im)^\s*(?:DSC_Enabled|DSC(?:\s+enabled|\s+status)?|Enabled)\s*[:=]\s*(\S+)",
+            r"^\s*(?:DSC_Enabled|DSC(?:\s+enabled|\s+status)?|Enabled)\s*[:=]\s*(\S+)",
             dsc_info,
+            re.ASCII | re.IGNORECASE | re.MULTILINE,
         )
-        dsc_phrase_m = re.search(r"(?im)^\s*DSC\s+(enabled|disabled|on|off)\b", dsc_info)
+        dsc_phrase_m = re.search(
+            r"^\s*DSC\s+(enabled|disabled|on|off)\b",
+            dsc_info,
+            re.ASCII | re.IGNORECASE | re.MULTILINE,
+        )
         dsc_candidates: list[str] = []
         if dsc_en_m:
             dsc_candidates.append(dsc_en_m.group(1))
@@ -1305,12 +1672,14 @@ def parse_amdgpu_debugfs(
     return result
 
 
-def _parse_i915_block_fields(lines: list[str]) -> dict[str, Any]:
+def _parse_i915_block_fields(lines: list[str], *, connector_type: str | None = None) -> dict[str, Any]:
     data: dict[str, Any] = {}
     link_rate_raw: str | None = None
     lane_count: int | None = None
     crtc_enabled: bool | None = None
     crtc_active: bool | None = None
+    is_hdmi = _is_hdmi_connector_name(connector_type)
+    allow_dp_fields = _is_dp_connector_name(connector_type) if connector_type is not None else True
 
     for raw_line in lines:
         line = raw_line.strip()
@@ -1337,14 +1706,18 @@ def _parse_i915_block_fields(lines: list[str]) -> dict[str, Any]:
             if mode_data and "width" not in data:
                 data.update(mode_data)
 
-        pipe_bpp_m = re.search(r"\bpipe\s+bpp\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
-        bpp_m = pipe_bpp_m or re.search(r"(?<!compressed_)\bbpp\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
+        pipe_bpp_m = re.search(r"\bpipe\s+bpp\s*[:=]\s*(\d{1,3})\b", line, re.ASCII | re.IGNORECASE)
+        bpp_m = pipe_bpp_m or re.search(r"(?<!compressed_)\bbpp\s*[:=]\s*(\d{1,3})\b", line, re.ASCII | re.IGNORECASE)
         if bpp_m:
             bpp = int(bpp_m.group(1))
             if bpp >= 18 and bpp % 3 == 0 and (bpc := _valid_bpc(bpp // 3)) is not None:
                 data["bpc"] = bpc
 
-        bpc_m = re.search(r"(?<!max )(?<!max_)\b(?:output\s+)?bpc\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
+        bpc_m = re.search(
+            r"(?<!max )(?<!max_)\b(?:output\s+)?bpc\s*[:=]\s*(\d{1,3})\b",
+            line,
+            re.ASCII | re.IGNORECASE,
+        )
         if bpc_m and "bpc" not in data and (bpc := _valid_bpc(int(bpc_m.group(1)))) is not None:
             data["bpc"] = bpc
 
@@ -1356,7 +1729,7 @@ def _parse_i915_block_fields(lines: list[str]) -> dict[str, Any]:
         if rate_m:
             link_rate_raw = rate_m.group(1).strip()
 
-        lanes_m = re.search(r"\b(?:lane[_\s]+count|lanes)\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
+        lanes_m = re.search(r"\b(?:lane[_\s]+count|lanes)\s*[:=]\s*(\d{1,2})\b", line, re.ASCII | re.IGNORECASE)
         if lanes_m:
             val = int(lanes_m.group(1))
             if 1 <= val <= 8:
@@ -1365,7 +1738,7 @@ def _parse_i915_block_fields(lines: list[str]) -> dict[str, Any]:
         dsc_m = re.search(
             r"\bdsc\s*:\s*(?:enabled\s*=\s*)?(yes|no|enabled|disabled|true|false|on|off|1|0)\b",
             line,
-            re.IGNORECASE,
+            re.ASCII | re.IGNORECASE,
         )
         if dsc_m and (dsc_val := _parse_bool_token(dsc_m.group(1))) is not None:
             data["dsc_active"] = dsc_val
@@ -1378,19 +1751,32 @@ def _parse_i915_block_fields(lines: list[str]) -> dict[str, Any]:
             if en_m and (en := _parse_bool_token(en_m.group(1))) is not None:
                 data["vrr_active"] = en
 
+        if allow_dp_fields:
+            for cap_key, cap_val in _parse_dp_capabilities(line).items():
+                data[cap_key] = cap_val
+
     if crtc_enabled is False or crtc_active is False:
         data.pop("width", None)
         data.pop("height", None)
         data.pop("refresh_hz", None)
 
+    dp_lanes: int | None = None
+    dp_rate: str | None = None
     if link_rate_raw is not None:
-        parsed_rate = _parse_link_rate_segment(link_rate_raw)
+        parsed_rate = _parse_link_rate_segment(link_rate_raw, is_hdmi=is_hdmi, lanes=lane_count)
         if parsed_rate is not None:
-            data["link_rate"] = (
-                _format_link_rate(parsed_rate, lane_count)
-                if lane_count is not None and "lanes" not in parsed_rate
-                else parsed_rate
-            )
+            data["link_rate"] = parsed_rate
+        if allow_dp_fields:
+            dp_lanes, dp_rate = _parse_dp_link_fields(link_rate_raw)
+
+    if allow_dp_fields:
+        is_non_dp_rate = link_rate_raw is not None and bool(_NON_DP_LINK_TOKEN_RE.search(link_rate_raw))
+        if not is_non_dp_rate and lane_count is not None and 1 <= lane_count <= 4:
+            dp_lanes = lane_count
+        if dp_lanes is not None:
+            data["dp_lanes"] = dp_lanes
+        if dp_rate is not None:
+            data["dp_rate"] = dp_rate
 
     return data
 
@@ -1414,7 +1800,7 @@ def parse_i915_display_info(text: str, connector_suffix: str) -> dict[str, Any]:
         elif current_kind == "crtc":
             best_rank: int | None = None
             for line in current_lines:
-                for m in re.finditer(r"\[CONNECTOR:\d+:([^\]]+)\]", line):
+                for m in re.finditer(r"\[CONNECTOR:\d{1,6}:([^\]]+)\]", line, re.ASCII):
                     rank = _connector_match_rank(m.group(1), connector_suffix)
                     if rank is not None and (best_rank is None or rank < best_rank):
                         best_rank = rank
@@ -1432,13 +1818,13 @@ def parse_i915_display_info(text: str, connector_suffix: str) -> dict[str, Any]:
             current_lines = [line]
             continue
         modern_conn_hdr = (
-            re.match(r"^\[CONNECTOR:\d+:([^\]]+)\]:?", line)
+            re.match(r"^\[CONNECTOR:\d{1,6}:([^\]]+)\]:?", line, re.ASCII)
             if line and not line[0].isspace()
-            else re.match(r"^\[CONNECTOR:\d+:([^\]]+)\]:", stripped)
+            else re.match(r"^\[CONNECTOR:\d{1,6}:([^\]]+)\]:", stripped, re.ASCII)
             if current_kind != "crtc"
             else None
         )
-        legacy_conn_hdr = re.match(r"^connector\s+\d+:\s+type\s+([^\s,]+)", stripped, re.IGNORECASE)
+        legacy_conn_hdr = re.match(r"^connector\s+\d{1,6}:\s+type\s+([^\s,]+)", stripped, re.ASCII | re.IGNORECASE)
         conn_hdr = modern_conn_hdr or legacy_conn_hdr
         if conn_hdr:
             _flush()
@@ -1456,15 +1842,32 @@ def parse_i915_display_info(text: str, connector_suffix: str) -> dict[str, Any]:
     result: dict[str, Any] = {}
     selected_conn = _select_unique_best_match(conn_blocks)
     if selected_conn is not None:
-        result.update(_parse_i915_block_fields(selected_conn))
+        result.update(_parse_i915_block_fields(selected_conn, connector_type=connector_suffix))
     selected_crtc = _select_unique_best_match(crtc_blocks)
     if selected_crtc is not None:
-        result.update(_parse_i915_block_fields(selected_crtc))
+        result.update(_parse_i915_block_fields(selected_crtc, connector_type=connector_suffix))
     return result
 
 
 def _run_cmd(cmd: list[str], timeout: float = _COMPOSITOR_TIMEOUT) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _is_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _has_graphical_session(env: Mapping[str, str]) -> bool:
+    return any(env.get(key, "").strip() for key in _SESSION_DISPLAY_ENV_KEYS)
+
+
+def _find_compositor_binary(name: str, *, sanitized_path: bool) -> str | None:
+    if sanitized_path:
+        try:
+            return shutil.which(name, path=_TRUSTED_SYSTEM_PATH)
+        except TypeError:
+            return shutil.which(name)
+    return shutil.which(name)
 
 
 _COMPOSITOR_PROBES: tuple[_CompositorProbe, ...] = (
@@ -1476,13 +1879,18 @@ _COMPOSITOR_PROBES: tuple[_CompositorProbe, ...] = (
 )
 
 
-def _ordered_compositor_probes(*, use_env_filter: bool) -> list[_CompositorProbe]:
+def _ordered_compositor_probes(
+    *,
+    use_env_filter: bool,
+    env: Mapping[str, str] | None = None,
+) -> list[_CompositorProbe]:
+    source = os.environ if env is None else env
     by_name: dict[str, _CompositorProbe] = {probe[0]: probe for probe in _COMPOSITOR_PROBES}
-    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
-    wayland = bool(os.environ.get("WAYLAND_DISPLAY", "").strip())
-    display = bool(os.environ.get("DISPLAY", "").strip())
-    swaysock = bool(os.environ.get("SWAYSOCK", "").strip())
-    hyprsig = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip())
+    desktop = source.get("XDG_CURRENT_DESKTOP", "").lower()
+    wayland = bool(source.get("WAYLAND_DISPLAY", "").strip())
+    display = bool(source.get("DISPLAY", "").strip())
+    swaysock = bool(source.get("SWAYSOCK", "").strip())
+    hyprsig = bool(source.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip())
 
     priority: list[str] = []
     if "gnome" in desktop:
@@ -1509,28 +1917,79 @@ def _ordered_compositor_probes(*, use_env_filter: bool) -> list[_CompositorProbe
     return [by_name[name] for name in priority if name in by_name]
 
 
-def _probe_compositor(
-    connector_suffix: str,
+def _probe_compositor_batch(
+    connectors: Sequence[str],
     *,
     compositor_runner: CompositorRunner | None,
-    require_card_match: bool = False,
-) -> tuple[str | None, dict[str, Any]]:
-    runner = _run_cmd if compositor_runner is None else compositor_runner
+    require_card_match_by_connector: Mapping[str, bool] | None = None,
+    session_context: _relight.SessionContext | None = None,
+) -> tuple[str | None, dict[str, dict[str, Any]]]:
+    if not connectors:
+        return None, {}
     use_env_filter = compositor_runner is None
-    for name, cmd, parser in _ordered_compositor_probes(use_env_filter=use_env_filter):
-        if use_env_filter and shutil.which(cmd[0]) is None:
-            continue
+    drop_to: _relight.SessionContext | None = None
+    probe_env: Mapping[str, str] = os.environ
+    sanitized_path = False
+
+    if use_env_filter and _is_root():
+        ctx = session_context if session_context is not None else _relight.capture_session_context()
+        if ctx is None or ctx.uid <= 0 or ctx.gid <= 0 or not _has_graphical_session(ctx.env):
+            return None, {}
+        drop_to = ctx
+        probe_env = ctx.env
+        sanitized_path = True
+
+    require_map = require_card_match_by_connector or {}
+    for name, cmd, parser in _ordered_compositor_probes(use_env_filter=use_env_filter, env=probe_env):
+        if use_env_filter:
+            resolved = _find_compositor_binary(cmd[0], sanitized_path=sanitized_path)
+            if resolved is None:
+                continue
+            exec_cmd = [resolved, *cmd[1:]] if sanitized_path else list(cmd)
+        else:
+            exec_cmd = list(cmd)
         try:
-            completed = runner(list(cmd), _COMPOSITOR_TIMEOUT)
+            if compositor_runner is not None:
+                completed = compositor_runner(exec_cmd, _COMPOSITOR_TIMEOUT)
+            elif drop_to is not None:
+                completed = _relight._run_subprocess(exec_cmd, _COMPOSITOR_TIMEOUT, drop_to=drop_to)
+            else:
+                completed = _run_cmd(exec_cmd, _COMPOSITOR_TIMEOUT)
         except (OSError, subprocess.SubprocessError) as exc:
             logger.debug("Compositor probe %s failed: %s", name, exc)
             continue
         if completed.returncode != 0 or not completed.stdout:
             continue
-        parsed = parser(completed.stdout, connector_suffix, require_card_match=require_card_match)
-        if parsed:
-            return name, parsed
+        parsed_by_conn: dict[str, dict[str, Any]] = {}
+        for conn in connectors:
+            parsed = parser(
+                completed.stdout,
+                conn,
+                require_card_match=require_map.get(conn, False),
+            )
+            if parsed:
+                parsed_by_conn[conn] = parsed
+        if parsed_by_conn:
+            return name, parsed_by_conn
     return None, {}
+
+
+def _probe_compositor(
+    connector_suffix: str,
+    *,
+    compositor_runner: CompositorRunner | None,
+    require_card_match: bool = False,
+    session_context: _relight.SessionContext | None = None,
+) -> tuple[str | None, dict[str, Any]]:
+    comp_name, parsed_by_conn = _probe_compositor_batch(
+        (connector_suffix,),
+        compositor_runner=compositor_runner,
+        require_card_match_by_connector={connector_suffix: require_card_match},
+        session_context=session_context,
+    )
+    if comp_name is None:
+        return None, {}
+    return comp_name, parsed_by_conn.get(connector_suffix, {})
 
 
 def _read_debugfs_layers(
@@ -1540,6 +1999,7 @@ def _read_debugfs_layers(
 ) -> tuple[dict[str, Any], dict[str, Any], bool]:
     card_num = extract_card_number(connector)
     suffix = extract_connector_suffix(connector)
+    is_dp = _is_dp_connector_name(suffix)
     try:
         root = Path(debug_base).resolve(strict=True)
         card_dir = (root / card_num).resolve(strict=True)
@@ -1580,17 +2040,27 @@ def _read_debugfs_layers(
             if candidate_text:
                 link_settings = candidate_text
                 break
-        amdgpu_parsed = parse_amdgpu_debugfs(output_bpc, link_settings, None)
-        for dsc_name in ("dsc_fec_support", "dsc_info", "dsc_clock_en"):
+        amdgpu_parsed = parse_amdgpu_debugfs(output_bpc, link_settings, None, connector_type=suffix)
+        for dsc_name in ("i915_dsc_fec_support", "dsc_fec_support", "dsc_info", "dsc_clock_en"):
             dsc_text, denied = _read_debugfs_text(conn_dir / dsc_name, _MAX_SYSFS_BYTES)
             if denied:
                 access_limited = True
             if not dsc_text:
                 continue
             dsc_parsed = parse_amdgpu_debugfs(None, None, dsc_text)
-            if "dsc_active" in dsc_parsed:
+            if "dsc_active" not in amdgpu_parsed and "dsc_active" in dsc_parsed:
                 amdgpu_parsed["dsc_active"] = dsc_parsed["dsc_active"]
-                break
+            if is_dp:
+                for cap_key, cap_val in _parse_dp_capabilities(dsc_text).items():
+                    amdgpu_parsed.setdefault(cap_key, cap_val)
+        if link_settings and is_dp:
+            dp_lanes, dp_rate = _parse_dp_link_fields(_extract_amdgpu_current_link_segment(link_settings))
+            if dp_lanes is not None:
+                amdgpu_parsed["dp_lanes"] = dp_lanes
+            if dp_rate is not None:
+                amdgpu_parsed["dp_rate"] = dp_rate
+            for cap_key, cap_val in _parse_dp_capabilities(link_settings).items():
+                amdgpu_parsed.setdefault(cap_key, cap_val)
         if amdgpu_parsed:
             driver_data.update(amdgpu_parsed)
 
@@ -1603,6 +2073,10 @@ def _read_debugfs_layers(
             if i915_parsed:
                 driver_data.update(i915_parsed)
                 break
+
+    if not is_dp:
+        for dp_key in ("dp_lanes", "dp_rate", "dp_fec_capable", "dp_dsc_capable", "dp_mst"):
+            driver_data.pop(dp_key, None)
 
     return atomic_data, driver_data, access_limited
 
@@ -1620,7 +2094,12 @@ def _opt_int(data: dict[str, Any], key: str) -> int | None:
 def _opt_float(data: dict[str, Any], key: str) -> float | None:
     value = data.get(key)
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+        try:
+            num = float(value)
+        except OverflowError:
+            return None
+        if math.isfinite(num):
+            return num
     return None
 
 
@@ -1639,6 +2118,10 @@ def merge_signal_readings(base: SignalReading, overlay: SignalReading) -> Signal
     vrr_capable = overlay.vrr_capable if overlay.vrr_capable is not None else base.vrr_capable
     if vrr_active is True and vrr_capable is None:
         vrr_capable = True
+    kernel_modes_present = bool(base.kernel_modes_present or overlay.kernel_modes_present)
+    kernel_modes = (
+        overlay.kernel_modes if (overlay.kernel_modes_present or overlay.kernel_modes) else base.kernel_modes
+    )
     debugfs_enriched = bool(base.debugfs_enriched or overlay.debugfs_enriched)
     debugfs_access_limited = (
         False if debugfs_enriched else bool(base.debugfs_access_limited or overlay.debugfs_access_limited)
@@ -1670,6 +2153,13 @@ def merge_signal_readings(base: SignalReading, overlay: SignalReading) -> Signal
         scale=overlay.scale if overlay.scale is not None else base.scale,
         preferred_mode=overlay.preferred_mode if overlay.preferred_mode is not None else base.preferred_mode,
         compositor=overlay.compositor if overlay.compositor is not None else base.compositor,
+        dp_lanes=overlay.dp_lanes if overlay.dp_lanes is not None else base.dp_lanes,
+        dp_rate=overlay.dp_rate if overlay.dp_rate is not None else base.dp_rate,
+        dp_fec_capable=overlay.dp_fec_capable if overlay.dp_fec_capable is not None else base.dp_fec_capable,
+        dp_dsc_capable=overlay.dp_dsc_capable if overlay.dp_dsc_capable is not None else base.dp_dsc_capable,
+        dp_mst=overlay.dp_mst if overlay.dp_mst is not None else base.dp_mst,
+        kernel_modes=kernel_modes,
+        kernel_modes_present=kernel_modes_present,
         sources=tuple(dict.fromkeys((*base.sources, *overlay.sources))),
         debugfs_enriched=debugfs_enriched,
         debugfs_access_limited=debugfs_access_limited,
@@ -1677,20 +2167,9 @@ def merge_signal_readings(base: SignalReading, overlay: SignalReading) -> Signal
     return replace(merged, summary=format_signal_summary(merged))
 
 
-def read_live_signal(
-    connector: str,
-    *,
-    drm_base: str = _DEFAULT_DRM_BASE,
-    debug_base: str = _DEFAULT_DEBUG_BASE,
-    compositor_runner: CompositorRunner | None = None,
-    allow_debugfs: bool | None = None,
-    allow_compositor: bool = True,
-    include_debugfs: bool = True,
-) -> SignalReading:
-    """Collect best-effort negotiated signal telemetry for one DRM connector."""
-    validate_connector(connector)
-
-    sources: list[str] = []
+@dataclass
+class _SignalAccumulator:
+    sources: list[str] = field(default_factory=list)
     connected: bool | None = None
     enabled: bool | None = None
     dpms: str | None = None
@@ -1714,94 +2193,252 @@ def read_live_signal(
     scale: float | None = None
     preferred_mode: str | None = None
     compositor: str | None = None
-    debugfs_enriched = False
-    debugfs_access_limited = False
-    sysfs_preferred_mode: tuple[int, int] | None = None
+    dp_lanes: int | None = None
+    dp_rate: str | None = None
+    dp_fec_capable: bool | None = None
+    dp_dsc_capable: bool | None = None
+    dp_mst: bool | None = None
+    kernel_modes: tuple[str, ...] = ()
+    kernel_modes_present: bool = False
+    debugfs_enriched: bool = False
+    debugfs_access_limited: bool = False
 
-    # Layer 1: Sysfs
+
+def _read_sysfs_layer(connector: str, drm_base: str) -> _SignalAccumulator:
+    state = _SignalAccumulator()
+    sysfs_preferred_mode: tuple[int, int] | None = None
     conn_dir = Path(drm_base) / connector
     if conn_dir.is_dir():
-        sources.append("sysfs")
+        state.sources.append("sysfs")
         status_text = _read_bounded_text(conn_dir / "status", 128)
         if status_text is not None:
             status_val = status_text.strip().lower()
             if status_val == "connected":
-                connected = True
+                state.connected = True
             elif status_val == "disconnected":
-                connected = False
+                state.connected = False
 
         enabled_text = _read_bounded_text(conn_dir / "enabled", 128)
         if enabled_text is not None:
             en_val = enabled_text.strip().lower()
             if en_val == "enabled":
-                enabled = True
+                state.enabled = True
             elif en_val == "disabled":
-                enabled = False
+                state.enabled = False
 
         dpms_text = _read_bounded_text(conn_dir / "dpms", 128)
         if dpms_text is not None and dpms_text.strip():
-            dpms = dpms_text.strip()
+            state.dpms = dpms_text.strip()
 
         link_text = _read_bounded_text(conn_dir / "link_status", 128) or _read_bounded_text(
             conn_dir / "link-status", 128
         )
         if link_text is not None and link_text.strip():
-            link_status = link_text.strip()
+            state.link_status = link_text.strip()
 
-        driver = _read_connector_driver(connector, drm_base)
-        sysfs_preferred_mode = _parse_sysfs_first_mode(_read_bounded_text(conn_dir / "modes", _MAX_SYSFS_BYTES))
+        state.driver = _read_connector_driver(connector, drm_base)
+        modes_text = _read_bounded_text(conn_dir / "modes", _MAX_SYSFS_BYTES)
+        state.kernel_modes_present = modes_text is not None
+        sysfs_preferred_mode = _parse_sysfs_first_mode(modes_text)
+        state.kernel_modes = _parse_sysfs_modes(modes_text)
 
-    if connected is not False and sysfs_preferred_mode is not None:
-        preferred_mode = f"{sysfs_preferred_mode[0]}x{sysfs_preferred_mode[1]}"
+    if state.connected is not False and sysfs_preferred_mode is not None:
+        state.preferred_mode = f"{sysfs_preferred_mode[0]}x{sysfs_preferred_mode[1]}"
+    return state
 
-    # Layer 2: Compositor (unprivileged; skipped when disabled, non-host drm_base,
-    # or root without a desktop display session unless a runner is injected)
-    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
-    has_session_display = bool(
-        os.environ.get("DISPLAY", "").strip() or os.environ.get("WAYLAND_DISPLAY", "").strip()
+
+def _apply_compositor_layer(state: _SignalAccumulator, comp_name: str, comp_data: dict[str, Any]) -> None:
+    state.compositor = comp_name
+    state.sources.append("compositor")
+    if state.connected is None:
+        state.connected = _opt_bool(comp_data, "connected")
+    if state.enabled is None:
+        state.enabled = _opt_bool(comp_data, "enabled")
+    if state.dpms is None:
+        state.dpms = _opt_str(comp_data, "dpms")
+    if state.link_status is None:
+        state.link_status = _opt_str(comp_data, "link_status")
+    state.width = _opt_int(comp_data, "width")
+    state.height = _opt_int(comp_data, "height")
+    state.refresh_hz = _opt_float(comp_data, "refresh_hz")
+    state.bpc = _opt_int(comp_data, "bpc")
+    state.max_bpc = _opt_int(comp_data, "max_bpc")
+    state.pixel_format = _opt_str(comp_data, "pixel_format")
+    state.colorspace = _opt_str(comp_data, "colorspace")
+    state.framebuffer_format = _opt_str(comp_data, "framebuffer_format")
+    state.hdr_active = _opt_bool(comp_data, "hdr_active")
+    state.hdr_format = _opt_str(comp_data, "hdr_format")
+    state.vrr_capable = _opt_bool(comp_data, "vrr_capable")
+    state.vrr_active = _opt_bool(comp_data, "vrr_active")
+    state.vrr_mode = _opt_str(comp_data, "vrr_mode")
+    state.scale = _opt_float(comp_data, "scale")
+
+
+def _build_signal_reading(connector: str, state: _SignalAccumulator) -> SignalReading:
+    vrr_capable = True if (state.vrr_active is True and state.vrr_capable is None) else state.vrr_capable
+    reading = SignalReading(
+        connector=connector,
+        connected=state.connected,
+        enabled=state.enabled,
+        dpms=state.dpms,
+        driver=state.driver,
+        width=state.width,
+        height=state.height,
+        refresh_hz=state.refresh_hz,
+        bpc=state.bpc,
+        max_bpc=state.max_bpc,
+        pixel_format=state.pixel_format,
+        colorspace=state.colorspace,
+        framebuffer_format=state.framebuffer_format,
+        hdr_active=state.hdr_active,
+        hdr_format=state.hdr_format,
+        vrr_capable=vrr_capable,
+        vrr_active=state.vrr_active,
+        vrr_mode=state.vrr_mode,
+        link_status=state.link_status,
+        link_rate=state.link_rate,
+        dsc_active=state.dsc_active,
+        scale=state.scale,
+        preferred_mode=state.preferred_mode,
+        compositor=state.compositor,
+        dp_lanes=state.dp_lanes,
+        dp_rate=state.dp_rate,
+        dp_fec_capable=state.dp_fec_capable,
+        dp_dsc_capable=state.dp_dsc_capable,
+        dp_mst=state.dp_mst,
+        kernel_modes=state.kernel_modes,
+        kernel_modes_present=state.kernel_modes_present,
+        sources=tuple(dict.fromkeys(state.sources)),
+        debugfs_enriched=state.debugfs_enriched,
+        debugfs_access_limited=state.debugfs_access_limited,
     )
-    host_drm = os.path.abspath(drm_base) == _DEFAULT_DRM_BASE
-    should_probe_compositor = (
-        allow_compositor
-        and connected is not False
-        and (compositor_runner is not None or (host_drm and (not is_root or has_session_display)))
+    return replace(reading, summary=format_signal_summary(reading))
+
+
+def _resolve_root_compositor_gate(
+    *,
+    drm_base: str,
+    compositor_runner: CompositorRunner | None,
+) -> tuple[bool, _relight.SessionContext | None]:
+    if compositor_runner is not None:
+        return True, None
+    if os.path.abspath(drm_base) != _DEFAULT_DRM_BASE:
+        return False, None
+    if _is_root():
+        ctx = _relight.capture_session_context()
+        if ctx is None or ctx.uid <= 0 or ctx.gid <= 0 or not _has_graphical_session(ctx.env):
+            return False, None
+        return True, ctx
+    return True, None
+
+
+def read_local_compositor_signals(
+    connectors: Sequence[str],
+    *,
+    drm_base: str = _DEFAULT_DRM_BASE,
+    compositor_runner: CompositorRunner | None = None,
+) -> dict[str, SignalReading]:
+    """Read sysfs + compositor telemetry for multiple connectors using a single compositor CLI probe."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for connector in connectors:
+        validate_connector(connector)
+        if connector not in seen:
+            seen.add(connector)
+            ordered.append(connector)
+    if not ordered:
+        return {}
+
+    states = {conn: _read_sysfs_layer(conn, drm_base) for conn in ordered}
+    probe_targets = [conn for conn in ordered if states[conn].connected is not False]
+    can_probe, root_ctx = _resolve_root_compositor_gate(
+        drm_base=drm_base,
+        compositor_runner=compositor_runner,
     )
-    if should_probe_compositor:
-        suffix_ambiguous = _suffix_ambiguous_across_cards(connector, drm_base)
-        comp_name, comp_data = _probe_compositor(
-            connector,
+    if probe_targets and can_probe:
+        require_map = {conn: _suffix_ambiguous_across_cards(conn, drm_base) for conn in probe_targets}
+        comp_name, parsed_by_conn = _probe_compositor_batch(
+            probe_targets,
             compositor_runner=compositor_runner,
-            require_card_match=suffix_ambiguous,
+            require_card_match_by_connector=require_map,
+            session_context=root_ctx,
         )
+        if comp_name is not None:
+            for conn, comp_data in parsed_by_conn.items():
+                if comp_data:
+                    _apply_compositor_layer(states[conn], comp_name, comp_data)
+
+    return {conn: _build_signal_reading(conn, states[conn]) for conn in ordered}
+
+
+def read_local_compositor_signal(
+    connector: str,
+    *,
+    drm_base: str = _DEFAULT_DRM_BASE,
+    compositor_runner: CompositorRunner | None = None,
+) -> SignalReading:
+    """Read sysfs + compositor telemetry for one connector without debugfs."""
+    return read_local_compositor_signals(
+        (connector,),
+        drm_base=drm_base,
+        compositor_runner=compositor_runner,
+    )[connector]
+
+
+def read_live_signal(
+    connector: str,
+    *,
+    drm_base: str = _DEFAULT_DRM_BASE,
+    debug_base: str = _DEFAULT_DEBUG_BASE,
+    compositor_runner: CompositorRunner | None = None,
+    allow_debugfs: bool | None = None,
+    allow_compositor: bool = True,
+    include_debugfs: bool = True,
+) -> SignalReading:
+    """Collect best-effort negotiated signal telemetry for one DRM connector."""
+    validate_connector(connector)
+
+    # Layer 1: Sysfs
+    state = _read_sysfs_layer(connector, drm_base)
+
+    # Layer 2: Compositor (unprivileged, or privilege-dropped when root; skipped when
+    # disabled, non-host drm_base, or root without a valid non-root desktop session
+    # unless a runner is injected)
+    can_probe_compositor = False
+    root_ctx: _relight.SessionContext | None = None
+    if allow_compositor and state.connected is not False:
+        can_probe_compositor, root_ctx = _resolve_root_compositor_gate(
+            drm_base=drm_base,
+            compositor_runner=compositor_runner,
+        )
+    if can_probe_compositor:
+        suffix_ambiguous = _suffix_ambiguous_across_cards(connector, drm_base)
+        if root_ctx is not None:
+            try:
+                comp_name, comp_data = _probe_compositor(
+                    connector,
+                    compositor_runner=compositor_runner,
+                    require_card_match=suffix_ambiguous,
+                    session_context=root_ctx,
+                )
+            except TypeError:
+                comp_name, comp_data = _probe_compositor(
+                    connector,
+                    compositor_runner=compositor_runner,
+                    require_card_match=suffix_ambiguous,
+                )
+        else:
+            comp_name, comp_data = _probe_compositor(
+                connector,
+                compositor_runner=compositor_runner,
+                require_card_match=suffix_ambiguous,
+            )
         if comp_name is not None and comp_data:
-            compositor = comp_name
-            sources.append("compositor")
-            if connected is None:
-                connected = _opt_bool(comp_data, "connected")
-            if enabled is None:
-                enabled = _opt_bool(comp_data, "enabled")
-            if dpms is None:
-                dpms = _opt_str(comp_data, "dpms")
-            if link_status is None:
-                link_status = _opt_str(comp_data, "link_status")
-            width = _opt_int(comp_data, "width")
-            height = _opt_int(comp_data, "height")
-            refresh_hz = _opt_float(comp_data, "refresh_hz")
-            bpc = _opt_int(comp_data, "bpc")
-            max_bpc = _opt_int(comp_data, "max_bpc")
-            pixel_format = _opt_str(comp_data, "pixel_format")
-            colorspace = _opt_str(comp_data, "colorspace")
-            framebuffer_format = _opt_str(comp_data, "framebuffer_format")
-            hdr_active = _opt_bool(comp_data, "hdr_active")
-            hdr_format = _opt_str(comp_data, "hdr_format")
-            vrr_capable = _opt_bool(comp_data, "vrr_capable")
-            vrr_active = _opt_bool(comp_data, "vrr_active")
-            vrr_mode = _opt_str(comp_data, "vrr_mode")
-            scale = _opt_float(comp_data, "scale")
+            _apply_compositor_layer(state, comp_name, comp_data)
 
     # Layer 3: DRM / Driver debugfs enrichment (attempted when enabled; records PermissionError cleanly)
     should_read_debugfs = include_debugfs and allow_debugfs is not False
-    if connected is not False and should_read_debugfs:
+    if state.connected is not False and should_read_debugfs:
         try:
             atomic_data, driver_data, debugfs_perm_error = _read_debugfs_layers(
                 connector,
@@ -1811,95 +2448,74 @@ def read_live_signal(
             atomic_data, driver_data, debugfs_perm_error = {}, {}, True
 
         if atomic_data or driver_data:
-            debugfs_enriched = True
-            sources.append("debugfs")
+            state.debugfs_enriched = True
+            state.sources.append("debugfs")
         elif debugfs_perm_error:
-            debugfs_access_limited = True
+            state.debugfs_access_limited = True
 
         mode_from_atomic = False
         if atomic_data:
-            if enabled is None:
-                enabled = _opt_bool(atomic_data, "enabled")
+            if state.enabled is None:
+                state.enabled = _opt_bool(atomic_data, "enabled")
             aw = _opt_int(atomic_data, "width")
             ah = _opt_int(atomic_data, "height")
             if aw is not None and ah is not None:
-                width, height = aw, ah
+                state.width, state.height = aw, ah
                 mode_from_atomic = True
             if (ahz := _opt_float(atomic_data, "refresh_hz")) is not None:
-                refresh_hz = ahz
+                state.refresh_hz = ahz
                 mode_from_atomic = True
             if (amax_bpc := _opt_int(atomic_data, "max_bpc")) is not None:
-                max_bpc = amax_bpc
+                state.max_bpc = amax_bpc
             if (acs := _opt_str(atomic_data, "colorspace")) is not None:
-                colorspace = acs
+                state.colorspace = acs
             if (ahdr := _opt_bool(atomic_data, "hdr_active")) is not None:
-                hdr_active = ahdr
+                state.hdr_active = ahdr
                 if not ahdr and _opt_str(atomic_data, "hdr_format") is None:
-                    hdr_format = None
+                    state.hdr_format = None
             if (ahdr_fmt := _opt_str(atomic_data, "hdr_format")) is not None:
-                hdr_format = ahdr_fmt
+                state.hdr_format = ahdr_fmt
             if (avrr_cap := _opt_bool(atomic_data, "vrr_capable")) is not None:
-                vrr_capable = avrr_cap
+                state.vrr_capable = avrr_cap
             if (avrr := _opt_bool(atomic_data, "vrr_active")) is not None:
-                vrr_active = avrr
+                state.vrr_active = avrr
 
         if driver_data:
-            if connected is None:
-                connected = _opt_bool(driver_data, "connected")
-            if enabled is None:
-                enabled = _opt_bool(driver_data, "enabled")
+            if state.connected is None:
+                state.connected = _opt_bool(driver_data, "connected")
+            if state.enabled is None:
+                state.enabled = _opt_bool(driver_data, "enabled")
             dw = _opt_int(driver_data, "width")
             dh = _opt_int(driver_data, "height")
             if not mode_from_atomic and dw is not None and dh is not None:
-                width, height = dw, dh
+                state.width, state.height = dw, dh
             if not mode_from_atomic and (dhz := _opt_float(driver_data, "refresh_hz")) is not None:
-                refresh_hz = dhz
+                state.refresh_hz = dhz
             if (dbpc := _opt_int(driver_data, "bpc")) is not None:
-                bpc = dbpc
+                state.bpc = dbpc
             if (dpf := _opt_str(driver_data, "pixel_format")) is not None:
-                pixel_format = dpf
+                state.pixel_format = dpf
             if (drate := _opt_str(driver_data, "link_rate")) is not None:
-                link_rate = drate
+                state.link_rate = drate
             if (ddsc := _opt_bool(driver_data, "dsc_active")) is not None:
-                dsc_active = ddsc
+                state.dsc_active = ddsc
             if (dvrr_cap := _opt_bool(driver_data, "vrr_capable")) is not None:
-                vrr_capable = dvrr_cap
+                state.vrr_capable = dvrr_cap
             if (dvrr := _opt_bool(driver_data, "vrr_active")) is not None:
-                vrr_active = dvrr
+                state.vrr_active = dvrr
+            if _is_dp_connector_name(connector):
+                if (ddp_lanes := _opt_int(driver_data, "dp_lanes")) is not None and 1 <= ddp_lanes <= 4:
+                    state.dp_lanes = ddp_lanes
+                if (ddp_rate := _opt_str(driver_data, "dp_rate")) is not None:
+                    state.dp_rate = ddp_rate
+                if (ddp_fec := _opt_bool(driver_data, "dp_fec_capable")) is not None:
+                    state.dp_fec_capable = ddp_fec
+                if (ddp_dsc := _opt_bool(driver_data, "dp_dsc_capable")) is not None:
+                    state.dp_dsc_capable = ddp_dsc
+                if (ddp_mst := _opt_bool(driver_data, "dp_mst")) is not None:
+                    state.dp_mst = ddp_mst
 
-    if vrr_active is True and vrr_capable is None:
-        vrr_capable = True
-
-    reading = SignalReading(
-        connector=connector,
-        connected=connected,
-        enabled=enabled,
-        dpms=dpms,
-        driver=driver,
-        width=width,
-        height=height,
-        refresh_hz=refresh_hz,
-        bpc=bpc,
-        max_bpc=max_bpc,
-        pixel_format=pixel_format,
-        colorspace=colorspace,
-        framebuffer_format=framebuffer_format,
-        hdr_active=hdr_active,
-        hdr_format=hdr_format,
-        vrr_capable=vrr_capable,
-        vrr_active=vrr_active,
-        vrr_mode=vrr_mode,
-        link_status=link_status,
-        link_rate=link_rate,
-        dsc_active=dsc_active,
-        scale=scale,
-        preferred_mode=preferred_mode,
-        compositor=compositor,
-        sources=tuple(dict.fromkeys(sources)),
-        debugfs_enriched=debugfs_enriched,
-        debugfs_access_limited=debugfs_access_limited,
-    )
-    return replace(reading, summary=format_signal_summary(reading))
+    return _build_signal_reading(connector, state)
 
 
 def read_all_live_signals(
@@ -1932,26 +2548,50 @@ def _link_rate_bandwidth_gbps(rate: str | None) -> tuple[float, bool] | None:
     if not rate:
         return None
     text = rate.strip()
-    frl_m = re.search(r"\b(\d+(?:\.\d+)?)G(\d+)L\b", text, re.IGNORECASE)
+    frl_label_m = re.search(
+        r"\bFRL\s*(\d{1,2})\b(?!\s*(?:Gbps|Gbit/s|GT/s|MHz|kHz))",
+        text,
+        re.ASCII | re.IGNORECASE,
+    )
+    if frl_label_m:
+        gbps = _HDMI_FRL_CODE_GBPS.get(int(frl_label_m.group(1)))
+        if gbps is not None:
+            return float(gbps), True
+
+    frl_m = re.search(r"\b(\d{1,3}(?:\.\d{1,3})?)G(\d{1,2})L\b", text, re.ASCII | re.IGNORECASE)
     if frl_m:
-        return float(frl_m.group(1)) * int(frl_m.group(2)), True
+        per_lane = float(frl_m.group(1))
+        frl_lanes = int(frl_m.group(2))
+        if math.isfinite(per_lane) and per_lane > 0 and 1 <= frl_lanes <= 8:
+            return per_lane * frl_lanes, True
 
     lanes: int | None = None
-    lanes_m = re.search(r"\b(\d+)\s*lanes?\b|\bx\s*(\d+)\b", text, re.IGNORECASE)
+    lanes_m = re.search(r"\b(\d{1,2})\s*lanes?\b|\bx\s*(\d{1,2})\b", text, re.ASCII | re.IGNORECASE)
     if lanes_m:
         lane_val = int(lanes_m.group(1) or lanes_m.group(2))
         if 1 <= lane_val <= 8:
             lanes = lane_val
 
-    dp_m = re.search(r"\b(UHBR20|UHBR13\.5|UHBR10|HBR3|HBR2|HBR|RBR)\b", text, re.IGNORECASE)
+    dp_m = re.search(r"\b(UHBR20|UHBR13\.5|UHBR10|HBR3|HBR2|HBR|RBR)\b", text, re.ASCII | re.IGNORECASE)
     if dp_m:
         per_lane = _DP_LANE_RATE_GBPS[dp_m.group(1).upper()]
         return (per_lane * lanes, True) if lanes is not None else (per_lane, False)
 
-    gbps_m = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:Gbps|Gbit/s|GT/s)\b", text, re.IGNORECASE)
+    gbps_m = re.search(
+        r"\b(\d{1,4}(?:\.\d{1,4})?)\s*(?:Gbps|Gbit/s|GT/s)\b",
+        text,
+        re.ASCII | re.IGNORECASE,
+    )
     if gbps_m:
         val = float(gbps_m.group(1))
-        return (val * lanes, True) if lanes is not None else (val, False)
+        if math.isfinite(val) and val > 0:
+            return (val * lanes, True) if lanes is not None else (val, False)
+
+    mhz_m = re.search(r"\b(\d{1,6}(?:\.\d{1,4})?)\s*MHz\b", text, re.ASCII | re.IGNORECASE)
+    if mhz_m:
+        mhz_val = float(mhz_m.group(1))
+        if math.isfinite(mhz_val) and mhz_val > 0:
+            return mhz_val * 30.0 / 1000.0, True
 
     return None
 

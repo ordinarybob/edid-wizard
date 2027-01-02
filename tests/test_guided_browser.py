@@ -112,7 +112,7 @@ def test_sources_stepper_and_failed_read_cannot_reuse_an_old_target(display_page
     assert p.locator("#guided-source-section").is_visible()
     assert p.locator("#guided-tasks-section").is_visible()
     assert p.locator("#guided-delivery-bar").is_visible()
-    assert p.locator("#guided-tasks-section [data-wizard-id]:disabled").count() == 7
+    assert p.locator("#guided-tasks-section [data-wizard-id]:disabled").count() == 11
     for btn_id in ("trial", "persist", "export", "preview", "reset"):
         assert p.locator(f"#guided-{btn_id}-btn").is_disabled()
     p.locator("#guided-read-btn").click()
@@ -122,7 +122,8 @@ def test_sources_stepper_and_failed_read_cannot_reuse_an_old_target(display_page
     assert PORT in p.locator("#guided-source").inner_text()
     for task in (
         "cap_refresh", "fix-vrr-range", "custom-resolution", "limit-color-depth", "fix-hdr",
-        "push-refresh", "hdmi-link-dsc",
+        "push-refresh", "hdmi-link-dsc", "displayport-link", "blanking-power", "audio-bandwidth",
+        "probe-ladder",
     ):
         p.locator(f'[data-wizard-id="{task}"]').click()
         p.locator("#guided-inline-panel").wait_for(state="visible")

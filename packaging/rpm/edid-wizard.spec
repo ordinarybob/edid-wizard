@@ -1,5 +1,5 @@
 Name:           edid-wizard
-Version:        0.7.1
+Version:        0.8.0
 Release:        1%{?dist}
 Summary:        Inspect and edit EDIDs and manage display overrides on Linux
 
@@ -335,6 +335,12 @@ chmod 0644 %{buildroot}%{_datadir}/applications/edid-wizard.desktop
 %attr(0644,root,root) %{_datadir}/applications/edid-wizard.desktop
 
 %changelog
+* Sat Jan 02 2027 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.8.0-1
+- Add bottleneck diagnostics (Diagnose limits and edid-wizard diagnose)
+- Add DisplayPort & DisplayID, Blanking & idle power, Audio & passthrough, and Guided limit ladder Quick Fix cards
+- Upgrade VRR, Color depth & RGB, and HDR & colorimetry into two-way probing wizards
+- Add opt-in live-trial desktop mode switching, visual checks, Probe log, and privilege/rollback hardening
+
 * Thu Dec 31 2026 edid-wizard contributors <edid-wizard@users.noreply.github.com> - 0.7.1-1
 - Automatically shut down browser-launched GUI server after the last tab closes
 - Keep reloads, multi-tab sessions, background tabs, active trials, and --no-browser sessions safe

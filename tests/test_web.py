@@ -6050,7 +6050,7 @@ class TestTaskGridGroupLabel:
         body = response.get_data(as_text=True)
         start = '<div class="task-grid" role="group" aria-label="Display changes">'
         grid = body.split(start, 1)[1].split("</div>", 1)[0]
-        assert grid.count("data-wizard-id=") == 7
+        assert grid.count("data-wizard-id=") == 11
         for task in (
             "cap_refresh",
             "fix-vrr-range",
@@ -6059,6 +6059,10 @@ class TestTaskGridGroupLabel:
             "fix-hdr",
             "push-refresh",
             "hdmi-link-dsc",
+            "displayport-link",
+            "blanking-power",
+            "audio-bandwidth",
+            "probe-ladder",
         ):
             assert f'<button type="button" data-wizard-id="{task}">' in grid
         assert 'id="guided-expert-btn"' in grid

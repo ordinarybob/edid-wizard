@@ -22,6 +22,7 @@
     let marksVersion = 0;
     let bound = false;
     let loading = false;
+    let candidateTrialActive = false;
     let rebindBackup = null;
     let connectors = [];
     let connectorStatuses = new Map();
@@ -652,6 +653,13 @@
             wizardsBtn.disabled = busy || !current;
             wizardsBtn.title = !current ? "Read a display or open a file first" :
                 busy ? "Finish the current action first." : "Open guided edits";
+        }
+        const moreDiagnoseBtn = $("more-diagnose-btn");
+        if (moreDiagnoseBtn) {
+            moreDiagnoseBtn.disabled = !current || loading;
+            moreDiagnoseBtn.title = !current ? "Read a display or open a file first." :
+                loading ? "Wait for the current read to finish." :
+                    "Inspect display limits, bottlenecks, and pruned modes.";
         }
         const previewBtn = $("mod-preview-btn");
         if (previewBtn) {
@@ -1309,8 +1317,10 @@
     async function rebindCurrent(connector) {
         if (!current || !original?.origin?.connector || original.origin.connector !== connector || loading) return false;
         if (selector.value !== connector) {
+            const wasBound = bound;
             bound = false;
             updateControls();
+            if (wasBound) announce("edid-workspace-change");
             return false;
         }
         const order = ++revision;
@@ -1320,25 +1330,26 @@
         rebindBackup = {key, sourceName, original: prevOriginal, current: prevCurrent};
         loading = true;
         updateControls();
+        const failRebind = (message = "") => {
+            rebindBackup = null;
+            bound = false;
+            loading = false;
+            updateControls();
+            announce("edid-workspace-change");
+            if (message) notify(message, "warning");
+            return false;
+        };
         try {
             const freshOriginal = checked(await post("/api/read/" + encodeURIComponent(connector), {}), connector);
             if (order !== revision || original !== prevOriginal || current !== prevCurrent ||
                 selector.value !== connector) {
                 if (order === revision && selector.value !== connector) {
-                    rebindBackup = null;
-                    bound = false;
-                    loading = false;
-                    updateControls();
+                    return failRebind();
                 }
                 return false;
             }
             if (freshOriginal.edid_hex !== prevOriginal.edid_hex) {
-                rebindBackup = null;
-                bound = false;
-                loading = false;
-                updateControls();
-                notify(`The EDID on ${connector} changed. Read the display again before applying changes.`, "warning");
-                return false;
+                return failRebind(`The EDID on ${connector} changed. Read the display again before applying changes.`);
             }
             let nextCurrent = freshOriginal;
             if (!wasUnedited) {
@@ -1351,30 +1362,19 @@
                 if (order !== revision || original !== prevOriginal || current !== prevCurrent ||
                     selector.value !== connector) {
                     if (order === revision && selector.value !== connector) {
-                        rebindBackup = null;
-                        bound = false;
-                        loading = false;
-                        updateControls();
+                        return failRebind();
                     }
                     return false;
                 }
                 nextCurrent = checkedEdit(response, freshOriginal, prevCurrent, []);
                 if (nextCurrent.edid_hex !== prevCurrent.edid_hex) {
-                    rebindBackup = null;
-                    bound = false;
-                    loading = false;
-                    updateControls();
-                    notify(`Could not re-verify the open edits against ${connector}. Re-read the display to continue.`, "warning");
-                    return false;
+                    return failRebind(`Could not re-verify the open edits against ${connector}. Re-read the display to continue.`);
                 }
             }
             if (order !== revision || original !== prevOriginal || current !== prevCurrent ||
                 selector.value !== connector) {
                 if (order === revision && selector.value !== connector) {
-                    rebindBackup = null;
-                    bound = false;
-                    loading = false;
-                    updateControls();
+                    return failRebind();
                 }
                 return false;
             }
@@ -1402,12 +1402,7 @@
             return true;
         } catch (error) {
             if (order !== revision) return false;
-            rebindBackup = null;
-            bound = false;
-            loading = false;
-            updateControls();
-            notify(error?.message || `Could not re-read ${connector}. Check the connection and try again.`, "warning");
-            return false;
+            return failRebind(error?.message || `Could not re-read ${connector}. Check the connection and try again.`);
         }
     }
 
@@ -2522,6 +2517,201 @@
         undoLast: (...args) => ui.undoLast?.(...args),
     });
 
+    async function loadProbeCandidate(entry) {
+        const hex = typeof entry?.edid_hex === "string" ? entry.edid_hex.trim().toLowerCase() : "";
+        if (!/^(?:[0-9a-f]{256})+$/.test(hex)) {
+            throw new Error("Probe log entry does not contain a valid EDID copy.");
+        }
+        if (sessionBusy() || reviewOpen || candidateTrialActive) {
+            notify("Finish the current action before loading a probe candidate.", "warning");
+            return false;
+        }
+        const entryConnector = typeof entry?.connector === "string" ? entry.connector.trim() : "";
+        const entryOriginal = typeof entry?.original_hex === "string" ? entry.original_hex.trim().toLowerCase() : "";
+        if (entryConnector && original?.origin?.connector === entryConnector &&
+            entryOriginal && original.edid_hex === entryOriginal && current) {
+            const reference = snapshot();
+            if (!reference) return false;
+            if (current.edid_hex !== hex || Object.keys(current.excludedProperties || {}).length > 0) {
+                const response = await reviewPost(reference, "/api/modify", {
+                    original_hex: reference.original_hex,
+                    origin: reference.origin,
+                    edid_hex: hex,
+                    modifications: [],
+                });
+                const validated = checked(response, original.origin.connector, original);
+                if (validated.edid_hex !== hex) {
+                    throw new Error("The server could not restore the exact probe candidate copy.");
+                }
+                const unchanged = index => validated.edid_hex.slice(index * 256, (index + 1) * 256) ===
+                    original.edid_hex.slice(index * 256, (index + 1) * 256);
+                const blockOrigins = validated.document.extensions.map(ext =>
+                    ext.tag !== 240 && unchanged(ext.index) ? (original.blockOrigins[ext.index - 1] ?? null) : null);
+                const nextCurrent = freeze({...validated, blockOrigins, excludedProperties: {}});
+                const preview = await reviewed(reference, nextCurrent, [{type: "load_probe_candidate"}], null);
+                await commit(preview);
+            }
+            if (bound && selector.value === entryConnector) {
+                return {loaded: true, mode: "bound", rebound: true, warningPreserved: false};
+            }
+            if (selector.value === entryConnector) {
+                const rebound = await rebindCurrent(entryConnector);
+                return rebound
+                    ? {loaded: true, mode: "bound", rebound: true, warningPreserved: false}
+                    : {loaded: true, mode: "unbound", rebound: false, warningPreserved: true};
+            }
+            notify(`Switch back to ${entryConnector} and re-read before testing or installing.`, "warning");
+            return {loaded: true, mode: "unbound", rebound: false, warningPreserved: true};
+        }
+        const name = (typeof entry?.label === "string" && entry.label.trim())
+            ? `${entry.label.trim()}.bin`
+            : "probe-candidate.bin";
+        const opened = await replaceSource(() => load(null, () => post("/api/parse", {edid_hex: hex}), name));
+        if (!opened) return false;
+        return {loaded: true, mode: "offline", rebound: false, warningPreserved: false};
+    }
+
+    async function applyAndTestCandidate(steps, opts = {}) {
+        if (sessionBusy() || reviewOpen || candidateTrialActive) {
+            throw new Error("Finish the current action before testing a candidate.");
+        }
+        const {
+            label = "",
+            allowExperimental = false,
+            targetMode = null,
+            timeoutSeconds = 15,
+            baselineHex = null,
+        } = (opts && typeof opts === "object") ? opts : {};
+        if (!Array.isArray(steps) || !steps.length) {
+            return {state: "failed", signal_summary: null, trial_id: null, error: "No candidate edits were provided."};
+        }
+        const reference = snapshot();
+        if (!reference) {
+            return {state: "failed", signal_summary: null, trial_id: null, error: "Read a connected display first."};
+        }
+        if (!readyForDevice() || hasPending()) {
+            return {
+                state: "failed",
+                signal_summary: null,
+                trial_id: null,
+                error: "Read and bind the connected display before testing candidates.",
+            };
+        }
+        const connector = reference.origin.connector;
+        const rawBaseline = typeof baselineHex === "string" ? baselineHex.trim().toLowerCase() : "";
+        const startHex = rawBaseline || reference.original_hex;
+        if (!/^(?:[0-9a-f]{256})+$/.test(startHex)) {
+            return {
+                state: "failed",
+                signal_summary: null,
+                trial_id: null,
+                error: "Candidate baseline EDID is invalid.",
+            };
+        }
+        candidateTrialActive = true;
+        try {
+            let data;
+            let overallDiff;
+            try {
+                const response = await reviewPost(reference, "/api/modify", {
+                    original_hex: reference.original_hex,
+                    origin: reference.origin,
+                    edid_hex: startHex,
+                    modifications: structuredClone(steps),
+                });
+                data = checked(response, connector, original);
+                overallDiff = startHex === reference.original_hex
+                    ? data.diff
+                    : await reviewPost(reference, "/api/diff", {
+                        original_hex: reference.original_hex,
+                        modified_hex: data.edid_hex,
+                    });
+                fresh(reference);
+            } catch (error) {
+                return {
+                    state: "failed",
+                    signal_summary: null,
+                    trial_id: null,
+                    error: error?.message || "Could not prepare candidate edits.",
+                };
+            }
+            if (!readyForDevice() || hasPending()) {
+                return {
+                    state: "failed",
+                    signal_summary: null,
+                    trial_id: null,
+                    error: "The display state changed before the trial could start.",
+                };
+            }
+            const review = data.review;
+            if (!review?.can_draft) {
+                return {
+                    state: "failed",
+                    signal_summary: null,
+                    trial_id: null,
+                    error: (review?.draft_errors || []).join(" ") || "Candidate edits cannot be applied.",
+                };
+            }
+            if (!review.changed || !overallDiff?.total_byte_changes) {
+                return {
+                    state: "failed",
+                    signal_summary: null,
+                    trial_id: null,
+                    error: "Candidate edits leave the EDID unchanged.",
+                };
+            }
+            const isExp = Boolean(review.can_experimental_activate && !review.can_activate && !review.replacement_id);
+            if (!review.can_activate && !isExp) {
+                const errs = review.hard_blocking_errors?.length
+                    ? review.hard_blocking_errors
+                    : review.activation_errors;
+                return {
+                    state: "failed",
+                    signal_summary: null,
+                    trial_id: null,
+                    error: (errs || []).join(" ") || "Candidate edits cannot be tested on this display.",
+                };
+            }
+            const payload = freeze({
+                original_hex: reference.original_hex,
+                origin: reference.origin,
+                edid_hex: data.edid_hex,
+                review_token: data.review_token,
+            });
+            const ephemeralSource = Object.freeze({
+                key: reference.key,
+                original_hex: reference.original_hex,
+                origin: reference.origin,
+                data,
+                revision: reference.revision,
+            });
+            const trialResult = await trials.runCandidateTrial({
+                connector,
+                payload,
+                data,
+                edidHex: data.edid_hex,
+                originalHex: reference.original_hex,
+                edidSha256: data.review.sha256,
+                review: data.review,
+                diff: overallDiff,
+                label: typeof label === "string" ? label : "",
+                allowExperimental: Boolean(allowExperimental),
+                targetMode: targetMode || null,
+                timeoutSeconds,
+                source: ephemeralSource,
+            });
+            if ((trialResult?.state === "reverted" || trialResult?.state === "kept") &&
+                !bound && !loading &&
+                original?.origin?.connector === connector &&
+                selector.value === connector) {
+                await rebindCurrent(connector);
+            }
+            return trialResult;
+        } finally {
+            candidateTrialActive = false;
+        }
+    }
+
     api.workspace = Object.freeze({
         snapshot, isBound, readyForDevice, readyReason,
         marksVersion: () => marksVersion,
@@ -2549,6 +2739,7 @@
         getConnectors: () => connectors.slice(), refreshConnectors, inspectSources, selectConnector, catalog,
         originalDocument: () => original?.document ?? null,
         comparison: ui.comparison, startTrial: trials.start,
+        loadProbeCandidate, applyAndTestCandidate,
     });
 
     async function runQuickSourceAction(fn) {
@@ -2569,7 +2760,6 @@
 
     const action = (id, fn) => $(id)?.addEventListener("click", () => run(fn));
     ui.init();
-    trials.init();
     action("read-btn", async () => {
         const readBtn = $("read-btn");
         if (readBtn) readBtn.disabled = true;
@@ -2591,6 +2781,17 @@
     action("drafts-btn", showDrafts);
     action("multi-display-btn", showDrafts);
     action("cancel-all-btn", cancelAll);
+    $("more-probe-log-btn")?.addEventListener("click", () => window.EDIDWIZ?.probeLog?.open?.());
+    $("more-diagnose-btn")?.addEventListener("click", () => {
+        if (!current || loading) return;
+        if (typeof window.EDIDWIZ?.openDiagnose === "function") {
+            window.EDIDWIZ.openDiagnose();
+        } else {
+            window.EDIDWIZ?.diagnose?.open?.();
+        }
+        const moreMenu = $("header-more-menu");
+        if (moreMenu?.open) moreMenu.open = false;
+    });
     for (const id of ["header-file-menu", "header-more-menu"]) {
         const menu = $(id);
         if (!menu) continue;
@@ -2676,8 +2877,19 @@
     let mode;
     try { mode = localStorage.getItem(modeKey); } catch (_) { /* Quick fix by default. */ }
     setMode(mode);
-    refresh();
     window.__edidRecorder?.init({notify, download: ui.download});
-    loadCapabilities();
-    run(() => refreshConnectors(true));
+    let started = false;
+    function startWorkspace() {
+        if (started) return;
+        started = true;
+        trials.init();
+        refresh();
+        loadCapabilities();
+        run(() => refreshConnectors(true));
+    }
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", startWorkspace, {once: true});
+    } else {
+        startWorkspace();
+    }
 })();
